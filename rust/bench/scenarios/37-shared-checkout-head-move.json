@@ -1,0 +1,98 @@
+{
+ "id": 37,
+ "group": "trees",
+ "title": "Two sessions in one checkout, one moves HEAD: the card names the other",
+ "program": {
+  "scripts": [
+   {
+    "name": "other",
+    "match": "Stay busy",
+    "steps": [
+     {
+      "say": "Busy."
+     },
+     {
+      "hang": true
+     }
+    ]
+   },
+   {
+    "name": "mover",
+    "match": "Switch branch",
+    "steps": [
+     {
+      "tool": "Bash",
+      "id": "b1",
+      "input": {
+       "command": "git checkout -q -b other",
+       "description": "bench"
+      }
+     },
+     {
+      "say": "Refused."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Stay busy"
+  },
+  {
+   "wait": "s1",
+   "contains": "Busy"
+  },
+  {
+   "chat": "s2",
+   "message": "Switch branch",
+   "tab": "$T2"
+  },
+  {
+   "wait": "s2",
+   "event": "confirm.request",
+   "count": 1
+  },
+  {
+   "http": "POST /api/confirm",
+   "body": {
+    "turnId": "${s2:turn.started:turnId}",
+    "toolUseId": "${s2:confirm.request:toolUseId}",
+    "decision": "deny",
+    "message": "leave HEAD alone"
+   }
+  },
+  {
+   "wait_end": "s2"
+  },
+  {
+   "http": "POST /api/chat/cancel",
+   "body": {
+    "marvinSessionId": "$T1"
+   }
+  },
+  {
+   "wait_end": "s1"
+  }
+ ],
+ "expect": [
+  [
+   "stream s2",
+   "turn.completed"
+  ],
+  [
+   "stream s2",
+   "confirm.request"
+  ]
+ ],
+ "absent": [
+  [
+   "git refs",
+   "refs/heads/other"
+  ]
+ ]
+}

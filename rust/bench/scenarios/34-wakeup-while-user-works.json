@@ -1,0 +1,64 @@
+{
+ "id": 34,
+ "group": "followups",
+ "title": "A wakeup due while the user works is deferred, not lost",
+ "setup": [
+  "now=$(($(date +%s)*1000+7000))\nmkdir -p data/wakeups\nprintf '{\"wakeups\":[{\"id\":\"wake-bench\",\"marvinSessionId\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"projectId\":\"bench\",\"cwd\":\"%s/proj\",\"workDir\":\"%s/proj\",\"model\":\"claude-opus-5\",\"advisorModel\":null,\"personality\":\"neutral\",\"permissionStrategy\":\"auto\",\"thinkingMode\":\"high\",\"prompt\":\"Check the build\",\"reason\":\"bench\",\"createdAt\":\"2026-01-05T10:00:00.000Z\",\"fireAt\":%s,\"depth\":0}]}' \"$PWD\" \"$PWD\" \"$now\" >data/wakeups/bench.json\n"
+ ],
+ "program": {
+  "scripts": [
+   {
+    "name": "woke",
+    "match": "Check the build",
+    "steps": [
+     {
+      "say": "Checked."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "q",
+    "match": "My own work",
+    "steps": [
+     {
+      "say": "Busy."
+     },
+     {
+      "sleep_ms": 10000
+     },
+     {
+      "say": "Done."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "My own work"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "sleep_ms": 500
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "file data/wakeups/bench.json",
+   "\"deferrals\""
+  ]
+ ]
+}

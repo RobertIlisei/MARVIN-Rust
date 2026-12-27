@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/models/roles"
+body = '{"roles": "nope"}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

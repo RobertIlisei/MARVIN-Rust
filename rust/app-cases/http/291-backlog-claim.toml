@@ -1,0 +1,17 @@
+[request]
+method = "PATCH"
+path = "/api/backlog"
+body = '{"workDir": "/private/tmp/marvin-rust-fixture/demo", "id": "add-tests", "status": "doing", "sessionId": "11111111-1111-4111-8111-111111111111", "branch": "marvin/tab/invented"}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+
+[response]
+status = 200
+literal = ["body"]
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

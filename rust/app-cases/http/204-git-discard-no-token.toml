@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/git/discard"
+body = '{"cwd": "/private/tmp/marvin-rust-fixture/demo", "paths": ["src/main.txt"], "mode": "working"}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+
+[response]
+status = 409
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

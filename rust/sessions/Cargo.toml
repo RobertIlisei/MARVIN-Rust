@@ -1,0 +1,29 @@
+[package]
+name = "marvin-sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Unlicense. Byte search over transcripts without decoding them.
+memchr = "2"
+marvin-base = { path = "../base" }
+marvin-notes = { path = "../notes" }
+marvin-policy = { path = "../policy" }
+# MIT. SIGTERM for the sleep assertion, as the original sends.
+nix = { version = "0.31", features = ["signal"] }
+# MIT OR Apache-2.0. The secret patterns, matched in linear time.
+regex = "1"
+# MIT OR Apache-2.0.
+serde = { version = "1", features = ["derive"] }
+# `raw_value`: stored strings are passed on as written, lone surrogates and all.
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# MIT OR Apache-2.0. Ids of resume records.
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,41 @@
+[package]
+name = "marvin-followups"
+description = "Wakeups, background jobs, the control tools, the close guards and the session routes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0. The capability token.
+getrandom = "0.3"
+marvin-base = { path = "../base" }
+marvin-claude = { path = "../claude-cli" }
+marvin-files = { path = "../files" }
+marvin-hooks = { path = "../hooks" }
+marvin-notes = { path = "../notes" }
+marvin-policy = { path = "../policy" }
+marvin-settings = { path = "../settings" }
+marvin-sessions = { path = "../sessions" }
+marvin-trees = { path = "../trees" }
+marvin-turns = { path = "../turns" }
+# MIT OR Apache-2.0. Signals to a job's process group.
+nix = { version = "0.31", features = ["signal", "user"] }
+# MIT OR Apache-2.0. The original's regular expressions.
+regex = "1"
+# MIT OR Apache-2.0.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# MIT OR Apache-2.0. The ledger's argument digest.
+sha2 = "0.10"
+# MIT: timers, jobs' processes and their output.
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+# MIT OR Apache-2.0. Ids of wakeups, jobs and ledger entries.
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+form_urlencoded = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

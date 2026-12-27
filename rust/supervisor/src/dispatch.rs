@@ -1,0 +1,561 @@
+//! `supervisor-dispatch.ts`: one wake of the supervisor. Its options give it
+//! the verbs and the read-only graph, and no tool that writes, runs a command
+//! or starts an agent.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use base64::Engine as _;
+use marvin_base::js;
+use marvin_claude::{
+    CanUseTool, HookMatcher, Options, PermissionRequest, PermissionResult, Prompt, Query,
+    SystemPrompt, can_use_tool, hook,
+};
+use marvin_graph::Graph;
+use marvin_settings::Ctx;
+use marvin_settings::{models, roles};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::Supervisor;
+use crate::gate::{self, ToolDecision};
+use crate::verbs::Verbs;
+use crate::{mcp, wake};
+
+pub const PROVENANCE_REFUSALS_BEFORE_PAUSE: u32 = 3;
+pub const ROTATE_AT_WINDOW_FRACTION: f64 = 0.225;
+pub const ROTATED_CONVERSATION_MESSAGES: usize = 20;
+const MAX_IMAGES_PER_WAKE: usize = 4;
+/// What the SDK says when its program is stopped.
+const ABORTED: &str = "Claude Code process aborted by user";
+
+/// The program a wake runs.
+pub struct Launch {
+    pub executable: PathBuf,
+    /// `buildSubprocessEnv`: the child's whole environment.
+    pub env: BTreeMap<String, String>,
+    pub graph: Arc<Graph>,
+}
+
+/// What the machine tells a wake: the program and the settings.
+pub trait Host: Send + Sync {
+    fn launch(&self) -> Result<Launch, String>;
+    fn with_ctx(&self, read: &mut dyn FnMut(&Ctx));
+}
+
+/// Stops a wake: the program is ended and nothing more is done with it.
+#[derive(Clone)]
+pub struct Abort(Arc<watch::Sender<bool>>);
+
+impl Default for Abort {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(false).0))
+    }
+}
+
+impl Abort {
+    pub fn abort(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn aborted(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn wait(&self) {
+        let mut seen = self.0.subscribe();
+        // The sender lives as long as `self`.
+        let _ = seen.wait_for(|stopped| *stopped).await;
+    }
+}
+
+pub struct WakeResult {
+    pub ok: bool,
+    pub cost_usd: f64,
+    pub session: Option<String>,
+    pub error: Option<String>,
+}
+
+struct Role {
+    model: Option<String>,
+    effort: Value,
+    window: f64,
+}
+
+fn role(host: &dyn Host) -> Role {
+    let mut out = Role {
+        model: None,
+        effort: Value::Null,
+        window: 200_000.0,
+    };
+    host.with_ctx(&mut |ctx| {
+        let stored = roles::read_models(ctx);
+        let mut catalogue = None;
+        out.model = roles::resolve(ctx, "supervisor", &stored, &mut catalogue)
+            .filter(|m| !m.is_empty() && m != "inherit")
+            .map(|m| models::ensure_provider_model_id(&m, &[], models::active_provider(ctx)));
+        out.effort = roles::resolve_effort(ctx, "supervisor", out.model.as_deref());
+        let list = catalogue.unwrap_or_else(|| models::list_models_cached(ctx));
+        out.window = models::context_window_for(&list, out.model.as_deref().unwrap_or_default());
+    });
+    out
+}
+
+fn effort_note(effort: &Value) -> String {
+    if let Some(resolved) = effort["resolved"].as_str() {
+        return format!(" · effort {resolved}");
+    }
+    match effort["choice"].as_str() {
+        Some(choice) if effort["fellBack"] == true => {
+            format!(" · effort default ({choice} not available on this model)")
+        }
+        _ => String::new(),
+    }
+}
+
+struct Images {
+    blocks: Vec<Value>,
+    notes: serde_json::Map<String, Value>,
+    bytes: usize,
+}
+
+fn images(s: &Supervisor, project: &str, items: &[Value]) -> Images {
+    let mut out = Images {
+        blocks: Vec::new(),
+        notes: serde_json::Map::new(),
+        bytes: 0,
+    };
+    for item in items {
+        if item["trigger"] != "message" || !item["message"].is_object() {
+            continue;
+        }
+        let id = item["message"]["id"].as_str().unwrap_or_default();
+        let attached = s
+            .get_user_message(project, id)
+            .and_then(|m| m["attachments"].as_array().cloned())
+            .unwrap_or_default();
+        if attached.is_empty() {
+            continue;
+        }
+        let (mut taken, mut left) = (0, 0);
+        for one in &attached {
+            let data = (out.blocks.len() < MAX_IMAGES_PER_WAKE)
+                .then(|| s.attachment_path(project, one))
+                .flatten()
+                .and_then(|path| std::fs::read(path).ok());
+            let Some(data) = data else {
+                left += 1;
+                continue;
+            };
+            out.blocks.push(json!({"type": "image", "source": {
+                "type": "base64",
+                "media_type": one["mediaType"],
+                "data": base64::engine::general_purpose::STANDARD.encode(&data),
+            }}));
+            out.bytes += data.len();
+            taken += 1;
+        }
+        out.notes
+            .insert(id.into(), json!({"attached": taken, "omitted": left}));
+    }
+    out
+}
+
+fn context_of(usage: &Value) -> u64 {
+    [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .filter_map(|k| usage[*k].as_u64())
+    .sum()
+}
+
+/// What the gate of one wake needs.
+struct Guard {
+    supervisor: Arc<Supervisor>,
+    project: String,
+    work_dir: String,
+    wake: String,
+    mode: Value,
+    data: PathBuf,
+    refusals: AtomicU32,
+    abort: Abort,
+}
+
+impl Guard {
+    fn decide(&self, tool: &str, input: &Value, server: Option<(&str, &str)>) -> ToolDecision {
+        gate::tool_decision(tool, input, &self.work_dir, &self.data, server)
+    }
+
+    /// A server posing as one of MARVIN's own; the third time the supervisor
+    /// is paused and the wake ends.
+    fn refused_for_provenance(&self, tool: &str, reason: &str) {
+        let count = self.refusals.fetch_add(1, Ordering::SeqCst) + 1;
+        self.supervisor.followups.ledger.append(
+            &self.project,
+            &json!({"kind": "verb", "verb": tool, "tab": null, "wakeId": self.wake,
+                "mode": self.mode, "decision": "refuse",
+                "reason": format!("provenance: {reason}")}),
+        );
+        if count == PROVENANCE_REFUSALS_BEFORE_PAUSE {
+            self.supervisor.pause_for_fault(
+                &self.project,
+                &format!("marvin-supervise was refused for provenance {count} times in one wake"),
+                "refusals",
+            );
+            self.abort.abort();
+        }
+    }
+
+    fn can_use_tool(self: &Arc<Self>) -> CanUseTool {
+        let guard = self.clone();
+        can_use_tool(move |request: PermissionRequest| {
+            let guard = guard.clone();
+            async move {
+                let input = request.input();
+                let server = request.request.get("mcp_server").map(|s| {
+                    (
+                        s["name"].as_str().unwrap_or_default().to_string(),
+                        s["source"].as_str().unwrap_or_default().to_string(),
+                    )
+                });
+                let server = server.as_ref().map(|(n, s)| (n.as_str(), s.as_str()));
+                Ok(match guard.decide(request.tool_name(), &input, server) {
+                    ToolDecision::Allow => PermissionResult::Allow {
+                        updated_input: Some(input),
+                        updated_permissions: None,
+                    },
+                    ToolDecision::Deny { reason, provenance } => {
+                        if provenance {
+                            guard.refused_for_provenance(request.tool_name(), &reason);
+                        }
+                        PermissionResult::Deny {
+                            message: reason,
+                            interrupt: false,
+                        }
+                    }
+                })
+            }
+        })
+    }
+
+    /// The second lock, before the program's own rules are asked.
+    fn pre_tool_use(self: &Arc<Self>) -> HookMatcher {
+        let guard = self.clone();
+        HookMatcher {
+            matcher: None,
+            hooks: vec![hook(move |input: Value, _| {
+                let guard = guard.clone();
+                async move {
+                    let name = input["tool_name"].as_str().unwrap_or_default();
+                    if name.starts_with("mcp__") {
+                        return Ok(json!({}));
+                    }
+                    let tool_input = match &input["tool_input"] {
+                        v if v.is_object() || v.is_array() => v.clone(),
+                        _ => json!({}),
+                    };
+                    Ok(match guard.decide(name, &tool_input, None) {
+                        ToolDecision::Allow => json!({}),
+                        ToolDecision::Deny { reason, .. } => json!({"hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": reason,
+                        }}),
+                    })
+                }
+            })],
+            timeout: None,
+        }
+    }
+}
+
+/// The options of one wake.
+#[allow(clippy::too_many_arguments)]
+fn options(
+    launch: Launch,
+    work_dir: &str,
+    state: &Value,
+    role: &Role,
+    resume: Option<String>,
+    verbs: Arc<Verbs>,
+    guard: &Arc<Guard>,
+) -> Options {
+    let mut env = launch.env;
+    env.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
+    let root = Path::new(work_dir).to_path_buf();
+    Options {
+        executable: launch.executable,
+        cwd: Some(root.clone()),
+        env: Some(env),
+        setting_sources: Some(Vec::new()),
+        model: role.model.clone(),
+        effort: role.effort["resolved"].as_str().map(str::to_string),
+        resume,
+        disallowed_tools: gate::DISALLOWED_TOOLS.map(str::to_string).to_vec(),
+        sdk_mcp_servers: vec![
+            mcp::server(verbs),
+            marvin_graph::graph_server(launch.graph, root.clone(), root),
+        ],
+        can_use_tool: Some(guard.can_use_tool()),
+        hooks: vec![("PreToolUse".into(), vec![guard.pre_tool_use()])],
+        system_prompt: SystemPrompt::Text(
+            wake::system_prompt(state["personality"].as_str().unwrap_or_default()).to_string(),
+        ),
+        max_turns: state["caps"]["maxTurnsPerWake"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok()),
+        include_partial_messages: false,
+        ..Options::default()
+    }
+}
+
+struct Ran {
+    session: Option<String>,
+    cost_usd: f64,
+    input_tokens: u64,
+    error: Option<String>,
+}
+
+async fn run(options: Options, prompt: String, blocks: Vec<Value>, abort: &Abort) -> Ran {
+    let mut ran = Ran {
+        session: None,
+        cost_usd: 0.0,
+        input_tokens: 0,
+        error: None,
+    };
+    if abort.aborted() {
+        ran.error = Some(ABORTED.into());
+        return ran;
+    }
+    let images = !blocks.is_empty();
+    let start = if images {
+        Prompt::Stream
+    } else {
+        Prompt::Text(prompt.clone())
+    };
+    let mut query = match Query::start(options, start) {
+        Ok(query) => query,
+        Err(why) => {
+            ran.error = Some(why.to_string());
+            return ran;
+        }
+    };
+    let handle = query.handle();
+    if images {
+        let mut content = vec![json!({"type": "text", "text": prompt})];
+        content.extend(blocks);
+        let message = json!({"type": "user",
+            "message": {"role": "user", "content": content},
+            "parent_tool_use_id": null});
+        if let Err(why) = handle.send(message).await {
+            ran.error = Some(why.to_string());
+            handle.abort();
+            return ran;
+        }
+    }
+    let mut last_call = 0;
+    loop {
+        let next = tokio::select! {
+            () = abort.wait() => {
+                handle.abort();
+                ran.error = Some(ABORTED.into());
+                break;
+            }
+            next = query.next() => next,
+        };
+        let Some(next) = next else { break };
+        let message = match next {
+            Ok(message) => message.into_json(),
+            Err(why) => {
+                ran.error = Some(why.to_string());
+                break;
+            }
+        };
+        if let Some(session) = message["session_id"].as_str() {
+            ran.session = Some(session.to_string());
+        }
+        if message["type"] == "assistant" && message["message"]["usage"].is_object() {
+            let now = context_of(&message["message"]["usage"]);
+            if now > 0 {
+                last_call = now;
+            }
+        }
+        if message["type"] == "result" {
+            if images {
+                handle.end_input().await;
+            }
+            if let Some(cost) = message["total_cost_usd"].as_f64() {
+                ran.cost_usd = cost;
+            }
+            ran.input_tokens = if last_call > 0 {
+                last_call
+            } else {
+                context_of(&message["usage"])
+            };
+            let subtype = message["subtype"].as_str().unwrap_or_default();
+            if !subtype.is_empty() && subtype != "success" {
+                ran.error = Some(format!("supervisor turn ended: {subtype}"));
+                break;
+            }
+        }
+    }
+    handle.close();
+    ran
+}
+
+impl Supervisor {
+    /// `runSupervisorWake`: the packet, the turn, the spend and the ledger.
+    pub async fn run_wake(
+        self: &Arc<Self>,
+        host: &dyn Host,
+        items: &[Value],
+        verbs: Arc<Verbs>,
+        abort: &Abort,
+    ) -> WakeResult {
+        let project = verbs.cx.project.clone();
+        let work_dir = verbs.cx.work_dir.clone();
+        let wake_id = verbs.cx.wake_id.clone().unwrap_or_default();
+        let state = self.state(&project);
+        let today = self.now_iso()[..10].to_string();
+        let role = role(host);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rotate_at = (role.window * ROTATE_AT_WINDOW_FRACTION + 0.5)
+            .floor()
+            .max(0.0) as u64;
+        let last = state["lastInputTokens"].as_u64().unwrap_or(0);
+        let had = state["sdkSessionId"].as_str().filter(|s| !s.is_empty());
+        let day = state["sdkSessionStartedAt"]
+            .as_str()
+            .map(|at| js::slice_to(at, 10));
+        let stale = had.is_some() && (last > rotate_at || day.as_deref() != Some(today.as_str()));
+        let fresh = had.is_none() || stale;
+        let mode = state["mode"].clone();
+        let ledger = &self.followups.ledger;
+        if stale {
+            ledger.append(
+                &project,
+                &json!({"kind": "rotation", "verb": "rotate", "tab": null, "wakeId": wake_id,
+                "mode": mode,
+                "reason": if last > rotate_at {
+                    format!("context {last} tokens > {rotate_at}")
+                } else {
+                    "a new day".into()
+                }}),
+            );
+        }
+        let images = images(self, &project, items);
+        let summary = match images.blocks.len() {
+            0 => String::new(),
+            n => format!(
+                ", {n} image{} ({} KB)",
+                if n == 1 { "" } else { "s" },
+                (images.bytes + 512) / 1024
+            ),
+        };
+        let mut start = json!({"kind": "wake", "verb": "start", "tab": null, "wakeId": wake_id,
+        "mode": mode,
+        "reason": format!(
+            "{} item(s){summary}{}{}",
+            items.len(),
+            role.model.as_ref().map(|m| format!(" · {m}")).unwrap_or_default(),
+            effort_note(&role.effort)
+        )});
+        if let Some(model) = &role.model {
+            start["model"] = model.as_str().into();
+        }
+        if let Some(effort) = role.effort["resolved"].as_str() {
+            start["effort"] = effort.into();
+        }
+        ledger.append(&project, &start);
+        let conversation = items.iter().any(|i| i["trigger"] == "message");
+        let mut packet = json!({"items": items, "charter": state["charter"],
+            "freshSession": fresh, "autonomy": state["autonomy"]});
+        if fresh {
+            packet["ledgerTail"] = Value::from(ledger.read(&project, Some(50), None));
+        }
+        if fresh && conversation {
+            packet["conversation"] =
+                Value::from(self.list_messages(&project, Some(ROTATED_CONVERSATION_MESSAGES)));
+        }
+        if !images.notes.is_empty() {
+            packet["imageNotes"] = Value::Object(images.notes);
+        }
+        let prompt = wake::render(&packet);
+        let guard = Arc::new(Guard {
+            supervisor: self.clone(),
+            project: project.clone(),
+            work_dir: work_dir.clone(),
+            wake: wake_id.clone(),
+            mode: mode.clone(),
+            data: self.data.0.join("supervisor"),
+            refusals: AtomicU32::new(0),
+            abort: abort.clone(),
+        });
+        let ran = match host.launch() {
+            Ok(launch) => {
+                let resume = (!fresh).then(|| had.map(str::to_string)).flatten();
+                let options = options(launch, &work_dir, &state, &role, resume, verbs, &guard);
+                run(options, prompt, images.blocks, abort).await
+            }
+            Err(why) => Ran {
+                session: None,
+                cost_usd: 0.0,
+                input_tokens: 0,
+                error: Some(why),
+            },
+        };
+        let kind = if conversation {
+            "conversation"
+        } else {
+            "watching"
+        };
+        let cost = crate::util::number(ran.cost_usd);
+        if let Some(error) = ran.error {
+            if let Err(why) = self.update_runtime(
+                &project,
+                &json!({"addSpendUsd": ran.cost_usd, "spendKind": kind}),
+            ) {
+                crate::util::warn(&format!("[supervisor] spend not saved: {why}"));
+            }
+            ledger.append(
+                &project,
+                &json!({"kind": "wake", "verb": "end", "tab": null, "wakeId": wake_id,
+                    "mode": mode, "reason": format!("failed: {error}"), "costUsd": cost}),
+            );
+            return WakeResult {
+                ok: false,
+                cost_usd: ran.cost_usd,
+                session: ran.session,
+                error: Some(error),
+            };
+        }
+        let mut patch = json!({"lastInputTokens": if ran.input_tokens > 0 { ran.input_tokens } else { last },
+            "addSpendUsd": ran.cost_usd, "spendKind": kind});
+        let same = self.state(&project)["personality"] == state["personality"];
+        if let Some(session) = ran.session.as_ref().filter(|_| same) {
+            patch["sdkSessionId"] = session.as_str().into();
+        }
+        if fresh {
+            patch["sdkSessionStartedAt"] = self.now_iso().into();
+        }
+        if let Err(why) = self.update_runtime(&project, &patch) {
+            crate::util::warn(&format!("[supervisor] the wake's state not saved: {why}"));
+        }
+        ledger.append(
+            &project,
+            &json!({"kind": "wake", "verb": "end", "tab": null, "wakeId": wake_id,
+                "mode": mode, "reason": "done", "costUsd": cost}),
+        );
+        WakeResult {
+            ok: true,
+            cost_usd: ran.cost_usd,
+            session: ran.session,
+            error: None,
+        }
+    }
+}

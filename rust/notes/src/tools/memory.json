@@ -1,0 +1,65 @@
+[
+ {
+  "name": "remember",
+  "description": "Record a DURABLE FACT to project memory — an invariant, gotcha, hard constraint, or external fact the next session can't re-derive from ADRs, git, or the changelog. Writes one small file under .marvin/memory/ and a one-line index entry. Use the SAME `name` to update/supersede an existing fact. Do NOT use this for what you implemented this turn, decisions (→ ADR), or test/commit status (→ git) — those are rejected.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "description": "Short stable title; the dedup key. Reusing it updates the fact in place."
+    },
+    "hook": {
+     "type": "string",
+     "minLength": 1,
+     "description": "One-line summary shown in the index (≤200 chars)."
+    },
+    "body": {
+     "description": "Optional detail (≤2000 chars). Keep it to the fact — not a Ship trail.",
+     "type": "string"
+    },
+    "type": {
+     "description": "user | feedback | project | reference | practice. Default project. `practice` = how to work in this project (\"tried X, it was wrong, do Y\"); it requires a body citing what happened.",
+     "type": "string",
+     "enum": [
+      "user",
+      "feedback",
+      "project",
+      "reference",
+      "practice"
+     ]
+    }
+   },
+   "required": [
+    "name",
+    "hook"
+   ]
+  }
+ },
+ {
+  "name": "recall",
+  "description": "Search project memory (the durable facts under .marvin/memory/) for a topic. Use it on Intake / before assuming an invariant. Returns matching facts with their hooks and file paths; Read the file for full detail.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string",
+     "minLength": 1,
+     "description": "Free-text — matched against fact names, hooks, and bodies."
+    },
+    "limit": {
+     "description": "Max results. Default 10.",
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 50
+    }
+   },
+   "required": [
+    "query"
+   ]
+  }
+ }
+]

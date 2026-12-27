@@ -1,0 +1,64 @@
+{
+ "id": 4,
+ "group": "turn",
+ "title": "Reset of the program session keeps the tab",
+ "program": {
+  "scripts": [
+   {
+    "name": "one",
+    "match": "First question",
+    "steps": [
+     {
+      "say": "First answer."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "two",
+    "match": "Second question",
+    "steps": [
+     {
+      "say": "Fresh answer."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "First question"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "chat": "s2",
+   "message": "Second question",
+   "body": {
+    "resetSdkSession": true
+   }
+  },
+  {
+   "wait_end": "s2"
+  }
+ ],
+ "expect": [
+  [
+   "stream s2",
+   "turn.completed"
+  ]
+ ],
+ "absent": [
+  [
+   "program two-1",
+   "--resume"
+  ]
+ ]
+}

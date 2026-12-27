@@ -1,0 +1,1 @@
+{"error":"needs-confirm","severity":"warn","reason":"discarding working-tree changes to 1 file(s) is not recoverable without a reflog","op":{"kind":"discard","paths":["src/main.txt"],"mode":"working"}}

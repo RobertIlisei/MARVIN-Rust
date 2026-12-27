@@ -1,0 +1,1 @@
+{"sessionId":"33333333-3333-4333-8333-333333333333","projectId":"private-tmp-marvin-rust-fixture-demo","turns":[{"type":"turn.completed","at":"[..]","durationMs":900,"costUsd":0.25,"tokenUsage":null,"sessionId":"sdk-33333333-3333-4333-8333-333333333333"}],"truncated":true,"totalTurns":4,"toolCounts":{"graphCalls":1,"graphSummaryCalls":1,"fileReadCalls":1}}

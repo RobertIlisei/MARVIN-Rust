@@ -1,0 +1,4 @@
+{"type":"tools-used","tools":["A","B"],"sessionId":"11111111-1111-4111-8111-000000000033"}
+{"type":"tools-used","tools":["C"],"sessionId":"11111111-1111-4111-8111-000000000033"}
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/tmp/x","sessionId":"11111111-1111-4111-8111-000000000033","version":"2.1.354","gitBranch":"","type":"user","uuid":"00000000-0000-4000-8000-000000000001","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"u1"}}
+{"parentUuid":"00000000-0000-4000-8000-000000000001","isSidechain":false,"userType":"external","cwd":"/tmp/x","sessionId":"11111111-1111-4111-8111-000000000033","version":"2.1.354","gitBranch":"","type":"assistant","uuid":"00000000-0000-4000-8000-000000000002","timestamp":"2026-01-01T00:00:02.000Z","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"a2"}]},"requestId":"r2"}

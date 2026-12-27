@@ -1,0 +1,25 @@
+[package]
+name = "marvin-files"
+description = "Projects, the file tree, file reads and writes, and git, as the engine's routes answer them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes = "1"
+form_urlencoded = "1"
+getrandom = "0.3"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+marvin-base = { path = "../base" }
+marvin-policy = { path = "../policy" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

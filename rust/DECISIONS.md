@@ -1,0 +1,121 @@
+# Decisions for the Rust version
+
+The original (TypeScript engine in `sidecar/`, SwiftUI app in `macos/`) stays the reference and
+stays the version in daily use. Decisions are numbered, never renumbered; a changed one is
+superseded by a new one.
+
+## RUST-001: The engine moves first, the window later
+Status: accepted (2026-12-27)
+Context: The engine is about 58,000 lines in 316 units, none blocked. The Mac app is about 95,000
+lines of Swift. The study of 2026-12-24 found GPUI, the only realistic Rust toolkit for this kind of
+app, still changing weekly and weak for VoiceOver.
+Decision: Phase 1 ports the whole engine to one Rust binary. The existing Swift window, built as a
+separate app, talks to it over the same HTTP API. Phase 2 (the window in Rust) gets its own decision
+when phase 1 is done.
+Consequences: until phase 2 the Rust version still contains Swift. Say so in every report.
+
+## RUST-002: It never touches the original
+Status: accepted (2026-12-27)
+Decision: Own folder and branch (`rust/main`), own app name (MARVIN Rust), own bundle id, port 3130
+(the original engine it falls back to runs as its child on 3131), data folder `~/.marvin-rust`
+(`MARVIN_RUST_DATA_DIR`). The binary REFUSES to start on port 3030 or with a data folder that resolves
+to `~/.marvin`. It refuses a project that `~/.marvin/projects.json` lists (read-only check, resolved
+paths), because both versions would write the same `<project>/.marvin/`. Tests use temporary folders
+only, never the user's home data.
+Settings: `MARVIN_ORIGINAL_PORT` (3131), `MARVIN_ORIGINAL_SERVER` (its `server.js`);
+`MARVIN_ORIGINAL_PROJECTS_FILE` adds a list for tests and never replaces the real one. Start-up is
+refused when the two project lists overlap. `memory` in `/api/health` is the child's while it exists.
+Limits: a git worktree of a listed project that lies outside its folder is not recognised, and the
+guard judges requests, not what a turn's own tools do (RUST-009).
+Consequences: trying it on a real project means a separate clone of that project.
+
+## RUST-003: What "the same" means
+Status: accepted (2026-12-27)
+Decision: HTTP: same routes, status codes, content types, and JSON equal as values (key order free).
+Server-sent events: same event names, order and payloads. Files on disk: same names, formats and
+bytes where another program or an older version reads them (transcripts, session meta, plans,
+backlog, memory, practice, cost). Text the model or the user reads (prompts, tool descriptions,
+refusals, reminders): byte for byte. Safety rules (permission gate, write policies, containment,
+supervisor policy): every existing test case ported, plus a comparison against the original on
+generated inputs. Where both can differ harmlessly, the Rust side is never the more permissive one.
+A difference is a bug in the port, or a new decision here. Never edit a recording to make it pass.
+
+## RUST-004: Libraries
+Status: accepted (2026-12-27)
+Decision: axum + tokio (Next.js); serde + serde_json with `preserve_order`; `indexmap` where order
+reaches output; `fancy-regex` where the original uses lookaround, otherwise `regex`; `similar`
+(diff); `trash`; schemas (zod) become types plus hand-written checks that keep the original error
+text where a caller sees it. The React package `@marvin/ui` has no pages left and is not ported.
+Also `reqwest` (rustls), `nix`, `multer`, `form_urlencoded`; `tempfile` in tests.
+Libraries need a permissive licence (no GPL) and a reason. No `unsafe` in our own code.
+
+## RUST-005: The Claude Agent SDK
+Status: accepted (2026-12-27), confirmed the same day: 6 scenarios with the real program gave the same
+messages in the same order as the TypeScript SDK ([research](research/claude-protocol.md))
+Context: Anthropic publishes no Rust SDK. The TypeScript SDK starts the bundled `claude` program and
+talks JSON lines with it: messages, permission questions, hooks and in-process MCP servers.
+Decision: A crate of ours, `marvin-claude`, starts the SAME bundled program and speaks the same
+protocol, pinned to the version in `sidecar/package.json`. Contract tests replay recorded sessions.
+Consequences: the protocol is not a public contract; every SDK upgrade must run the contract tests.
+
+## RUST-006: How a piece is moved
+Status: accepted (2026-12-27)
+Decision: `rust/app` owns the port from day one and hands every route it does not have yet to the
+original. A route moves when its units are in Rust. Pure units use `rust-anything` (bridge, record,
+diff, gate); units with files, git or processes are held by their ported vitest cases and by
+replaying recorded requests. Each route keeps a switch back to the original until the end.
+Forbidden: `rust-anything setup`, `mcp`, `go`, `enable`, every `--accept-*` and `--force`, Pro, and
+real user data in recordings.
+
+## RUST-007: Order and checkpoints
+Status: accepted (2026-12-27)
+Decision: Riskiest first: the front door, the Claude protocol and the safety rules, then the rest in
+the import order of the analysis. One builder per unit, each in its own worktree; the supervisor
+reviews, tests and merges into `rust/main`. No stop between waves; stop only for a decision the owner
+must make. Nothing is pushed or released until the owner says so.
+
+## RUST-008: The machine is shared
+Status: accepted (2026-12-27)
+Decision: `nice -n 15`, `cargo -j 4`, vitest with 2 workers. At most three builders at once.
+
+## RUST-009: No real turns until the gate knows every port
+Status: accepted (2026-12-27)
+Context: The rule that keeps a tab away from MARVIN's own control routes knows one port
+(`sidecar/packages/tools/src/supervisor-boundary.ts`). Here two or three engines are up: the front
+door (3130), the original behind it (3131) and the user's own MARVIN (3030). A tab's shell could use
+a port the rule does not know. The global Honeycomb key is also read from `~/.marvin`, whatever the
+data folder is (`honeycomb-config.ts`, `globalConfigPath`), so a turn here would report as the user's.
+Decision: The front door refuses every request that starts, resumes or answers into a turn, or runs a
+model, with a plain message, and does not start over a data folder that holds a pending wakeup,
+background job, active supervisor or queued tab (the original would run it at boot), unless `MARVIN_RUST_ALLOW_TURNS=1` is set for a test on an invented project. The refusal
+goes when the Rust gate protects all three ports and both data folders, and the Rust code reads the
+Honeycomb key from its own data folder.
+Consequences: the Rust version cannot be used for work before the turn engine is in Rust.
+
+## RUST-010: The gate sees every call, not only the ones Claude asks about
+Status: accepted (2026-12-27)
+Context: Measured with the real program: a call covered by an allow rule in the user's own Claude
+settings never sends `can_use_tool`, so MARVIN's gate is skipped (1.4.1 has this hole; the fix is on
+`fix/gate-allow-rules`). The PreToolUse hook saw every call, each with its `agent_id`. A call to an
+in-process MCP tool carries no agent id, only the tool use id.
+Decision (amended 2026-12-27, the design of 1.4.2): The PreToolUse hook sees every call and answers `ask`,
+or `deny` where a rule refuses. The gate decides in `can_use_tool`, because a card can wait for hours and
+the program limits a hook's time. A call that reached its tool without passing the gate is a fault: the
+PostToolUse hook detects it, logs it and stops the turn. An in-process MCP tool that changes anything
+finds its caller through the tool use id the hook recorded, and refuses when it is unknown. It runs only for a call the gate
+allowed (the tool use id, the tool and the same input), once. A tool that only reads is not bound: it
+changes nothing, and the program may ask for it outside a permission question.
+Consequences: fixes made in 1.4.x after 1.4.1 must be carried over; they are listed in MAP.md.
+
+## RUST-011: One switch for everything that owns turn state
+Status: accepted (2026-12-27)
+Context: Turns, confirms, wakeups, jobs, worktrees and the session feed share memory and files. The state
+belongs to the project or the process, not to a session (`research/turn-engine-plan.md`, section 2).
+Decision: `MARVIN_RUST_TURNS=rust|original`, read once at start, `original` by default. In `rust` mode the
+original engine is not started, a route that is not ported answers 501, and the per-route switches of
+RUST-006 are ignored. Both modes hold a lock on the data folder. No new file formats, so going back is a
+restart. When the engine dies, its programs are ended at once.
+Consequences: the first use has no supervisor, practice pane, auditor, skill discovery or generated commit
+messages; they follow. Up to 22 short calls to a real model are allowed for this work: ten recordings,
+twelve checks at the end. The hooks package waits for 1.4.2's final read-only shell rule. Faults F1 to F6
+of the plan are fixed in 1.4.2 first and ported fixed.

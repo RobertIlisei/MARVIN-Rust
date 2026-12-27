@@ -1,0 +1,146 @@
+[
+  {
+    "name": "main-agent",
+    "prompt": "stream",
+    "options": {
+      "model": "claude-opus-5-6",
+      "effort": "high",
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin", "MARVIN_PROJECT_DIR": "<CWD>", "MARVIN_SESSION_ID": "tab-1", "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1", "CLAUDE_CODE_ENABLE_TASKS": "0", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_FORK_SUBAGENT": "0", "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "2", "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "8", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1", "DEBUG": "x", "NODE_OPTIONS": "--inspect" },
+      "settingSources": ["user"],
+      "settingsDelivery": "argv",
+      "settings": { "enabledPlugins": { "honeycomb@market": false }, "autoCompactWindow": 400000, "advisorModel": "claude-fable-5-2" },
+      "permissionMode": "default",
+      "canUseTool": true,
+      "disallowedTools": ["ScheduleWakeup", "EnterWorktree", "ExitWorktree"],
+      "hooks": { "PreToolUse": [{ "count": 2 }], "PostToolUse": [{ "count": 4 }], "PostToolUseFailure": [{ "count": 1 }], "Stop": [{ "count": 1 }] },
+      "systemPrompt": { "type": "preset", "preset": "claude_code", "append": "You are MARVIN.\nLine two \u2014 \"quoted\".", "snapshot": true },
+      "mcpServers": {
+        "marvin-graph": { "sdk": true, "version": "0.0.4", "alwaysLoad": true, "tools": [
+          { "name": "graph_search", "description": "Search the graph.", "params": { "query": { "type": "string", "describe": "What to look for" } } },
+          { "name": "graph_summary", "description": "Summarise.", "params": { "scope": { "type": "enum", "values": ["code", "knowledge", "all"], "optional": true, "describe": "Which graph" } }, "meta": { "anthropic/alwaysLoad": false } }
+        ] },
+        "marvin-memory": { "sdk": true, "version": "0.1.0", "tools": [ { "name": "recall", "description": "Recall facts.", "params": { "query": { "type": "string", "optional": true } }, "annotations": { "readOnlyHint": true } } ] },
+        "marvin-control": { "sdk": true, "version": "0.1.0", "alwaysLoad": true, "tools": [ { "name": "schedule_wakeup", "description": "Wake later.", "params": { "delaySeconds": { "type": "number", "describe": "Delay" }, "reason": { "type": "string" } } } ] }
+      },
+      "plugins": [ { "type": "local", "path": "/opt/core-skills" }, { "type": "local", "path": "/opt/project skills" } ],
+      "agents": {
+        "scout": { "description": "Read-only research scout.", "background": true, "disallowedTools": ["Edit", "Write", "Bash"], "mcpServers": ["marvin-graph"], "model": "inherit", "prompt": "You are a scout.", "maxTurns": 40 },
+        "advisor": { "description": "Second opinion.", "disallowedTools": ["Edit"], "mcpServers": ["marvin-graph"], "model": "claude-fable-5-2", "effort": "high", "maxTurns": 20, "background": false, "prompt": "Advise." }
+      },
+      "includePartialMessages": false,
+      "resume": "0f0f0f0f-1111-4222-8333-444444444444"
+    }
+  },
+  {
+    "name": "main-plan-mode-playwright-and-plugin-servers",
+    "prompt": "stream",
+    "options": {
+      "model": "claude-opus-5-6",
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin" },
+      "settingSources": ["user"],
+      "settingsDelivery": "argv",
+      "settings": { "enabledPlugins": {}, "autoCompactWindow": 400000 },
+      "permissionMode": "default",
+      "canUseTool": true,
+      "disallowedTools": ["ScheduleWakeup", "EnterWorktree", "ExitWorktree", "Edit", "Write", "NotebookEdit"],
+      "systemPrompt": { "type": "preset", "preset": "claude_code", "append": "A", "snapshot": true },
+      "mcpServers": {
+        "marvin-graph": { "sdk": true, "version": "0.0.4", "alwaysLoad": true, "tools": [] },
+        "playwright": { "type": "stdio", "command": "npx", "args": ["@playwright/mcp@latest"], "env": { "PATH": "/usr/bin" } },
+        "plugin-srv": { "type": "http", "url": "https://example.invalid/mcp" }
+      },
+      "includePartialMessages": false
+    }
+  },
+  {
+    "name": "main-command-sandbox",
+    "prompt": "stream",
+    "options": {
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin", "NODE_USE_ENV_PROXY": "1" },
+      "settingSources": ["user"],
+      "settingsDelivery": "argv",
+      "settings": { "enabledPlugins": {}, "autoCompactWindow": 400000, "permissions": { "deny": ["Edit(//opt/data/**)", "Edit(~/.claude/settings.json)"] } },
+      "sandbox": { "enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": false, "allowUnsandboxedCommands": false, "filesystem": { "disabled": false, "allowWrite": ["/opt/w"], "denyWrite": ["/opt/n"], "denyRead": ["/opt/d"], "allowRead": ["/opt/d/core-skills"] }, "network": { "allowLocalBinding": true, "allowMachLookup": ["com.apple.trustd.agent"] }, "credentials": { "preset": "standard" } },
+      "permissionMode": "default",
+      "canUseTool": true,
+      "systemPrompt": { "type": "preset", "preset": "claude_code", "append": "A", "snapshot": true }
+    }
+  },
+  {
+    "name": "session-auditor",
+    "prompt": "text",
+    "options": {
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1" },
+      "settingSources": [],
+      "model": "claude-fable-5-2",
+      "disallowedTools": ["Edit", "Write", "Bash", "NotebookEdit", "WebFetch"],
+      "mcpServers": { "marvin-graph": { "sdk": true, "version": "0.0.4", "alwaysLoad": true, "tools": [] } },
+      "systemPrompt": "You audit a session.",
+      "maxTurns": 40,
+      "includePartialMessages": false
+    }
+  },
+  {
+    "name": "supervisor-wake",
+    "prompt": "text",
+    "options": {
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1" },
+      "settingSources": [],
+      "model": "claude-opus-5-6",
+      "effort": "medium",
+      "resume": "0f0f0f0f-1111-4222-8333-555555555555",
+      "disallowedTools": ["Bash", "Edit", "Write"],
+      "mcpServers": {
+        "marvin-supervise": { "sdk": true, "version": "0.1.0", "alwaysLoad": true, "tools": [ { "name": "status", "description": "Tab status.", "params": {} } ] },
+        "marvin-graph": { "sdk": true, "version": "0.0.4", "alwaysLoad": true, "tools": [] }
+      },
+      "canUseTool": true,
+      "hooks": { "PreToolUse": [{ "count": 1 }] },
+      "systemPrompt": "You supervise.",
+      "maxTurns": 12,
+      "includePartialMessages": false
+    }
+  },
+  {
+    "name": "practice-draft",
+    "prompt": "text",
+    "options": {
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1" },
+      "settingSources": [],
+      "model": "claude-haiku-5-5",
+      "disallowedTools": ["Bash", "Read"],
+      "mcpServers": {},
+      "systemPrompt": "Draft a rule.",
+      "maxTurns": 2,
+      "includePartialMessages": false
+    }
+  },
+  {
+    "name": "skill-discovery",
+    "prompt": "text",
+    "options": {
+      "model": "claude-sonnet-5-5",
+      "maxTurns": 1,
+      "tools": [],
+      "allowedTools": [],
+      "mcpServers": {},
+      "permissionMode": "bypassPermissions",
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin" },
+      "settingSources": []
+    }
+  },
+  {
+    "name": "resume-fork-checkpoint",
+    "prompt": "stream",
+    "options": {
+      "env": { "HOME": "<CWD>", "PATH": "/usr/bin:/bin" },
+      "resume": "0f0f0f0f-1111-4222-8333-666666666666",
+      "forkSession": true,
+      "resumeSessionAt": "0f0f0f0f-1111-4222-8333-777777777777",
+      "sessionId": "0f0f0f0f-1111-4222-8333-888888888888",
+      "enableFileCheckpointing": true,
+      "allowedTools": ["Read", "Grep"],
+      "persistSession": false
+    }
+  }
+]

@@ -1,0 +1,1243 @@
+#!/usr/bin/env bash
+# marvin — lifecycle script for the MARVIN dev server.
+#
+# Usage:
+#   marvin [start|stop|restart|status|logs|doctor|help]
+#
+# Subcommands:
+#   start    (default) — preflight checks, install deps if stale, start Next.js on :3030
+#   stop     — stop the running MARVIN (matches the process bound to :3030)
+#   restart  — stop + start
+#   status   — is MARVIN running? hit /api/health, report auth mode + model
+#   logs     — tail the dev server log
+#   doctor   — run every preflight check and report; don't start anything
+#   help     — this message
+#
+# Exit codes:
+#   0  success
+#   1  generic failure
+#   2  preflight check failed (toolchain, credentials)
+#   3  port conflict with a non-MARVIN process
+#
+# The script keeps a PID file at .marvin/pid and a log at .marvin/dev.log
+# (both gitignored by MARVIN's own .gitignore). `pnpm start` (production
+# Next.js) is what actually runs; this script is the professional wrapper
+# with checks, build-when-stale, and lifecycle.
+
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────────────────
+# Paths + constants
+
+# The directory the user ran `marvin` from. Captured before the cd below:
+# every path argument a user types (`marvin knowledge-graph .`) means a path
+# relative to where they are, never to MARVIN's own checkout. Resolving `.`
+# after the cd silently rebuilt MARVIN's own graph from a project terminal.
+CALLER_PWD="$PWD"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+# from_caller <path> — an absolute path for a path the user typed.
+from_caller() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) (cd "$CALLER_PWD" && cd "$1" 2>/dev/null && pwd) || printf '%s/%s\n' "$CALLER_PWD" "$1" ;;
+  esac
+}
+
+readonly PORT="${MARVIN_PORT:-3030}"
+readonly STATE_DIR=".marvin"
+readonly PID_FILE="$STATE_DIR/pid"
+readonly LOG_FILE="$STATE_DIR/dev.log"
+readonly MIN_NODE_MAJOR=22
+
+mkdir -p "$STATE_DIR"
+
+# ─────────────────────────────────────────────────────────────────────
+# Pretty printing (colour only when stdout is a TTY)
+
+if [ -t 1 ]; then
+  C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'
+  C_BLU=$'\033[34m'; C_DIM=$'\033[2m'; C_RST=$'\033[0m'
+else
+  C_RED=''; C_GRN=''; C_YEL=''; C_BLU=''; C_DIM=''; C_RST=''
+fi
+
+info()  { printf '%s%s%s %s\n' "$C_BLU" "ℹ" "$C_RST" "$*"; }
+ok()    { printf '%s%s%s %s\n' "$C_GRN" "✓" "$C_RST" "$*"; }
+warn()  { printf '%s%s%s %s\n' "$C_YEL" "!" "$C_RST" "$*"; }
+fail()  { printf '%s%s%s %s\n' "$C_RED" "✗" "$C_RST" "$*" >&2; }
+dim()   { printf '%s%s%s\n'    "$C_DIM" "$*"   "$C_RST"; }
+
+# ─────────────────────────────────────────────────────────────────────
+# Preflight checks — each returns 0 on pass, non-zero on fail.
+
+check_node() {
+  if ! command -v node >/dev/null 2>&1; then
+    fail "node not found on PATH"
+    dim "  install: https://nodejs.org  or  brew install node@${MIN_NODE_MAJOR}"
+    return 2
+  fi
+  local version major
+  version="$(node --version | sed 's/^v//')"
+  major="${version%%.*}"
+  if [ "$major" -lt "$MIN_NODE_MAJOR" ]; then
+    fail "node $version is too old (need >= $MIN_NODE_MAJOR)"
+    return 2
+  fi
+  ok "node v$version"
+}
+
+check_pnpm() {
+  if ! command -v pnpm >/dev/null 2>&1; then
+    fail "pnpm not found on PATH"
+    dim "  install: npm install -g pnpm@10.33.0  (or use corepack)"
+    return 2
+  fi
+  ok "pnpm $(pnpm --version)"
+}
+
+check_deps() {
+  if [ ! -d node_modules ] || [ ! -f node_modules/.modules.yaml ]; then
+    warn "node_modules missing — running pnpm install"
+    pnpm install
+  else
+    ok "node_modules present"
+  fi
+}
+
+check_skills() {
+  if [ ! -d "$HOME/.claude/skills" ] || [ -z "$(ls -A "$HOME/.claude/skills" 2>/dev/null)" ]; then
+    warn "no skills installed at ~/.claude/skills — running scripts/install-skills.sh"
+    bash scripts/install-skills.sh
+  else
+    local count
+    count="$(ls -1 "$HOME/.claude/skills" 2>/dev/null | wc -l | tr -d ' ')"
+    ok "~/.claude/skills has $count skills installed"
+  fi
+}
+
+check_claude_cli() {
+  # Turns run on the CLI bundled with the Agent SDK. An installed `claude`
+  # is only spawned to draft commit messages, so a missing one is a note.
+  #
+  # Honours `MARVIN_CLAUDE_BIN` if set; otherwise looks on PATH. Advisory
+  # only — `/api/health` reports the same as `binaryNote`.
+  local bin="${MARVIN_CLAUDE_BIN:-claude}"
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    dim "  Claude Code CLI ('$bin') not found on PATH (optional)"
+    dim "  only commit-message drafting needs it:  npm install -g @anthropic-ai/claude-code"
+    dim "  or set MARVIN_CLAUDE_BIN=/path/to/claude before running marvin"
+    return 0
+  fi
+  # A short --version probe also catches half-installed binaries (PATH
+  # entry that segfaults, npm-link without the actual package, etc.).
+  local version
+  if ! version="$("$bin" --version 2>/dev/null | head -1)"; then
+    warn "Claude Code CLI on PATH but '--version' failed — install may be broken"
+    dim "  reinstall:  npm install -g @anthropic-ai/claude-code@latest"
+    return 0
+  fi
+  ok "claude $version"
+}
+
+check_port() {
+  if lsof -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | grep -q .; then
+    local pid; pid="$(lsof -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)"
+    if [ -f "$PID_FILE" ] && [ "$pid" = "$(cat "$PID_FILE")" ]; then
+      # It's our own previous instance.
+      ok "port $PORT already bound by MARVIN (pid $pid)"
+      check_bind_address || true
+      return 10  # sentinel — already-running
+    fi
+    # The macOS app spawns the bundled sidecar itself (SidecarManager.swift)
+    # and writes no $PID_FILE — that file belongs to `bin/marvin start`. So the
+    # pidfile test alone misreports a perfectly healthy app-owned sidecar as a
+    # foreign process, and then tells the user to KILL it, which takes down a
+    # running MARVIN. Observed 2026-08-12. Walk up to the parent instead: the
+    # sidecar's parent is the .app binary.
+    local parent_pid parent_cmd
+    parent_pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    parent_cmd="$(ps -o command= -p "${parent_pid:-0}" 2>/dev/null)"
+    case "$parent_cmd" in
+      *MARVIN.app/Contents/MacOS/MARVIN*)
+        ok "port $PORT bound by MARVIN.app's bundled sidecar (pid $pid, app pid $parent_pid)"
+        check_bind_address || true
+        return 10  # sentinel — already-running
+        ;;
+    esac
+    fail "port $PORT is bound by a non-MARVIN process (pid $pid)"
+    dim "  kill it:  kill $pid"
+    return 3
+  fi
+  ok "port $PORT is free"
+}
+
+# Audit 🟡 #11: when a MARVIN sidecar IS listening, affirmatively
+# verify it bound to loopback (127.0.0.1 / [::1]) rather than 0.0.0.0
+# / `*` (LAN-reachable). The package.json scripts pass `--hostname
+# 127.0.0.1` since the v0.1.8 hardening, but a user who edits them
+# or runs Next with a different invocation could regress this
+# silently. We surface a warning in `doctor` so the regression is
+# visible. lsof prints `*:<port>` for IPv4 wildcard binds and
+# `[::]:<port>` for IPv6 wildcard — both LAN-reachable; treat as
+# warnings.
+check_bind_address() {
+  local addresses
+  addresses="$(lsof -iTCP:"$PORT" -sTCP:LISTEN -nP 2>/dev/null \
+                 | awk 'NR>1 {print $9}')"
+  local non_loopback
+  non_loopback="$(printf '%s\n' "$addresses" \
+                    | grep -v -E '^(127\.0\.0\.1|\[::1\]):'"$PORT"'$' \
+                    | grep -v '^$' || true)"
+  if [ -n "$non_loopback" ]; then
+    fail "sidecar is bound to a non-loopback address — LAN reachable:"
+    printf '%s\n' "$non_loopback" | sed 's/^/    /'
+    dim "  fix:  edit sidecar/package.json's dev/start scripts to pass --hostname 127.0.0.1"
+    return 4
+  fi
+  ok "sidecar bound to loopback only (127.0.0.1 / [::1])"
+}
+
+check_credentials() {
+  # Warnings only; the Agent SDK will fail with a clear error at turn time
+  # if auth is missing, and /api/health surfaces the detected mode.
+  if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+    ok "ANTHROPIC_API_KEY in env"
+    return 0
+  fi
+  if [ -f "$HOME/.claude/.credentials.json" ] || [ -f "$HOME/.claude/auth.json" ]; then
+    ok "~/.claude/.credentials.json present"
+    return 0
+  fi
+  # Ask the Keychain directly. The previous probe tested for a claude-cli
+  # HISTORY file as a proxy for Keychain credentials — an artifact current
+  # Claude Code doesn't write, so a correctly-authenticated machine reported
+  # "no Anthropic credentials detected" while MARVIN ran fine. Observed
+  # 2026-08-12. `-s` matches the service name; we only check for existence, and
+  # never read the secret (that would prompt for Keychain access).
+  if security find-generic-password -s "Claude Code-credentials" >/dev/null 2>&1; then
+    ok "macOS Keychain credentials (host-credentials mode)"
+    return 0
+  fi
+  if ls "$HOME/Library/Application Support/claude-cli/history.jsonl" >/dev/null 2>&1; then
+    ok "macOS Keychain credentials (host-credentials mode, legacy probe)"
+    return 0
+  fi
+  warn "no Anthropic credentials detected"
+  dim "  set ANTHROPIC_API_KEY or run 'claude auth login'"
+  dim "  MARVIN will start but /api/health will report ok:false"
+  return 0
+}
+
+prefs_has_skip() {
+  # Honour `.marvin/install-prefs.json` written by `scripts/setup.sh`
+  # so deps the user explicitly marked "never" don't keep nagging on
+  # every doctor / start. Returns 0 when the dep slug is in the
+  # skipped list, 1 otherwise.
+  local name="$1"
+  local prefs="$STATE_DIR/install-prefs.json"
+  [ -f "$prefs" ] || return 1
+  node -e "
+    const fs = require('fs');
+    try {
+      const p = JSON.parse(fs.readFileSync('$prefs','utf8'));
+      const s = Array.isArray(p.skipped) ? p.skipped : [];
+      process.exit(s.includes('$name') ? 0 : 1);
+    } catch { process.exit(1); }
+  " 2>/dev/null
+}
+
+check_chromium() {
+  # Advisory — MARVIN drives Playwright via plain `npx playwright` from
+  # Bash (no MCP). Chromium is needed for browser-driven verification
+  # turns; missing Chromium just means MARVIN falls back to curl/HTTP
+  # checks for those workflows. Not a gate.
+  if [ -d "$HOME/Library/Caches/ms-playwright" ] || [ -d "$HOME/.cache/ms-playwright" ]; then
+    ok "Playwright Chromium installed (browser-driven verification available)"
+  elif prefs_has_skip chromium; then
+    dim "  Chromium skipped by user (delete $STATE_DIR/install-prefs.json to re-prompt)"
+  else
+    dim "  Chromium not installed — browser-driven verification will fall back to curl"
+    dim "  install:  npx playwright install chromium  (or run scripts/setup.sh)"
+  fi
+  return 0
+}
+
+check_graphify() {
+  # Advisory — graphify is the Python CLI users run to BUILD
+  # graphify-out/graph.json. MARVIN reads the JSON directly (see
+  # packages/graphify-bridge), so a missing graphify CLI is fine for
+  # day-to-day code work; it just means the user can't refresh the
+  # graph. `check_graph` separately validates the JSON itself.
+  if command -v graphify >/dev/null 2>&1; then
+    ok "graphify on PATH"
+  elif prefs_has_skip graphify; then
+    dim "  graphify skipped by user (delete $STATE_DIR/install-prefs.json to re-prompt)"
+  else
+    dim "  graphify (Python CLI) not on PATH — graph rebuilds will fail"
+    dim "  install:  pipx install 'graphifyy[mcp]'  (or run scripts/setup.sh)"
+  fi
+  return 0
+}
+
+check_graph() {
+  # Audit finding #1: the graph at graphify-out/graph.json was built
+  # against a different repo (J.A.R.V.I.S nodes), silently disabling
+  # Golden Rule 7 — every `marvin-graph` MCP query MARVIN's loop
+  # makes returns answers about a different codebase.
+  #
+  # Smoke check: read graph.json, look for at least one node whose
+  # source_file starts with `macos/` or `sidecar/` (MARVIN's own
+  # workspace dirs). If the graph is missing, advise on rebuild. If
+  # it's present but mis-rooted, warn — the user runs the rebuild
+  # locally because `graphify` itself isn't shipped here.
+  #
+  # Advisory only (no `return 1`). The CLI still starts; users who
+  # know what they're doing can dismiss.
+  local graph="$REPO_ROOT/graphify-out/graph.json"
+  if [ ! -f "$graph" ]; then
+    warn "graphify-out/graph.json missing — Golden Rule 7 graph queries will fail"
+    dim "  rebuild: graphify . --rebuild   (from ${REPO_ROOT})"
+    return 0
+  fi
+
+  # node -e is the path of least resistance: jq isn't a hard dep,
+  # and we already require Node ≥ 22 for the rest of MARVIN.
+  if ! node -e "
+    const fs = require('fs');
+    let g;
+    try { g = JSON.parse(fs.readFileSync('$graph','utf8')); }
+    catch (e) { process.exit(2); }
+    const nodes = g.nodes || [];
+    const total = nodes.length;
+    // Accept either relative MARVIN paths (macos/ sidecar/ docs/ bin/
+    // scripts/) OR absolute paths that contain '/marvin/' — graphify
+    // emits both shapes depending on extraction mode. Root-level config
+    // files (vitest.config.ts, biome.json) are unrooted by this rule
+    // but they make up <1% of nodes and the threshold absorbs them.
+    const rooted = nodes.filter(n => {
+      const sf = typeof n.source_file === 'string' ? n.source_file : '';
+      if (!sf) return false;
+      if (/^(apps|packages|docs|bin|scripts)\//.test(sf)) return true;
+      if (sf.includes('/marvin/')) return true;
+      return false;
+    }).length;
+    if (total === 0) process.exit(3);
+    // Require at least 5% of nodes to be MARVIN-rooted. The threshold
+    // is generous on purpose — even a small slice of foreign nodes is
+    // fine, but a graph with zero MARVIN nodes (the audit-day state)
+    // means the rebuild ran in the wrong directory.
+    const ratio = rooted / total;
+    if (ratio < 0.05) process.exit(4);
+    console.error('  ' + total + ' nodes · ' + rooted + ' rooted in MARVIN (' + (ratio*100).toFixed(0) + '%)');
+    process.exit(0);
+  " 2>/tmp/marvin-graph-check.log; then
+    local code=$?
+    case "$code" in
+      2) warn "graphify-out/graph.json is unreadable JSON — rebuild required" ;;
+      3) warn "graphify-out/graph.json has zero nodes — rebuild required" ;;
+      4) warn "graphify-out/graph.json is mis-rooted — <5% of nodes are MARVIN's. Rebuild from ${REPO_ROOT}." ;;
+      *) warn "graph smoke check failed (exit $code)" ;;
+    esac
+    dim "  rebuild: graphify . --rebuild   (from ${REPO_ROOT})"
+    rm -f /tmp/marvin-graph-check.log
+    return 0
+  fi
+  ok "graphify graph rooted in MARVIN ($(cat /tmp/marvin-graph-check.log 2>/dev/null | tr -d '\n' || echo 'ok'))"
+  rm -f /tmp/marvin-graph-check.log
+  return 0
+}
+
+preflight() {
+  info "preflight checks"
+  check_node || return $?
+  check_pnpm || return $?
+  check_deps || return $?
+  check_skills || return $?
+  check_claude_cli || return $?
+  check_credentials || return $?
+  check_chromium || return $?
+  check_graphify || return $?
+  check_graph || return $?
+  check_port
+  local port_status=$?
+  return $port_status
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# Lifecycle
+
+cmd_doctor() {
+  preflight || true
+  echo
+  info "doctor pass complete"
+}
+
+# Decide whether `sidecar/.next` (the production build artefact) is
+# present and not stale relative to source. "Stale" = source files
+# under sidecar/src or sidecar/packages/*/src are newer than the build manifest.
+# Returns 0 when a usable build exists, 1 when a (re)build is needed.
+build_is_fresh() {
+  local manifest="sidecar/.next/build-manifest.json"
+  [ -f "$manifest" ] || return 1
+  local newer
+  newer="$(find sidecar/src sidecar/next.config.ts sidecar/packages/*/src \
+    -type f -newer "$manifest" -print -quit 2>/dev/null || true)"
+  [ -z "$newer" ]
+}
+
+cmd_start() {
+  info "starting MARVIN on port $PORT (production)"
+
+  preflight
+  local pf=$?
+  if [ $pf -eq 10 ]; then
+    warn "MARVIN already running — nothing to do"
+    dim "  open http://localhost:$PORT  or  run:  $0 restart"
+    return 0
+  fi
+  if [ $pf -ne 0 ]; then
+    fail "preflight failed (exit $pf) — aborting"
+    return $pf
+  fi
+
+  # Production-only as of 2026-05-05. `next dev` was the default for
+  # daily-driver use during the migration; profiling showed it 5–10×
+  # slower than `next start` and the WebView's "stuck on launch /
+  # project-switch" feeling traced directly to dev-mode bundling.
+  # We rebuild on every start when the build is stale; that's the
+  # supported workflow for hacking on the web side now.
+  local run_cmd="pnpm start"
+  if build_is_fresh; then
+    ok "build is fresh — skipping rebuild"
+  else
+    info "production build is stale or missing — running 'pnpm build'"
+    if pnpm build >>"$LOG_FILE" 2>&1; then
+      ok "build complete"
+    else
+      fail "build failed — see $LOG_FILE for details"
+      return 1
+    fi
+  fi
+
+  info "spawning '$run_cmd' (output → $LOG_FILE)"
+  # nohup so the server keeps running if this shell exits.
+  # setsid keeps it in a new process group so `stop` can kill cleanly.
+  # MARVIN_KNOWLEDGE_GRAPH_SCRIPT lets the running sidecar auto-build the
+  # ACTIVE PROJECT's knowledge graph (ADR-0041) — the graphify-bridge resolves
+  # the builder reliably instead of guessing from cwd.
+  nohup env MARVIN_PORT="$PORT" \
+    MARVIN_KNOWLEDGE_GRAPH_SCRIPT="$REPO_ROOT/scripts/build-knowledge-graph.py" \
+    $run_cmd >"$LOG_FILE" 2>&1 &
+  local pid=$!
+  echo "$pid" >"$PID_FILE"
+  ok "spawned pid $pid"
+
+  # Wait up to 30s for /api/health to respond
+  info "waiting for /api/health …"
+  local n=0
+  while [ $n -lt 30 ]; do
+    if curl -sf "http://localhost:$PORT/api/health" >/dev/null 2>&1; then
+      local body; body="$(curl -sf "http://localhost:$PORT/api/health" 2>/dev/null || echo '{}')"
+      local mode model
+      mode="$(printf '%s' "$body" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p')"
+      model="$(printf '%s' "$body" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"
+      echo
+      ok "MARVIN is up"
+      printf '  %-12s %s\n' "URL:"   "http://localhost:$PORT"
+      printf '  %-12s %s\n' "auth:"  "${mode:-unknown}"
+      printf '  %-12s %s\n' "model:" "${model:-unknown}"
+      printf '  %-12s %s (pid $pid)\n' "logs:"  "tail -f $LOG_FILE"
+      return 0
+    fi
+    printf '.' ; n=$((n + 1)) ; sleep 1
+  done
+  echo
+  fail "server did not respond to /api/health within 30s"
+  dim "  last log lines:"
+  tail -20 "$LOG_FILE" | sed 's/^/    /'
+  return 1
+}
+
+cmd_stop() {
+  if [ ! -f "$PID_FILE" ]; then
+    warn "no pid file — is MARVIN running?"
+    # Best-effort port-bound kill in case the pid file is missing.
+    local pid; pid="$(lsof -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+    if [ -n "$pid" ]; then
+      info "found process on port $PORT (pid $pid) — killing"
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      kill -9 "$pid" 2>/dev/null || true
+      ok "stopped"
+    fi
+    return 0
+  fi
+
+  local pid; pid="$(cat "$PID_FILE")"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    warn "pid $pid in pidfile is not running — cleaning up"
+    rm -f "$PID_FILE"
+    return 0
+  fi
+
+  info "stopping MARVIN (pid $pid)"
+  # Kill the whole process group so pnpm + next + turbopack all go together.
+  kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  sleep 2
+  if kill -0 "$pid" 2>/dev/null; then
+    warn "didn't exit on SIGTERM — sending SIGKILL"
+    kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  ok "stopped"
+}
+
+cmd_restart() {
+  cmd_stop || true
+  sleep 1
+  cmd_start
+}
+
+cmd_status() {
+  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    local pid; pid="$(cat "$PID_FILE")"
+    ok "MARVIN running (pid $pid)"
+  else
+    local port_pid; port_pid="$(lsof -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+    if [ -n "$port_pid" ]; then
+      warn "port $PORT bound by pid $port_pid but no MARVIN pidfile — foreign process?"
+    else
+      warn "MARVIN is not running"
+      return 1
+    fi
+  fi
+
+  if ! curl -sf "http://localhost:$PORT/api/health" >/dev/null 2>&1; then
+    fail "MARVIN is up but /api/health is not responding"
+    return 1
+  fi
+
+  local body; body="$(curl -sf "http://localhost:$PORT/api/health" 2>/dev/null || echo '{}')"
+  local mode credhint model datadir
+  mode="$(printf '%s' "$body"     | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p')"
+  credhint="$(printf '%s' "$body" | sed -n 's/.*"credentialHint":"\([^"]*\)".*/\1/p')"
+  model="$(printf '%s' "$body"    | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"
+  datadir="$(printf '%s' "$body"  | sed -n 's/.*"dataDir":"\([^"]*\)".*/\1/p')"
+
+  printf '  %-14s %s\n' "URL:"     "http://localhost:$PORT"
+  printf '  %-14s %s\n' "auth:"    "${mode:-unknown}"
+  [ -n "$credhint" ] && printf '  %-14s %s\n' "credentials:" "$credhint"
+  printf '  %-14s %s\n' "model:"   "${model:-unknown}"
+  printf '  %-14s %s\n' "data dir:" "${datadir:-unknown}"
+  printf '  %-14s %s\n' "logs:"    "tail -f $LOG_FILE"
+}
+
+cmd_logs() {
+  if [ ! -f "$LOG_FILE" ]; then
+    fail "no log file at $LOG_FILE — is MARVIN running?"
+    return 1
+  fi
+  exec tail -f -n 100 "$LOG_FILE"
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# macOS .app install flow (ADR-0016 SwiftUI native + ADR-0023 bundled sidecar).
+#
+# MARVIN's `.app` is a fully-native SwiftUI build (no WebView per
+# ADR-0021). Per ADR-0023, the `.app` ships its own Node 22 binary +
+# Next.js standalone build inside Contents/Resources/, and the SwiftUI
+# process spawns the sidecar on launch (cleaning it up on quit). This
+# is the default — same path the brew-distributed `.app` takes.
+#
+# Pass `--launchd` to keep the legacy behavior where a user-agent
+# launchd plist runs `pnpm start` from the source repo. That path is
+# still useful for developers who want the sidecar persistent across
+# logins without keeping the `.app` open.
+#
+# `install-macos-app` builds the `.app`, copies it to /Applications/,
+# and (default) bundles node + sidecar into Contents/Resources, or
+# (with --launchd) installs the launchd plist. `uninstall-macos-app`
+# reverses whichever path was used (it removes both unconditionally).
+
+readonly AGENT_LABEL="net.marvin.desktop.server"
+readonly AGENT_PLIST="$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
+
+# Legacy Tauri install path was removed 2026-05-08 once the SwiftUI
+# native target took over (commits 6351f94 + ADR-0021). The launchd
+# agent identifier above is preserved so an uninstall on a machine
+# that was originally set up by the old `install-app` cleans up the
+# right plist.
+
+readonly MACOS_APP_NAME="MARVIN"
+
+# Install dir — ~/Applications, not /Applications. macOS 26 (Tahoe)
+# enforces a kernel-level Gatekeeper check that kills ad-hoc-signed
+# bundles launched from `/Applications/` regardless of code-signature
+# state — the binary spawns and is immediately killed (drops to ~32 KB
+# RSS, no UI, no logs). The same bundle launched from `~/Applications/`
+# runs normally because user-scope Applications is exempt from that
+# specific check. The standard user-space Gatekeeper popup ("Apple could
+# not verify…") still fires on first Finder launch and is resolved by
+# System Settings → Privacy & Security → Open Anyway (one time per
+# install). See ADR-0027.
+readonly MACOS_APP_BUNDLE_DIR="$HOME/Applications/${MACOS_APP_NAME}.app"
+
+# Legacy path on macOS 25 and earlier. Uninstalls + reinstalls clean it
+# up so a stale Dock pin or Spotlight entry doesn't keep pointing at the
+# old (broken-on-26) location.
+readonly MACOS_LEGACY_APP_BUNDLE_DIR="/Applications/${MACOS_APP_NAME}.app"
+
+cmd_install_macos_app() {
+  # ADR-0086 — a fresh machine gets the whole toolchain, not just the app.
+  # Advisory: a missing graphify must not block installing MARVIN, but the
+  # user should be told once rather than discovering it when a graph query
+  # comes back empty. Skip with MARVIN_SKIP_DEPS=1.
+  if [ "${MARVIN_SKIP_DEPS:-0}" != "1" ]; then
+    cmd_deps install || dim "  some dependencies are missing — see above (bin/marvin deps check)"
+  fi
+
+  # Builds the SwiftUI native target at macos/ and installs the
+  # resulting MARVIN.app bundle to ~/Applications/. By default (per
+  # ADR-0023) the .app is self-contained: bundles node + the Next.js
+  # standalone sidecar in Contents/Resources/, and the SwiftUI process
+  # spawns it on launch. Pass `--launchd` to keep the older user-agent
+  # plist behavior instead.
+  #
+  # Why ~/Applications and not /Applications: macOS 26 enforces a
+  # kernel-level Gatekeeper check that kills ad-hoc-signed bundles
+  # launched from /Applications. User-scope Applications is exempt
+  # from that specific check; the binary actually runs. See ADR-0027.
+  #
+  # Ad-hoc signed — no Apple Developer account required. The first
+  # Finder launch still pops the "Apple could not verify…" dialog;
+  # the user clears it once via System Settings → Privacy & Security
+  # → Open Anyway, after which the bundle is whitelisted for the life
+  # of the install. See ADR-0016, ADR-0023, ADR-0027.
+  #
+  # Two build paths, picked by what's installed:
+  #   • xcodebuild + xcodegen (preferred) — produces a real Xcode
+  #     build with all the warnings, scheme/configuration options,
+  #     and the eventual signing/notarization wiring.
+  #   • swift build (fallback) — works with just the Command Line
+  #     Tools (no full Xcode). Manually assembles the .app bundle
+  #     from the SPM executable + a substituted Info.plist. Same
+  #     binary semantics, simpler dev loop, no signing identity.
+
+  # Parse install mode. Default: --bundled (ADR-0023).
+  local install_mode="bundled"
+  for arg in "$@"; do
+    case "$arg" in
+      --launchd) install_mode="launchd" ;;
+      --bundled) install_mode="bundled" ;;
+      *)
+        warn "install-macos-app: unknown flag '$arg' (expected --bundled or --launchd)"
+        return 2
+        ;;
+    esac
+  done
+
+  info "installing ${MACOS_APP_NAME} (SwiftUI native, mode=${install_mode})"
+
+  local macos_dir="$REPO_ROOT/macos"
+  if [ ! -f "$macos_dir/project.yml" ]; then
+    fail "$macos_dir/project.yml missing — Phase 0 not scaffolded?"
+    return 1
+  fi
+
+  # ── Stamp Info.plist with a real version ────────────────────────────
+  # The About panel reads CFBundleShortVersionString from Info.plist.
+  # Without stamping, every local build ships with the placeholder
+  # ("0.1.0") baked into the source plist and the user sees the same
+  # version forever no matter how many times they `git pull`. Use the
+  # latest annotated tag when one exists; append a short-SHA suffix
+  # when HEAD is ahead of that tag so a dev build is visibly distinct
+  # from a release ("0.1.12+8a3baab"). plutil keeps the XML well-formed.
+  #
+  # The source plist is restored on function return — the built .app
+  # has the stamped plist baked in by xcodebuild + the manual SPM-bundle
+  # path, so restoring the source after the build leaves a clean working
+  # tree without affecting the installed bundle.
+  local stamp_plist="$macos_dir/MARVIN/Info.plist"
+  local stamp_backup
+  stamp_backup="$(mktemp -t marvin-info-plist.XXXXXX)"
+  cp -p "$stamp_plist" "$stamp_backup"
+  trap 'cp -p "$stamp_backup" "$stamp_plist" 2>/dev/null; rm -f "$stamp_backup"' RETURN
+
+  local stamp_version
+  if stamp_version="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null)"; then
+    stamp_version="${stamp_version#v}"   # strip leading "v" from v0.1.12
+    local stamp_sha
+    stamp_sha="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo)"
+    if [ -n "$stamp_sha" ] \
+       && [ "$(git -C "$REPO_ROOT" rev-parse "v${stamp_version}^{}" 2>/dev/null)" != "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)" ]; then
+      stamp_version="${stamp_version}+${stamp_sha}"
+    fi
+  else
+    stamp_version="0.0.0-dev"
+  fi
+  if plutil -replace CFBundleShortVersionString -string "$stamp_version" "$stamp_plist" 2>/dev/null \
+     && plutil -replace CFBundleVersion -string "$stamp_version" "$stamp_plist" 2>/dev/null; then
+    ok "stamped Info.plist with version $stamp_version"
+  else
+    warn "could not stamp Info.plist (plutil failed) — bundle will report whatever's in the source plist"
+  fi
+
+  # Pick the build path. xcodebuild only counts as "available" if it
+  # actually runs (CLT installs ship a stub that errors out).
+  local use_spm=0
+  if command -v xcodebuild >/dev/null 2>&1 && xcodebuild -version >/dev/null 2>&1; then
+    if ! command -v xcodegen >/dev/null 2>&1; then
+      warn "xcodebuild available but xcodegen is missing — falling back to swift build"
+      dim "  to use xcodebuild:  brew install xcodegen"
+      use_spm=1
+    fi
+  else
+    use_spm=1
+  fi
+
+  local built_app
+  if [ "$use_spm" -eq 0 ]; then
+    info "regenerating MARVIN.xcodeproj from project.yml"
+    ( cd "$macos_dir" && xcodegen generate ) || {
+      fail "xcodegen failed"
+      return 1
+    }
+    info "running xcodebuild (Release)"
+    local derived="$macos_dir/build"
+    ( cd "$macos_dir" && xcodebuild \
+        -project MARVIN.xcodeproj \
+        -scheme MARVIN \
+        -configuration Release \
+        -derivedDataPath "$derived" \
+        -quiet \
+        build ) || {
+      fail "xcodebuild failed"
+      dim "  re-run without -quiet to see the full output"
+      return 1
+    }
+    built_app="$derived/Build/Products/Release/${MACOS_APP_NAME}.app"
+    if [ ! -d "$built_app" ]; then
+      fail "build succeeded but ${MACOS_APP_NAME}.app is missing at $built_app"
+      return 1
+    fi
+  else
+    if ! command -v swift >/dev/null 2>&1; then
+      fail "neither xcodebuild nor swift found — install Xcode or the Swift toolchain"
+      return 2
+    fi
+    info "no Xcode — using swift build + manual bundle assembly"
+    ( cd "$macos_dir" && swift build -c release ) || {
+      fail "swift build failed"
+      return 1
+    }
+    local exe="$macos_dir/.build/release/MARVIN"
+    if [ ! -x "$exe" ]; then
+      fail "swift build succeeded but $exe is missing"
+      return 1
+    fi
+    info "assembling ${MACOS_APP_NAME}.app"
+    local stage="$macos_dir/build-spm"
+    rm -rf "$stage"
+    built_app="$stage/${MACOS_APP_NAME}.app"
+    mkdir -p "$built_app/Contents/MacOS" "$built_app/Contents/Resources"
+    cp "$exe" "$built_app/Contents/MacOS/${MACOS_APP_NAME}"
+    chmod +x "$built_app/Contents/MacOS/${MACOS_APP_NAME}"
+    # Substitute Xcode-style template tokens in the source Info.plist
+    # so the bundle resolves cleanly without xcodebuild.
+    sed \
+      -e "s|\$(EXECUTABLE_NAME)|${MACOS_APP_NAME}|g" \
+      -e "s|\$(PRODUCT_BUNDLE_IDENTIFIER)|net.marvin.macos|g" \
+      -e "s|\$(PRODUCT_NAME)|${MACOS_APP_NAME}|g" \
+      "$macos_dir/MARVIN/Info.plist" > "$built_app/Contents/Info.plist"
+    # Bundle the Brain Circuit icon — SPM doesn't carry the .icns
+    # itself, so we copy it (and the source SVGs, for menu-bar
+    # template use down the line) directly into Contents/Resources.
+    if [ -f "$macos_dir/MARVIN/Resources/AppIcon.icns" ]; then
+      cp "$macos_dir/MARVIN/Resources/AppIcon.icns" "$built_app/Contents/Resources/"
+    else
+      warn "AppIcon.icns missing — run scripts/build-app-icon.sh to regenerate"
+    fi
+    for svg in "$macos_dir/MARVIN/Resources"/*.svg; do
+      [ -f "$svg" ] && cp "$svg" "$built_app/Contents/Resources/"
+    done
+    # Phase 5b — tree-sitter highlight queries. Loaded at runtime by
+    # SyntaxHighlighter.swift via Bundle.main from this subdirectory;
+    # SPM's resource pipeline puts a per-language bundle elsewhere
+    # in .build, but the SPM-mirror install path here doesn't extract
+    # those, so we vendor the .scm files into MARVIN/Resources and
+    # ship them recursively.
+    # Symbols file/folder icons (Miguel Solorio, MIT — the theme Antigravity
+    # bundles and defaults to). SymbolsIcon.swift looks them up under
+    # Contents/Resources/Symbols/{files,folders}/<name>.svg, so the directory
+    # structure has to survive: files/ and folders/ both contain folder.svg,
+    # and the flattened copy the other resources get would drop one.
+    if [ -d "$macos_dir/MARVIN/Resources/Symbols" ]; then
+      cp -R "$macos_dir/MARVIN/Resources/Symbols" "$built_app/Contents/Resources/"
+    fi
+    if [ -d "$macos_dir/MARVIN/Resources/Queries" ]; then
+      cp -R "$macos_dir/MARVIN/Resources/Queries" "$built_app/Contents/Resources/"
+    fi
+  fi
+
+  # Strip debug symbols before signing (either build path). `-S` only:
+  # `-x` would halve the binary but removes the local symbols that name the
+  # frames in exceptions.log (ADR-0062, ADR-0142).
+  strip -S "$built_app/Contents/MacOS/${MACOS_APP_NAME}" 2>/dev/null || {
+    fail "strip failed"
+    return 1
+  }
+  info "ad-hoc signing"
+  codesign --force --deep --sign - "$built_app" >/dev/null 2>&1 || {
+    fail "codesign failed"
+    return 1
+  }
+  ok "built $built_app"
+
+  info "copying to ~/Applications"
+  mkdir -p "$(dirname "$MACOS_APP_BUNDLE_DIR")"
+  rm -rf "$MACOS_APP_BUNDLE_DIR"
+  cp -R "$built_app" "$MACOS_APP_BUNDLE_DIR"
+  ok "installed at $MACOS_APP_BUNDLE_DIR"
+
+  # ── Migrate from /Applications (broken on macOS 26 — ADR-0027) ──────
+  # macOS 26 kernel-kills ad-hoc-signed bundles in /Applications. We
+  # install to ~/Applications now, but a user upgrading from <0.1.12
+  # has /Applications/MARVIN.app left behind — quit it, remove it, so
+  # Spotlight + the Dock don't relaunch the dead bundle.
+  if [ -d "$MACOS_LEGACY_APP_BUNDLE_DIR" ]; then
+    info "removing legacy /Applications/MARVIN.app (now installed to ~/Applications)"
+    osascript -e 'tell application "MARVIN" to quit' 2>/dev/null || true
+    pkill -f "$MACOS_LEGACY_APP_BUNDLE_DIR/Contents/MacOS/MARVIN" 2>/dev/null || true
+    sleep 1
+    rm -rf "$MACOS_LEGACY_APP_BUNDLE_DIR"
+    ok "removed $MACOS_LEGACY_APP_BUNDLE_DIR"
+  fi
+
+  # ── Migrate from legacy MARVIN-Swift.app ─────────────────────────────
+  # Pre-rename (commit 6351f94) shipped as /Applications/MARVIN-Swift.app.
+  # If it's still around, quit any running instance and delete the bundle
+  # so a stale Dock pin doesn't keep relaunching the old binary. Dock
+  # entries are left alone — the user re-pins MARVIN.app themselves.
+  local legacy_swift_app="/Applications/MARVIN-Swift.app"
+  if [ -d "$legacy_swift_app" ]; then
+    info "removing legacy $legacy_swift_app"
+    osascript -e 'tell application "MARVIN-Swift" to quit' 2>/dev/null || true
+    pkill -f "$legacy_swift_app/Contents/MacOS/MARVIN-Swift" 2>/dev/null || true
+    sleep 1
+    rm -rf "$legacy_swift_app"
+    ok "removed legacy bundle"
+  fi
+
+  # ── Sidecar: ensure a production Next.js build exists ─────────────────
+  # Both install modes need .next/ — the bundled mode copies the
+  # standalone tree into Contents/Resources, the launchd mode runs
+  # `pnpm start`. Build now if stale — the user just installed, so
+  # paying the build cost once here is the right trade-off.
+  if build_is_fresh; then
+    ok "Next.js build is fresh"
+  else
+    info "building Next.js sidecar (first run — this takes ~60s)"
+    if pnpm build >>"$LOG_FILE" 2>&1; then
+      ok "sidecar build complete"
+    else
+      warn "sidecar build failed — MARVIN.app will launch but can't connect"
+      dim "  fix then run:  pnpm build && $0 install-macos-app"
+    fi
+  fi
+
+  # ── Bundled mode (default, ADR-0023) ──────────────────────────────────
+  # Drop a pinned Node 22 binary + the Next standalone tree into
+  # Contents/Resources/ and re-codesign the bundle. The SwiftUI app
+  # auto-detects the bundled payload and spawns it on launch.
+  if [ "$install_mode" = "bundled" ]; then
+    info "fetching bundled node runtime"
+    if "$REPO_ROOT/scripts/fetch-node.sh" arm64 >>"$LOG_FILE" 2>&1; then
+      ok "node runtime ready"
+    else
+      fail "fetch-node failed — see $LOG_FILE"
+      return 1
+    fi
+
+    info "bundling sidecar payload into MARVIN.app"
+    if "$REPO_ROOT/scripts/bundle-sidecar.sh" "$MACOS_APP_BUNDLE_DIR/Contents/Resources" arm64 >>"$LOG_FILE" 2>&1; then
+      ok "sidecar bundled"
+    else
+      fail "bundle-sidecar failed — see $LOG_FILE"
+      return 1
+    fi
+
+    # Re-codesign the bundle now that we've dropped a new executable
+    # (node) + thousands of files into Resources/. --deep walks the
+    # entire bundle so the bundled node binary inherits the ad-hoc
+    # signature, which is what lets it execute under macOS hardened
+    # runtime when MARVIN.app is launched.
+    info "re-signing MARVIN.app (ad-hoc, post-bundle)"
+    if codesign --force --deep --sign - "$MACOS_APP_BUNDLE_DIR" >/dev/null 2>&1; then
+      ok "ad-hoc signed"
+    else
+      warn "post-bundle codesign failed — sidecar may not start under hardened runtime"
+    fi
+
+    # Tear down the legacy launchd agent if it exists from a prior
+    # `--launchd` install. Bundled mode owns the sidecar lifecycle
+    # via the SwiftUI app; a stale launchd agent would race on :3030.
+    if [ -f "$AGENT_PLIST" ]; then
+      launchctl unload "$AGENT_PLIST" 2>/dev/null || true
+      rm -f "$AGENT_PLIST"
+      ok "removed legacy launchd agent (bundled mode owns sidecar lifecycle)"
+    fi
+
+    # Health probe — open MARVIN.app and wait for /api/health. We
+    # don't `open` the app here because the user likely wants control
+    # over when it appears in their Dock; instead we just print the
+    # next-step instructions. The first manual launch will spawn the
+    # bundled sidecar via SidecarManager.
+    echo
+    ok "MARVIN.app is ready (bundled sidecar mode)"
+    printf '  %-14s %s\n' "app:"    "$MACOS_APP_BUNDLE_DIR"
+    printf '  %-14s %s\n' "size:"   "$(du -sh "$MACOS_APP_BUNDLE_DIR" 2>/dev/null | awk '{print $1}')"
+    printf '  %-14s %s\n' "logs:"   "$HOME/Library/Logs/MARVIN/sidecar.log"
+    echo
+    dim "  Open MARVIN.app from ~/Applications (or via Spotlight) — the sidecar starts with the app."
+    dim "  Gatekeeper (one time, macOS 26): System Settings → Privacy & Security → Open Anyway."
+    dim "  Uninstall:  $0 uninstall-macos-app"
+    return 0
+  fi
+
+  # ── Launchd mode (--launchd opt-in) ───────────────────────────────────
+  # Runs `pnpm start` (Next.js production) via scripts/sidecar-launcher.sh,
+  # which enriches PATH at runtime so nvm/Homebrew pnpm is always found —
+  # no baked absolute pnpm path that breaks after Node/pnpm upgrades.
+  info "installing launchd sidecar agent → $AGENT_PLIST"
+  mkdir -p "$(dirname "$AGENT_PLIST")"
+  cat >"$AGENT_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>${REPO_ROOT}/scripts/sidecar-launcher.sh</string>
+    <string>start</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${REPO_ROOT}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>MARVIN_PORT</key>
+    <string>${PORT}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>NetworkState</key>
+    <true/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${REPO_ROOT}/${STATE_DIR}/launchd-stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>${REPO_ROOT}/${STATE_DIR}/launchd-stderr.log</string>
+</dict>
+</plist>
+PLIST
+  ok "wrote agent plist"
+
+  launchctl unload "$AGENT_PLIST" 2>/dev/null || true
+  if launchctl load "$AGENT_PLIST" 2>/dev/null; then
+    ok "launchd agent loaded — sidecar will start on login"
+  else
+    warn "launchctl load failed — try:  launchctl load $AGENT_PLIST"
+  fi
+
+  # Wait up to 20s for /api/health to confirm the sidecar is up.
+  info "waiting for sidecar on :$PORT"
+  local n=0
+  while [ $n -lt 20 ]; do
+    if curl -sf "http://localhost:$PORT/api/health" >/dev/null 2>&1; then
+      echo
+      ok "MARVIN is ready"
+      printf '  %-14s %s\n' "app:"    "$MACOS_APP_BUNDLE_DIR"
+      printf '  %-14s %s\n' "server:" "http://localhost:$PORT"
+      printf '  %-14s %s\n' "agent:"  "$AGENT_PLIST"
+      printf '  %-14s %s\n' "logs:"   "${REPO_ROOT}/${STATE_DIR}/launchd-stderr.log"
+      echo
+      dim "  Open MARVIN.app from ~/Applications — or:  open '$MACOS_APP_BUNDLE_DIR'"
+      dim "  Gatekeeper (one time, macOS 26): System Settings → Privacy & Security → Open Anyway."
+      dim "  Uninstall:  $0 uninstall-macos-app"
+      return 0
+    fi
+    printf '.' ; n=$((n + 1)) ; sleep 1
+  done
+  echo
+  warn "sidecar didn't respond within 20s (may still be booting)"
+  dim "  tail logs:  tail -f ${REPO_ROOT}/${STATE_DIR}/launchd-stderr.log"
+  dim "  open app:   open '$MACOS_APP_BUNDLE_DIR'"
+}
+
+cmd_uninstall_macos_app() {
+  info "uninstalling MARVIN (SwiftUI build)"
+
+  # Stop the sidecar and remove the launchd agent.
+  if [ -f "$AGENT_PLIST" ]; then
+    launchctl unload "$AGENT_PLIST" 2>/dev/null || true
+    rm -f "$AGENT_PLIST"
+    ok "removed launchd agent"
+  else
+    dim "  no launchd agent at $AGENT_PLIST"
+  fi
+
+  # Remove the .app bundle (current location + legacy /Applications).
+  local removed_any=0
+  if [ -d "$MACOS_APP_BUNDLE_DIR" ]; then
+    rm -rf "$MACOS_APP_BUNDLE_DIR"
+    ok "removed $MACOS_APP_BUNDLE_DIR"
+    removed_any=1
+  fi
+  if [ -d "$MACOS_LEGACY_APP_BUNDLE_DIR" ]; then
+    rm -rf "$MACOS_LEGACY_APP_BUNDLE_DIR"
+    ok "removed $MACOS_LEGACY_APP_BUNDLE_DIR (legacy path, pre-ADR-0027)"
+    removed_any=1
+  fi
+  if [ "$removed_any" -eq 0 ]; then
+    dim "  no MARVIN.app found at either ~/Applications or /Applications"
+  fi
+
+  # Remove the /usr/local/bin/marvin symlink if it points into this repo.
+  local cli_link="/usr/local/bin/marvin"
+  if [ -L "$cli_link" ]; then
+    local target; target="$(readlink "$cli_link")"
+    if [[ "$target" == *"$REPO_ROOT"* ]] || [[ "$target" == *"marvin-app"* ]]; then
+      rm -f "$cli_link"
+      ok "removed $cli_link"
+    else
+      dim "  $cli_link points elsewhere ($target) — leaving alone"
+    fi
+  fi
+
+  ok "MARVIN uninstalled"
+  dim "  ~/.marvin/ (sessions + cost data) left intact — rm -rf ~/.marvin/ to purge"
+  dim "  source tree at $REPO_ROOT left intact — rm -rf $REPO_ROOT to purge"
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# Knowledge-graph builder (development branch, ADR-0028)
+#
+# Builds <workDir>/graphify-out/knowledge/graph.json from the project's
+# docs/, ADRs, top-level READMEs, and .marvin/memory.md. AST-only — no
+# LLM cost — using a small markdown structural extractor + graphify's
+# community-detection clustering for parity with the code graph.
+#
+# Manual on purpose: the user decides when the knowledge layer has
+# shifted enough to be worth rebuilding. The code graph stays
+# auto-rebuilt by the watchdog on commit; this one doesn't.
+#
+# Inputs default to: CLAUDE.md, AGENTS.md, README.md, docs/, .marvin/memory.md.
+# Override with --inputs:
+#   bin/marvin knowledge-graph . --inputs CLAUDE.md docs/ ARCHITECTURE.md
+# ADR-0085 — keep a project's graph fresh outside MARVIN, and stop
+# graph.json conflicting on every branch merge.
+#
+# MARVIN's own watchdog only refreshes while the IDE is OPEN on that project
+# (ADR-0041), so a commit made from a terminal or another editor silently
+# leaves the graph stale. graphify ships both fixes; nothing was wiring them.
+# ADR-0086 — one command that puts every external tool MARVIN needs in
+# place. Until now graphify was "advisory" in `doctor` — a dim line telling
+# the user to run pipx themselves — so a fresh machine had a MARVIN that
+# silently could not rebuild a graph, and Golden Rule 7 degraded to
+# grep-and-pray with nothing saying so.
+cmd_deps() {
+  local mode="${1:-install}" rc=0
+  case "$mode" in
+    check|install) ;;
+    *) fail "usage: bin/marvin deps [check|install]"; return 1 ;;
+  esac
+
+  # graphify — the Python CLI that BUILDS the graph MARVIN reads.
+  if command -v graphify >/dev/null 2>&1; then
+    ok "graphify $(graphify --version 2>/dev/null | head -1)"
+  elif [ "$mode" = "check" ]; then
+    fail "graphify not installed — run: bin/marvin deps install"
+    rc=1
+  else
+    info "installing graphify"
+    if command -v uv >/dev/null 2>&1; then
+      uv tool install 'graphifyy[mcp]' && ok "graphify installed (uv)" || { fail "uv tool install 'graphifyy[mcp]' failed"; rc=1; }
+    elif command -v pipx >/dev/null 2>&1; then
+      pipx install 'graphifyy[mcp]' && ok "graphify installed (pipx)" || { fail "pipx install 'graphifyy[mcp]' failed"; rc=1; }
+    else
+      fail "neither uv nor pipx found — install one, then re-run: bin/marvin deps install"
+      dim "  brew install uv     (recommended — graphify's own docs use it)"
+      rc=1
+    fi
+  fi
+
+  # Claude Code CLI — the engine every turn runs through.
+  if command -v claude >/dev/null 2>&1; then
+    ok "claude $(claude --version 2>/dev/null | head -1)"
+  else
+    fail "claude CLI not found — MARVIN cannot run a turn without it"
+    dim "  install: https://claude.com/claude-code"
+    rc=1
+  fi
+
+  # Skills MARVIN's prompt names by trigger (install-skills.sh is idempotent).
+  if [ "$mode" = "install" ]; then
+    if [ -x "$REPO_ROOT/scripts/install-skills.sh" ]; then
+      info "installing/refreshing Claude Code skills"
+      bash "$REPO_ROOT/scripts/install-skills.sh" >/dev/null 2>&1 \
+        && ok "skills present in ~/.claude/skills" \
+        || dim "  install-skills.sh reported a problem — run it directly to see why"
+    fi
+  fi
+
+  # Playwright browser — only when the user opted into browser automation.
+  if command -v npx >/dev/null 2>&1; then
+    if npx --no-install playwright --version >/dev/null 2>&1; then
+      ok "playwright available"
+    else
+      dim "  playwright not installed — browser checks will fail"
+      dim "  install:  npx playwright install chromium"
+    fi
+  fi
+
+  return $rc
+}
+
+cmd_graph_hooks() {
+  local target action="${2:-install}"
+  target="$(from_caller "${1:-.}")"
+  if ! command -v graphify >/dev/null 2>&1; then
+    fail "graphify CLI not found — install it first (uv tool install 'graphifyy[mcp]')"
+    return 1
+  fi
+  if [ ! -d "$target/.git" ]; then
+    fail "not a git repository: $target"
+    return 1
+  fi
+  case "$action" in
+    install)
+      info "installing graphify git hooks in $target"
+      ( cd "$target" && graphify hook install ) || return 1
+      ok "post-commit / post-checkout hooks installed — the graph now rebuilds on commit"
+      info "graph.json also gets a union merge driver, so branch merges stop conflicting on it"
+      ;;
+    uninstall)
+      ( cd "$target" && graphify hook uninstall ) || return 1
+      ok "graphify git hooks removed from $target"
+      ;;
+    status)
+      ( cd "$target" && graphify hook status )
+      ;;
+    *)
+      fail "usage: bin/marvin graph-hooks [path] [install|uninstall|status]"
+      return 1
+      ;;
+  esac
+}
+
+cmd_knowledge_graph() {
+  local target
+  target="$(from_caller "${1:-.}")"
+  shift 2>/dev/null || true
+  if ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 not found on PATH — required for the knowledge-graph builder"
+    return 2
+  fi
+  local script="$REPO_ROOT/scripts/build-knowledge-graph.py"
+  if [ ! -f "$script" ]; then
+    fail "knowledge-graph script missing: $script"
+    return 1
+  fi
+  # The builder imports graphify, which lives in graphify's own (uv/pipx)
+  # environment, not the system python3 — same lookup as the sidecar's
+  # graphifyPython(): the interpreter named in the graphify launcher's shebang.
+  local py="python3"
+  if ! python3 -c 'import graphify' >/dev/null 2>&1; then
+    local gbin; gbin="$(command -v graphify 2>/dev/null || true)"
+    if [ -n "$gbin" ]; then
+      local shebang; shebang="$(head -1 "$gbin" 2>/dev/null | sed -n 's/^#![[:space:]]*\([^[:space:]]*python[0-9.]*\)[[:space:]]*$/\1/p')"
+      [ -n "$shebang" ] && [ -x "$shebang" ] && py="$shebang"
+    fi
+  fi
+  info "building knowledge graph from $target"
+  "$py" "$script" "$target" "$@"
+}
+
+cmd_help() {
+  cat <<'EOF'
+marvin — lifecycle script for the MARVIN dev server
+
+  marvin              (alias for start)
+  marvin start        preflight + production build (if stale) + 'next start'
+                      (production-only as of 2026-05-05 — see start())
+  marvin stop         stop the running instance
+  marvin restart      stop + start
+  marvin status       is it running? show auth + model + data dir
+  marvin logs         tail the dev server log
+  marvin doctor       run every preflight check, don't start anything
+
+macOS .app (double-click-to-launch):
+
+  marvin install-macos-app  build MARVIN.app from source, copy to
+                            /Applications, install launchd agent so
+                            the Next.js sidecar auto-starts on login.
+                            Uses xcodebuild+xcodegen if Xcode is
+                            installed; falls back to swift build +
+                            manual bundle assembly (Command Line Tools
+                            only, no Developer account required).
+  marvin uninstall-macos-app  remove MARVIN.app + launchd agent
+
+Knowledge graph (development branch, ADR-0028):
+
+  marvin knowledge-graph [<workDir>] [--inputs <relpath> ...]
+                              build <workDir>/graphify-out/knowledge/graph.json
+                              from docs/, ADRs, .marvin/memory.md, READMEs.
+                              AST-only — no LLM cost. Manual rebuild only.
+
+  marvin help           this message
+
+Environment:
+  MARVIN_PORT         override the port (default 3030)
+  MARVIN_DATA_DIR     where MARVIN keeps its runtime state (default ~/.marvin/)
+  ANTHROPIC_API_KEY   direct API key; wins over host credentials
+
+State:
+  .marvin/pid                 pid of the live instance
+  .marvin/dev.log             dev server stdout/stderr
+  .marvin/launchd-stderr.log  launchd agent log (macOS install)
+EOF
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# Dispatch
+
+subcommand="${1:-start}"
+shift 2>/dev/null || true
+case "$subcommand" in
+  start)    cmd_start   ;;
+  stop)     cmd_stop    ;;
+  restart)  cmd_restart ;;
+  status)   cmd_status  ;;
+  logs)     cmd_logs    ;;
+  doctor)   cmd_doctor  ;;
+  install-macos-app)    cmd_install_macos_app "$@"   ;;
+  uninstall-macos-app)  cmd_uninstall_macos_app      ;;
+  knowledge-graph)      cmd_knowledge_graph "$@"     ;;
+  graph-hooks)          cmd_graph_hooks "$@"         ;;
+  deps)                 cmd_deps "$@"                ;;
+  help|-h|--help)  cmd_help ;;
+  *)
+    fail "unknown subcommand: $subcommand"
+    echo
+    cmd_help
+    exit 1
+    ;;
+esac

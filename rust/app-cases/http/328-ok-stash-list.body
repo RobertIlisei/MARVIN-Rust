@@ -1,0 +1,1 @@
+{"enabled":true,"entries":[{"ref":"stash@{0}","index":0,"message":"WIP on main: d121d5e third: staged line",[..],"sha":"f4e6d4ac51f39881aaa36559166301d9cad3d507"},{"ref":"stash@{1}","index":1,"message":"On main: invented stash",[..],"sha":"895e001d1598a49927a7e4e7a76d58b5e4c7a944"}]}

@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/api/auth/config"
+body = '{"mode": "cli"}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+
+[response]
+status = 200
+literal = ["body"]
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

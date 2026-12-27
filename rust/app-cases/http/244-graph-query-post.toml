@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/api/graph/query"
+body = '{"cwd": "/private/tmp/marvin-rust-fixture/demo", "q": "alpha", "limit": 5}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+
+[response]
+status = 200
+literal = ["body"]
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

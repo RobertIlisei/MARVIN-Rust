@@ -1,0 +1,83 @@
+{
+ "id": 20,
+ "group": "input",
+ "title": "A message when the turn's input is already closed is not lost",
+ "program": {
+  "scripts": [
+   {
+    "name": "late",
+    "match": "one more thing",
+    "steps": [
+     {
+      "say": "Got the late one."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "q",
+    "match": "Short task",
+    "steps": [
+     {
+      "say": "Done."
+     },
+     {
+      "result": {}
+     },
+     {
+      "mark": "answered"
+     },
+     {
+      "await": "sent"
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "listen": "feed",
+   "path": "/api/chat/announce?projectId=bench"
+  },
+  {
+   "chat": "s1",
+   "message": "Short task"
+  },
+  {
+   "wait_mark": "answered"
+  },
+  {
+   "sleep_ms": 400
+  },
+  {
+   "chat": "s2",
+   "message": "one more thing"
+  },
+  {
+   "wait_end": "s2"
+  },
+  {
+   "mark": "sent"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "wait": "feed",
+   "contains": "turn.ended",
+   "count": 2
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "program late-1",
+   "one more thing"
+  ]
+ ]
+}

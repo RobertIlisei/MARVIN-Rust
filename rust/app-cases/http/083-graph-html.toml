@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/graph/html?cwd=%2Fprivate%2Ftmp%2Fmarvin-rust-fixture%2Fdemo"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+cache-control = "private, max-age=60"
+content-security-policy = "sandbox allow-scripts"
+content-type = "text/html; charset=utf-8"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"
+x-content-type-options = "nosniff"
+x-frame-options = "SAMEORIGIN"

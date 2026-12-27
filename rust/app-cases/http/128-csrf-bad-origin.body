@@ -1,0 +1,1 @@
+{"error":"csrf-guard-origin","detail":"Origin \"http://evil.example\" not in the allowlist (localhost / 127.0.0.1 / [::1])"}

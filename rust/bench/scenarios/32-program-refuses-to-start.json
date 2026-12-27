@@ -1,0 +1,26 @@
+{
+ "id": 32,
+ "group": "errors",
+ "title": "The program refuses to start: a friendly text",
+ "program": {
+  "fail_at_start": {
+   "code": 1,
+   "stderr": "refusing to start on purpose"
+  }
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Hello"
+  },
+  {
+   "wait_end": "s1"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.error"
+  ]
+ ]
+}

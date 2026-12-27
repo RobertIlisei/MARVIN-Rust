@@ -1,0 +1,70 @@
+{
+ "id": 29,
+ "group": "errors",
+ "title": "Transport error, then the continued turn succeeds",
+ "program": {
+  "scripts": [
+   {
+    "name": "again",
+    "match": "auto-continue",
+    "steps": [
+     {
+      "say": "Picked up."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "q",
+    "match": "Long task",
+    "steps": [
+     {
+      "say": "Working."
+     },
+     {
+      "exit": 1,
+      "stderr": "API Error: Connection error. fetch failed"
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Long task"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "wait_file": "data/wakeups/bench.json",
+   "contains": "auto-continue"
+  },
+  {
+   "stop_engine": "term"
+  },
+  {
+   "sh": "sed -i '' \"s/\\\"fireAt\\\": *[0-9]*/\\\"fireAt\\\": $(($(date +%s)*1000))/\" data/wakeups/bench.json"
+  },
+  {
+   "start_engine": "same"
+  },
+  {
+   "wait_file": "log/again-1.jsonl",
+   "contains": "\"ev\":\"exit\""
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.error"
+  ],
+  [
+   "program again-1",
+   "auto-continue 1/3"
+  ]
+ ]
+}

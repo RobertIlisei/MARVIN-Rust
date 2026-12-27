@@ -1,0 +1,27 @@
+[package]
+name = "marvin-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT/Apache-2.0: the units the slices share.
+marvin-base = { path = "../base" }
+# MIT/Apache-2.0: the folder sandbox the Honeycomb test route checks with.
+marvin-files = { path = "../files" }
+# MIT/Apache-2.0: the original's regular expressions.
+regex = "1"
+# MIT/Apache-2.0: JSON, keys in the order written.
+# MIT/Apache-2.0: telling valid JSON apart from damaged.
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# MIT/Apache-2.0: the content hash of an installed skill or plugin.
+sha2 = "0.10"
+# MIT/Apache-2.0: the folders repositories are cloned into.
+tempfile = "3"
+# MIT/Apache-2.0: the WHATWG URL reading the original's validators use.
+url = "2"
+
+[lints]
+workspace = true

@@ -1,0 +1,81 @@
+{
+ "id": 18,
+ "group": "stop",
+ "title": "Stop while the program ignores SIGTERM",
+ "program": {
+  "scripts": [
+   {
+    "name": "stubborn",
+    "match": "Do not stop",
+    "steps": [
+     {
+      "ignore_term": true
+     },
+     {
+      "say": "Working."
+     },
+     {
+      "mark": "busy"
+     },
+     {
+      "hang": true
+     }
+    ]
+   },
+   {
+    "name": "next",
+    "match": "After that",
+    "steps": [
+     {
+      "say": "Free again."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Do not stop"
+  },
+  {
+   "wait": "s1",
+   "contains": "Working"
+  },
+  {
+   "wait_mark": "busy"
+  },
+  {
+   "http": "POST /api/chat/cancel",
+   "body": {
+    "marvinSessionId": "$T1"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "chat": "s2",
+   "message": "After that"
+  },
+  {
+   "wait_end": "s2"
+  },
+  {
+   "sleep_ms": 8000
+  }
+ ],
+ "expect": [
+  [
+   "stream s2",
+   "turn.completed"
+  ],
+  [
+   "program stubborn-1",
+   "SIGTERM ignored"
+  ]
+ ]
+}
