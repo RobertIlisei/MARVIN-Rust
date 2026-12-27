@@ -1,6 +1,8 @@
 //! The front door: answers the routes that are ported, hands every other
 //! request to the original engine, which runs as a child process.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod child;
 pub mod config;
 pub mod csrf;
@@ -10,6 +12,7 @@ pub mod guard;
 pub mod health;
 pub mod models;
 pub mod notes;
+pub mod ownership;
 pub mod paths;
 pub mod proxy;
 pub mod routes;
@@ -24,6 +27,8 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -61,9 +66,41 @@ pub fn watchdog(arguments: &[String]) -> bool {
         return false;
     }
     let data = marvin_base::paths::DataDir(data_dir.into());
-    let marker = marvin_turns::reaper::marker(&data);
-    marvin_turns::reaper::watch(std::io::stdin().lock(), &marker);
+    marvin_turns::reaper::watch(std::io::stdin().lock(), &data);
     true
+}
+
+/// How long blocking work may take to return after the engine has stopped.
+const LAST_WORK: Duration = Duration::from_secs(10);
+
+/// Runs `served`, then keeps the runtime until its blocking threads are done. A
+/// runtime that is dropped first shuts its timers under a thread that still
+/// awaits one: it panics, and what it was writing stays half done.
+pub fn run_to_end<F: Future>(served: F) -> std::io::Result<F::Output> {
+    let threads = Arc::new(AtomicUsize::new(0));
+    let (started, stopped) = (threads.clone(), threads.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+        })
+        .on_thread_stop(move || {
+            stopped.fetch_sub(1, Ordering::SeqCst);
+        })
+        // An idle blocking thread leaves soon, so that the busy ones can be counted.
+        .thread_keep_alive(Duration::from_millis(100))
+        .build()?;
+    let out = runtime.block_on(served);
+    let workers = runtime.metrics().num_workers();
+    runtime.block_on(async {
+        let until = tokio::time::Instant::now() + LAST_WORK;
+        // A thread only just asked for is counted once it runs.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while threads.load(Ordering::SeqCst) > workers && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    Ok(out)
 }
 
 /// Start, serve until SIGTERM, SIGINT or SIGHUP, then stop.
@@ -100,17 +137,31 @@ pub async fn run() -> Result<(), String> {
         Arc::new(routes::App::new(config, routes::Behind::Original(child)))
     };
 
-    let result = tokio::select! {
-        result = serve(listener, address, app.clone()) => result,
-        _ = term.recv() => Ok(()),
-        _ = int.recv() => Ok(()),
-        _ = hup.recv() => Ok(()),
+    let in_app = app.config.app;
+    let (why, result) = tokio::select! {
+        result = serve(listener, address, app.clone()) => ("the server ended", result),
+        _ = term.recv() => ("SIGTERM", Ok(())),
+        _ = int.recv() => ("SIGINT", Ok(())),
+        _ = hup.recv() => ("SIGHUP", Ok(())),
+        () = orphaned(), if in_app => ("the app that started it is gone", Ok(())),
     };
+    // A log that ends without these two lines is a crash or a kill.
+    log(&format!("stopping: {why}"));
     match &app.behind {
         routes::Behind::Original(child) => child.stop().await,
         routes::Behind::Rust(turns) => turns.stop().await,
     }
+    log("stopped");
     result
+}
+
+/// Returns when the process that started this one has ended. The app that is
+/// force quit or crashes sends no signal, and its engine must not stay.
+async fn orphaned() {
+    let parent = std::os::unix::process::parent_id();
+    while std::os::unix::process::parent_id() == parent {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 async fn serve(
@@ -137,4 +188,25 @@ async fn serve(
     axum::serve(listener, service)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod last_work {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn blocking_work_that_still_awaits_a_timer_is_finished() {
+        let done = Arc::new(AtomicBool::new(false));
+        let mark = done.clone();
+        run_to_end(async move {
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                runtime.block_on(tokio::time::sleep(Duration::from_millis(300)));
+                mark.store(true, Ordering::SeqCst);
+            });
+        })
+        .expect("a runtime");
+        assert!(done.load(Ordering::SeqCst));
+    }
 }

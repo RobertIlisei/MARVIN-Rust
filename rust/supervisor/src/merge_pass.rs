@@ -721,7 +721,9 @@ impl Run {
                 )
                 .await?;
             if diff.status != 0 {
-                return Err(format!("git could not list what {branch} changes"));
+                let reason = "git could not list the branch's files, so the merge window could not be checked";
+                self.skip(row, "held", "window", reason, json!({}));
+                return Ok(Attempt::Skipped);
             }
             let names: Vec<&str> = diff.stdout.split('\0').filter(|n| !n.is_empty()).collect();
             let now = self.s.now_ms();
@@ -1032,20 +1034,24 @@ impl Run {
         })
     }
 
-    /// The folder that has the target checked out, if any.
-    async fn checkout_of(&self) -> Result<Option<String>, String> {
+    /// The folder that has the target checked out, if any. Nothing at all when
+    /// git could not list them: that is not "checked out nowhere".
+    async fn checkout_of(&self) -> Result<Option<Option<String>>, String> {
         let out = self
             .git(&self.work_dir, &["worktree", "list", "--porcelain"])
             .await?;
+        if out.status != 0 {
+            return Ok(None);
+        }
         let wanted = format!("branch refs/heads/{}", self.bounds.target);
-        Ok(out.stdout.split("\n\n").find_map(|block| {
+        Ok(Some(out.stdout.split("\n\n").find_map(|block| {
             block.split('\n').any(|l| l == wanted).then(|| {
                 block
                     .split('\n')
                     .find_map(|l| l.strip_prefix("worktree "))
                     .map(str::to_string)
             })?
-        }))
+        })))
     }
 
     /// The tested commit becomes the target: a fast-forward in the checkout
@@ -1070,7 +1076,10 @@ impl Run {
             self.line(line);
             Ok(Advance::Waiting)
         };
-        if let Some(checkout) = self.checkout_of().await? {
+        let Some(checkout) = self.checkout_of().await? else {
+            return wait("git could not list the worktrees".into());
+        };
+        if let Some(checkout) = checkout {
             let status = self
                 .git(
                     &checkout,
@@ -1078,7 +1087,12 @@ impl Run {
                 )
                 .await?;
             // A status that could not be read is not a clean one.
-            if status.status != 0 || !js::trim(&status.stdout).is_empty() {
+            if status.status != 0 {
+                return wait(
+                    "git could not say whether that checkout has uncommitted changes".into(),
+                );
+            }
+            if !js::trim(&status.stdout).is_empty() {
                 let name = Path::new(&checkout).file_name().map_or_else(
                     || "the checkout".into(),
                     |n| n.to_string_lossy().into_owned(),

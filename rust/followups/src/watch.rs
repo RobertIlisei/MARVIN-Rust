@@ -1,8 +1,10 @@
 //! `session-watch.ts`: the project's tabs, one row each.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use marvin_base::git::{index_entries, read_git_head, ref_commit};
 use marvin_base::paths::{is_safe_id, is_safe_project_dir};
@@ -16,11 +18,12 @@ use marvin_sessions::meta::{self, CLOSED_META_SKIP_MS, ListOptions, Meta, MetaCa
 use marvin_sessions::wait_stretch::read_wait_stretch;
 use marvin_sessions::watch as facts;
 use marvin_trees::Trees;
-use marvin_trees::worktrees::{Record, is_session};
+use marvin_trees::worktrees::{Record, is_session, list_worktrees};
 use marvin_turns::engine::Engine;
 use marvin_turns::registry::LiveTurn;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::Followups;
 use crate::memo::Memo;
@@ -31,6 +34,11 @@ const RECENT_WINDOW_MS: i64 = 7 * 24 * 3600 * 1000;
 const MAX_ROWS: usize = 50;
 const RECONCILE_MEMO_MS: i64 = 10_000;
 const GIT_FACT_MS: i64 = 5_000;
+/// How long the route waits for git. What it has not said by then is named in
+/// the row's `notKnownYet`.
+const ROUTE_WITHIN: Duration = Duration::from_millis(800);
+/// What an answer already in the memo needs, once the time is up.
+const LAST_LOOK: Duration = Duration::from_millis(20);
 const PAIRED_VERBS: [&str; 2] = ["answer", "confirm"];
 
 /// One tab's tree as last reconciled, and what it was reconciled from.
@@ -45,7 +53,7 @@ struct KeptRow {
 pub(crate) struct WatchMemos {
     reconcile: Memo<Vec<Record>>,
     trees: Arc<Mutex<HashMap<String, KeptRow>>>,
-    behind: Memo<u64>,
+    behind: Memo<Option<u64>>,
     diff: Memo<Option<Value>>,
 }
 
@@ -74,12 +82,26 @@ async fn git(trees: &Trees, cwd: &str, args: &[&str]) -> Option<String> {
     Some(js::trim(&out).to_string())
 }
 
-async fn count_behind(trees: &Trees, work_dir: &str, branch: &str) -> u64 {
+/// `work`, or None once `deadline` passes; it runs on and fills its memo.
+async fn within<T: Send + 'static>(
+    deadline: Option<Instant>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let task = tokio::spawn(work);
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at.max(Instant::now() + LAST_LOOK), task)
+            .await
+            .ok()?
+            .ok(),
+        None => task.await.ok(),
+    }
+}
+
+/// None when git gave no answer, which is never kept or shown as 0.
+async fn count_behind(trees: &Trees, work_dir: &str, branch: &str) -> Option<u64> {
     let range = format!("{branch}..HEAD");
-    git(trees, work_dir, &["rev-list", "--count", &range])
-        .await
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
+    let out = git(trees, work_dir, &["rev-list", "--count", &range]).await?;
+    Some(out.parse().unwrap_or(0))
 }
 
 async fn current_branch(trees: &Trees, cwd: &str) -> Option<String> {
@@ -108,8 +130,7 @@ async fn compute_diff(
         &cwd,
         &["ls-files", "--others", "--exclude-standard"],
     )
-    .await
-    .unwrap_or_default()
+    .await?
     .split('\n')
     .filter(|l| !l.is_empty())
     .count();
@@ -219,6 +240,8 @@ struct Shared {
     work_dir: String,
     sessions: Vec<String>,
     fresh: bool,
+    /// None: every fact is waited for.
+    deadline: Option<Instant>,
     now: i64,
     metas: HashMap<String, Meta>,
     live: HashMap<String, Arc<LiveTurn>>,
@@ -253,7 +276,7 @@ impl Followups {
             return Reply::thrown();
         };
         match self
-            .watch_rows(&engine, &project, &work_dir, ids, fresh)
+            .watch_rows(&engine, &project, &work_dir, ids, fresh, Some(ROUTE_WITHIN))
             .await
         {
             Ok(rows) => Reply::ok(&json!({
@@ -290,18 +313,31 @@ impl Followups {
             .await
     }
 
-    async fn worktree_info(&self, shared: &Shared, session: &str) -> Value {
+    fn session_trees_within(
+        self: &Arc<Self>,
+        work_dir: &str,
+        now: i64,
+        deadline: Option<Instant>,
+    ) -> impl Future<Output = Option<Vec<Record>>> + Send + 'static {
+        let (this, dir) = (self.clone(), work_dir.to_string());
+        within(deadline, async move { this.session_trees(&dir, now).await })
+    }
+
+    /// None: git had not said by the deadline. `fresh` ignores it.
+    async fn worktree_info(self: &Arc<Self>, shared: &Shared, session: &str) -> Option<Value> {
         let (work_dir, now) = (shared.work_dir.as_str(), shared.now);
         let fresh = shared.fresh && shared.sessions.iter().any(|s| s == session);
         let found = if fresh {
             self.trees.reconcile_session(work_dir, session, now).await
         } else {
-            self.session_trees(work_dir, now)
-                .await
+            self.session_trees_within(work_dir, now, shared.deadline)
+                .await?
                 .into_iter()
                 .find(|w| w.get("sessionId").and_then(Value::as_str) == Some(session))
         };
-        let Some(w) = found else { return Value::Null };
+        let Some(w) = found else {
+            return Some(Value::Null);
+        };
         let branch = text(&w, "branch");
         let behind = if fresh {
             count_behind(&self.trees, work_dir, &branch).await
@@ -315,17 +351,28 @@ impl Followups {
                 )
             });
             let known = main.is_some();
-            let (trees, dir, name) = (self.trees.clone(), work_dir.to_string(), branch.clone());
-            self.watch_memos
-                .behind
-                .get(
-                    &format!("{work_dir}\0{branch}\0{at}"),
-                    "",
-                    now,
-                    |at| !known && now - at >= GIT_FACT_MS,
-                    async move { count_behind(&trees, &dir, &name).await },
-                )
-                .await
+            let (this, dir, name) = (self.clone(), work_dir.to_string(), branch.clone());
+            let key = format!("{work_dir}\0{branch}\0{at}");
+            within(shared.deadline, async move {
+                let trees = this.trees.clone();
+                let count = this
+                    .watch_memos
+                    .behind
+                    .get(
+                        &key,
+                        "",
+                        now,
+                        |at| !known && now - at >= GIT_FACT_MS,
+                        async move { count_behind(&trees, &dir, &name).await },
+                    )
+                    .await;
+                if count.is_none() {
+                    this.watch_memos.behind.forget(&key);
+                }
+                count
+            })
+            .await
+            .flatten()
         };
         let target = if fresh {
             git(
@@ -336,7 +383,12 @@ impl Followups {
             .await
             .filter(|b| !b.is_empty())
         } else {
-            current_branch(&self.trees, work_dir).await
+            let (trees, dir) = (self.trees.clone(), work_dir.to_string());
+            within(shared.deadline, async move {
+                current_branch(&trees, &dir).await
+            })
+            .await
+            .flatten()
         };
         let mut out = Map::new();
         for key in ["slug", "branch", "state", "commits", "dirty", "base"] {
@@ -344,13 +396,15 @@ impl Followups {
                 out.insert(key.into(), v.clone());
             }
         }
-        out.insert("behind".into(), behind.into());
+        if let Some(behind) = behind {
+            out.insert("behind".into(), behind.into());
+        }
         out.insert("closed".into(), json::truthy(w.get("finishedAt")).into());
         out.insert("target".into(), target.map_or(Value::Null, Value::from));
         if json::truthy(w.get("mergedInto")) {
             out.insert("mergedInto".into(), w["mergedInto"].clone());
         }
-        Value::Object(out)
+        Some(Value::Object(out))
     }
 
     async fn diff(
@@ -375,7 +429,26 @@ impl Followups {
             .await
     }
 
-    /// The rows themselves. One answer at a time per project folder.
+    /// The diff by the deadline, else the last one there was, else None.
+    async fn diff_within(
+        self: &Arc<Self>,
+        cwd: &str,
+        base: Option<String>,
+        now: i64,
+        written_at: i64,
+        deadline: Option<Instant>,
+    ) -> Option<Option<Value>> {
+        let key = format!("{cwd}\0{}", base.as_deref().unwrap_or("HEAD"));
+        let (this, dir) = (self.clone(), cwd.to_string());
+        let found = within(deadline, async move {
+            this.diff(&dir, base, now, written_at).await
+        })
+        .await;
+        found.or_else(|| self.watch_memos.diff.peek(&key))
+    }
+
+    /// The rows themselves. One answer at a time per project folder. With
+    /// `limit`, it does not wait longer for git.
     pub async fn watch_rows(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
@@ -383,8 +456,16 @@ impl Followups {
         work_dir: &str,
         session_ids: Vec<String>,
         fresh: bool,
+        limit: Option<Duration>,
     ) -> Result<Vec<Value>, String> {
-        let _held = engine.locks.hold(&format!("watch:{work_dir}")).await;
+        // Set here: a request queued behind another does not start over.
+        let deadline = limit.map(|d| Instant::now() + d);
+        // A request that waits for git never holds up one that does not.
+        let bounded = deadline.is_some();
+        let _held = engine
+            .locks
+            .hold(&format!("watch:{bounded}:{work_dir}"))
+            .await;
         let now = self.clock.now_ms();
         let live: HashMap<String, Arc<LiveTurn>> = engine
             .turns
@@ -398,9 +479,15 @@ impl Followups {
             .iter()
             .map(|t| t.session.clone())
             .collect();
+        // Until git answers, the states the last reconcile stored say which to list.
         let ready: Vec<String> = self
-            .session_trees(work_dir, now)
+            .session_trees_within(work_dir, now, deadline)
             .await
+            .unwrap_or_else(|| {
+                let mut stored = list_worktrees(work_dir);
+                stored.retain(is_session);
+                stored
+            })
             .iter()
             .filter(|w| w.get("state").and_then(Value::as_str) == Some("ready"))
             .filter_map(|w| w.get("sessionId").and_then(Value::as_str))
@@ -502,6 +589,7 @@ impl Followups {
             work_dir: work_dir.to_string(),
             sessions: session_ids,
             fresh,
+            deadline,
             now,
             metas,
             live,
@@ -562,7 +650,7 @@ impl Followups {
     }
 
     async fn row(
-        &self,
+        self: &Arc<Self>,
         engine: &Arc<Engine>,
         shared: &Shared,
         id: String,
@@ -672,23 +760,41 @@ impl Followups {
             now,
         );
 
-        let worktree = if isolated {
-            self.worktree_info(shared, &id).await
-        } else {
-            Value::Null
-        };
-        let branch = if present {
-            current_branch(&self.trees, &cwd).await
-        } else {
-            None
-        };
-        let diff = if present {
-            let ended = last("endedAt").and_then(js::date_parse).unwrap_or(0);
-            let written = turn.and_then(|t| t.mutated_at()).unwrap_or(0).max(ended);
-            self.diff(&cwd, base, now, written).await
-        } else {
-            None
-        };
+        let ended = last("endedAt").and_then(js::date_parse).unwrap_or(0);
+        let written = turn.and_then(|t| t.mutated_at()).unwrap_or(0).max(ended);
+        let (trees, dir) = (self.trees.clone(), cwd.clone());
+        let (worktree, branch, diff) = tokio::join!(
+            async {
+                if isolated {
+                    self.worktree_info(shared, &id).await
+                } else {
+                    Some(Value::Null)
+                }
+            },
+            async {
+                if present {
+                    within(shared.deadline, async move {
+                        current_branch(&trees, &dir).await
+                    })
+                    .await
+                    .flatten()
+                } else {
+                    None
+                }
+            },
+            async {
+                if present {
+                    self.diff_within(&cwd, base, now, written, shared.deadline)
+                        .await
+                } else {
+                    Some(None)
+                }
+            },
+        );
+        let not_known: Vec<&str> = [("worktree", worktree.is_none()), ("diff", diff.is_none())]
+            .into_iter()
+            .filter_map(|(name, late)| late.then_some(name))
+            .collect();
         tree.insert("cwd".into(), cwd.into());
         tree.insert(
             "currentBranch".into(),
@@ -731,10 +837,13 @@ impl Followups {
             })
         });
         put("activity", activity.unwrap_or(Value::Null));
-        put("worktree", worktree);
+        put("worktree", worktree.unwrap_or(Value::Null));
         put("pending", pending.into());
         put("tree", Value::Object(tree));
-        put("diff", diff.unwrap_or(Value::Null));
+        put("diff", diff.flatten().unwrap_or(Value::Null));
+        if !not_known.is_empty() {
+            put("notKnownYet", not_known.into());
+        }
         put(
             "plan",
             facts::plan_progress(&self.data, project, &id).unwrap_or(Value::Null),

@@ -66,7 +66,7 @@ async fn detects_dependency_dirs_and_env_files_never_build_output() {
         ".gitignore",
         "node_modules/\n.env\n*.local\nbuild/\n.venv/\n",
     );
-    let found = repo.detect_setup(&repo.dir).await;
+    let found = repo.detect_setup(&repo.dir).await.unwrap();
     assert_eq!(
         sorted(found.symlink_directories),
         [".venv", "apps/web/node_modules", "node_modules"]
@@ -78,14 +78,14 @@ async fn detects_dependency_dirs_and_env_files_never_build_output() {
 #[tokio::test]
 async fn without_a_config_detection_is_used_and_written_for_the_user() {
     let repo = repo();
-    let (first, detected) = repo.read_or_detect_setup(&repo.dir).await;
+    let (first, detected, _) = repo.read_or_detect_setup(&repo.dir).await;
     assert!(detected);
     assert_eq!(first.symlink_directories, ["node_modules"]);
     let written: Value = serde_json::from_str(&read(&repo.dir, ".marvin/worktree.json")).unwrap();
     assert_eq!(written["detected"], true);
     assert_eq!(written["symlinkDirectories"], json!(["node_modules"]));
     config(&repo, json!({"symlinkDirectories": [], "copyIgnored": []}));
-    let (second, detected) = repo.read_or_detect_setup(&repo.dir).await;
+    let (second, detected, _) = repo.read_or_detect_setup(&repo.dir).await;
     assert!(!detected && second.symlink_directories.is_empty());
     let path = tree(&repo, "s-detect").await;
     let report = repo.prepare_setup(&repo.dir, &path, &first).await.unwrap();
@@ -291,7 +291,7 @@ fn env_keeps_ordinary_names() {
 #[tokio::test]
 async fn env_is_never_guessed() {
     let repo = Repo::new();
-    assert!(repo.detect_setup(&repo.dir).await.env.is_empty());
+    assert!(repo.detect_setup(&repo.dir).await.unwrap().env.is_empty());
 }
 
 #[tokio::test]

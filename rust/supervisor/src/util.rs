@@ -89,6 +89,7 @@ pub(crate) fn write_private(path: &Path, value: &Value) -> Result<(), String> {
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     let text = format!("{}\n", json::stringify_pretty(value));
+    marvin_base::fsx::keep_unreadable(path, Value::is_object);
     OpenOptions::new()
         .write(true)
         .create_new(true)

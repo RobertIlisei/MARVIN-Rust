@@ -6,6 +6,8 @@ marvin-engine and fake-claude. Its own HOME, data folders and free ports; no
 network but the loopback. Waits while less than 40 % of memory is free.
 
     python3 rust/bench/load.py [seconds] [tabs]
+
+`MARVIN_BENCH_ENGINE` names another build of marvin-engine.
 """
 
 import http.client, json, os, re, shutil, signal, socket, statistics, subprocess, sys, tempfile, threading, time, uuid
@@ -61,6 +63,11 @@ def world(root):
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "first"]):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
                        cwd=f"{root}/proj", env=env, check=True, stdout=subprocess.DEVNULL)
+    # Every git any program runs from here on leaves a file of its own, however
+    # short it lives: a `ps` sample would miss most of them.
+    os.makedirs(f"{root}/trace2")
+    with open(f"{root}/home/.gitconfig", "w") as f:
+        f.write(f"[trace2]\n\teventTarget = {root}/trace2\n")
     with open(f"{root}/data/projects.json", "w") as f:
         json.dump({"projects": [{"id": "load", "name": "load", "workDir": f"{root}/proj",
                                  "createdAt": "2026-01-05T10:00:00.000Z", "lastUsedAt": None}]}, f)
@@ -84,7 +91,7 @@ def start(kind, root):
         cwd = f"{FIXTURE}/engine/sidecar"
         env.update(NODE_ENV="production", NEXT_TELEMETRY_DISABLED="1")
     else:
-        command = [f"{RUST}/target/debug/marvin-engine"]
+        command = [os.environ.get("MARVIN_BENCH_ENGINE", f"{RUST}/target/debug/marvin-engine")]
         cwd = root
         env.update(MARVIN_PORT=str(port), MARVIN_ORIGINAL_PORT=str(free_port()), MARVIN_RUST_TURNS="rust",
                    MARVIN_RUST_ALLOW_TURNS="1", MARVIN_RUST_CLAUDE=f"{RUST}/target/debug/fake-claude")
@@ -141,7 +148,7 @@ def turn(port, root, session, message):
             break
     c.close()
     places = [texts.find(s) for s in SAID]
-    return {"first": first, "text": text, "events": events, "ordered": -1 not in places and places == sorted(places),
+    return {"at": time.time() - (time.perf_counter() - sent), "first": first, "text": text, "events": events, "ordered": -1 not in places and places == sorted(places),
             "total": (time.perf_counter() - sent) * 1000}
 
 
@@ -180,6 +187,27 @@ def transcript(root, session):
     return []
 
 
+def git_runs(root):
+    """git runs by subcommand, from the trace2 files."""
+    runs = {}
+    for name in os.listdir(f"{root}/trace2"):
+        with open(f"{root}/trace2/{name}") as f:
+            for line in f:
+                event = json.loads(line)
+                if event.get("event") == "start":
+                    words = iter(event["argv"][1:])
+                    verb = "?"
+                    for word in words:
+                        if word in ("-c", "-C"):
+                            next(words, None)
+                        elif not word.startswith("-"):
+                            verb = word
+                            break
+                    runs[verb] = runs.get(verb, 0) + 1
+                    break
+    return runs
+
+
 def measure(kind):
     wait_for_memory()
     root = os.path.realpath(tempfile.mkdtemp(prefix=f"marvin-load-{kind}-", dir="/private/tmp"))
@@ -188,7 +216,8 @@ def measure(kind):
         world(root)
         child, port = start(kind, root)
         idle = tree_memory(child.pid)[0]
-        out, until = {}, time.time() + SECONDS
+        began = time.time()
+        out, until = {}, began + SECONDS
         tabs = [threading.Thread(target=tab, args=(i, port, root, until, out), daemon=True) for i in range(1, TABS + 1)]
         for t in tabs:
             t.start()
@@ -203,9 +232,12 @@ def measure(kind):
         turns = [t for _, sent in out.values() for _, t in sent]
         errors = [t["error"] for t in turns if "error" in t]
         good = [t for t in turns if "error" not in t]
-        lost = []
+        lost, failed = [], {}
         for number, (session, sent) in sorted(out.items()):
             records = transcript(root, session)
+            for r in records:
+                if r.get("type") == "turn.error":
+                    failed[str(r.get("error"))[:400]] = failed.get(str(r.get("error"))[:400], 0) + 1
             said = [r.get("message") or r.get("text") for r in records if r.get("type") == "turn.user"]
             done = sum(r.get("type") == "turn.completed" for r in records)
             if said != [m for m, _ in sent] or done != len(sent):
@@ -229,8 +261,24 @@ def measure(kind):
         print(f"ms for a whole turn: {spread('total')}")
         print(f"streams with the three parts in order: {sum(t['ordered'] for t in good)} of {len(good)}")
         print(f"not in the transcript: {lost or 'nothing'}")
+        runs, per = git_runs(root), max(len(turns), 1)
+        programs = len(os.listdir(f"{root}/log"))
+        print(f"started per turn: {programs / per:.2f} stand-in programs, {sum(runs.values()) / per:.1f} git "
+              f"({', '.join(f'{v} {n / per:.1f}' for v, n in sorted(runs.items(), key=lambda r: -r[1])[:8])})")
         for shape, count in sorted(shapes.items(), key=lambda s: -s[1])[:6]:
             print(f"  {count} x {shape}")
+        for number, (_, sent) in sorted(out.items()):
+            for n, (_, t) in enumerate(sent, 1):
+                if (t.get("first") or 0) > 1000:
+                    print(f"  slow: tab {number} turn {n} at {t['at'] - began:.1f} s, "
+                          f"first event {t['first']:.0f} ms, whole {t['total']:.0f} ms")
+        with open(f"{root}/engine.log", errors="replace") as f:
+            captures = [line.strip() for line in f if "rewind.capture" in line]
+        print(f"snapshots given up: {len(captures)}")
+        for line in captures[:5]:
+            print(f"  {line[:700]}")
+        for error, count in sorted(failed.items(), key=lambda f: -f[1])[:5]:
+            print(f"  {count} x turn.error: {error}")
         for error in errors[:5]:
             print(f"  error: {error}")
     finally:
@@ -239,6 +287,6 @@ def measure(kind):
         shutil.rmtree(root, ignore_errors=True)
 
 
-for kind in ("original", "rust"):
+for kind in os.environ.get("MARVIN_BENCH_KINDS", "original rust").split():
     measure(kind)
     time.sleep(10)

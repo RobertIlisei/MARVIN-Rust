@@ -1,26 +1,20 @@
-// SkillsPane — the Skills tab inside LeftPane (ADR-0025).
+// SkillsPane — the Skills screen of the left area (ADR-0025).
 //
-// Three sections + an audit-decision footer:
+// The layout is `PaneLibrary`, shared with Plugins. This file supplies its data
+// and words, the sheets, and the calls:
 //
-//   ⚡ Suggested for this project   (driven by fingerprint tags)
-//   📦 User-global  (~/.claude/skills/)
-//   📁 Project-local  (<workDir>/.marvin/skills/)
+//   Installed   ~/.claude/skills (a switch per project) and .marvin/skills (always on)
+//   Updates     what `/api/skills/update` said, for skills with a recorded source
+//   Suggested   from the project's fingerprint, from the model (ADR-0028), and
+//               the review reminder
 //
-// All data comes from `GET /api/skills?workDir=…`. The pane re-fetches
-// when the active project changes (observed via MarvinBridge) and on
-// explicit refresh. Mutations (`park` / `unpark`) hit the matching
-// POST/DELETE endpoints; on success the pane re-fetches so the audit
-// footer flips immediately.
+// All data comes from `GET /api/skills?workDir=…`, read again when the project
+// changes, on Refresh and after a write.
 //
 // Trust contract per ADR-0025:
-//   • view   — opens SKILL.md in the existing file viewer (read-only).
-//   • install — drops a chat instruction; user runs the command.
-//   • build   — drops a chat instruction invoking skill-creator.
-//   • park    — writes <workDir>/.marvin/skills.md; one click closes the
-//               audit-pending firm-surface block until next change.
-//   • unpark  — deletes the file; re-arms the audit on next session.
-//
-// We don't auto-`git clone` or auto-mutate the skills directories.
+//   • view    — shows SKILL.md read-only.
+//   • install and build, from the fingerprint — copy a prompt; the person runs it.
+//   • reviewed — writes <workDir>/.marvin/skills.md; "remind me again" deletes it.
 
 import AppKit
 import MARVINLogic
@@ -147,8 +141,9 @@ struct SkillsIndexResponse: Decodable {
     @Environment(MarvinBridge.self) private var bridge
 
     @State private var index: SkillsIndexResponse?
+    /// Which project `index` was read for, and the switches still being saved.
+    @State private var sync = LibrarySync()
     @State private var loadError: String?
-    @State private var isLoading: Bool = false
     @State private var inFlightAction: String?
     /// The outcome of the last action, with its kind (ADR-0114).
     ///
@@ -157,49 +152,53 @@ struct SkillsIndexResponse: Decodable {
     /// failed: …" were the same pixels and the failure was the one certain to
     /// vanish unread. `PaneNotice.dismissal` decides by kind now.
     @State private var notice: PaneNotice?
-    /// The filter under the header, the selected row, and which groups are closed.
-    @State private var filter = ""
-    @State private var selection: String?
+    /// The tab, the filter, the selected row and whether its detail is open.
+    @State private var place: LibraryPlace
     @State private var groups = PaneCollapseStore(pane: "skills")
-    /// "Update all" is running.
-    @State private var bulkUpdating = false
+    /// "Update all" is at entry `done` of `total`.
+    @State private var bulk: (done: Int, total: Int)?
     /// Skill content shown in the View sheet. Loaded via /api/skills/content,
     /// which whitelists ~/.claude/skills/ and <workDir>/.marvin/skills/.
     /// Skills live outside the project workDir so the standard sandboxed
     /// file viewer can't open them.
     @State private var viewedSkill: ViewedSkill?
     /// In-flight discovery state — ADR-0028 development-branch feature.
-    /// `discovering = true` while POST /api/skills/discover is open; the
-    /// section UI shows a spinner during that window.
-    @State private var discovering: Bool = false
+    /// The projects with a POST /api/skills/discover open; the section UI shows
+    /// a spinner during that window.
+    @State private var discovering: Set<String> = []
     /// Per-suggestion build-in-flight state — keyed by suggestion name so
     /// clicking Build on one suggestion doesn't disable Build on the others.
     @State private var buildingSuggestion: String?
     /// Detailed-explanation popover for a discovered suggestion's rationale + body.
     @State private var inspectedDiscovered: SkillsIndexResponse.DiscoveredSuggestion?
 
-    // ADR-0071 — update state. Keyed "<scope>:<name>" because a project-local
-    // and a user-global skill can share a name (project-local shadows it).
-    @State private var updateStatus: [String: String] = [:]
+    // ADR-0071 — update state, keyed by `LibraryUpdateRun.key`: a project-local
+    // and a user-global skill can share a name (project-local shadows it), and so
+    // can the skills of two projects.
+    @State private var updates: [String: LibraryUpdate] = [:]
     @State private var updatingSkill: String?
     @State private var checkingUpdates = false
+    @State private var checkedAt: Date?
     /// "Set source" sheet — binds a URL to a skill that has no provenance.
     @State private var bindSourceFor: BindTarget?
     @State private var bindURL = ""
     @State private var bindBusy = false
     @State private var bindError: String?
 
-    /// The snapshot harness shows the pane after an update check ran and with a
-    /// row open (`SurfaceSnapshotPaneKit`); nothing else passes arguments.
-    init(seedUpdateStatus: [String: String] = [:], seedSelection: String? = nil) {
-        _updateStatus = State(initialValue: seedUpdateStatus)
-        _selection = State(initialValue: seedSelection)
+    /// The snapshot harness shows the pane after an update check ran and at a
+    /// place in it (`SurfaceSnapshotPaneKit`); nothing else passes arguments.
+    init(seedUpdates: [String: LibraryUpdate] = [:], seedCheckedAt: Date? = nil, seedPlace: LibraryPlace = LibraryPlace()) {
+        _updates = State(initialValue: seedUpdates)
+        _checkedAt = State(initialValue: seedCheckedAt)
+        _place = State(initialValue: seedPlace)
     }
 
     struct BindTarget: Identifiable {
         let name: String
         let scope: String
-        var id: String { "\(scope):\(name)" }
+        /// The project the skill was listed in.
+        let project: String?
+        var id: String { LibraryUpdateRun.key(name: name, scope: scope, project: project) }
     }
 
     // ADR-0039 — "Add from GitHub" sheet state.
@@ -232,32 +231,10 @@ struct SkillsIndexResponse: Decodable {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if bridge.projectWorkDir == nil {
-                skillsHeader(total: nil)
-                PaneEmptyView(state: .noProject("skills")).frame(maxHeight: .infinity)
-            } else if loadError != nil, index == nil {
-                skillsHeader(total: nil)
-                PaneEmptyView(
-                    state: .couldNotLoad("skills", reason: "Check that MARVIN's server is running, then try again."),
-                    actionTitle: "Retry",
-                    action: { Task { await refresh() } }
-                ).frame(maxHeight: .infinity)
-            } else if let idx = index {
-                content(idx)
-            } else if isLoading {
-                skillsHeader(total: nil)
-                PaneLoadingView(label: "Reading the skills index…")
-                Spacer(minLength: 0)
-            } else {
-                skillsHeader(total: nil)
-                PaneEmptyView(state: .nothingYet("skills", hint: "Add one from GitHub, or build one for this project.")).frame(maxHeight: .infinity)
-            }
-            if let notice {
-                PaneNoticeStrip(notice: notice, onDismiss: { withAnimation { self.notice = nil } })
-            }
+        PaneLibrary(words: Self.words, model: model, place: $place, groups: groups)
+        .task(id: bridge.projectWorkDir) {
+            await refresh()
         }
-        .task(id: bridge.projectWorkDir) { await refresh() }
         .sheet(item: $viewedSkill) { skill in
             skillViewerSheet(skill)
         }
@@ -378,8 +355,9 @@ struct SkillsIndexResponse: Decodable {
         await MainActor.run { addBusy = true; addError = nil }
         defer { Task { @MainActor in addBusy = false } }
 
+        let project = bridge.projectWorkDir
         var body: [String: Any] = ["url": url, "scope": addScope]
-        if addScope == "project-local", let wd = bridge.projectWorkDir { body["workDir"] = wd }
+        if addScope == "project-local", let project { body["workDir"] = project }
         if !addSelected.isEmpty { body["only"] = Array(addSelected) }
         if let plugin { body["plugin"] = plugin }
 
@@ -415,12 +393,13 @@ struct SkillsIndexResponse: Decodable {
             }
             if let installed = decoded?.installed, !installed.isEmpty {
                 await MainActor.run {
-                    flash("Installed: \(installed.map { $0.name }.joined(separator: ", "))")
+                    flash("Installed\(addScope == "project-local" ? elsewhere(project) : ""): \(installed.map { $0.name }.joined(separator: ", "))")
                     addSheetOpen = false
                     addURL = ""; addCandidates = []; addSelected = []
                     addPlugins = []; addMarketplace = nil
                 }
                 await refresh()
+                await MainActor.run { if project == bridge.projectWorkDir { reveal(installed.first?.name) } }
                 return
             }
             await MainActor.run { addError = decoded?.error ?? "Nothing was installed." }
@@ -458,20 +437,14 @@ struct SkillsIndexResponse: Decodable {
             MarvinSheetFooter {
                 Button("Close", role: .cancel) { inspectedDiscovered = nil }
                     .keyboardShortcut(.cancelAction)
+#if !MARVIN_RUST
                 Button("Build Skill") { Task { await buildDiscovered(s); inspectedDiscovered = nil } }
                     .buttonStyle(.borderedProminent)
+#endif
             }
         }
         .padding(MarvinSpace.sheet)
         .frame(minWidth: 560, idealWidth: 720, minHeight: 440, idealHeight: 560)
-    }
-
-    private func shortDate(_ iso: String) -> String {
-        // Convert "2026-05-22T01:37:54Z" → "2026-05-22 01:37"
-        if let r = iso.range(of: "T") {
-            return iso.prefix(upTo: r.lowerBound) + " " + iso[r.upperBound...].prefix(5)
-        }
-        return iso
     }
 
     /// A non-2xx from `/api/skills/discover`. Its own type so the message the
@@ -488,9 +461,9 @@ struct SkillsIndexResponse: Decodable {
     }
 
     private func runDiscovery() async {
-        guard let workDir = bridge.projectWorkDir else { return }
-        await MainActor.run { self.discovering = true }
-        defer { Task { @MainActor in self.discovering = false } }
+        guard let workDir = shownProject, !discovering.contains(workDir) else { return }
+        discovering.insert(workDir)
+        defer { Task { @MainActor in _ = self.discovering.remove(workDir) } }
 
         var req = URLRequest(url: ServerConfig.baseURL.appendingPathComponent("api/skills/discover"))
         req.httpMethod = "POST"
@@ -527,14 +500,14 @@ struct SkillsIndexResponse: Decodable {
             await refresh()  // re-read /api/skills which now includes the cached discovery
         } catch {
             await MainActor.run {
-                self.fail("Discovery failed", ErrorText.plain(error))
+                self.fail("Discovery failed\(elsewhere(workDir))", ErrorText.plain(error))
             }
             try? await Task.sleep(nanoseconds: 4_000_000_000)
         }
     }
 
     private func buildDiscovered(_ s: SkillsIndexResponse.DiscoveredSuggestion) async {
-        guard let workDir = bridge.projectWorkDir else { return }
+        guard let workDir = shownProject else { return sayListIsOld() }
         await MainActor.run { self.buildingSuggestion = s.name }
         defer { Task { @MainActor in self.buildingSuggestion = nil } }
 
@@ -555,18 +528,18 @@ struct SkillsIndexResponse: Decodable {
                 let detail = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
                     ?? "HTTP \(http.statusCode)"
                 await MainActor.run {
-                    self.fail("Could not build the skill", detail)
+                    self.fail("Could not build the skill\(elsewhere(workDir))", detail)
                 }
             } else {
                 await MainActor.run {
-                    self.flash("Built \(s.name) at .marvin/skills/\(s.name)/")
+                    self.flash("Built \(s.name)\(elsewhere(workDir)) at .marvin/skills/\(s.name)/")
                 }
             }
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             await refresh()
         } catch {
             await MainActor.run {
-                self.fail("Could not build the skill", ErrorText.plain(error))
+                self.fail("Could not build the skill\(elsewhere(workDir))", ErrorText.plain(error))
             }
             try? await Task.sleep(nanoseconds: 4_000_000_000)
         }
@@ -606,391 +579,232 @@ struct SkillsIndexResponse: Decodable {
         .frame(minWidth: 560, idealWidth: 720, minHeight: 440, idealHeight: 560)
     }
 
-    // MARK: - Content
+    // MARK: - What the library shows
 
-    /// One installed skill, user-global or project-local, in one shape so the
-    /// pane can group, filter and render them the same way.
-    private struct SkillItem: Identifiable {
-        let id: String            // the SKILL.md path: unique across scopes
-        let name: String
-        let description: String
-        let scope: String         // "user-global" | "project-local"
-        let source: SkillSourceInfo?
-        let loadIssue: SkillsIndexResponse.SkillLoadIssue?
-        /// User-global skills are switched on and off per project; project-local
-        /// ones are authored for the project and always on (unless blocked).
-        let toggleable: Bool
-        var key: String { "\(scope):\(name)" }
+    private static let words = PaneLibraryWords(
+        title: "Skills", symbol: "sparkles.rectangle.stack", one: "skill", browse: "Suggested",
+        addHelp: "Add skills from a Git repository or a marketplace",
+        about: "A skill is a set of instructions for one kind of task. MARVIN reads it when a task calls for it.",
+        offered: "suggested for this project",
+        browseAbout: [
+            "Some fit the languages and tools found in this project. Others are ideas MARVIN had after reading its code.",
+            "Nothing here is installed or built until you choose it. Each one says what its button does.",
+        ],
+        nothingYet: "Add one from GitHub, or look under Suggested for ones that fit this project.",
+        browseEmpty: ("Nothing suggested", "MARVIN found no skill that fits this project."),
+        nothingToCheck: "No installed skill has a recorded source. Choose Set Source… in a skill's details, and MARVIN can fetch its updates.",
+        groupHelp: [
+            "attention": "Installed, but not working as it should.",
+            "enabled": "The skills MARVIN is told to use here. It picks them from the project's own files until you switch one yourself.",
+            "available": "Installed in ~/.claude/skills, but not among the ones MARVIN is told to use in this project.",
+        ])
+
+    private var model: PaneLibraryModel {
+        var m = PaneLibraryModel(phase: .ready)
+        m.notice = notice
+        m.onDismissNotice = { withAnimation { notice = nil } }
+        m.onRefresh = { Task { await refresh() } }
+        m.onAdd = { openAddSheet() }
+        guard bridge.projectWorkDir != nil else { m.phase = .noProject; return m }
+        // Another project's skills are not "from before", they are wrong.
+        guard let index, sync.shows(bridge.projectWorkDir) else {
+            m.phase = loadError != nil ? .failed : .loading("Reading the installed skills…")
+            return m
+        }
+        m.items = index.userGlobal.map { item($0) } + index.projectLocal.map { item($0) }
+            + index.suggestions.map { item($0) } + (index.discovered?.suggestions ?? []).map { item($0) }
+            + [reviewItem(index.audit)]
+        m.offers = [
+            LibraryGroup(key: "suggested", title: "Fits this project"),
+            LibraryGroup(key: "ideas", title: "Ideas from MARVIN", keepWhenEmpty: true),
+            LibraryGroup(key: "review", title: "Skill review"),
+        ]
+        m.extras = [
+            "suggested": PaneLibraryGroupExtra(note: "Matched to \(index.fingerprint.tags.joined(separator: ", "))."),
+            "ideas": ideasExtra(index.discovered),
+        ]
+        m.offered = index.suggestions.filter { !$0.alreadyInstalled }.count + (index.discovered?.suggestions.count ?? 0)
+        m.checkable = updatableSkillCount
+        m.checkedAt = checkedAt
+        m.checking = checkingUpdates
+        m.bulk = bulk
+        m.isStale = loadError != nil
+        m.onCheck = { Task { await checkAllSkillUpdates() } }
+        m.onUpdateAll = { ids in Task { await updateAll(ids) } }
+        return m
     }
 
-    private func installedItems(_ idx: SkillsIndexResponse) -> [SkillItem] {
-        idx.userGlobal.map {
-            SkillItem(id: $0.path, name: $0.name, description: $0.description, scope: "user-global",
-                      source: $0.source, loadIssue: nil, toggleable: true)
-        } + idx.projectLocal.map {
-            SkillItem(id: $0.path, name: $0.name, description: $0.description, scope: "project-local",
-                      source: $0.source, loadIssue: $0.loadIssue, toggleable: false)
+    private func ideasExtra(_ block: SkillsIndexResponse.DiscoveredBlock?) -> PaneLibraryGroupExtra {
+        let some = !(block?.suggestions.isEmpty ?? true)
+        var note = "MARVIN can read this codebase and propose skills for it. That is one model call, about 1 to 3¢."
+        if let at = block?.discoveredAt {
+            note = some ? "From this codebase as it was on \(FriendlyDate.day(at))" : "MARVIN found nothing to propose on \(FriendlyDate.day(at))"
+            note += block?.costCents.map { " (\($0)¢)." } ?? "."
+            if block?.stale == true { note += " The project has changed since." }
         }
+        return PaneLibraryGroupExtra(
+            note: note, actionTitle: some ? "Discover Again" : "Discover",
+            actionHelp: "Ask MARVIN which skills would help in this codebase. One model call, about 1 to 3¢; the answer is kept in .marvin/discovered-skills.json.",
+            busyLabel: discovering.contains(shownProject ?? "") ? "Discovering skills" : nil,
+            action: { Task { await runDiscovery() } })
     }
 
-    private func groupingEntry(_ s: SkillItem) -> InstalledEntry {
-        InstalledEntry(
-            id: s.id, name: s.name,
-            enabled: s.toggleable ? activeSkillNames.contains(s.name) : true,
-            hasUpdate: s.source?.updatable == true && updateStatus[s.key] == "update-available",
-            blocked: s.loadIssue?.blocked == true)
+    // MARK: Installed
+
+    private func item(_ s: SkillsIndexResponse.InstalledSkill) -> PaneLibraryItem {
+        let on = sync.isOn(s.name, in: sync.readFor)
+        var item = installed(name: s.name, description: s.description, path: s.path, scope: "user-global", source: s.source, issue: nil, on: on)
+        item.kind = "Installed for all projects"
+        item.switchNote = on ? "MARVIN is told to use it here when a task calls for it." : "Installed, but not among the skills MARVIN is told to use here."
+        item.onToggle = { on in Task { await toggleSkill(s.name, on: on) } }
+        return item
     }
 
-    @ViewBuilder
-    private func content(_ idx: SkillsIndexResponse) -> some View {
-        let all = installedItems(idx)
-        let filtering = PaneFilter.isActive(filter)
-        let shown = all.filter { PaneFilter.matches(filter, in: [$0.name, $0.description]) }
-        let sections = InstalledGrouping.group(shown.map(groupingEntry))
-        let byId = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let suggestions = idx.suggestions.filter { PaneFilter.matches(filter, in: [$0.name, $0.rationale]) }
-        let discovered = (idx.discovered?.suggestions ?? []).filter { PaneFilter.matches(filter, in: [$0.name, $0.description]) }
-        let nothing = sections.isEmpty && suggestions.isEmpty && discovered.isEmpty
-        let nothingAtAll = all.isEmpty && idx.suggestions.isEmpty && (idx.discovered?.suggestions.isEmpty ?? true)
-        VStack(spacing: 0) {
-            skillsHeader(total: nothingAtAll ? nil : all.count)
-            if nothingAtAll {
-                PaneEmptyView(
-                    state: .nothingYet("skills", hint: "Add one from GitHub, or build one for this project."),
-                    actionTitle: "Add a Skill…"
-                ) { openAddSheet() }
-                .frame(maxHeight: .infinity)
-            } else {
-                PaneFilterField(text: $filter, prompt: "Filter skills")
-                if filtering && nothing {
-                    PaneEmptyView(state: .filtered(query: filter, noun: "skills"), actionTitle: "Clear Filter") { filter = "" }
-                    Spacer(minLength: 0)
-                } else {
-                    PaneScrollList(
-                        rows: visibleRows(sections: sections, byId: byId, suggestions: suggestions, discovered: discovered, filtering: filtering),
-                        selection: $selection,
-                        onActivate: { id in activate(id, byId: byId, idx: idx) },
-                        onSpace: { id in if let s = byId[id], s.toggleable { Task { await toggleSkill(s.name) } } },
-                        onEscape: { if PaneFilter.isActive(filter) { filter = ""; return true }; return false }
-                    ) {
-                        ForEach(sections, id: \.group) { sec in
-                            installedGroup(sec, byId: byId, filtering: filtering)
-                        }
-                        suggestedGroup(idx, suggestions: suggestions, discovered: discovered, filtering: filtering)
-                        auditGroup(idx.audit, filtering: filtering)
-                    }
-                }
-            }
+    /// A skill kept in the project is always on there; it has no switch.
+    private func item(_ s: SkillsIndexResponse.ProjectLocalSkill) -> PaneLibraryItem {
+        let issue = s.loadIssue.map { LibraryIssue(blocked: $0.blocked, reason: $0.reason) }
+        var item = installed(name: s.name, description: s.description, path: s.path, scope: "project-local", source: s.source, issue: issue, on: true)
+        item.kind = "Belongs to this project"
+        if issue?.blocked != true {
+            item.tag = "Always on"
+            item.tagHelp = "It belongs to this project, so it has no switch"
         }
+        item.switchNote = "A skill that belongs to a project has no switch. To turn it off, move its folder out of .marvin/skills."
+        if issue != nil { item.remedy = "Correct the top of its SKILL.md, then choose Refresh." }
+        return item
     }
 
-    /// The rows on screen, in order — what the arrow keys walk and type-ahead
-    /// matches. A closed group's rows are not on screen, so not in the list.
-    private func visibleRows(
-        sections: [InstalledGrouping.Section], byId: [String: SkillItem],
-        suggestions: [SkillsIndexResponse.Suggestion], discovered: [SkillsIndexResponse.DiscoveredSuggestion],
-        filtering: Bool
-    ) -> [(id: String, title: String)] {
-        var out: [(id: String, title: String)] = []
-        for sec in sections where PaneCollapseState.isShown(collapsed: groups.isCollapsed(sec.group.key, default: sec.group == .available), filterActive: filtering) {
-            out += sec.ids.compactMap { id in byId[id].map { (id: id, title: $0.name) } }
+    private func installed(name: String, description: String, path: String, scope: String, source: SkillSourceInfo?,
+                           issue: LibraryIssue?, on: Bool) -> PaneLibraryItem {
+        let key = LibraryUpdateRun.key(name: name, scope: scope, project: sync.readFor)
+        let update = updates[key] ?? .none
+        let updatable = source?.updatable == true
+        let text = SkillRowDescription.display(description)
+        let entry = LibraryEntry(id: path, name: name, summary: text.isPlaceholder ? "" : text.text,
+                                 place: .installed(on: on), issue: issue, update: update)
+        var item = PaneLibraryItem(entry: entry)
+        item.updateLine = update.line(fetched: source?.lastUpdated)
+        item.updateSentence = update.sentence(fetched: source?.lastUpdated)
+        item.busy = updatingSkill == key
+        if entry.failure != nil { item.remedy = "Check that its source is still there, then try again." }
+        if text.isPlaceholder, issue == nil { item.notes = ["MARVIN chooses a skill by its description, so it will hardly pick this one."] }
+
+        let idle = updatingSkill == nil && !checkingUpdates && bulk == nil
+        let refetch = { (title: String, main: Bool) in
+            PaneRowItem(id: "update", title: title, systemImage: "arrow.triangle.2.circlepath", role: main ? .primary : .normal, enabled: idle,
+                        help: "Fetch the newest version from \(source?.url ?? "its recorded source").", menuOnly: !main,
+                        perform: { Task { await updateOneSkill(name: name, scope: scope) } })
         }
-        if PaneCollapseState.isShown(collapsed: groups.isCollapsed("suggested", default: true), filterActive: filtering) {
-            out += suggestions.map { (id: "suggestion:\($0.id)", title: $0.name) }
-            out += discovered.map { (id: "discovered:\($0.id)", title: $0.name) }
+        if entry.isWaiting { item.actions.append(refetch("Update", true)) }
+        if entry.failure != nil { item.actions.append(refetch("Try Again", true)) }
+        item.actions.append(PaneRowItem(id: "view", title: "View SKILL.md", systemImage: "doc.text", perform: { openSkillFile(path) }))
+        item.actions.append(PaneRowItem(id: "reveal", title: "Show in Finder", systemImage: "folder", perform: {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        }))
+        if issue != nil {
+            item.actions.append(PaneRowItem(id: "refresh", title: "Refresh", systemImage: "arrow.clockwise", perform: { Task { await refresh() } }))
         }
-        return out
+        if !updatable {
+            item.actions.append(PaneRowItem(id: "source", title: "Set Source…", systemImage: "link",
+                                            help: "Say where this skill comes from, so MARVIN can fetch its updates.",
+                                            perform: { bindURL = ""; bindError = nil; bindSourceFor = BindTarget(name: name, scope: scope, project: sync.readFor) }))
+        }
+        if updatable, !entry.isWaiting, entry.failure == nil { item.actions.append(refetch("Fetch Again", false)) }
+        item.actions.append(copy("Copy Name", name))
+        if let url = source?.url { item.actions.append(copy("Copy Source URL", url)) }
+
+        item.facts = [
+            PaneLibraryFact(label: "Source", value: source.map { $0.url.map(PaneLibraryFact.address) ?? $0.marketplace ?? "Recorded, without an address" }
+                            ?? "Not recorded, so MARVIN cannot fetch updates", mono: source?.url != nil),
+        ]
+        if let source {
+            item.facts.append(PaneLibraryFact(label: "Added", value: FriendlyDate.day(source.installedAt)))
+            item.facts.append(PaneLibraryFact(label: "Last fetched", value: FriendlyDate.day(source.lastUpdated)))
+        }
+        item.facts.append(PaneLibraryFact(label: "Folder", value: ((path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath, mono: true))
+        item.facts.append(PaneLibraryFact(label: "To remove it", value: "Delete the folder, then choose Refresh."))
+        return item
     }
 
-    /// Return on a row does the row's one obvious thing.
-    private func activate(_ id: String, byId: [String: SkillItem], idx: SkillsIndexResponse) {
-        if let s = byId[id] {
-            if s.source?.updatable == true, updateStatus[s.key] == "update-available" {
-                Task { await updateOneSkill(name: s.name, scope: s.scope) }
-            } else {
-                openSkillFile(s.id)
-            }
-        } else if id.hasPrefix("suggestion:"), let s = idx.suggestions.first(where: { "suggestion:\($0.id)" == id }), !s.alreadyInstalled {
-            Task { await dispatchInstallOrBuild(s) }
-        } else if id.hasPrefix("discovered:"), let s = idx.discovered?.suggestions.first(where: { "discovered:\($0.id)" == id }) {
-            inspectedDiscovered = s
-        }
+    private func copy(_ title: String, _ text: String) -> PaneRowItem {
+        PaneRowItem(id: title, title: title, systemImage: "doc.on.doc", menuOnly: true, perform: {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        })
     }
 
-    // MARK: Header
+    // MARK: Suggested
 
-    /// One verb the pane exists for, and a menu for the rest (the standard's
-    /// two-action header).
-    private func skillsHeader(total: Int?) -> some View {
-        PaneHeader(title: "Skills", symbol: "sparkles.rectangle.stack", count: total) {
-            if total != nil {
-                PaneActionButton(
-                    title: "Add…", role: .primary,
-                    help: "Add from GitHub — fetch a skill from a Git repo or marketplace URL"
-                ) { openAddSheet() }
-                PaneOverflowMenu(label: "More actions for skills") {
-                    Button("Check for Updates") { Task { await checkAllSkillUpdates() } }
-                        .disabled(checkingUpdates || updatableSkillCount == 0)
-                        .help(updatableSkillCount == 0
-                              ? "Nothing to check: no installed skill has a recorded source yet. Use “Set source…” on a skill first."
-                              : "Re-fetch the \(updatableSkillCount) skill\(updatableSkillCount == 1 ? "" : "s") MARVIN installed and report which changed upstream. Installs nothing.")
-                    Button("Refresh") { Task { await refresh() } }
-                        .disabled(isLoading)
-                        .help("Read the installed skills from disk again (does not check upstream)")
-                }
-            }
+    /// From the project's fingerprint. MARVIN installs and builds nothing here
+    /// (ADR-0025): the button copies a prompt, and says so.
+    private func item(_ s: SkillsIndexResponse.Suggestion) -> PaneLibraryItem {
+        let install = s.verb == "install"
+        var item = PaneLibraryItem(entry: LibraryEntry(
+            id: "suggestion:\(s.id)", name: s.name, summary: s.rationale, keywords: s.matchedTags, place: .offered(group: "suggested")))
+        if s.alreadyInstalled {
+            item.tag = "Installed"
+            item.kind = "Installed already"
+        } else {
+            item.rowVerb = "Copy Prompt"
+            item.kind = install ? "Would be added for all projects" : "Would be built for this project only"
+            item.actionNote = "The button copies a prompt. Paste it into the chat, read it and send it; nothing is \(install ? "installed" : "built") before that."
+            item.actions = [PaneRowItem(id: "go", title: install ? "Copy Install Prompt" : "Copy Build Prompt", systemImage: "doc.on.clipboard",
+                                        role: .primary, enabled: inFlightAction == nil, perform: { Task { await dispatchInstallOrBuild(s) } })]
         }
+#if MARVIN_RUST
+        // An install would go into ~/.claude; a build writes to the project.
+        if install { item.actions = []; item.rowVerb = nil; item.actionNote = nil }
+#endif
+        if !s.matchedTags.isEmpty { item.facts = [PaneLibraryFact(label: "Matched", value: s.matchedTags.joined(separator: ", "))] }
+        return item
+    }
+
+    /// Proposed by the model for this codebase (ADR-0028).
+    private func item(_ s: SkillsIndexResponse.DiscoveredSuggestion) -> PaneLibraryItem {
+        var item = PaneLibraryItem(entry: LibraryEntry(
+            id: "discovered:\(s.id)", name: s.name, summary: s.description, keywords: [s.rationale], place: .offered(group: "ideas")))
+        item.kind = "Would be built for this project only"
+        item.rowVerb = "Build"
+        item.notes = [s.rationale]
+        item.busy = buildingSuggestion == s.name
+        item.actions = [
+            PaneRowItem(id: "build", title: "Build Skill", systemImage: "hammer", role: .primary, enabled: buildingSuggestion == nil,
+                        help: "Write the proposed SKILL.md to .marvin/skills/\(s.name)", perform: { Task { await buildDiscovered(s) } }),
+            PaneRowItem(id: "review", title: "Read the Proposal…", systemImage: "doc.text.magnifyingglass", perform: { inspectedDiscovered = s }),
+        ]
+        return item
+    }
+
+    /// Whether somebody has looked over what this project uses (`.marvin/skills.md`).
+    private func reviewItem(_ audit: SkillsIndexResponse.AuditBlock) -> PaneLibraryItem {
+        var item = PaneLibraryItem(entry: LibraryEntry(
+            id: "review", name: audit.decided ? "Reviewed" : "Not reviewed yet",
+            summary: audit.decisionLine ?? (audit.decided ? "The reminder is off." : "MARVIN is reminded of this in every new session."),
+            keywords: ["audit"], place: .offered(group: "review")))
+        item.nameIsIdentifier = false
+        item.kind = "Which skills this project uses"
+        item.busy = inFlightAction == "park" || inFlightAction == "unpark"
+        item.actionNote = "Marking the skills as reviewed writes .marvin/skills.md and stops the reminder. It installs, removes and switches nothing."
+        item.actions = [audit.decided
+            ? PaneRowItem(id: "unpark", title: "Remind Me Again", systemImage: "bell", role: .primary, enabled: inFlightAction == nil,
+                          help: "Delete .marvin/skills.md, so MARVIN asks again.", perform: { Task { await unpark() } })
+            : PaneRowItem(id: "park", title: "Mark as Reviewed", systemImage: "checkmark.seal", role: .primary, enabled: inFlightAction == nil,
+                          perform: { Task { await parkAll() } })]
+        return item
+    }
+
+    /// Show what was just added.
+    private func reveal(_ name: String?) {
+        guard let name, let index else { return }
+        let path = index.projectLocal.first { $0.name == name && addScope == "project-local" }?.path
+            ?? index.userGlobal.first { $0.name == name }?.path
+        if let path { place.reveal(path, in: .installed) }
     }
 
     private func openAddSheet() {
         addError = nil; addCandidates = []; addSelected = []
         addPlugins = []; addMarketplace = nil
         addSheetOpen = true
-    }
-
-    // MARK: Groups
-
-    private func groupTint(_ g: InstalledGroup) -> Color {
-        switch g {
-        case .attention: return GitDecorationColor.deleted
-        case .needsUpdate: return MarvinTheme.warning
-        case .enabled, .available: return MarvinTheme.textMuted
-        }
-    }
-
-    private func groupHelp(_ g: InstalledGroup) -> String {
-        switch g {
-        case .attention: return "Installed in this project, but the agent's skill loader skipped them, so MARVIN cannot use them."
-        case .needsUpdate: return "A check found a newer version upstream."
-        case .enabled: return "What MARVIN uses here. The project's fingerprint picks these automatically; switch one to change it."
-        case .available: return "Installed in ~/.claude/skills but not offered to MARVIN in this project. Switch one on to enable it here."
-        }
-    }
-
-    @ViewBuilder
-    private func installedGroup(_ sec: InstalledGrouping.Section, byId: [String: SkillItem], filtering: Bool) -> some View {
-        let g = sec.group
-        PaneGroup(
-            store: groups, id: g.key, title: g.title, count: sec.ids.count, tint: groupTint(g),
-            help: groupHelp(g), startsCollapsed: g == .available, filterActive: filtering,
-            trailing: {
-                if g == .needsUpdate {
-                    PaneActionButton(
-                        title: PaneBulkAction.title("Update all", count: sec.ids.count),
-                        role: .primary,
-                        help: "Re-fetch every skill in this group from its recorded source.",
-                        disabled: bulkUpdating || updatingSkill != nil || checkingUpdates
-                    ) { Task { await updateAllAvailable() } }
-                }
-            },
-            content: {
-                ForEach(sec.ids, id: \.self) { id in
-                    if let s = byId[id] { skillRow(s) }
-                }
-            })
-    }
-
-    @ViewBuilder
-    private func suggestedGroup(
-        _ idx: SkillsIndexResponse, suggestions: [SkillsIndexResponse.Suggestion],
-        discovered: [SkillsIndexResponse.DiscoveredSuggestion], filtering: Bool
-    ) -> some View {
-        let hasDiscovered = !(idx.discovered?.suggestions.isEmpty ?? true)
-        let stale = idx.discovered?.stale == true
-        if !(filtering && suggestions.isEmpty && discovered.isEmpty) {
-            PaneGroup(
-                store: groups, id: "suggested", title: "Suggested",
-                count: suggestions.count + discovered.count, tint: Color.accentColor,
-                help: "Skills not installed or built yet. Matched to this project's fingerprint (\(idx.fingerprint.tags.count) tags); “Install” adds a user-global skill, “Build” authors a project-local one."
-                    + (stale ? " The AI suggestions are stale: the project changed since they were made." : "")
-                    + discoveryStamp(idx.discovered),
-                startsCollapsed: true, filterActive: filtering,
-                trailing: {
-                    if discovering {
-                        ProgressView().controlSize(.small).scaleEffect(0.7)
-                            .accessibilityLabel("Discovering skills")
-                    } else {
-                        PaneActionButton(
-                            title: hasDiscovered ? "Re-discover" : "Discover",
-                            help: "Ask MARVIN which project-local skills would help in this codebase. One model call, about 1–3¢; cached in .marvin/discovered-skills.json."
-                        ) { Task { await runDiscovery() } }
-                    }
-                },
-                content: {
-                    ForEach(suggestions) { s in suggestionRow(s) }
-                    ForEach(discovered) { s in discoveredRow(s) }
-                    if suggestions.isEmpty && discovered.isEmpty && !filtering {
-                        PaneNote(text: "Nothing suggested yet. Discover asks MARVIN for ideas from this codebase.")
-                    }
-                })
-        }
-    }
-
-    private func discoveryStamp(_ block: SkillsIndexResponse.DiscoveredBlock?) -> String {
-        guard let at = block?.discoveredAt else { return "" }
-        let cost = block?.costCents.map { " · \($0)¢" } ?? ""
-        return " Discovered \(shortDate(at))\(cost)."
-    }
-
-    @ViewBuilder
-    private func auditGroup(_ audit: SkillsIndexResponse.AuditBlock, filtering: Bool) -> some View {
-        if !filtering {
-            PaneGroup(
-                store: groups, id: "audit", title: "Skill audit", help: "Whether MARVIN has been told you reviewed the project's skills. Park all closes the pending-audit reminder until something changes.",
-                startsCollapsed: true) {
-                auditRow(audit)
-            }
-        }
-    }
-
-    // MARK: Rows
-
-    private func skillRow(_ s: SkillItem) -> some View {
-        let status = updateStatus[s.key]
-        let updatable = s.source?.updatable == true
-        let blocked = s.loadIssue?.blocked == true
-        let active = s.toggleable ? activeSkillNames.contains(s.name) : !blocked
-        let desc = SkillRowDescription.display(s.description)
-        let canRun = updatingSkill == nil && !checkingUpdates && !bulkUpdating
-
-        var secondary = desc.text
-        var style: PaneRowSecondaryStyle = desc.isPlaceholder ? .placeholder : .normal
-        if let issue = s.loadIssue {
-            secondary = issue.reason
-            style = blocked ? .error : .warning
-        }
-
-        var trailingText: String?
-        var trailingSymbol: String?
-        var trailingTint = MarvinTheme.textMuted
-        if blocked {
-            trailingText = "Not loaded"; trailingSymbol = "exclamationmark.triangle.fill"; trailingTint = GitDecorationColor.deleted
-        } else if status == "updated" {
-            trailingText = "Updated"; trailingSymbol = "checkmark"; trailingTint = GitDecorationColor.added
-        } else if !s.toggleable {
-            trailingText = "Project"
-        }
-
-        let leading: PaneRowLeading = s.toggleable
-            ? .toggle(
-                isOn: active, name: s.name,
-                help: active
-                    ? "On for this project. Switch off to stop offering it here."
-                    : "Off here. Switch on to offer it to MARVIN for this project.",
-                onToggle: { _ in Task { await toggleSkill(s.name) } })
-            : .glyph(blocked ? "exclamationmark.triangle.fill" : "folder", blocked ? GitDecorationColor.deleted : MarvinTheme.textMuted)
-
-        var items: [PaneRowItem] = []
-        if updatable {
-            let waiting = status == "update-available"
-            items.append(PaneRowItem(
-                id: "update", title: waiting ? "Update" : "Re-fetch from source",
-                systemImage: "arrow.triangle.2.circlepath", role: waiting ? .primary : .normal, enabled: canRun,
-                help: "Re-fetch from \(s.source?.url ?? "its recorded source"). Last updated \(s.source?.lastUpdated ?? "unknown").",
-                perform: { Task { await updateOneSkill(name: s.name, scope: s.scope) } }))
-        }
-        items.append(PaneRowItem(id: "view", title: "View SKILL.md", systemImage: "doc.text", perform: { openSkillFile(s.id) }))
-        if !updatable {
-            items.append(PaneRowItem(
-                id: "source", title: "Set Source…", systemImage: "link",
-                help: "Give this skill an origin so Update works.",
-                perform: { bindURL = ""; bindError = nil; bindSourceFor = BindTarget(name: s.name, scope: s.scope) }))
-        }
-        items.append(PaneRowItem(id: "copy", title: "Copy Name", systemImage: "doc.on.doc", perform: {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(s.name, forType: .string)
-        }))
-
-        return PaneListRow(
-            rowID: s.id, title: s.name, titleIsIdentifier: true, leading: leading,
-            secondary: secondary, secondaryStyle: style,
-            trailingText: trailingText, trailingSymbol: trailingSymbol, trailingTint: trailingTint,
-            selected: selection == s.id, busy: updatingSkill == s.key, items: items,
-            menuLabel: "More actions for \(s.name)", onSelect: { selection = s.id },
-            showsDetail: selection == s.id,
-            detail: { skillDetail(s) })
-    }
-
-    /// What a selected skill adds: the whole description and where it came from.
-    @ViewBuilder
-    private func skillDetail(_ s: SkillItem) -> some View {
-        let desc = SkillRowDescription.display(s.description)
-        VStack(alignment: .leading, spacing: PaneSpace.tight) {
-            if !desc.isPlaceholder {
-                Text(desc.text).lineLimit(8)
-            }
-            if let src = s.source {
-                Text("Source: \(src.url ?? "recorded")\(src.lastUpdated.isEmpty ? "" : " · updated \(shortDate(src.lastUpdated))")")
-                    .lineLimit(2).truncationMode(.middle)
-            } else {
-                Text("No recorded source, so it cannot be updated. Use “Set source…” in its … menu.")
-            }
-        }
-        .font(PaneFont.secondary)
-        .foregroundStyle(MarvinTheme.textMuted)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func suggestionRow(_ s: SkillsIndexResponse.Suggestion) -> some View {
-        let id = "suggestion:\(s.id)"
-        let verb = s.verb == "install" ? "Install" : "Build"
-        return PaneListRow(
-            rowID: id, title: s.name, titleIsIdentifier: true,
-            leading: .glyph(s.verb == "install" ? "shippingbox" : "hammer"),
-            secondary: s.rationale,
-            trailingText: s.alreadyInstalled ? "Installed" : nil,
-            trailingSymbol: s.alreadyInstalled ? "checkmark" : nil,
-            selected: selection == id, busy: inFlightAction == s.id,
-            items: s.alreadyInstalled ? [] : [
-                PaneRowItem(id: "go", title: verb, role: .primary, enabled: inFlightAction == nil,
-                            help: s.verb == "install" ? "Add this as a user-global skill." : "Author this as a project-local skill.",
-                            perform: { Task { await dispatchInstallOrBuild(s) } }),
-            ],
-            menuLabel: "More actions for \(s.name)", onSelect: { selection = id },
-            showsDetail: selection == id,
-            detail: {
-                VStack(alignment: .leading, spacing: PaneSpace.tight) {
-                    Text(s.rationale)
-                    if !s.matchedTags.isEmpty { Text("Matched: \(s.matchedTags.joined(separator: ", "))") }
-                }
-                .font(PaneFont.secondary).foregroundStyle(MarvinTheme.textMuted)
-                .fixedSize(horizontal: false, vertical: true)
-            })
-    }
-
-    private func discoveredRow(_ s: SkillsIndexResponse.DiscoveredSuggestion) -> some View {
-        let id = "discovered:\(s.id)"
-        return PaneListRow(
-            rowID: id, title: s.name, titleIsIdentifier: true, leading: .glyph("sparkles"),
-            secondary: s.description,
-            selected: selection == id, busy: buildingSuggestion == s.name,
-            items: [
-                PaneRowItem(id: "build", title: "Build", role: .primary, enabled: buildingSuggestion == nil,
-                            help: "Author this as a project-local skill.", perform: { Task { await buildDiscovered(s) } }),
-                PaneRowItem(id: "review", title: "Review Proposal…", systemImage: "doc.text.magnifyingglass",
-                            perform: { inspectedDiscovered = s }),
-            ],
-            menuLabel: "More actions for \(s.name)", onSelect: { selection = id },
-            showsDetail: selection == id,
-            detail: {
-                Text(s.rationale).font(PaneFont.secondary).foregroundStyle(MarvinTheme.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            })
-    }
-
-    private func auditRow(_ audit: SkillsIndexResponse.AuditBlock) -> some View {
-        PaneListRow(
-            rowID: "audit", title: audit.decided ? "Audit decided" : "Audit pending",
-            leading: .glyph(audit.decided ? "checkmark.seal" : "questionmark.circle",
-                            audit.decided ? GitDecorationColor.added : MarvinTheme.warning),
-            secondary: audit.decisionLine ?? (audit.decided ? nil : "Nobody has reviewed this project's skills yet."),
-            items: [
-                audit.decided
-                    ? PaneRowItem(id: "unpark", title: "Unpark", role: .primary, enabled: inFlightAction == nil,
-                                  help: "Ask again about this project's skills.", perform: { Task { await unpark() } })
-                    : PaneRowItem(id: "park", title: "Park All", role: .primary, enabled: inFlightAction == nil,
-                                  help: "Record the current skills as reviewed.", perform: { Task { await parkAll() } }),
-            ])
     }
 
     // MARK: Notices
@@ -1012,21 +826,24 @@ struct SkillsIndexResponse: Decodable {
         }
     }
 
-    /// Rows that could be updated at all — gates "Check for updates" so it is
-    /// not offered on a tree where nothing has a recorded source.
+    /// How many installed skills have a source to look at.
     private var updatableSkillCount: Int {
         guard let idx = index else { return 0 }
         return idx.userGlobal.filter { $0.source?.updatable == true }.count
             + idx.projectLocal.filter { $0.source?.updatable == true }.count
     }
 
-    /// Active skill names for the project (ADR-0037).
-    private var activeSkillNames: Set<String> {
-        Set(index?.enablement?.active ?? [])
+    /// The open project, when the list on screen is its own. Every action takes it
+    /// once, at the start: what follows can outlast the project being open.
+    private var shownProject: String? { sync.shows(bridge.projectWorkDir) ? bridge.projectWorkDir : nil }
+
+    /// " in atlas" when `project` is no longer the open one.
+    private func elsewhere(_ project: String?) -> String { LibrarySync.elsewhere(project, open: bridge.projectWorkDir) }
+
+    private func sayListIsOld() {
+        show(PaneNotice(kind: .info, text: "Another project was opened. Nothing was changed; try again when its skills are listed."))
     }
 
-    /// Flip a user-global skill in/out of the project's active set. Switches
-    /// to an explicit `.marvin/skills.json` choice on first toggle.
     // MARK: - Updates (ADR-0071)
 
     /// POST /api/skills/update. `checkOnly` reports without installing.
@@ -1051,6 +868,7 @@ struct SkillsIndexResponse: Decodable {
     /// project-local is only checked when a project is open — the route
     /// requires a validated workDir for that scope.
     private func checkAllSkillUpdates() async {
+        let run = LibraryUpdateRun(project: shownProject)
         await MainActor.run { checkingUpdates = true }
         defer { Task { @MainActor in checkingUpdates = false } }
 
@@ -1060,7 +878,7 @@ struct SkillsIndexResponse: Decodable {
         ) {
             all.append(contentsOf: resp.results ?? [])
         }
-        if let workDir = bridge.projectWorkDir,
+        if let workDir = run.project,
            let resp = await postSkillUpdate(
                body: ["all": true, "checkOnly": true, "scope": "project-local", "workDir": workDir]
            ) {
@@ -1068,87 +886,76 @@ struct SkillsIndexResponse: Decodable {
         }
 
         await MainActor.run {
-            for r in all { updateStatus["\(r.scope):\(r.name)"] = r.status }
-            let available = all.filter { $0.status == "update-available" }.count
-            let failed = all.filter { $0.status == "error" }.count
-            if all.isEmpty {
-                show(PaneNotice(kind: .info, text: "Nothing to check — no skill here has a recorded source."))
-            } else if available == 0 {
-                if failed == 0 {
-                    flash("All \(all.count) up to date.")
-                } else {
-                    show(PaneNotice(kind: .warning, headline: "All up to date, but \(failed) could not be checked.", detail: "They have no recorded source, or the fetch failed."))
-                }
-            } else {
-                // The answer outlives the notice: the "Needs update" group holds
-                // the skills (it used to vanish with the toast, ADR-0114).
-                flash("\(available) update\(available == 1 ? "" : "s") available.")
+            for r in all { updates[run.key(name: r.name, scope: r.scope)] = .from(status: r.status, error: r.error) }
+            if !all.isEmpty { checkedAt = Date() }
+            // The skills of a project that is no longer open are not on screen.
+            let here = all.filter { $0.scope != "project-local" || run.project == bridge.projectWorkDir }
+            let available = here.filter { $0.status == "update-available" }.count
+            let failed = here.filter { $0.status == "error" }.count
+            // The tab says how many wait and what is up to date; only what went
+            // wrong needs a notice as well.
+            if available == 0, failed > 0 {
+                show(PaneNotice(kind: .warning, headline: "\(failed) skill\(failed == 1 ? "" : "s") could not be checked.",
+                                detail: "Each says why, under Could not be updated."))
             }
         }
     }
 
-    /// Update every skill the last check found a newer version of, one after
-    /// another, and say once what happened.
-    private func updateAllAvailable() async {
-        guard let idx = index else { return }
-        let targets = installedItems(idx).filter { $0.source?.updatable == true && updateStatus[$0.key] == "update-available" }
+    /// Update the given skills (SKILL.md paths) one after another, and say once
+    /// what happened. It ends in the project it began in, also when another one is
+    /// opened meanwhile.
+    private func updateAll(_ ids: [String]) async {
+        guard let idx = index, let project = shownProject, bulk == nil else { return }
+        var run = LibraryUpdateRun(project: project)
+        let all = idx.userGlobal.map { (id: $0.path, name: $0.name, scope: "user-global") }
+            + idx.projectLocal.map { (id: $0.path, name: $0.name, scope: "project-local") }
+        let targets = all.filter { ids.contains($0.id) }
         guard !targets.isEmpty else { return }
-        await MainActor.run { bulkUpdating = true }
-        defer { Task { @MainActor in bulkUpdating = false; updatingSkill = nil } }
-        var updated = 0
-        var failed = 0
-        for t in targets {
-            var body: [String: Any] = ["name": t.name, "scope": t.scope]
-            if t.scope == "project-local" {
-                guard let workDir = bridge.projectWorkDir else { failed += 1; continue }
-                body["workDir"] = workDir
+        await MainActor.run { bulk = (0, targets.count) }
+        defer { Task { @MainActor in bulk = nil; updatingSkill = nil } }
+        for (i, t) in targets.enumerated() {
+            guard let body = run.request(name: t.name, scope: t.scope) else { continue }
+            let key = run.key(name: t.name, scope: t.scope)
+            await MainActor.run { bulk = (i, targets.count); updatingSkill = key }
+            let outcome = await postSkillUpdate(body: body)?.results?.first
+            await MainActor.run {
+                if let outcome { updates[run.key(name: outcome.name, scope: t.scope)] = .from(status: outcome.status, error: outcome.error) }
+                else { updates[key] = .failed("MARVIN's server did not answer.") }
             }
-            await MainActor.run { updatingSkill = t.key }
-            guard let outcome = await postSkillUpdate(body: body)?.results?.first else { failed += 1; continue }
-            await MainActor.run { updateStatus["\(t.scope):\(outcome.name)"] = outcome.status }
-            if outcome.status == "updated" || outcome.status == "up-to-date" { updated += 1 } else { failed += 1 }
+            run.record(worked: outcome != nil && outcome?.status != "error", scope: t.scope)
         }
-        await MainActor.run {
-            if failed == 0 {
-                flash("Updated \(updated) skill\(updated == 1 ? "" : "s").")
-            } else {
-                show(PaneNotice(kind: .warning, headline: "Updated \(updated), \(failed) could not be updated.",
-                                detail: "Open the skill's … menu to check its source."))
-            }
-        }
+        let end = run.outcome(one: "skill", open: bridge.projectWorkDir)
+        show(PaneNotice(kind: run.failed == 0 ? .success : .warning, headline: end.headline, detail: end.detail))
         await refresh()
     }
 
     /// Fetch and install the latest for one skill. `url` re-binds provenance
     /// (the "Set source" path) and is otherwise omitted.
     private func updateOneSkill(name: String, scope: String, url: String? = nil) async {
-        let key = "\(scope):\(name)"
+        let run = LibraryUpdateRun(project: shownProject)
+        guard let body = run.request(name: name, scope: scope, url: url) else { return sayListIsOld() }
+        let home = scope == "project-local" ? run.project : nil
+        let key = run.key(name: name, scope: scope)
         await MainActor.run { updatingSkill = key }
         defer { Task { @MainActor in updatingSkill = nil } }
 
-        var body: [String: Any] = ["name": name, "scope": scope]
-        if let url, !url.isEmpty { body["url"] = url }
-        if scope == "project-local" {
-            guard let workDir = bridge.projectWorkDir else {
-                await MainActor.run { self.show(PaneNotice(kind: .info, text: "Open a project to update its local skills.")) }
-                return
-            }
-            body["workDir"] = workDir
+        guard let resp = await postSkillUpdate(body: body) else {
+            await MainActor.run { updates[key] = .failed("MARVIN's server did not answer.") }
+            return
         }
-
-        guard let resp = await postSkillUpdate(body: body) else { return }
         guard let outcome = resp.results?.first else {
-            await MainActor.run { self.fail("Could not update", resp.error ?? "The update returned nothing.") }
+            let why = resp.error ?? "The update returned nothing."
+            await MainActor.run { updates[key] = .failed(why); self.fail("Could not update \(name)\(elsewhere(home))", why) }
             return
         }
         await MainActor.run {
             // An update can RENAME the skill (upstream changed its frontmatter),
             // so record the status under the returned name, not the one we sent.
-            updateStatus["\(scope):\(outcome.name)"] = outcome.status
+            updates[run.key(name: outcome.name, scope: scope)] = .from(status: outcome.status, error: outcome.error)
             switch outcome.status {
-            case "updated": flash("Updated \(outcome.name).")
+            case "updated": flash("Updated \(outcome.name)\(elsewhere(home)).")
             case "up-to-date": flash("\(outcome.name) is already up to date.")
-            default: fail("Could not update \(outcome.name)", outcome.error ?? "unknown error")
+            default: fail("Could not update \(outcome.name)\(elsewhere(home))", outcome.error ?? "unknown error")
             }
         }
         if outcome.status == "updated" { await refresh() }
@@ -1192,13 +999,10 @@ struct SkillsIndexResponse: Decodable {
         await MainActor.run { bindBusy = true; bindError = nil }
         defer { Task { @MainActor in bindBusy = false } }
 
-        var body: [String: Any] = ["name": target.name, "scope": target.scope, "url": url]
-        if target.scope == "project-local" {
-            guard let workDir = bridge.projectWorkDir else {
-                await MainActor.run { bindError = "Open a project first." }
-                return
-            }
-            body["workDir"] = workDir
+        let run = LibraryUpdateRun(project: target.project)
+        guard let body = run.request(name: target.name, scope: target.scope, url: url) else {
+            await MainActor.run { bindError = "Open a project first." }
+            return
         }
         guard let resp = await postSkillUpdate(body: body) else {
             await MainActor.run { bindError = "The request failed." }
@@ -1215,32 +1019,52 @@ struct SkillsIndexResponse: Decodable {
             return
         }
         await MainActor.run {
-            updateStatus["\(target.scope):\(outcome.name)"] = outcome.status
+            updates[run.key(name: outcome.name, scope: target.scope)] = .from(status: outcome.status, error: outcome.error)
             bindSourceFor = nil
             bindURL = ""
-            flash("Source set for \(outcome.name).")
+            flash("Source set for \(outcome.name)\(target.scope == "project-local" ? elsewhere(run.project) : "").")
         }
         await refresh()
         try? await Task.sleep(nanoseconds: 3_000_000_000)
     }
 
-    private func toggleSkill(_ name: String) async {
-        guard let workDir = bridge.projectWorkDir, let idx = index else { return }
-        let userGlobalNames = Set(idx.userGlobal.map { $0.name })
-        var active = Set(idx.enablement?.active ?? [])
-        if active.contains(name) { active.remove(name) } else { active.insert(name) }
-        // Only user-global names go in the explicit list; project-local
-        // skills are always active and never sent.
-        let enabled = Array(active.intersection(userGlobalNames)).sorted()
+    /// Switch a user-global skill on or off in the project (ADR-0037). The first
+    /// one writes an explicit choice to `.marvin/skills.json`.
+    private func toggleSkill(_ name: String, on: Bool) async {
+        let open = bridge.projectWorkDir
+        guard sync.turn(name, on: on, open: open), let open else { return sayListIsOld() }
+        var wrote = false
+        while let write = sync.nextWrite(in: open) {
+            let saved = await save(write)
+            sync.finishWrite(write, saved: saved)
+            wrote = true
+        }
+        if wrote { await refresh() }
+    }
+
+    private func save(_ write: LibrarySync.Write) async -> Bool {
         var req = URLRequest(url: ServerConfig.baseURL.appendingPathComponent("api/skills/enable"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "X-Marvin-Client")
         req.httpBody = try? JSONSerialization.data(
-            withJSONObject: ["workDir": workDir, "enabled": enabled]
+            withJSONObject: ["workDir": write.project, "enabled": write.enabled]
         )
-        _ = try? await URLSession.shared.data(for: req)
-        await refresh()
+        return await send(req, orSay: "Could not switch \(write.name)", in: write.project)
+    }
+
+    /// A write whose answer is only "it worked". A refusal used to look like a
+    /// switch that would not move.
+    @discardableResult
+    private func send(_ req: URLRequest, orSay headline: String, in project: String) async -> Bool {
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else { return true }
+            fail(headline + elsewhere(project), (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? "HTTP \(http.statusCode)")
+        } catch {
+            fail(headline + elsewhere(project), ErrorText.plain(error))
+        }
+        return false
     }
 
     // MARK: - Networking
@@ -1249,12 +1073,9 @@ struct SkillsIndexResponse: Decodable {
 
     private func refresh() async {
         guard let workDir = bridge.projectWorkDir else { return }
-        await MainActor.run {
-            self.isLoading = true
-            self.loadError = nil
-        }
-        defer { Task { @MainActor in self.isLoading = false } }
-
+        let read = sync.startRead(of: workDir)
+        // Retry after a failed first load shows that it is trying.
+        if !sync.shows(workDir) { loadError = nil }
         var comps = URLComponents(url: apiBase.appendingPathComponent("api/skills"), resolvingAgainstBaseURL: false)!
         comps.queryItems = [URLQueryItem(name: "workDir", value: workDir)]
         guard let url = comps.url else { return }
@@ -1263,14 +1084,22 @@ struct SkillsIndexResponse: Decodable {
         do {
             let (data, _) = try await URLSession.shared.data(for: req)
             let parsed = try JSONDecoder().decode(SkillsIndexResponse.self, from: data)
-            await MainActor.run { self.index = parsed }
+            // Only user-global skills have a switch; project-local ones are always
+            // active and never sent.
+            let switchable = Set(parsed.userGlobal.map(\.name))
+            let enabled = switchable.intersection(parsed.enablement?.active ?? [])
+            guard sync.finishRead(read, enabled: enabled, open: bridge.projectWorkDir) else { return }
+            index = parsed
+            loadError = nil
         } catch {
-            await MainActor.run { self.loadError = "Couldn't load the skills. \(ErrorText.plain(error))" }
+            // The project changed under the request; the new one reads for itself.
+            guard !Task.isCancelled, sync.isCurrent(read, open: bridge.projectWorkDir) else { return }
+            loadError = "Couldn't load the skills. \(ErrorText.plain(error))"
         }
     }
 
     private func parkAll() async {
-        guard let workDir = bridge.projectWorkDir else { return }
+        guard let workDir = shownProject else { return sayListIsOld() }
         await MainActor.run { self.inFlightAction = "park" }
         defer { Task { @MainActor in self.inFlightAction = nil } }
 
@@ -1283,12 +1112,12 @@ struct SkillsIndexResponse: Decodable {
             "note": "parked from Skills pane",
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        _ = try? await URLSession.shared.data(for: req)
+        await send(req, orSay: "Could not mark the skills as reviewed", in: workDir)
         await refresh()
     }
 
     private func unpark() async {
-        guard let workDir = bridge.projectWorkDir else { return }
+        guard let workDir = shownProject else { return sayListIsOld() }
         await MainActor.run { self.inFlightAction = "unpark" }
         defer { Task { @MainActor in self.inFlightAction = nil } }
 
@@ -1298,7 +1127,7 @@ struct SkillsIndexResponse: Decodable {
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
         req.setValue("1", forHTTPHeaderField: "X-Marvin-Client")
-        _ = try? await URLSession.shared.data(for: req)
+        await send(req, orSay: "Could not turn the reminder on", in: workDir)
         await refresh()
     }
 
@@ -1342,7 +1171,6 @@ struct SkillsIndexResponse: Decodable {
         // file content directly. Result renders in the .sheet defined on
         // the root body via `viewedSkill`.
         Task {
-            await MainActor.run { self.loadError = nil }
             var components = URLComponents(
                 url: ServerConfig.baseURL.appendingPathComponent("api/skills/content"),
                 resolvingAgainstBaseURL: false
@@ -1361,7 +1189,7 @@ struct SkillsIndexResponse: Decodable {
                     let errBody = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
                         ?? "HTTP \(http.statusCode)"
                     await MainActor.run {
-                        self.loadError = "Failed to load skill: \(errBody)"
+                        self.fail("Could not open the skill", errBody)
                     }
                     return
                 }
@@ -1378,7 +1206,7 @@ struct SkillsIndexResponse: Decodable {
                 }
             } catch {
                 await MainActor.run {
-                    self.loadError = "Couldn't load the skill. \(ErrorText.plain(error))"
+                    self.fail("Could not open the skill", ErrorText.plain(error))
                 }
             }
         }

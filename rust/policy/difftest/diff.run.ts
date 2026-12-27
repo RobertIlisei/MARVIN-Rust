@@ -23,6 +23,10 @@ const { rnd, pick, chance, HOME, ROOT, TREE } = C;
 
 // One input may take this long in the original; V8 stops it, regexps included.
 const LIMIT = Number(process.env.POLICY_LIMIT_MS ?? 10_000);
+// A call killed here skips its `finally` blocks, so the original's work budget
+// stays open and every later answer in the run is compared against a stale
+// count. A report with a too slow call is not a result: run it again with a
+// longer POLICY_LIMIT_MS.
 const sandbox: { run?: () => unknown } = vm.createContext({});
 const script = new vm.Script("run()");
 function limited<T>(run: () => T): T {

@@ -31,37 +31,35 @@ struct Entry<'a> {
     models: &'a [Value],
 }
 
-fn number(value: Option<&Value>) -> Result<f64, Unreadable> {
-    value.and_then(Value::as_f64).ok_or(Unreadable::Unsupported)
+/// `null` is what the original wrote for a sum that was not a number, and what
+/// it then adds as zero.
+fn number(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Null) => Some(0.0),
+        value => value.and_then(Value::as_f64),
+    }
 }
 
 /// A string, or nothing where the original reads `?? fallback`.
-fn text(value: Option<&Value>) -> Result<Option<&str>, Unreadable> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if !inherited(s) => Ok(Some(s)),
-        Some(_) => Err(Unreadable::Unsupported),
-    }
+fn text(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|s| !inherited(s))
 }
 
-fn read_entry(e: &Value) -> Result<Entry<'_>, Unreadable> {
+fn read_entry(e: &Value) -> Option<Entry<'_>> {
     let mut sums = [0.0; 7];
     for (i, key) in SUMS.iter().enumerate() {
         sums[i] = match e.get(*key) {
-            None | Some(Value::Null) if i >= 5 => 0.0,
+            None if i >= 5 => 0.0,
             value => number(value)?,
         };
     }
-    let models = match e.get("models") {
-        None | Some(Value::Null) => &[][..],
-        Some(Value::Array(a)) => a,
-        Some(_) => return Err(Unreadable::Unsupported),
-    };
-    Ok(Entry {
+    let models = e.get("models").and_then(Value::as_array);
+    let models = models.map(Vec::as_slice).unwrap_or_default();
+    Some(Entry {
         sums,
         at: stamp(e.get("at"))?,
-        auth_mode: text(e.get("authMode"))?.unwrap_or("unknown"),
-        model: text(e.get("model"))?,
+        auth_mode: text(e.get("authMode")).unwrap_or("unknown"),
+        model: text(e.get("model")),
         cost_kind: e.get("costKind").and_then(Value::as_str),
         models,
     })
@@ -173,7 +171,7 @@ impl Rows {
 
     /// An OpenRouter turn's per-model cost is the SDK's rate card, not the
     /// bill: the turn's cost goes to its own model.
-    fn fold(&mut self, e: &Entry) -> Result<(), Unreadable> {
+    fn fold(&mut self, e: &Entry) {
         let estimated = matches!(e.cost_kind, Some("estimate" | "unknown"));
         if e.models.is_empty() {
             let [cost, input, output, creation, read, ..] = e.sums;
@@ -184,13 +182,15 @@ impl Rows {
                 [input, output, read, creation],
                 estimated,
             );
-            return Ok(());
+            return;
         }
         let sdk_priced = e.auth_mode != "openrouter" && e.cost_kind != Some("unknown");
         for m in e.models {
-            let model = text(m.get("model"))?.ok_or(Unreadable::Unsupported)?;
+            let Some(model) = text(m.get("model")) else {
+                continue;
+            };
             let cost = if sdk_priced {
-                number(m.get("costUsd"))?
+                number(m.get("costUsd")).unwrap_or_default()
             } else if Some(model) == e.model {
                 e.sums[0]
             } else {
@@ -206,12 +206,11 @@ impl Rows {
             .iter()
             .enumerate()
             {
-                tokens[i] = number(m.get(*key))?;
+                tokens[i] = number(m.get(*key)).unwrap_or_default();
             }
             let unknown = m.get("costBasis").and_then(Value::as_str) == Some("unknown");
             self.add(e.auth_mode, model, cost, tokens, estimated || unknown);
         }
-        Ok(())
     }
 
     fn sorted(mut self) -> Vec<Value> {
@@ -326,18 +325,17 @@ pub fn visible_windows(
     let mut out: Vec<(u8, String, Value)> = Vec::new();
     for w in windows {
         let Value::Object(map) = w else {
-            return Err(Unreadable::Unsupported);
+            continue;
         };
-        let kind = text(map.get("type"))?.ok_or(Unreadable::Unsupported)?;
+        let Some(kind) = text(map.get("type")) else {
+            continue;
+        };
         if let Some(resets) = map.get("resetsAt").and_then(Value::as_f64) {
             let reset_ms = resets * 1000.0;
             if reset_ms <= now_ms as f64 {
                 // With its `Z`, one instant whoever reads it.
                 let at = map.get("at").and_then(Value::as_str);
-                let seen = js::date_parse(
-                    at.filter(|at| at.ends_with('Z'))
-                        .ok_or(Unreadable::Unsupported)?,
-                );
+                let seen = at.and_then(js::date_parse);
                 if !seen.is_some_and(|seen| seen as f64 >= reset_ms) {
                     continue;
                 }
@@ -376,10 +374,10 @@ impl CostFile {
             if e.get("projectId").and_then(Value::as_str) != Some(project_id) {
                 continue;
             }
-            let Some(session) = text(e.get("marvinSessionId"))?.filter(|s| !s.is_empty()) else {
+            let Some(session) = text(e.get("marvinSessionId")).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let cost = number(e.get("costUsd"))?;
+            let cost = number(e.get("costUsd")).unwrap_or_default();
             let at = *index.entry(session).or_insert_with(|| {
                 out.push((session.to_string(), 0, 0.0));
                 out.len() - 1
@@ -409,12 +407,14 @@ impl CostFile {
         let (mut models_today, mut models_week) = (Rows::default(), Rows::default());
         let (mut legacy_cost, mut legacy_turns) = (0.0, 0u64);
         let (mut from, mut to) = (String::new(), String::new());
+        let mut skipped = 0u64;
         let mut days: Vec<(String, f64, u64)> = Vec::new();
         let mut day_index: HashMap<String, usize> = HashMap::new();
 
         for e in entries(&file) {
-            if e.is_null() {
-                return Err(Unreadable::Unsupported);
+            if !e.is_object() {
+                skipped += 1;
+                continue;
             }
             if !(wanted(e, "projectId", filter.project_id)
                 && wanted(e, "marvinSessionId", filter.session_id))
@@ -422,9 +422,12 @@ impl CostFile {
                 continue;
             }
             if e.get("v").and_then(Value::as_f64) != Some(2.0) {
-                legacy_cost += number(e.get("costUsd"))?;
+                let (Some(cost), Some(at)) = (number(e.get("costUsd")), stamp(e.get("at"))) else {
+                    skipped += 1;
+                    continue;
+                };
+                legacy_cost += cost;
                 legacy_turns += 1;
-                let at = stamp(e.get("at"))?;
                 if from.is_empty() || at < from.as_str() {
                     from = at.to_string();
                 }
@@ -433,16 +436,19 @@ impl CostFile {
                 }
                 continue;
             }
-            let entry = read_entry(e)?;
+            let Some(entry) = read_entry(e) else {
+                skipped += 1;
+                continue;
+            };
             lifetime.fold(&entry);
             let day = &entry.at[..10];
             if day == today_key {
                 today.fold(&entry);
-                models_today.fold(&entry)?;
+                models_today.fold(&entry);
             }
             if js::date_parse(entry.at).is_some_and(|at| at >= week_cutoff) {
                 week.fold(&entry);
-                models_week.fold(&entry)?;
+                models_week.fold(&entry);
             }
             let at = *day_index.entry(day.to_string()).or_insert_with(|| {
                 days.push((day.to_string(), 0.0, 0));
@@ -450,6 +456,13 @@ impl CostFile {
             });
             days[at].1 += entry.sums[0];
             days[at].2 += 1;
+        }
+        if skipped > 0 {
+            let path = super::cost_path(data);
+            eprintln!(
+                "[cost] {}: {skipped} entries skipped, they cannot be read",
+                path.display()
+            );
         }
         days.sort_by(|a, b| a.0.cmp(&b.0));
         let daily: Vec<Value> = days
@@ -460,7 +473,6 @@ impl CostFile {
 
         let or_null = |key: &str| file.get(key).cloned().unwrap_or_default();
         let account = match filter.project_id.filter(|p| !p.is_empty()) {
-            Some(project) if inherited(project) => return Err(Unreadable::Unsupported),
             Some(project) => file
                 .get("accounts")
                 .and_then(|a| a.get(project))
@@ -468,17 +480,14 @@ impl CostFile {
                 .unwrap_or_default(),
             None => Value::Null,
         };
-        let windows: Vec<&Value> = match file.get("claudeRateLimits") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Object(map)) => map.values().collect(),
-            Some(_) => return Err(Unreadable::Unsupported),
-        };
+        let windows = file.get("claudeRateLimits").and_then(Value::as_object);
+        let windows: Vec<&Value> = windows.into_iter().flat_map(|m| m.values()).collect();
         let latest = match file.get("claudeRateLimitsLatestSet") {
             set if !json::truthy(set) => None,
-            Some(set) => match set.get("types") {
-                Some(Value::Array(types)) => Some(types.as_slice()),
-                _ => return Err(Unreadable::Unsupported),
-            },
+            Some(set) => set
+                .get("types")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
             None => None,
         };
         let legacy = if legacy_turns > 0 {
@@ -507,7 +516,7 @@ pub fn open_router_poll_due(data: &DataDir) -> bool {
         return false;
     };
     let Some(raw) = json::parse(&text) else {
-        return crate::jsonx::js_accepts(&text);
+        return false;
     };
     let has_key = raw
         .get("apiKey")

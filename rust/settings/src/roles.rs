@@ -188,6 +188,7 @@ fn write_map(path: PathBuf, field: &str, map: &Map<String, Value>) -> Result<(),
     {
         crate::mkdirs(dir)?;
     }
+    marvin_base::fsx::keep_unreadable(&path, |v| v[field].is_object());
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);

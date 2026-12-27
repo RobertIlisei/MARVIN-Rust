@@ -1,7 +1,6 @@
 //! `git-watch`: the commits made since the last look at a folder.
 
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,7 +21,14 @@ pub struct Commit {
 }
 
 fn git(ctx: &Ctx, args: &[&str], timeout: u64, max_bytes: u64) -> Option<String> {
-    let mut command = Command::new("git");
+    let mut command = marvin_base::spawn::command(
+        "git",
+        ctx.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str()),
+    );
     command
         .args(args)
         .env_clear()

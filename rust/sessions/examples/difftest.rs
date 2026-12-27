@@ -564,7 +564,6 @@ fn main() {
             Some(q) => match catch_unwind(AssertUnwindSafe(|| answer(&mut state, &q))) {
                 Ok(Ok(value)) => json!({ "ok": value }),
                 Ok(Err(Unreadable::Thrown(message))) => json!({ "threw": message }),
-                Ok(Err(Unreadable::Unsupported)) => json!({"unsupported": true}),
                 Err(_) => json!({"panicked": true}),
             },
         };

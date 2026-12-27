@@ -24,6 +24,9 @@ pub struct Config {
     pub guard: Guard,
     /// RUST-009: off unless `MARVIN_RUST_ALLOW_TURNS=1`.
     pub allow_turns: bool,
+    /// The separate app "MARVIN Rust" (`MARVIN_RUST_APP=1`): folders are
+    /// judged by their mark and `~/.claude` is only read.
+    pub app: bool,
     /// RUST-011: `MARVIN_RUST_TURNS=rust` runs the turn engine here and starts
     /// no original.
     pub rust_turns: bool,
@@ -142,12 +145,16 @@ impl Config {
         }
         let child_cwd = server_js.parent().unwrap_or(Path::new("/")).to_path_buf();
 
+        let app = env::var("MARVIN_RUST_APP").is_ok_and(|v| v == "1");
         let guard = Guard::new(&home, &data_dir, child_cwd);
+        let guard = if app { guard.in_app(&home) } else { guard };
         guard.check_own_registry()?;
 
         let allow_turns = env::var("MARVIN_RUST_ALLOW_TURNS").is_ok_and(|v| v == "1");
         if rust_turns {
-            turns::check_supervisor(&data_dir)?;
+            if !allow_turns {
+                turns::check_supervisor(&data_dir)?;
+            }
         } else if !allow_turns {
             turns::check_data_dir(&data_dir)?;
         }
@@ -163,6 +170,7 @@ impl Config {
             server_js,
             guard,
             allow_turns,
+            app,
             rust_turns,
         })
     }

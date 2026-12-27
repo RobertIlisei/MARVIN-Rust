@@ -11,10 +11,12 @@ use marvin_notes::plans::seed::{TickEvent, auto_tick_spine};
 use serde_json::{Value, json};
 
 use crate::Trees;
+use crate::git::nul_fields;
 use crate::git::status_path;
 use crate::git::{GitFail, Opts};
 use crate::lifecycle::count;
 use crate::paths::{canonical, join};
+use crate::worktrees::git_reason;
 use crate::worktrees::{Record, list_worktrees, text};
 
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -299,7 +301,10 @@ impl Trees {
                 continue;
             };
             let spec = format!("HEAD:{path}");
-            let base = self.git().or(work_dir, &["show", &spec], "").await;
+            let base = match self.git().run(work_dir, &["show", &spec]).await {
+                Err(e) if e.code.is_none() => continue,
+                out => out.unwrap_or_default(),
+            };
             if self
                 .git()
                 .run(work_dir, &["--literal-pathspecs", "checkout", "--", &path])
@@ -380,7 +385,17 @@ impl Trees {
             "-z",
             "--untracked-files=no",
         ];
-        let status = self.git().read_fields(work_dir, &status).await;
+        let status = match self.git().read(work_dir, &status).await {
+            Err(e) if e.code.is_none() => {
+                return MergeOutcome {
+                    ok: false,
+                    message: format!("Nothing merged: {}. Try again.", git_reason(&e)),
+                    slug: slug.into(),
+                    branch: String::new(),
+                };
+            }
+            out => out.map(|o| nul_fields(o.as_bytes())).unwrap_or_default(),
+        };
         let Some(w) = w else {
             return MergeOutcome {
                 ok: false,

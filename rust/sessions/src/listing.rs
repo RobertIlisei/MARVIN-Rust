@@ -212,8 +212,10 @@ fn first_user_message_in(head: &str) -> Result<Option<String>, Unreadable> {
         if !whole.get().starts_with('{') {
             return Ok(None);
         }
-        // A key that is not Unicode is the one thing this cannot name.
-        let Fields(fields) = serde_json::from_str(line).map_err(|_| Unreadable::Unsupported)?;
+        // A key that is not Unicode: the next line gets a chance.
+        let Ok(Fields(fields)) = serde_json::from_str(line) else {
+            continue;
+        };
         return Ok(fields
             .get("message")
             .filter(|m| m.get().starts_with('"'))

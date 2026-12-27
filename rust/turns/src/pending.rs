@@ -72,6 +72,7 @@ fn write(path: &Path, messages: Vec<Value>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| fsx::node_error(&e, "mkdir", dir))?;
     }
+    fsx::keep_unreadable(path, |v| v["messages"].is_array());
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);

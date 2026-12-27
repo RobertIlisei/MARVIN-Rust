@@ -262,6 +262,7 @@ async fn answer(side: &mut Side, q: &Value) -> Result<Value, String> {
                 .begin_turn_capture(&tab, s("turn"), s("cwd"), Limits::default())
                 .await
             {
+                trees.capture_ready(id).await;
                 side.captures.insert(s("turn").into(), id);
             }
             Value::Null

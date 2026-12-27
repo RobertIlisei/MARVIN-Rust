@@ -1,5 +1,6 @@
 //! `POST /api/chat`: one start at a time per tab, then the turn's stream.
 
+use marvin_base::spawn::StartAsync as _;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -237,16 +238,29 @@ fn join_running(
     ))
 }
 
-async fn has_commit(service: &TurnService, work_dir: &str) -> bool {
-    let mut git = tokio::process::Command::new("git");
+/// Only git's own answer says there is no commit to cut a tree from (no
+/// repository, or an empty one). A tab never falls back to the shared checkout,
+/// so anything else tries the worktree, whose failure refuses the tab.
+async fn has_commit(search_path: &str, work_dir: &str) -> bool {
+    let mut git =
+        tokio::process::Command::from(marvin_base::spawn::command("git", Some(search_path)));
     git.args(["-C", work_dir, "rev-parse", "--verify", "-q", "HEAD"])
-        .env("PATH", &service.config.search_path)
+        .env("PATH", search_path)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(std::time::Duration::from_secs(3), git.status()).await;
-    matches!(status, Ok(Ok(s)) if s.success())
+    let limit = std::time::Duration::from_secs(3);
+    let Ok(Ok(said)) = tokio::time::timeout(limit, git.start_output()).await else {
+        return true;
+    };
+    let no = match said.status.code() {
+        Some(1) => true,
+        Some(128) => String::from_utf8_lossy(&said.stderr).contains("not a git repository"),
+        _ => false,
+    };
+    !no
 }
 
 struct Tree {
@@ -358,7 +372,7 @@ async fn tree(
     } else {
         let wanted = match chat.text("tree") {
             Some(wanted) => wanted.to_string(),
-            None if has_commit(service, work_dir).await => "worktree".into(),
+            None if has_commit(&service.config.search_path, work_dir).await => "worktree".into(),
             None => "shared".into(),
         };
         // Only the word "shared" asks for the shared checkout.
@@ -616,4 +630,33 @@ async fn start(service: &TurnService, chat: Chat) -> Response<Body> {
     };
     tokio::spawn(engine.run_detached(turn, params));
     sse::turn(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    async fn with_git(script: &str) -> bool {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let git = root.path().join("git");
+        std::fs::write(&git, format!("#!/bin/sh\n{script}\n")).expect("a file");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("a mode");
+        let path = root.path().display().to_string();
+        has_commit(&path, &path).await
+    }
+
+    #[tokio::test]
+    async fn only_git_saying_so_puts_a_new_tab_in_the_shared_checkout() {
+        assert!(with_git("exit 0").await);
+        assert!(!with_git("exit 1").await);
+        assert!(!with_git("echo 'fatal: not a git repository' >&2; exit 128").await);
+        assert!(with_git("echo 'fatal: unsafe repository' >&2; exit 128").await);
+        assert!(with_git("kill -TERM $$").await);
+        assert!(has_commit("/nothing-here", "/").await);
+        let asked = std::time::Instant::now();
+        assert!(with_git("exec /bin/sleep 10").await);
+        // The wait a new tab's first message can hit before its turn starts.
+        assert!(asked.elapsed() >= std::time::Duration::from_secs(3));
+    }
 }

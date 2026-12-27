@@ -78,10 +78,21 @@ final class StatusBarController {
         // the window forward (Things 3 / Slack / 1Password pattern).
         let button = item.button
         button?.target = self
+#if MARVIN_RUST
+        // A mark beside the icon, so the two apps' items are told apart.
+        item.length = NSStatusItem.variableLength
+        button?.title = "R"
+        button?.imagePosition = .imageLeading
+#endif
         button?.action = #selector(handleClick(_:))
         button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+#if MARVIN_RUST
+        button?.toolTip = "MARVIN Rust"
+        button?.setAccessibilityLabel("MARVIN Rust")
+#else
         button?.toolTip = "MARVIN"
         button?.setAccessibilityLabel("MARVIN")
+#endif
         button?.setAccessibilityValue("idle")
 
         // Resolve the idle image. NSImage(named:) walks the main
@@ -114,7 +125,11 @@ final class StatusBarController {
                 let bridge = MarvinBridge.shared
                 let today = bridge.costSummary.map { String(format: "$%.2f today", $0.today) } ?? ""
                 let project = bridge.projectName.map { " · \($0)" } ?? ""
+#if MARVIN_RUST
+                button?.toolTip = "MARVIN Rust" + (today.isEmpty ? "" : " — \(today)") + project
+#else
                 button?.toolTip = "MARVIN" + (today.isEmpty ? "" : " — \(today)") + project
+#endif
                 setActive(bridge.isBusy)
             }
         }

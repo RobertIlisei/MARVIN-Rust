@@ -110,6 +110,22 @@ pub fn session_context(
             reserved.join(", ")
         )
     };
+    let unanswered = if setup
+        .and_then(|s| s.get("gitUnanswered"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let left_out = if list(setup, "symlinked").is_empty() {
+            "nothing was symlinked or copied"
+        } else {
+            "no file was copied"
+        };
+        format!(
+            " Git did not say which files are ignored, so {left_out} into this worktree; the next tab asks again. Say so if a dependency or an env file is missing."
+        )
+    } else {
+        String::new()
+    };
     let path = text("path");
     let ports = port_base(path).map_or_else(String::new, |base| {
         format!(
@@ -118,7 +134,7 @@ pub fn session_context(
         )
     });
     Some(format!(
-        "You are working in an isolated git worktree at {path} on branch {} (cut from {}). The project checkout at {work_dir} is read-only from this tab; edits belong in the worktree, relative paths already resolve there; the same tracked files exist in both, so name files by their worktree path, not the main checkout's. Reading from the main checkout is allowed; a command that writes into it raises a confirm. Commit on this branch — the user merges.{prepared}{sparse}{not_applied}{ports} The backlog under THIS worktree's .marvin/backlog is a stale snapshot: use backlog_list / backlog_add / backlog_claim, which read the live store. Other tabs run at the same time — before fixing something you found on your own, check backlog_list for a matching item marked doing (another tab holds it), and claim the item you take.",
+        "You are working in an isolated git worktree at {path} on branch {} (cut from {}). The project checkout at {work_dir} is read-only from this tab; edits belong in the worktree, relative paths already resolve there; the same tracked files exist in both, so name files by their worktree path, not the main checkout's. Reading from the main checkout is allowed; a command that writes into it raises a confirm. Commit on this branch — the user merges.{prepared}{sparse}{not_applied}{unanswered}{ports} The backlog under THIS worktree's .marvin/backlog is a stale snapshot: use backlog_list / backlog_add / backlog_claim, which read the live store. Other tabs run at the same time — before fixing something you found on your own, check backlog_list for a matching item marked doing (another tab holds it), and claim the item you take.",
         text("branch"),
         js::slice_to(text("base"), 7),
     ))
@@ -190,6 +206,20 @@ impl TurnHost for Host {
                 *lock(&self.capture) = capture;
             }
             self.dequeue();
+        })
+    }
+
+    fn before_change(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let capture = lock(&self.capture).clone();
+            if let Some(capture) = capture {
+                let stopped = Box::pin(self.turn.abort_signal());
+                self.engine
+                    .parts
+                    .trees
+                    .await_capture(capture, stopped)
+                    .await;
+            }
         })
     }
 
@@ -513,10 +543,15 @@ impl Engine {
         let change =
             lock(&self.activities).set(&turn.session, &turn.turn, "thinking", None, js::now_ms());
         self.announce_activity(&turn, change);
+        let refused = self
+            .parts
+            .runner
+            .refusal(&params.cwd, params.work_dir.as_deref());
         let tab_tree = params
             .work_dir
             .as_ref()
-            .filter(|w| !w.is_empty() && **w != params.cwd);
+            .filter(|w| !w.is_empty() && **w != params.cwd)
+            .filter(|_| refused.is_none());
         if let Some(work_dir) = tab_tree {
             self.parts
                 .around
@@ -559,7 +594,13 @@ impl Engine {
         };
         // Its own task: a fault in it ends this turn, not the engine.
         let (runner, to_runner) = (self.parts.runner.clone(), host.clone());
-        let finished = tokio::spawn(async move { runner.run(run, to_runner).await }).await;
+        let finished = tokio::spawn(async move {
+            match refused {
+                Some(why) => RunResult::failed(why),
+                None => runner.run(run, to_runner).await,
+            }
+        })
+        .await;
         // Read before the aborts below, which are the engine's and not a Stop.
         let mut stopped = turn.aborted();
         let mut result = finished.unwrap_or_else(|e| {

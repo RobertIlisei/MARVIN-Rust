@@ -53,6 +53,7 @@ pub fn write_plan_state(
         return Err("state must be a JSON object".into());
     }
     let serialized = json::stringify(state);
+    marvin_base::fsx::keep_unreadable(&path, Value::is_object);
     if serialized.len() > PLAN_STATE_MAX_BYTES {
         return Err(format!("state exceeds {PLAN_STATE_MAX_BYTES} bytes"));
     }

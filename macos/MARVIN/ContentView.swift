@@ -154,7 +154,11 @@ import SwiftUI
                 buildTaskOpen = true
             }
         }
+#if MARVIN_RUST
+        .navigationTitle(bridge.webTitle.map { "\($0) — MARVIN Rust" } ?? RustApp.name)
+#else
         .navigationTitle(bridge.webTitle ?? "MARVIN")
+#endif
         .navigationSubtitle(composeSubtitle())
         // ADR-0107 — the dock badge counts confirms and questions waiting
         // across EVERY session of the project, from the session registry.
@@ -245,6 +249,21 @@ import SwiftUI
                 }
                 } // end else (project active)
             case .offline(let reason):
+#if MARVIN_RUST
+                StartupOfflineView(
+                    text: StartupScreenText.offline(
+                        isBundled: SidecarManager.shared.isBundled,
+                        logPath: "~/Library/Logs/MARVIN Rust/engine.log",
+                        engine: SidecarManager.shared.engineState
+                    ),
+                    reason: reason,
+                    canStartSidecar: SidecarDevLauncher.binaryPath != nil,
+                    onRestartEngine: { SidecarManager.shared.restart() },
+                    onShowLog: revealSidecarLog,
+                    onStartSidecar: SidecarDevLauncher.start,
+                    onRetry: { Task { await health.refreshNow() } }
+                )
+#else
                 StartupOfflineView(
                     text: StartupScreenText.offline(
                         isBundled: SidecarManager.shared.isBundled,
@@ -258,6 +277,7 @@ import SwiftUI
                     onStartSidecar: SidecarDevLauncher.start,
                     onRetry: { Task { await health.refreshNow() } }
                 )
+#endif
             }
         }
     }

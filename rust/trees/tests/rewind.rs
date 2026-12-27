@@ -13,7 +13,9 @@ use marvin_base::js;
 use marvin_base::paths::DataDir;
 use marvin_sessions::meta::{self, Seed};
 use marvin_sessions::transcript;
-use marvin_trees::rewind::{BEFORE_DEADLINE, MAX_INTERVALS, Scope, Stop, Tab};
+use marvin_trees::rewind::{
+    BEFORE_DEADLINE, MAX_INTERVALS, Scope, Stop, Tab, Waited, user_has_hooks,
+};
 use marvin_trees::rewind_git::Limits;
 use serde_json::{Value, json};
 
@@ -106,8 +108,20 @@ async fn start(repo: &Repo, sid: &str, id: &str, how: &Turn<'_>) -> Option<u64> 
     }
     append(repo, sid, started);
     let cwd = how.cwd.map_or_else(|| repo.dir.clone(), str::to_string);
-    repo.begin_turn_capture(&tab_of(sid), id, &cwd, Limits::default())
-        .await
+    ready(
+        repo,
+        repo.begin_turn_capture(&tab_of(sid), id, &cwd, Limits::default())
+            .await,
+    )
+    .await
+}
+
+/// The capture with its first snapshot recorded or given up, as a write finds it.
+async fn ready(repo: &Repo, capture: Option<u64>) -> Option<u64> {
+    if let Some(id) = capture {
+        repo.capture_ready(id).await;
+    }
+    capture
 }
 
 async fn finish(repo: &Repo, sid: &str, id: &str, how: &Turn<'_>, capture: Option<u64>) {
@@ -590,7 +604,7 @@ async fn a_failed_snapshot_leaves_no_file_rewind_and_the_turn_goes_on() {
     let capture = repo
         .begin_turn_capture(&tab_of(sid), "t1", &repo.dir, limits)
         .await;
-    end(&repo, capture).await;
+    end(&repo, ready(&repo, capture).await).await;
     append(&repo, sid, json!({"type": "turn.user", "message": "m"}));
     append(&repo, sid, json!({"type": "turn.started", "turnId": "t1"}));
     let shown = preview(&repo, sid, "t1").await;
@@ -709,8 +723,172 @@ fn age(repo: &Repo, rel: &str) {
 }
 
 async fn open(repo: &Repo, sid: &str, turn_id: &str) -> Option<u64> {
-    repo.begin_turn_capture(&tab_of(sid), turn_id, &repo.dir, Limits::default())
+    ready(
+        repo,
+        repo.begin_turn_capture(&tab_of(sid), turn_id, &repo.dir, Limits::default())
+            .await,
+    )
+    .await
+}
+
+/// A capture that is not waited for.
+async fn start_beside(repo: &Repo, sid: &str, turn_id: &str, deadline: Duration) -> u64 {
+    let limits = Limits {
+        deadline,
+        ..Limits::default()
+    };
+    repo.begin_turn_capture(&tab_of(sid), turn_id, &repo.dir, limits)
         .await
+        .unwrap()
+}
+
+/// A `git add` that takes `seconds`, so every capture here does.
+fn slow_checkout(repo: &Repo, seconds: u32) {
+    slow_filter(repo, seconds);
+    put(repo, "big.slow", "before\n");
+}
+
+fn mark_turn(repo: &Repo, sid: &str, turn_id: &str) {
+    append(repo, sid, json!({"type": "turn.user", "message": "m"}));
+    append(
+        repo,
+        sid,
+        json!({"type": "turn.started", "turnId": turn_id}),
+    );
+}
+
+#[tokio::test]
+async fn the_turn_starts_at_once_and_a_write_finds_the_checkout_as_it_was() {
+    let repo = repo();
+    let sid = "s-beside";
+    tab(&repo, sid);
+    slow_checkout(&repo, 2);
+    let started = Instant::now();
+    let capture = start_beside(&repo, sid, "t1", Duration::from_secs(15)).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // Two calls of one turn wait on the same snapshot.
+    let (one, two) = tokio::join!(
+        repo.await_before_snapshot(capture, std::future::pending()),
+        repo.await_before_snapshot(capture, std::future::pending()),
+    );
+    assert_eq!((one, two), (Some(Waited::Taken), Some(Waited::Taken)));
+    assert!(started.elapsed() > Duration::from_millis(1500));
+    assert_eq!(
+        repo.await_before_snapshot(capture, std::future::pending())
+            .await,
+        None
+    );
+    put(&repo, "a.txt", "written by the turn\n");
+    mark_turn(&repo, sid, "t1");
+    end(&repo, Some(capture)).await;
+    repo.git(&["config", "--unset", "filter.slow.clean"]);
+    let shown = preview(&repo, sid, "t1").await;
+    assert!(
+        shown["files"]["changes"].to_string().contains("a.txt"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_says_why_it_has_no_snapshot() {
+    let repo = repo();
+    let sid = "s-late";
+    tab(&repo, sid);
+    slow_checkout(&repo, 4);
+    let capture = start_beside(&repo, sid, "t1", Duration::from_secs(1)).await;
+    assert_eq!(
+        repo.await_before_snapshot(capture, std::future::pending())
+            .await,
+        Some(Waited::Voided)
+    );
+    mark_turn(&repo, sid, "t1");
+    end(&repo, Some(capture)).await;
+    repo.git(&["config", "--unset", "filter.slow.clean"]);
+    let shown = preview(&repo, sid, "t1").await;
+    assert!(
+        shown["files"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not ready within 1 s"),
+        "{shown}"
+    );
+    assert!(!marvin_refs(&repo).iter().any(|r| r.contains("t1-pre")));
+}
+
+#[tokio::test]
+async fn a_stopped_turn_ends_the_wait_at_once() {
+    let repo = repo();
+    let sid = "s-stop";
+    tab(&repo, sid);
+    slow_checkout(&repo, 5);
+    let capture = start_beside(&repo, sid, "t1", Duration::from_secs(15)).await;
+    let started = Instant::now();
+    assert_eq!(
+        repo.await_before_snapshot(capture, std::future::ready(()))
+            .await,
+        Some(Waited::Stopped)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    end(&repo, Some(capture)).await;
+}
+
+#[tokio::test]
+async fn restores_no_files_while_another_first_snapshot_is_being_taken() {
+    let repo = repo();
+    tab(&repo, "s-mine");
+    tab(&repo, "s-theirs");
+    turn(&repo, "s-mine", "t1", || {
+        put(&repo, "a.txt", "by my turn\n")
+    })
+    .await;
+    slow_checkout(&repo, 3);
+    // Their turn is not in the live registry: the capture alone has to refuse.
+    let theirs = start_beside(&repo, "s-theirs", "u1", Duration::from_secs(15)).await;
+    let refused = apply(&repo, "s-mine", "t1", Scope::Files, "").await;
+    assert_eq!(code(refused), "shared-busy");
+    assert_eq!(read(&repo.dir, "a.txt"), "by my turn\n");
+    repo.capture_ready(theirs).await;
+    end(&repo, Some(theirs)).await;
+}
+
+#[tokio::test]
+async fn the_second_of_two_turns_writes_after_both_snapshots() {
+    let repo = repo();
+    let sid = "s-two";
+    tab(&repo, sid);
+    slow_checkout(&repo, 1);
+    let first = start_beside(&repo, sid, "t1", Duration::from_secs(15)).await;
+    repo.await_before_snapshot(first, std::future::pending())
+        .await;
+    put(&repo, "big.slow", "after one\n");
+    let closing = repo.end_turn_capture(first);
+    let second = start_beside(&repo, sid, "t2", Duration::from_secs(15)).await;
+    assert_eq!(
+        repo.await_before_snapshot(second, std::future::pending())
+            .await,
+        Some(Waited::Taken)
+    );
+    assert!(marvin_refs(&repo).iter().any(|r| r.contains("t1-post")));
+    if let Some(closing) = closing {
+        closing.await.unwrap();
+    }
+    end(&repo, Some(second)).await;
+}
+
+#[test]
+fn a_hook_of_the_users_holds_the_turn() {
+    let repo = repo();
+    let file = std::path::Path::new(&repo.dir).join("settings.json");
+    assert!(!user_has_hooks(&file));
+    let seen = |text: &str| {
+        fs::write(&file, text).unwrap();
+        user_has_hooks(&file)
+    };
+    assert!(!seen("{}"));
+    assert!(!seen(r#"{"hooks":{"PreToolUse":[]}}"#));
+    assert!(seen(r#"{"hooks":{"PostToolUse":[{}]}}"#));
+    assert!(seen(r#"{"hooks":{"UserPromptSubmit":[{}]}}"#));
+    assert!(seen("not json"));
 }
 
 #[tokio::test]

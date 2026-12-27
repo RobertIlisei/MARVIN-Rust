@@ -164,7 +164,9 @@ impl Normaliser {
 
 /// Variables that belong to how the bench starts an engine, not to the engine.
 fn harness(name: &str) -> bool {
-    name.starts_with("NEXT_")
+    // PWD and SHLVL come from the shell that starts a `--against` engine.
+    ["PWD", "SHLVL"].contains(&name)
+        || name.starts_with("NEXT_")
         || name.starts_with("__")
         || name.starts_with("FAKE_CLAUDE_")
         || ["TURBOPACK", "NODE_ENV", "HOSTNAME", "MARVIN_RUST_DATA_DIR"].contains(&name)
@@ -176,8 +178,18 @@ pub fn program(text: &str) -> (Vec<String>, Vec<String>) {
     let (mut ordered, mut loose) = (Vec::new(), Vec::new());
     let mut asked: Vec<Value> = Vec::new();
     let mut answers: Vec<(u64, String)> = Vec::new();
+    // The host names its first request as it likes: by chance, or by counting
+    // from the start of each program.
+    let mut first_request = Value::Null;
+    // The program runs from the bench's own folder, and an engine may put the
+    // program's folder first on its path.
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(format!("{}:", p.parent()?.display())))
+        .unwrap_or_default();
     let flush = |answers: &mut Vec<(u64, String)>, ordered: &mut Vec<String>| {
-        // Callbacks of one event run at once: their answers in request order.
+        // Callbacks of one event run at once: their answers in request order,
+        // after the last of their requests.
         answers.sort();
         ordered.extend(answers.drain(..).map(|a| a.1));
     };
@@ -192,13 +204,20 @@ pub fn program(text: &str) -> (Vec<String>, Vec<String>) {
                 ordered.push(format!("cwd {}", entry["cwd"]));
                 for (name, value) in entry["env"].as_object().into_iter().flatten() {
                     if !harness(name) {
-                        ordered.push(format!("env {name}={}", value.as_str().unwrap_or_default()));
+                        let mut value = value.as_str().unwrap_or_default();
+                        if name == "PATH" && !beside.is_empty() {
+                            value = value.strip_prefix(&beside).unwrap_or(value);
+                        }
+                        ordered.push(format!("env {name}={value}"));
                     }
                 }
             }
             "in" if line["type"] == "control_request" => {
                 if line["request"]["subtype"] == "initialize" {
-                    ordered.push(format!("in {line}"));
+                    first_request = line["request_id"].clone();
+                    ordered.push(
+                        format!("in {line}").replace(&first_request.to_string(), "\"<init>\""),
+                    );
                 } else {
                     asked.push(line["request_id"].clone());
                     loose.push(format!("in {}", line["request"]));
@@ -216,14 +235,20 @@ pub fn program(text: &str) -> (Vec<String>, Vec<String>) {
                 if line["type"] == "control_response"
                     && asked.contains(&line["response"]["request_id"]) => {}
             kind => {
-                flush(&mut answers, &mut ordered);
+                if !(kind == "out" && line["request"]["subtype"] == "hook_callback") {
+                    flush(&mut answers, &mut ordered);
+                }
                 let mut shown = entry.clone();
                 if let Some(o) = shown.as_object_mut() {
                     o.remove("seq");
                     o.remove("ev");
                 }
                 let shown = if line.is_null() { shown } else { line.clone() };
-                ordered.push(format!("{kind} {shown}"));
+                let mut shown = format!("{kind} {shown}");
+                if shown.contains("control_response") && !first_request.is_null() {
+                    shown = shown.replace(&first_request.to_string(), "\"<init>\"");
+                }
+                ordered.push(shown);
             }
         }
     }
@@ -274,6 +299,10 @@ fn walk(root: &Path, at: &Path, files: &mut BTreeMap<String, Vec<String>>) {
             .strip_prefix(root)
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        // The Rust engine's claim on the data folder (RUST-011).
+        if name == "data/engine.lock" {
+            continue;
+        }
         if name.ends_with("/.git") && path.is_dir() {
             continue;
         }
@@ -364,6 +393,32 @@ mod tests {
             out,
             [r#"{"id":"<id1>","at":"<time>","durationMs":<n>,"text":"5 ms, 127.0.0.1:$PORT"}"#]
         );
+    }
+
+    #[test]
+    fn answers_to_callbacks_that_run_at_once_may_come_in_any_order() {
+        let ask = |n: u8, what: &str| {
+            format!(
+                r#"{{"ev":"out","line":{{"type":"control_request","request_id":"req-{n}","request":{{"subtype":"{what}"}}}}}}"#
+            )
+        };
+        let answer = |n: u8, said: &str| {
+            format!(
+                r#"{{"ev":"in","line":{{"type":"control_response","response":{{"request_id":"req-{n}","response":"{said}"}}}}}}"#
+            )
+        };
+        let read = |lines: &[String]| program(&lines.join("\n")).0;
+        let hook = "hook_callback";
+        let at_once = [ask(1, hook), ask(2, hook), answer(1, "a"), answer(2, "b")];
+        let between = [ask(1, hook), answer(1, "a"), ask(2, hook), answer(2, "b")];
+        let swapped = [ask(1, hook), ask(2, hook), answer(2, "b"), answer(1, "a")];
+        assert_eq!(read(&at_once), read(&between));
+        assert_eq!(read(&at_once), read(&swapped));
+        let other = [ask(1, hook), ask(2, hook), answer(1, "b"), answer(2, "a")];
+        assert_ne!(read(&at_once), read(&other));
+        let waited = [ask(1, hook), answer(1, "a"), ask(2, "can_use_tool")];
+        let late = [ask(1, hook), ask(2, "can_use_tool"), answer(1, "a")];
+        assert_ne!(read(&waited), read(&late));
     }
 
     #[test]

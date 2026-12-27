@@ -4,6 +4,8 @@
 //! [`runtime`] wakes it from the session feed and runs the queue's opener and
 //! the merge pass; this module reaches that through [`Loop`].
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod actions;
 pub mod control;
 pub mod dispatch;

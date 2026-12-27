@@ -10,6 +10,7 @@ use axum::http::{HeaderValue, Response, StatusCode, header, request};
 use bytes::Bytes;
 use marvin_base::js;
 use marvin_settings::auth::Secret;
+use marvin_settings::models::SignIn;
 use marvin_settings::routes::{self as settings, Reply};
 use marvin_settings::{Cache, Ctx, Http, HttpError, SystemKeychain};
 use serde_json::Value;
@@ -36,7 +37,10 @@ static CLIENT: LazyLock<Option<reqwest::Client>> =
 static DIRECT: LazyLock<Option<reqwest::Client>> =
     LazyLock::new(|| client(reqwest::redirect::Policy::none()));
 
-struct Net(tokio::runtime::Handle);
+struct Net {
+    handle: tokio::runtime::Handle,
+    search_path: String,
+}
 
 impl Http for Net {
     fn get(
@@ -63,13 +67,47 @@ impl Http for Net {
         }
         // A model route reads the settings from inside its own async run.
         tokio::task::block_in_place(|| {
-            self.0.block_on(async {
+            self.handle.block_on(async {
                 let response = request.send().await.map_err(failed)?;
                 let status = response.status().as_u16();
                 let body = response.bytes().await.map_err(failed)?;
                 Ok((status, body.to_vec()))
             })
         })
+    }
+
+    fn refresh_elsewhere(&self, ctx: &Ctx, asked: SignIn) -> bool {
+        let (data_dir, home, cwd, env, macos) = (
+            ctx.data_dir.to_path_buf(),
+            ctx.home.to_path_buf(),
+            ctx.cwd.to_path_buf(),
+            ctx.env.clone(),
+            ctx.macos,
+        );
+        let (handle, search_path) = (self.handle.clone(), self.search_path.clone());
+        // Not a thread of the runtime: a stop does not wait for the network.
+        std::thread::Builder::new()
+            .spawn(move || {
+                let keychain = SystemKeychain {
+                    search_path: search_path.clone(),
+                };
+                let http = Net {
+                    handle,
+                    search_path,
+                };
+                let ctx = Ctx {
+                    data_dir: &data_dir,
+                    home: &home,
+                    cwd: &cwd,
+                    env: &env,
+                    macos,
+                    keychain: &keychain,
+                    http: &http,
+                    cache: &CACHE,
+                };
+                marvin_settings::models::refresh_models(&ctx, asked);
+            })
+            .is_ok()
     }
 }
 
@@ -95,7 +133,10 @@ pub fn with_ctx<T>(
     let keychain = SystemKeychain {
         search_path: config.search_path.clone(),
     };
-    let http = Net(handle);
+    let http = Net {
+        handle,
+        search_path: config.search_path.clone(),
+    };
     work(&Ctx {
         data_dir: &config.data_dir,
         home: &config.home,

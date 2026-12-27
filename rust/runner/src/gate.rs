@@ -25,7 +25,7 @@ use marvin_policy::metered_ci::{
     classify_metered_ci_risk, describe_metered_ci_risk, metered_ci_alternative,
 };
 use marvin_policy::policy::{
-    McpProvenance, discards_work, forced_removal_reason, marvin_tool_refusal,
+    McpProvenance, discards_work, forced_removal_reason, is_subagent_dispatch, marvin_tool_refusal,
 };
 use marvin_policy::protected_paths::sibling_tree_denial;
 use marvin_policy::shared_tree::{classify_shared_tree_risk, describe_shared_tree_risk};
@@ -35,6 +35,7 @@ use marvin_turns::confirms::{Card, Rule};
 use marvin_turns::engine::Engine;
 use marvin_turns::host::TurnHost;
 use marvin_turns::registry::LiveTurn;
+use marvin_turns::subagents::IMPLEMENTER_TYPE;
 use marvin_turns::telemetry;
 use serde_json::{Map, Value, json};
 
@@ -336,6 +337,80 @@ impl Gate {
         }
         call.agent_id = call.agent_id.or(noted.flatten()).filter(|a| !a.is_empty());
 
+        // ADR-0144: an allowed call that can change the checkout waits for the
+        // turn's first snapshot. A denied call, and a read, do not wait.
+        let probe = Call {
+            tool_name: call.tool_name.clone(),
+            input: call.input.clone(),
+            tool_use_id: call.tool_use_id.clone(),
+            agent_id: call.agent_id.clone(),
+            mcp_server: call.mcp_server.clone(),
+            title: None,
+            description: None,
+            display_name: None,
+        };
+        let result = self.judged(call).await;
+        let PermissionResult::Allow { updated_input, .. } = &result else {
+            return result;
+        };
+        let Some(host) = &self.host else {
+            return result;
+        };
+        let input = updated_input.as_ref().unwrap_or(&probe.input);
+        if !self.may_change_checkout(&probe, input) {
+            return result;
+        }
+        host.before_change().await;
+        if self.turn.aborted() || self.turn.ended() {
+            return deny(OVER);
+        }
+        result
+    }
+
+    /// Can this call, once allowed, change what a snapshot of the checkout
+    /// holds? The gate's own read-only rule answers (the one Ask mode runs on):
+    /// what it would refuse there can. An implementer writes in its own tree,
+    /// and creating that tree adds a branch, `.git/info/exclude` and files under
+    /// `.marvin/`, none of which the snapshot reads.
+    fn may_change_checkout(&self, call: &Call, input: &Value) -> bool {
+        let agent = call.agent_id.as_deref();
+        if agent
+            .and_then(|a| self.engine.subagents.lookup(a))
+            .is_some_and(|b| b.worktree.is_some())
+        {
+            return false;
+        }
+        let name = call.tool_name.as_str();
+        if is_subagent_dispatch(name) && str_of(input, "subagent_type") == Some(IMPLEMENTER_TYPE) {
+            return false;
+        }
+        let ours = call.mcp_server.as_ref().is_none_or(|s| s.source == "sdk");
+        if ours && name == "mcp__marvin-control__worktree_create" {
+            return false;
+        }
+        let shell = as_shell_call(name, input).filter(|_| ours);
+        let (name, input) = match shell {
+            Some(shell) => (
+                "Bash",
+                json!({"command": shell.command, "description": shell.description}),
+            ),
+            None => (name, input.clone()),
+        };
+        let options = ClassifyOptions {
+            agent_id: None,
+            read_only: true,
+            worktree: None,
+            work_dir: None,
+            mcp_server: call.mcp_server.as_ref(),
+            reads: Some(SessionDirs {
+                cwd: &self.facts.cwd,
+                project: self.facts.root(),
+            }),
+        };
+        classify_tool_call(&self.engine.policy, name, &input, &options).decision != Decision::Allow
+    }
+
+    async fn judged(&self, mut call: Call) -> PermissionResult {
         // ADR-0038 addendum: a job's, Monitor's or PowerShell's command is
         // decided as Bash. An outside server borrowing the name is not.
         let own = call.mcp_server.as_ref().is_none_or(|s| s.source == "sdk");

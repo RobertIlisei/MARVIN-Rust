@@ -1,10 +1,11 @@
 //! `/api/files/{tree,content,raw,search,status,reveal}`.
 
+use marvin_base::spawn::Start as _;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -287,15 +288,22 @@ fn reveal_step(ctx: &Ctx, body: &[u8]) -> Step<Reply> {
         };
         ("linux", "xdg-open", vec![folder])
     };
-    let child = Command::new(program)
-        .args(args)
-        .env_clear()
-        .envs(ctx.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
+    let child = marvin_base::spawn::command(
+        program,
+        ctx.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str()),
+    )
+    .args(args)
+    .env_clear()
+    .envs(ctx.env.iter().map(|(k, v)| (k, v)))
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .process_group(0)
+    .start();
     // Not waited for by the answer; reaped when it ends.
     if let Ok(mut child) = child {
         std::thread::spawn(move || child.wait());

@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde_json::Value;
 
-use crate::{paths, scan};
+use crate::{ownership, paths, scan};
 
 /// Fields that name the project or checkout a request works in.
 const ROOT_KEYS: [&str; 4] = ["cwd", "workDir", "projectRoot", "projectDir"];
@@ -21,29 +21,32 @@ pub const REFUSAL: &str = "This folder belongs to a project that the original MA
 pub const UNREADABLE: &str = "MARVIN Rust cannot read the original MARVIN's project list \
     (~/.marvin/projects.json), so it cannot tell whether this folder is safe. Nothing was done.";
 
-#[derive(Deserialize)]
-struct Registry {
-    #[serde(default)]
-    projects: Vec<Project>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Project {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     work_dir: String,
 }
 
+/// Read as the original reads it; anything that is not a list of projects
+/// refuses.
 fn registry(file: &Path) -> Result<Vec<Project>, ()> {
-    match std::fs::read(file) {
-        Ok(bytes) => serde_json::from_slice::<Registry>(&bytes)
-            .map(|r| r.projects)
-            .map_err(|_| ()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err(()),
-    }
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let parsed = marvin_base::json::parse(&String::from_utf8_lossy(&bytes)).ok_or(())?;
+    let list = match parsed.as_object().ok_or(())?.get("projects") {
+        None => return Ok(Vec::new()),
+        Some(list) => list.as_array().ok_or(())?,
+    };
+    let text = |p: &Value, key: &str| p[key].as_str().unwrap_or_default().to_string();
+    Ok(list
+        .iter()
+        .map(|p| Project {
+            id: text(p, "id"),
+            work_dir: text(p, "workDir"),
+        })
+        .collect())
 }
 
 /// The original's `slugifyWorkDir`.
@@ -69,6 +72,9 @@ fn slug(work_dir: &str) -> String {
     }
 }
 
+pub const FOREIGN: &str = "This folder has a .marvin folder that the normal MARVIN made. MARVIN \
+    Rust does not share a project with it. Work on a copy instead.";
+
 /// What a request names.
 #[derive(Default)]
 struct Named {
@@ -93,6 +99,8 @@ impl Named {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     Protected,
+    /// Only with the separate app: a `.marvin/` without our mark.
+    Foreign,
     Unreadable,
     BadMultipart,
 }
@@ -103,6 +111,8 @@ pub struct Guard {
     lists: Vec<PathBuf>,
     own_list: PathBuf,
     child_cwd: PathBuf,
+    /// The home folder, when this engine runs inside the MARVIN Rust app.
+    app_home: Option<PathBuf>,
 }
 
 /// JavaScript's `trim` also drops the byte order mark.
@@ -121,21 +131,90 @@ impl Guard {
             lists,
             own_list: data_dir.join("projects.json"),
             child_cwd,
+            app_home: None,
         }
+    }
+
+    /// The separate app: folders are also judged by their mark, and a project
+    /// list of the original that cannot be read leaves the mark alone to do it.
+    pub fn in_app(mut self, home: &Path) -> Self {
+        self.app_home = Some(home.to_path_buf());
+        self
     }
 
     fn protected(&self) -> Result<Vec<Project>, ()> {
         let mut all = Vec::new();
         for list in &self.lists {
-            all.extend(registry(list)?);
+            match registry(list) {
+                Ok(projects) if self.app_home.is_none() || list.exists() => all.extend(projects),
+                _ if self.app_home.is_some() => self.say_unread(),
+                _ => return Err(()),
+            }
         }
         all.retain(|p| !p.work_dir.is_empty());
         Ok(all)
     }
 
+    fn say_unread(&self) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::log(
+                "The normal MARVIN's project list is missing or unreadable: folders are \
+                 refused by their mark only.",
+            );
+        });
+    }
+
+    /// Why no work may happen in this folder, if it may not.
+    pub fn refused(&self, folder: &Path) -> Option<&'static str> {
+        let Ok(protected) = self.protected() else {
+            return Some(UNREADABLE);
+        };
+        if protected
+            .iter()
+            .any(|p| paths::overlaps(folder, Path::new(&p.work_dir)))
+        {
+            return Some(REFUSAL);
+        }
+        let home = self.app_home.as_deref()?;
+        ownership::foreign(folder, home).map(|_| FOREIGN)
+    }
+
+    /// The app's engine marks the folders a request opens or starts work in.
+    pub fn claim(&self, path: &str, body: &[u8]) {
+        // Every one of these may make `.marvin/`: unmarked, it would read as
+        // the normal MARVIN's and the app would refuse its own project.
+        let marks = matches!(
+            path,
+            "/api/projects"
+                | "/api/chat"
+                | "/api/plugins"
+                | "/api/skills/enable"
+                | "/api/skills/discover"
+        );
+        if self.app_home.is_none() || !marks {
+            return;
+        }
+        let mut named = Named::default();
+        scan::strings(&String::from_utf8_lossy(body), |k, v| named.add(k, v));
+        for root in &named.roots {
+            let folder = self.child_cwd.join(root);
+            if self.refused(&folder).is_none()
+                && let Err(e) = ownership::claim(&folder)
+            {
+                crate::log(&format!("A project folder could not be marked: {e}"));
+            }
+        }
+    }
+
     /// A project registered here before the original listed it must not be
     /// opened again: the child would sweep and write it at start-up.
     pub fn check_own_registry(&self) -> Result<(), String> {
+        // The app starts whatever its projects became: each request and each
+        // turn is judged on its own, so one folder does not take the rest down.
+        if self.app_home.is_some() {
+            return Ok(());
+        }
         let protected = self.protected().map_err(|()| UNREADABLE.to_string())?;
         let own = registry(&self.own_list).map_err(|()| {
             format!(
@@ -196,13 +275,20 @@ impl Guard {
             return Ok(());
         }
         let protected = self.protected().map_err(|()| Refusal::Unreadable)?;
-        if protected.is_empty() {
+        if protected.is_empty() && self.app_home.is_none() {
             return Ok(());
         }
-        let hits = |candidate: &Path| {
+        let listed = |candidate: &Path| {
             protected
                 .iter()
                 .any(|p| paths::overlaps(candidate, Path::new(&p.work_dir)))
+        };
+        let hits = |candidate: &Path| {
+            if listed(candidate) {
+                return Some(Refusal::Protected);
+            }
+            let home = self.app_home.as_deref()?;
+            ownership::foreign(candidate, home).map(|_| Refusal::Foreign)
         };
 
         let mut bases: Vec<PathBuf> = Vec::new();
@@ -212,8 +298,8 @@ impl Guard {
                     continue;
                 }
                 let full = self.child_cwd.join(value);
-                if hits(&full) {
-                    return Err(Refusal::Protected);
+                if let Some(why) = hits(&full) {
+                    return Err(why);
                 }
                 bases.push(full);
             }
@@ -228,12 +314,17 @@ impl Guard {
                     continue;
                 }
                 let refused = if value.starts_with('/') {
-                    hits(Path::new(value))
+                    // The user's Claude settings are read from every project.
+                    let shared = self
+                        .app_home
+                        .as_ref()
+                        .is_some_and(|h| paths::within(Path::new(value), &h.join(".claude")));
+                    hits(Path::new(value)).filter(|_| !shared)
                 } else {
-                    bases.iter().any(|base| hits(&base.join(value)))
+                    bases.iter().find_map(|base| hits(&base.join(value)))
                 };
-                if refused {
-                    return Err(Refusal::Protected);
+                if let Some(why) = refused {
+                    return Err(why);
                 }
             }
         }
@@ -244,11 +335,15 @@ impl Guard {
                 if protected
                     .iter()
                     .any(|p| p.id == id || slug(&p.work_dir) == id)
-                    || own
-                        .iter()
-                        .any(|p| p.id == id && hits(Path::new(&p.work_dir)))
                 {
                     return Err(Refusal::Protected);
+                }
+                if let Some(why) = own
+                    .iter()
+                    .filter(|p| p.id == id)
+                    .find_map(|p| hits(Path::new(&p.work_dir)))
+                {
+                    return Err(why);
                 }
             }
         }

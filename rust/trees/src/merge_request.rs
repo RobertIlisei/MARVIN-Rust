@@ -543,8 +543,9 @@ impl Trees {
     }
 
     async fn clean_mr_tree(&self, work_dir: &str, tmp: &str, key: &str) {
-        self.remove_checkout(work_dir, tmp, &["--force"]).await;
-        self.git().ok(work_dir, &["worktree", "prune"]).await;
+        // A temporary tree that stays is named by the next creation's sweep.
+        let _ = self.remove_checkout(work_dir, tmp, &["--force"]).await;
+        self.prune(work_dir).await;
         self.end_creating(key);
     }
 }

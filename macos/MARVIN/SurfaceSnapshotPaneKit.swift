@@ -15,7 +15,8 @@ import MARVINLogic
 import SwiftUI
 
 enum PaneKitFixtures {
-    enum Scenario { case dozens, empty, error }
+    /// `many` is 200 entries, some with names no list can show whole.
+    enum Scenario { case dozens, one, many, empty, error }
 
     /// Set from the main thread before a surface renders, read from the
     /// stand-in sidecar's queue while it does; the two never overlap.
@@ -27,8 +28,8 @@ enum PaneKitFixtures {
     /// fixtures answer. `SurfaceRoutesMore.handle` asks first.
     static func response(path: String) -> FixtureSidecar.Response? {
         switch path {
-        case "/api/skills": return answer(skills, dozens: skillsJSON(), empty: emptySkills)
-        case "/api/plugins": return answer(plugins, dozens: pluginsJSON(), empty: #"{"plugins":[],"catalog":[]}"#)
+        case "/api/skills": return answer(skills, dozens: skillsJSON(names: names(skills, skillNames)), empty: emptySkills)
+        case "/api/plugins": return answer(plugins, dozens: pluginsJSON(names: names(plugins, pluginNames)), empty: #"{"plugins":[],"catalog":[]}"#)
         case "/api/practice": return answer(practice, dozens: practiceJSON(), empty: emptyPractice)
         default: return nil
         }
@@ -36,9 +37,20 @@ enum PaneKitFixtures {
 
     private static func answer(_ s: Scenario, dozens: String, empty: String) -> FixtureSidecar.Response {
         switch s {
-        case .dozens: return .json(dozens)
+        case .dozens, .one, .many: return .json(dozens)
         case .empty: return .json(empty)
         case .error: return .json(#"{"error":"The sidecar could not read ~/.claude/skills."}"#, status: 500)
+        }
+    }
+
+    private static func names(_ s: Scenario, _ base: [String]) -> [String] {
+        switch s {
+        case .one: return [base[1]]
+        case .many: return (0..<200).map { i in
+            let name = "\(base[i % base.count])-\(i + 1)"
+            return i % 9 == 0 ? "\(name)-with-a-name-that-is-far-too-long-for-any-column" : name
+        }
+        default: return base
         }
     }
 
@@ -69,11 +81,13 @@ enum PaneKitFixtures {
         "", ">",
     ]
 
-    static func skillsJSON() -> String {
+    static func skillsJSON(names skillNames: [String]) -> String {
         var user: [String] = []
         var active: [String] = []
         for (i, name) in skillNames.enumerated() {
-            let blurb = skillBlurbs[(i * 7) % skillBlurbs.count]
+            let blurb = name == "api-design-review"
+                ? "Review an HTTP or RPC interface before it ships: names, status codes, paging, errors and versioning. Use it when a route is added or changed, and before a public endpoint is released. It reports what would break a client and suggests the smallest fix."
+                : skillBlurbs[(i * 7 + i / 3) % skillBlurbs.count]
             let updatable = i % 3 != 0
             let source = updatable
                 ? #"{"url":"https://github.com/example-org/skills/tree/main/skills/\#(name)","marketplace":null,"plugin":null,"installedAt":"2026-08-12T09:14:03Z","lastUpdated":"2026-10-0\#(1 + i % 9)T17:40:55Z","updatable":true}"#
@@ -81,9 +95,9 @@ enum PaneKitFixtures {
             user.append(#"{"name":"\#(name)","description":"\#(blurb)","path":"/tmp/demo/.claude/skills/\#(name)/SKILL.md","source":\#(source)}"#)
             if i % 3 == 1 { active.append("\"\(name)\"") }
         }
-        let local = [
+        let local = skillNames.count == 1 ? [] : [
             #"{"name":"release-notes-local","description":"Draft release notes from merged branches using this repository's changelog format.","path":"/tmp/demo/Atlas/.marvin/skills/release-notes-local/SKILL.md","shadowsUserGlobal":false,"source":null,"loadIssue":null}"#,
-            #"{"name":"migration-checklist","description":"Steps to run before and after a database migration in this project.","path":"/tmp/demo/Atlas/.marvin/skills/migration-checklist/SKILL.md","shadowsUserGlobal":false,"source":null,"loadIssue":{"blocked":true,"reason":"SKILL.md frontmatter has no name; the skill loader skips it."}}"#,
+            #"{"name":"migration-checklist","description":"","path":"/tmp/demo/Atlas/.marvin/skills/migration-checklist/SKILL.md","shadowsUserGlobal":false,"source":null,"loadIssue":{"blocked":true,"reason":"frontmatter has no `description:` — the loader requires it and skips the file without it, so MARVIN cannot invoke this skill."}}"#,
         ]
         return #"""
         {"fingerprint":{"tags":["typescript","nextjs","react","vitest","swift","swiftui","macos","git"],"detectedAt":"2026-10-29T08:12:44Z"},
@@ -123,7 +137,7 @@ enum PaneKitFixtures {
         "typeorm-notes", "vercel-deploy", "vite-config", "vue-composition", "webhook-tester", "wordpress-blocks", "zod-forms",
     ]
 
-    static func pluginsJSON() -> String {
+    static func pluginsJSON(names pluginNames: [String]) -> String {
         var plugins: [String] = []
         for (i, name) in pluginNames.enumerated() {
             let enabled = i % 2 == 0
@@ -132,7 +146,7 @@ enum PaneKitFixtures {
                 ? #"{"url":"https://github.com/example-org/example-marketplace","marketplace":"example-marketplace","plugin":"\#(name)","installedAt":"2026-08-20T10:30:00Z","lastUpdated":"2026-10-05T09:12:41Z","updatable":true}"#
                 : "null"
             let desc = i % 5 == 4 ? "" : "Commands, skills and a read-only agent for \(name.replacingOccurrences(of: "-", with: " ")) work."
-            plugins.append(#"{"key":"\#(name)@example-marketplace","name":"\#(name)","marketplace":"example-marketplace","author":"\#(i % 4 == 0 ? "Anthropic" : "Northwind Labs")","version":"1.\#(i).0","description":"\#(desc)","skills":["a","b"],"commands":["c"],"agents":\#(i % 3 == 0 ? #"["reviewer"]"# : "[]"),"hasMcp":\#(i % 4 == 1),"hasHooks":\#(i % 5 == 1),"enabled":\#(enabled),"source":\#(source)}"#)
+            plugins.append(#"{"key":"\#(name)@example-marketplace","name":"\#(name)","marketplace":"example-marketplace","author":"\#(i % 4 == 0 ? "Anthropic" : "Northwind Labs")","version":"1.\#(i).0","description":"\#(desc)","skills":["\#(name)-basics","\#(name)-checklist"],"commands":["\#(name)"],"agents":\#(i % 3 == 0 ? #"["reviewer"]"# : "[]"),"hasMcp":\#(i % 4 == 1),"hasHooks":\#(i % 5 == 1),"enabled":\#(enabled),"source":\#(source)}"#)
         }
         var catalog: [String] = []
         for (i, name) in catalogNames.enumerated() {
@@ -216,6 +230,9 @@ enum PaneKitFixtures {
     // MARK: Surfaces
 
     private static let widths: [CGFloat] = [260, 420]
+    /// Skills and Plugins also at half of a large window: with no file open the
+    /// left area takes about 1,240 points of a 2,560 point one.
+    private static let wideWidths: [CGFloat] = [260, 420, 640, 1240]
     private static let height: CGFloat = 760
 
     /// Everything open, so the long lists are on screen; the stock key is the
@@ -264,39 +281,73 @@ enum PaneKitFixtures {
             SurfaceSnapshot.Surface(id, title, .populated, widths: widths, height: tall ?? height, settleMs: 1800,
                                     prepareEachAppearance: false, prepare: scenario, interact: interact, make: make)
         }
+        /// A state of the Skills or Plugins screen, at all four widths.
+        func library(_ id: String, _ title: String, _ scenario: Scenario, _ place: LibraryPlace = LibraryPlace(),
+                     checked: Bool = true, waiting: Bool = true, failures: Bool = false,
+                     interact: (@MainActor (NSView) -> Void)? = nil) -> SurfaceSnapshot.Surface {
+            let isSkills = id.hasPrefix("panekit-skills")
+            let updates = checked && waiting ? seededUpdates(skills: isSkills, failures: failures) : [:]
+            return SurfaceSnapshot.Surface(
+                id, title, .populated, widths: wideWidths, height: height, settleMs: 1800, prepareEachAppearance: true,
+                prepare: {
+                    if isSkills { skills = scenario } else { plugins = scenario }
+                    clear(isSkills ? "skills" : "plugins")
+                },
+                interact: interact) {
+                    let at = checked ? checkTime : nil
+                    return isSkills
+                        ? AnyView(SkillsPane(seedUpdates: updates, seedCheckedAt: at, seedPlace: place))
+                        : AnyView(PluginsPane(seedUpdates: updates, seedCheckedAt: at, seedPlace: place))
+                }
+        }
         return [
-            surface("panekit-skills", "Skills — 46 skills, groups open", scenario: {
-                skills = .dozens; expandAll("skills", ["available", "suggested", "audit"])
-            }) { AnyView(SkillsPane(seedUpdateStatus: seededUpdates(skills: true))) },
-            surface("panekit-skills-default", "Skills — the default disclosure (Off, Suggested and Audit closed)", tall: 1500, scenario: {
-                skills = .dozens; clear("skills")
-            }) { AnyView(SkillsPane(seedUpdateStatus: seededUpdates(skills: true))) },
-            surface("panekit-skills-selected", "Skills — one row selected, its detail open", scenario: {
-                skills = .dozens; expandAll("skills", ["available", "suggested", "audit"])
-            }) { AnyView(SkillsPane(seedUpdateStatus: seededUpdates(skills: true), seedSelection: "/tmp/demo/.claude/skills/api-design-review/SKILL.md")) },
-            surface("panekit-skills-filtered", "Skills — filter “git”", scenario: {
-                skills = .dozens; clear("skills")
-            }, interact: typeFilter("git")) { AnyView(SkillsPane()) },
-            surface("panekit-skills-nomatch", "Skills — filter with no match", scenario: {
-                skills = .dozens; clear("skills")
-            }, interact: typeFilter("zzzz")) { AnyView(SkillsPane()) },
-            surface("panekit-skills-empty", "Skills — nothing installed", scenario: { skills = .empty; clear("skills") }) { AnyView(SkillsPane()) },
-            surface("panekit-skills-error", "Skills — the sidecar answered with an error", scenario: { skills = .error }) { AnyView(SkillsPane()) },
+            // Skills and Plugins are one layout (PaneLibrary): the same states for both.
+            library("panekit-skills", "Skills — Installed, a check has run", .dozens),
+            library("panekit-skills-selected", "Skills — a skill with an update, its detail open", .dozens,
+                    LibraryPlace(selection: skillPath("api-design-review"), detailOpen: true)),
+            library("panekit-skills-problem", "Skills — a skill the loader skips, its detail open", .dozens,
+                    LibraryPlace(selection: "/tmp/demo/Atlas/.marvin/skills/migration-checklist/SKILL.md", detailOpen: true)),
+            library("panekit-skills-failed", "Skills — an update that failed, its detail open", .dozens,
+                    LibraryPlace(selection: skillPath("docker-compose-help"), detailOpen: true), failures: true),
+            library("panekit-skills-updates", "Skills — Updates, eight waiting", .dozens, LibraryPlace(tab: .updates)),
+            library("panekit-skills-updates-failed", "Skills — Updates after some failed and one worked", .dozens, LibraryPlace(tab: .updates), failures: true),
+            library("panekit-skills-updates-idle", "Skills — Updates, not checked yet", .dozens, LibraryPlace(tab: .updates), checked: false),
+            library("panekit-skills-suggested", "Skills — Suggested", .dozens, LibraryPlace(tab: .browse)),
+            library("panekit-skills-suggested-selected", "Skills — a proposed skill, its detail open", .dozens,
+                    LibraryPlace(tab: .browse, selection: "discovered:route-handler-scaffold", detailOpen: true)),
+            SurfaceSnapshot.Surface("panekit-skills-back", "Skills — Esc in an opened detail: the list, at the same row", .populated,
+                                    widths: [260, 420], height: height, settleMs: 1800, prepareEachAppearance: true,
+                                    prepare: { skills = .dozens; clear("skills") }, interact: pressEscape) {
+                AnyView(SkillsPane(seedUpdates: seededUpdates(skills: true, failures: false), seedCheckedAt: checkTime,
+                                   seedPlace: LibraryPlace(selection: skillPath("web-vitals-check"), detailOpen: true)))
+            },
+            library("panekit-skills-filtered", "Skills — filter “git”", .dozens, interact: typeFilter("git")),
+            library("panekit-skills-nomatch", "Skills — filter with no match", .dozens, interact: typeFilter("zzzz")),
+            library("panekit-skills-one", "Skills — one installed", .one),
+            library("panekit-skills-many", "Skills — 200 installed, long names", .many),
+            library("panekit-skills-empty", "Skills — nothing installed", .empty),
+            library("panekit-skills-error", "Skills — the sidecar answered with an error", .error),
+            SurfaceSnapshot.Surface("panekit-skills-stale", "Skills — the server went away after the list was read", .populated,
+                                    widths: wideWidths, height: height, prepare: { clear("skills") }) { layout(.ready) },
+            SurfaceSnapshot.Surface("panekit-skills-loading", "Skills — the first read", .populated, widths: wideWidths, height: height) {
+                layout(.loading("Reading the installed skills…"))
+            },
 
-            surface("panekit-plugins", "Plugins — 12 installed, 58 in the catalog, groups open", scenario: {
-                plugins = .dozens; expandAll("plugins", ["catalog"])
-            }) { AnyView(PluginsPane(seedUpdateStatus: seededUpdates(skills: false))) },
-            surface("panekit-plugins-default", "Plugins — the default disclosure (catalog closed)", tall: 1200, scenario: {
-                plugins = .dozens; clear("plugins")
-            }) { AnyView(PluginsPane(seedUpdateStatus: seededUpdates(skills: false))) },
-            surface("panekit-plugins-selected", "Plugins — one row selected, its detail open", scenario: {
-                plugins = .dozens; clear("plugins")
-            }) { AnyView(PluginsPane(seedUpdateStatus: seededUpdates(skills: false), seedSelection: "review-suite@example-marketplace")) },
-            surface("panekit-plugins-filtered", "Plugins — filter “data”", scenario: {
-                plugins = .dozens; clear("plugins")
-            }, interact: typeFilter("data")) { AnyView(PluginsPane()) },
-            surface("panekit-plugins-empty", "Plugins — none installed", scenario: { plugins = .empty; clear("plugins") }) { AnyView(PluginsPane()) },
-            surface("panekit-plugins-error", "Plugins — the sidecar answered with an error", scenario: { plugins = .error }) { AnyView(PluginsPane()) },
+            library("panekit-plugins", "Plugins — Installed, a check has run", .dozens),
+            library("panekit-plugins-selected", "Plugins — a plugin with an update and hooks, its detail open", .dozens,
+                    LibraryPlace(selection: "review-suite@example-marketplace", detailOpen: true)),
+            library("panekit-plugins-hooks", "Plugins — a plugin with MCP servers and hooks, its detail open", .dozens,
+                    LibraryPlace(selection: "release-helper@example-marketplace", detailOpen: true)),
+            library("panekit-plugins-updates", "Plugins — Updates, two waiting", .dozens, LibraryPlace(tab: .updates)),
+            library("panekit-plugins-updates-idle", "Plugins — Updates, everything up to date", .dozens, LibraryPlace(tab: .updates), waiting: false),
+            library("panekit-plugins-browse", "Plugins — Browse, 58 offered", .dozens, LibraryPlace(tab: .browse)),
+            library("panekit-plugins-browse-selected", "Plugins — an offered plugin, its detail open", .dozens,
+                    LibraryPlace(tab: .browse, selection: "catalog:community-tools/code-tour", detailOpen: true)),
+            library("panekit-plugins-browse-filtered", "Plugins — Browse, filter “data”", .dozens, LibraryPlace(tab: .browse), interact: typeFilter("data")),
+            library("panekit-plugins-filtered", "Plugins — filter “data”: matches here and in Browse", .dozens, interact: typeFilter("data")),
+            library("panekit-plugins-many", "Plugins — 200 installed, long names", .many),
+            library("panekit-plugins-empty", "Plugins — none installed", .empty),
+            library("panekit-plugins-error", "Plugins — the sidecar answered with an error", .error),
 
             surface("panekit-practice", "Practice — Findings, 18 failures", scenario: {
                 practice = .dozens; expandAll("practice", ["findings.below", "findings.done"])
@@ -320,15 +371,47 @@ enum PaneKitFixtures {
         ]
     }
 
-    /// A check has run: some skills and plugins have a newer version upstream.
-    @MainActor private static func seededUpdates(skills isSkills: Bool) -> [String: String] {
-        if isSkills {
-            var out: [String: String] = [:]
-            for (i, n) in skillNames.enumerated() where i % 3 != 0 && i % 4 == 1 { out["user-global:\(n)"] = "update-available" }
-            return out
+    private static func skillPath(_ name: String) -> String { "/tmp/demo/.claude/skills/\(name)/SKILL.md" }
+    private static let checkTime = Calendar.current.date(bySettingHour: 14, minute: 32, second: 0, of: Date())
+
+    @MainActor private static let pressEscape: @MainActor (NSView) -> Void = { host in
+        guard let window = host.window, let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53) else { return }
+        window.sendEvent(event)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+    }
+
+    /// Two states no fixture can hold still, fed to the layout itself: the first
+    /// read under way, and a list whose second read failed.
+    @MainActor private static func layout(_ phase: PaneLibraryModel.Phase) -> AnyView {
+        var model = PaneLibraryModel(phase: phase)
+        model.isStale = phase == .ready
+        model.checkable = 3
+        model.items = skillNames.prefix(9).enumerated().map { i, n in
+            PaneLibraryItem(entry: LibraryEntry(id: n, name: n, summary: skillBlurbs[i % skillBlurbs.count], place: .installed(on: i < 5)),
+                            onToggle: { _ in }, kind: "Installed for all projects")
         }
-        var out: [String: String] = [:]
-        for (i, n) in pluginNames.enumerated() where i % 3 != 2 && i % 4 == 0 { out["\(n)@example-marketplace"] = "update-available" }
+        let words = PaneLibraryWords(title: "Skills", symbol: "sparkles.rectangle.stack", one: "skill", browse: "Suggested", addHelp: "Add skills", about: "", offered: "", browseAbout: [],
+                                     nothingYet: "", browseEmpty: ("", ""), nothingToCheck: "")
+        return AnyView(PaneLibrary(words: words, model: model, place: .constant(LibraryPlace()), groups: PaneCollapseStore(pane: "skills")))
+    }
+
+    /// A check has run: some skills and plugins have a newer version upstream.
+    @MainActor private static func seededUpdates(skills isSkills: Bool, failures: Bool) -> [String: LibraryUpdate] {
+        var out: [String: LibraryUpdate] = [:]
+        if isSkills {
+            for (i, n) in skillNames.enumerated() where i % 3 != 0 && i % 4 == 1 { out["user-global:\(n)"] = .waiting(from: nil, to: nil) }
+            if failures {
+                out["user-global:docker-compose-help"] = .failed("'docker-compose-help' is no longer in that repository (found: compose-help, container-help).")
+                out["user-global:log-triage"] = .done
+            }
+        } else {
+            for (i, n) in pluginNames.enumerated() where i % 3 != 2 && i % 4 == 0 {
+                out["\(n)@example-marketplace"] = .waiting(from: "1.\(i).0", to: "1.\(i + 1).0")
+            }
+        }
         return out
     }
 }
@@ -352,13 +435,13 @@ enum PaneKitFixtures {
                     PaneGroup(store: store, id: "a", title: "Needs update", count: 3, tint: .orange, help: "A check found a newer version.",
                               trailing: { PaneActionButton(title: PaneBulkAction.title("Update all", count: 3), role: .primary) {} }) {
                         PaneListRow(rowID: "r1", title: "graphify", titleIsIdentifier: true,
-                                    leading: .toggle(isOn: true, name: "graphify", help: nil, onToggle: { _ in }),
+                                    leading: .glyph("point.3.connected.trianglepath.dotted"),
                                     secondary: "Build and query a knowledge graph of the codebase before reading files.",
                                     items: [PaneRowItem(id: "u", title: "Update", role: .primary, perform: {}),
                                             PaneRowItem(id: "v", title: "View SKILL.md", perform: {}),
                                             PaneRowItem(id: "d", title: "Remove", role: .destructive, perform: {})])
                         PaneListRow(rowID: "r2", title: "a-name-that-is-far-too-long-for-a-narrow-sidebar-to-show", titleIsIdentifier: true,
-                                    leading: .toggle(isOn: false, name: "x", help: nil, onToggle: { _ in }),
+                                    leading: .glyph("shippingbox"),
                                     secondary: "No description", secondaryStyle: .placeholder, trailingText: "Updated", trailingSymbol: "checkmark",
                                     trailingTint: GitDecorationColor.added, busy: true)
                         PaneListRow(rowID: "detail", title: "pr-review", titleIsIdentifier: true,

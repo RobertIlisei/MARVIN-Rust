@@ -31,6 +31,24 @@ const TURN_ROUTES: &[&str] = &[
     "/api/supervisor/queue",
 ];
 
+/// What installs, updates, moves or removes something under `~/.claude`.
+const SHARED_WRITES: [&str; 6] = [
+    "/api/skills/park",
+    "/api/skills/scaffold",
+    "/api/skills/add",
+    "/api/skills/update",
+    "/api/plugins/install",
+    "/api/plugins/update",
+];
+pub const SHARED_REFUSAL: &str = "Skills and plugins are shared with the normal MARVIN. Manage \
+    these in MARVIN.";
+
+/// Refused in the separate app, which only reads `~/.claude`.
+pub fn is_shared_write(method: &Method, path: &str) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && SHARED_WRITES.contains(&normalise(path).as_str())
+}
+
 fn hex(byte: Option<&u8>) -> Option<u8> {
     match byte? {
         b @ b'0'..=b'9' => Some(b - b'0'),
@@ -158,8 +176,8 @@ pub fn check_data_dir(data_dir: &Path) -> Result<(), String> {
     ))
 }
 
-/// The Rust engine has no supervisor yet: one that is on, or a tab queued for
-/// it, is not left to stand still without a word.
+/// With turns not allowed the Rust engine builds no supervisor loop: one that is
+/// on, or a tab queued for it, is not left to stand still without a word.
 pub fn check_supervisor(data_dir: &Path) -> Result<(), String> {
     let found: Vec<String> = self_starting(data_dir)
         .into_iter()
@@ -169,8 +187,8 @@ pub fn check_supervisor(data_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "The data folder has work for the supervisor, which MARVIN Rust does not have yet: {}. \
-         Switch it off with MARVIN_RUST_TURNS=original, or remove those files.",
+        "The data folder has work for the supervisor: {}. {REFUSAL} Or switch it off with \
+         MARVIN_RUST_TURNS=original, or remove those files.",
         found.join("; ")
     ))
 }

@@ -841,7 +841,7 @@ impl Runtime {
         let rows_of = async |ids: Vec<String>| match &engine {
             Some(engine) => s
                 .followups
-                .watch_rows(engine, project, &live.work_dir, ids, false)
+                .watch_rows(engine, project, &live.work_dir, ids, false, None)
                 .await
                 .unwrap_or_else(|why| {
                     warn(&format!("[supervisor] the tabs could not be read: {why}"));

@@ -709,3 +709,301 @@ async fn the_loop_answers_as_the_original() {
     );
     assert_eq!(different, 0);
 }
+
+/// `plain`, and without commit hashes and times in milliseconds.
+fn settled(value: &Value, root: &str) -> String {
+    let sha = regex::Regex::new(r"\b[0-9a-f]{7,40}\b").unwrap();
+    let ms = regex::Regex::new(r"\b1[5-9]\d{11}\b").unwrap();
+    let text = plain(&value.to_string(), root);
+    ms.replace_all(&sha.replace_all(&text, "<sha>"), "<ms>")
+        .into_owned()
+}
+
+/// The queue and merge routes, the queue's opener and the merge pass, on both
+/// sides with a made-up model and throw-away repositories. Nothing is pushed
+/// and every command is harmless. Run by hand, with the sidecar's
+/// node_modules installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs node and the sidecar's node_modules"]
+async fn the_opener_and_the_merge_runner_answer_as_the_original() {
+    let w = World::new(scripts(json!([
+        {"name": "tab", "match": BRIEF, "steps": [{"say": "Nothing."}, {"result": {}}]},
+        {"name": "told", "match": "conflicts with main", "steps": [{"say": "Noted."}, {"result": {}}]},
+        {"name": "wake", "match": "# Wake —", "steps": [{"say": "Nothing."}, {"result": {}}]},
+    ])));
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let query = Query::of(Some("projectId=proj"));
+    let answer = |reply: marvin_files::reply::Reply| {
+        let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        json!({"status": reply.status, "body": body})
+    };
+    let body = |mut v: Value| {
+        v["projectId"] = PROJECT.into();
+        v.to_string().into_bytes()
+    };
+    macro_rules! note {
+        ($what:expr, $value:expr) => {
+            seen.push(($what.to_string(), json!($value)))
+        };
+    }
+    macro_rules! queue {
+        ($v:expr) => {
+            answer(w.supervisor.queue_post(Some(&w.token), &body($v)))
+        };
+    }
+    macro_rules! merge {
+        ($v:expr) => {
+            answer(w.supervisor.merge_post(Some(&w.token), &body($v)).await)
+        };
+    }
+    macro_rules! approve {
+        () => {{
+            w.approve("queue").await;
+            note!("approve", 200);
+        }};
+    }
+
+    w.tab("seed", "auto");
+    let started = w
+        .supervisor
+        .status_post(Some(&w.token), &body(json!({"action": "start"})));
+    note!("start", started.status);
+
+    note!(
+        "queue",
+        answer(w.supervisor.queue_get(Some(&w.token), &query))
+    );
+    note!("cap", queue!(json!({"action": "cap", "cap": 2})));
+    note!("bad cap", queue!(json!({"action": "cap", "cap": "x"})));
+    note!("restore", queue!(json!({"action": "restore-cap"})));
+    note!("release", queue!(json!({"action": "release", "id": "x"})));
+    note!("remove", queue!(json!({"action": "remove", "id": "x"})));
+    note!("bad queue action", queue!(json!({"action": "dance"})));
+    note!(
+        "empty guard",
+        queue!(json!({"action": "propose-guard", "command": ""}))
+    );
+    note!(
+        "guard",
+        queue!(json!({"action": "propose-guard", "command": "true"}))["status"]
+    );
+    approve!();
+    note!(
+        "same guard",
+        queue!(json!({"action": "propose-guard", "command": "true"}))
+    );
+
+    note!(
+        "merge",
+        answer(w.supervisor.merge_get(Some(&w.token), &query))
+    );
+    note!(
+        "no branch",
+        merge!(json!({"action": "propose", "target": "nope", "gate": "true"}))
+    );
+    note!("revoke none", merge!(json!({"action": "revoke"})));
+    note!(
+        "hold none",
+        merge!(json!({"action": "release-hold", "branch": "x"}))
+    );
+    note!("bad merge action", merge!(json!({"action": "dance"})));
+    note!(
+        "propose",
+        merge!(
+            json!({"action": "propose", "target": "main", "gate": "test -f widget.txt",
+            "timeoutSeconds": 60, "validForHours": 2})
+        )["status"]
+    );
+    approve!();
+    note!(
+        "authorised",
+        answer(w.supervisor.merge_get(Some(&w.token), &query))
+    );
+
+    let repo = w.repo();
+    let mut made = Vec::new();
+    for (name, file) in [("clean", "widget.txt"), ("clash", "readme.txt")] {
+        let tree = w
+            .followups
+            .trees
+            .create_prepared_session_worktree(&repo.display().to_string(), name, None, false)
+            .await
+            .unwrap();
+        let path = PathBuf::from(tree.record["path"].as_str().unwrap());
+        std::fs::write(path.join(file), format!("{name}\n")).unwrap();
+        git(&path, &["add", file]);
+        git(&path, &["commit", "-qm", name]);
+        made.push((name, path, tree.record["branch"].clone()));
+    }
+    std::fs::write(repo.join("readme.txt"), "main moved\n").unwrap();
+    git(&repo, &["commit", "-qam", "main moved"]);
+    for (name, path, branch) in made {
+        let patch = [
+            (
+                "tree",
+                Some(json!({"mode": "worktree", "path": path, "branch": branch})),
+            ),
+            ("scopeMetAt", Some(json!("2026-01-01T00:00:00.000Z"))),
+        ];
+        w.tab_with(name, "auto", &patch);
+        let close = body(json!({"marvinSessionId": name, "worktree": "keep"}));
+        note!(
+            format!("close {name}"),
+            w.supervisor.close_tab(&close).await.status
+        );
+    }
+    // Settled: the merge moves main, so the clashing branch is predicted again.
+    w.until("merged and skipped", || {
+        w.says("merge.merged", "") >= 1
+            && w.says("merge.skipped", "conflict") >= 1
+            && w.says("merge.predicted", "predict-conflict") >= 2
+            && answer(w.supervisor.merge_get(Some(&w.token), &query))["body"]["running"].is_null()
+    })
+    .await;
+    note!("main", git(&repo, &["log", "--format=%s", "main"]));
+    note!(
+        "checkout",
+        git(&repo, &["status", "--porcelain", "--untracked-files=no"])
+    );
+    note!(
+        "after the pass",
+        answer(w.supervisor.merge_get(Some(&w.token), &query))
+    );
+    note!("revoke", merge!(json!({"action": "revoke"})));
+    note!(
+        "remote",
+        git(&w.ground.root.join("remote.git"), &["for-each-ref"])
+    );
+
+    w.verbs()
+        .call(
+            "propose_queue",
+            &json!({"entries": [{"id": "one", "title": "Widget", "brief": BRIEF}]}),
+        )
+        .await;
+    approve!();
+    // The port also writes a line before the tab exists; wait for the outcome.
+    w.until("opened", || w.says("queue.opened", "approved-queue") >= 1)
+        .await;
+    note!(
+        "queue after",
+        answer(w.supervisor.queue_get(Some(&w.token), &query))
+    );
+    let opened: Vec<Value> = w
+        .metas()
+        .iter()
+        .filter(|m| {
+            !["seed", "clean", "clash"]
+                .iter()
+                .any(|id| m.get("marvinSessionId") == Some(&json!(id)))
+        })
+        .map(|m| json!([m["tree"]["mode"], m["posture"]["permissionStrategy"]]))
+        .collect();
+    note!("tabs", opened);
+    let mut lines: Vec<String> = w
+        .ledger()
+        .iter()
+        .filter(|l| {
+            let verb = l["verb"].as_str().unwrap_or("");
+            ["queue", "merge", "propose_queue"]
+                .iter()
+                .any(|p| verb.starts_with(p))
+        })
+        .map(|l| {
+            let text = |k: &str| l[k].as_str().unwrap_or("").to_string();
+            format!(
+                "{} {} {}",
+                text("verb"),
+                text("decision"),
+                text("reasonCode")
+            )
+        })
+        .collect();
+    lines.sort();
+    note!("ledger", lines);
+
+    // The original, on a fresh repository made the same way.
+    let other = tempfile::tempdir().unwrap();
+    let root = other.path().canonicalize().unwrap();
+    for dir in ["home", "data", "proj"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let proj = root.join("proj");
+    git(&proj, &["init", "-q", "-b", "main"]);
+    git(&proj, &["config", "user.name", "Test"]);
+    git(&proj, &["config", "user.email", "test@example.invalid"]);
+    git(&proj, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(proj.join("readme.txt"), "made up\n").unwrap();
+    std::fs::write(proj.join(".gitignore"), ".marvin/\n").unwrap();
+    git(&proj, &["add", "."]);
+    git(&proj, &["commit", "-qm", "start"]);
+    git(&root, &["init", "-q", "--bare", "remote.git"]);
+    git(&proj, &["remote", "add", "origin", "../remote.git"]);
+    std::fs::write(
+        root.join("data/projects.json"),
+        json!({"projects": [{"id": PROJECT, "name": "made up", "workDir": proj}]}).to_string(),
+    )
+    .unwrap();
+    let difftest = Path::new(env!("CARGO_MANIFEST_DIR")).join("difftest");
+    let side = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sidecar")
+        .canonicalize()
+        .unwrap();
+    let out = Command::new("node")
+        .args(["--import", "./loader.mjs", "queue.mjs"])
+        .current_dir(&difftest)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", root.join("home"))
+        .env("ROOT", &root)
+        .env("MARVIN_DATA_DIR", root.join("data"))
+        .env("MARVIN_USE_HOST_CREDENTIALS", "0")
+        .env("MARVIN_WORKTREE_MIN_FREE_GB", "0")
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
+        .env("NODE_OPTIONS", "--max-old-space-size=3072")
+        .env("SIDE", &side)
+        .env("MODULES", &side)
+        .env("STUB_SDK", difftest.join("sdk-stub.mjs"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut theirs: Vec<(String, Value)> = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    // The one difference that stays: a conflict is reported once for a branch
+    // tip and a target tip. The original writes it again on every later pass.
+    let repeated = json!("merge.skipped refuse conflict");
+    for (what, value) in &mut theirs {
+        if what == "ledger"
+            && let Some(lines) = value.as_array_mut()
+        {
+            assert_eq!(lines.iter().filter(|l| **l == repeated).count(), 2);
+            lines.dedup_by(|a, b| *a == repeated && *b == repeated);
+        }
+    }
+
+    let mine_root = w.ground.root.display().to_string();
+    let their_root = root.display().to_string();
+    let mut different = 0;
+    for i in 0..seen.len().max(theirs.len()) {
+        let show = |list: &[(String, Value)], root: &str| {
+            list.get(i).map_or_else(
+                || "-".to_string(),
+                |(what, v)| format!("{what}: {}", settled(v, root)),
+            )
+        };
+        let (a, b) = (show(&seen, &mine_root), show(&theirs, &their_root));
+        if a != b {
+            println!("DIFFERENT\n  port:     {a}\n  original: {b}");
+            different += 1;
+        }
+    }
+    println!(
+        "queue and merge comparison: {} observations, {different} different",
+        seen.len()
+    );
+    assert_eq!(different, 0);
+}

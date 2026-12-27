@@ -9,10 +9,13 @@ use marvin_base::{fsx, js, json};
 use marvin_policy::containment::BRANCH_PREFIX;
 use serde_json::{Value, json};
 
-use crate::paths::{self, TRASH_PREFIX, basename, canonical, exists, join, worktrees_dir};
+use crate::paths::{
+    self, KEPT_PREFIX, TRASH_PREFIX, basename, canonical, exists, join, worktrees_dir,
+};
+use crate::worktrees::Kept;
 use crate::worktrees::{
     Record, SESSION_BRANCH_PREFIX, SESSION_DIR_PREFIX, by_slug, is_session, list_worktrees,
-    registry_differs, set, text, unchanged,
+    registry_differs, registry_path, registry_unreadable, set, text, unchanged,
 };
 use crate::{Trees, lock};
 
@@ -163,19 +166,24 @@ impl Trees {
         let real = canonical(path);
         let present = checkouts.contains(&real);
         let range = format!("{}..{}", text(record, "base"), text(record, "branch"));
-        // A status that fails says nothing about a tree that is there: it
-        // counts as work. A folder that is gone holds none.
-        let dirty = present
-            && match self.git().read(path, &["status", "--porcelain"]).await {
-                Ok(out) => !js::trim(&out).is_empty(),
-                Err(_) => exists(path),
-            };
-        let commits = js::number(
-            &self
-                .git()
-                .read_or(work_dir, &["rev-list", "--count", &range], "0")
-                .await,
-        );
+        // A failed `worktree list` reads as an empty one, so a folder with its
+        // `.git` is looked at too. A status that fails says nothing about a
+        // tree that is there: it counts as work. A folder that is gone holds
+        // none.
+        let there = present || exists(&join(path, ".git"));
+        let counted = self
+            .git()
+            .read(work_dir, &["rev-list", "--count", &range])
+            .await;
+        // Commits git could not count are not "no commits".
+        let uncounted = counted.is_err();
+        let dirty = uncounted
+            || (there
+                && match self.git().read(path, &["status", "--porcelain"]).await {
+                    Ok(out) => !js::trim(&out).is_empty(),
+                    Err(_) => exists(path),
+                });
+        let commits = counted.map_or(0.0, |out| js::number(js::trim(&out)));
         let commits = if commits.is_finite() && commits > 0.0 {
             commits as u64
         } else {
@@ -207,7 +215,7 @@ impl Trees {
             "session"
         } else if still_running {
             "running"
-        } else if commits == 0 {
+        } else if commits == 0 && !uncounted {
             "empty"
         } else {
             merged_into = self.merged_into(work_dir, record).await;
@@ -424,15 +432,18 @@ impl Trees {
                 alive.push(w.clone());
                 continue;
             }
-            if !checkouts.contains(&canonical(text(w, "path"))) {
+            // Either git call may have failed: a checkout on disk keeps its
+            // record.
+            let path = text(w, "path");
+            if !checkouts.contains(&canonical(path)) && !exists(&join(path, ".git")) {
                 continue;
             }
-            let current = self.checked_out_ref(text(w, "path")).await;
+            let current = self.checked_out_ref(path).await;
+            let mut w = w.clone();
             if !current.is_empty() {
-                let mut w = w.clone();
                 w.insert("branch".into(), current.into());
-                alive.push(w);
             }
+            alive.push(w);
         }
         let adopted = self.adopt_orphans(work_dir, &alive, &checkouts).await;
         let mut reconciled = Vec::new();
@@ -444,6 +455,10 @@ impl Trees {
         }
         // What was written while git answered is kept: nothing is awaited here.
         self.with_registry(work_dir, || {
+            // Left as it is, so that the sweep still finds it unreadable.
+            if registry_unreadable(work_dir) {
+                return Ok(());
+            }
             let current = list_worktrees(work_dir);
             let next = merge_derived(&current, &stored, &reconciled);
             if registry_differs(&next, &current) {
@@ -575,8 +590,15 @@ impl Trees {
         reconciled: &[Record],
     ) -> Result<Vec<SweepOutcome>, String> {
         let mut out = Vec::new();
+        if registry_unreadable(work_dir) {
+            self.say_once(
+                &registry_path(work_dir),
+                "cannot be read; the sweep removes nothing in this project",
+            );
+            return Ok(out);
+        }
         let mut open_trees: Option<Option<HashSet<String>>> = None;
-        let mut queue: Option<HashSet<String>> = None;
+        let mut queue: Option<Option<HashSet<String>>> = None;
         for raw in reconciled {
             let mut w = raw.clone();
             let unbound = text(&w, "state") == "session"
@@ -644,14 +666,32 @@ impl Trees {
                 out.push(SweepOutcome::kept(&w, format!("kept — {refusal}")));
                 continue;
             }
-            let removed = present && self.remove_checkout(work_dir, &path, &["--force"]).await;
-            self.git().ok(work_dir, &["worktree", "prune"]).await;
-            let held = ours
-                && queue
+            if !present && exists(&join(&path, ".git")) {
+                let kept = Kept {
+                    path: path.clone(),
+                    why: "git no longer lists it as a worktree.".into(),
+                };
+                out.push(SweepOutcome::kept(&w, kept.row()));
+                continue;
+            }
+            if present && let Err(kept) = self.remove_checkout(work_dir, &path, &["--force"]).await
+            {
+                out.push(SweepOutcome::kept(&w, kept.row()));
+                continue;
+            }
+            let removed = present;
+            self.prune(work_dir).await;
+            // `None`: there is a queue and it cannot be read, so any branch
+            // may be waited for.
+            let waited = ours.then(|| {
+                queue
                     .get_or_insert_with(|| {
                         self.branches_held_for_queue(&slugify_work_dir(work_dir))
                     })
-                    .contains(&branch);
+                    .as_ref()
+                    .map(|held| held.contains(&branch))
+            });
+            let held = matches!(waited, Some(None | Some(true)));
             let deleted = ours && !held && self.delete_branch_preserving(work_dir, &branch).await.0;
             if deleted || (!ours && (removed || !present)) {
                 let real = canonical(&path);
@@ -671,7 +711,11 @@ impl Trees {
                     .unwrap_or("another branch");
                 format!("already merged into {into}")
             };
-            let reason = if held {
+            let reason = if waited == Some(None) {
+                format!(
+                    "checkout reclaimed — {what}; branch {branch} kept, the supervisor queue cannot be read"
+                )
+            } else if held {
                 format!(
                     "checkout reclaimed — {what}; branch {branch} kept until the queued entry that comes after it has opened"
                 )
@@ -720,6 +764,19 @@ impl Trees {
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
+            if name.starts_with(KEPT_PREFIX) {
+                out.push(SweepOutcome {
+                    slug: name,
+                    branch: String::new(),
+                    state: "leftover".into(),
+                    removed_checkout: false,
+                    deleted_branch: false,
+                    reason: format!(
+                        "kept — {path} holds a checkout that could not be removed; delete it yourself if it is not needed"
+                    ),
+                });
+                continue;
+            }
             if name.starts_with(TRASH_PREFIX) {
                 if linked.is_none() {
                     paths::delete_in_background(path);
@@ -764,11 +821,20 @@ impl Trees {
         out
     }
 
-    /// Branches a queued entry still comes after (ADR-0133).
-    pub(crate) fn branches_held_for_queue(&self, project: &str) -> HashSet<String> {
+    /// A damaged file stays damaged for many sweeps: it is said once.
+    fn say_once(&self, file: &str, what: &str) {
+        if lock(&self.inner.told).insert(file.to_string()) {
+            eprintln!("[worktrees] {file} {what}");
+        }
+    }
+
+    /// Branches a queued entry still comes after (ADR-0133). `None` when the
+    /// queue is there and cannot be read: only a missing file means that
+    /// nobody waits.
+    pub(crate) fn branches_held_for_queue(&self, project: &str) -> Option<HashSet<String>> {
         let mut out = HashSet::new();
         if !marvin_base::paths::is_safe_project_dir(project) {
-            return out;
+            return Some(out);
         }
         let file = self
             .data()
@@ -776,12 +842,19 @@ impl Trees {
             .join("supervisor")
             .join(project)
             .join("queue.json");
+        if fs::metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Some(out);
+        }
         let Some(entries) = fsx::read_text(&file)
             .ok()
             .and_then(|raw| json::parse(&raw))
             .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
         else {
-            return out;
+            self.say_once(
+                &file.to_string_lossy(),
+                "cannot be read; the sweep keeps every branch of this project",
+            );
+            return None;
         };
         let by_id: HashMap<&str, &str> = entries
             .iter()
@@ -804,7 +877,7 @@ impl Trees {
                 }
             }
         }
-        out
+        Some(out)
     }
 }
 

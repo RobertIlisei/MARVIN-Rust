@@ -12,8 +12,8 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 regex = "1"
 # MIT/Apache-2.0: JSON as JavaScript reads it.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-# MIT. The fair lock of `async_lock`.
-tokio = { version = "1", features = ["sync"] }
+# MIT. The fair lock of `async_lock`, and `spawn`'s command.
+tokio = { version = "1", features = ["process", "sync"] }
 
 [dev-dependencies]
 tempfile = "3"

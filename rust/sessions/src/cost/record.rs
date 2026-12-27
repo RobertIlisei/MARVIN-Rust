@@ -31,14 +31,6 @@ fn present<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get(key).filter(|v| !v.is_null())
 }
 
-fn number_or_absent(value: Option<&Value>) -> Result<Option<f64>, Unreadable> {
-    match value {
-        None => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
-        Some(_) => Err(Unreadable::Unsupported),
-    }
-}
-
 fn set_if(map: &mut Map<String, Value>, key: &str, value: Option<Value>) {
     if let Some(value) = value {
         map.insert(key.into(), value);
@@ -63,10 +55,10 @@ impl CostFile {
             return Ok(None);
         }
         self.change(data, |file| {
-            let entry = turn_entry(file, input, &sdk, id, at_ms)?;
-            match object_mut(file).get_mut("entries") {
-                Some(Value::Array(list)) => list.push(entry.clone()),
-                _ => return Err(Unreadable::Unsupported),
+            let entry = turn_entry(file, input, &sdk, id, at_ms);
+            // `read` leaves a list here.
+            if let Some(Value::Array(list)) = object_mut(file).get_mut("entries") {
+                list.push(entry.clone());
             }
             Ok((true, Some(entry)))
         })
@@ -101,7 +93,7 @@ impl CostFile {
             return Ok(());
         }
         if inherited(project_id) {
-            return Err(Unreadable::Unsupported);
+            return Ok(());
         }
         self.change(data, |file| {
             let previous = file.get("accounts").and_then(|a| a.get(project_id));
@@ -181,19 +173,17 @@ impl CostFile {
         let Some(status @ ("allowed" | "allowed_warning" | "rejected")) = status else {
             return Ok(Value::Null);
         };
-        let kind = match present(info, "rateLimitType") {
-            None => "unknown".to_string(),
-            Some(Value::String(s)) if !inherited(s) => s.clone(),
-            Some(_) => return Err(Unreadable::Unsupported),
-        };
+        let kind = present(info, "rateLimitType")
+            .and_then(Value::as_str)
+            .filter(|s| !inherited(s))
+            .unwrap_or("unknown")
+            .to_string();
         let unified = json::spread(info.get("unifiedWindows").unwrap_or(&Value::Null));
         let at = Value::from(js::iso(at_ms));
         self.change(data, |file| {
-            let existing = match present(file, "claudeRateLimits") {
-                None => Map::new(),
-                Some(Value::Object(map)) => map.clone(),
-                Some(_) => return Err(Unreadable::Unsupported),
-            };
+            // A gauge, filled again by the next report.
+            let existing = present(file, "claudeRateLimits").and_then(Value::as_object);
+            let existing = existing.cloned().unwrap_or_default();
             let mut next = existing.clone();
             let mut headline = None;
             if kind != "unknown" || existing.is_empty() {
@@ -224,11 +214,8 @@ impl CostFile {
             // Every window the event sized; its utilisation is the one shown.
             let mut sized = Vec::new();
             for (wtype, w) in &unified {
-                if !(w.is_object() || w.is_array()) {
+                if !(w.is_object() || w.is_array()) || inherited(wtype) {
                     continue;
-                }
-                if inherited(wtype) {
-                    return Err(Unreadable::Unsupported);
                 }
                 sized.push(Value::from(wtype.clone()));
                 let mut window = match next.get(wtype).filter(|v| !v.is_null()) {
@@ -307,26 +294,20 @@ fn from_cumulative(
     input: &Value,
     sdk: &Value,
     sdk_session: Option<&Value>,
-) -> Result<Option<Turn>, Unreadable> {
-    let Some(total) = sdk
+) -> Option<Turn> {
+    let total = sdk
         .get("totalCostUsd")
         .filter(|v| v.is_number())
         .and_then(Value::as_f64)
-        .filter(|t| *t > 0.0)
-    else {
-        return Ok(None);
-    };
+        .filter(|t| *t > 0.0)?;
     let usage = present(sdk, "modelUsage")
         .map(json::spread)
         .unwrap_or_default();
     let mut counters: Vec<(&String, [f64; 5])> = Vec::new();
     let mut cumulative = Map::new();
     for (model, u) in &usage {
-        if !(u.is_object() || u.is_array()) {
+        if !(u.is_object() || u.is_array()) || inherited(model) {
             continue;
-        }
-        if inherited(model) {
-            return Err(Unreadable::Unsupported);
         }
         let values = CUMULATIVE.map(|k| non_neg(to_number(u.get(k))));
         let row: Map<String, Value> = CUMULATIVE
@@ -348,7 +329,7 @@ fn from_cumulative(
                 && json::strict_eq(e.get("marvinSessionId"), session)
         });
     let base = base.and_then(|b| b.get("sdkCumulative"));
-    let base_total = number_or_absent(base.and_then(|b| b.get("costUsd")))?;
+    let base_total = base.and_then(|b| b.get("costUsd")).and_then(Value::as_f64);
     let base_models = base.and_then(|b| present(b, "models"));
     // A total that restarted voids every model's baseline too.
     let reset = base.is_some() && total < base_total.unwrap_or(0.0);
@@ -367,7 +348,9 @@ fn from_cumulative(
         row.insert("model".into(), model.clone().into());
         let mut delta = [0.0; 5];
         for i in 0..5 {
-            let was = number_or_absent(before.and_then(|b| b.get(CUMULATIVE[i])))?;
+            let was = before
+                .and_then(|b| b.get(CUMULATIVE[i]))
+                .and_then(Value::as_f64);
             delta[i] = cumulative_delta(values[i], was);
             row.insert(PER_TURN[i].into(), json!(delta[i]));
         }
@@ -382,24 +365,18 @@ fn from_cumulative(
             models.push(Value::Object(row));
         }
     }
-    Ok(Some(Turn {
+    Some(Turn {
         usd: cumulative_delta(total, base_total),
         models,
         cumulative: json!({"costUsd": non_neg(total), "models": cumulative}),
         starts_chain_mid_session,
-    }))
+    })
 }
 
-fn turn_entry(
-    file: &Value,
-    input: &Value,
-    sdk: &Value,
-    id: &str,
-    at_ms: i64,
-) -> Result<Value, Unreadable> {
+fn turn_entry(file: &Value, input: &Value, sdk: &Value, id: &str, at_ms: i64) -> Value {
     let tokens = present(input, "tokenUsage").cloned().unwrap_or_default();
     let sdk_session = present(sdk, "sessionId");
-    let turn = from_cumulative(file, input, sdk, sdk_session)?;
+    let turn = from_cumulative(file, input, sdk, sdk_session);
     let auth = input.get("authMode").and_then(Value::as_str);
     let mut kind = input.get("costKind").cloned();
     let number = |v: Option<&Value>| v.filter(|v| v.is_number()).and_then(Value::as_f64);
@@ -494,5 +471,5 @@ fn turn_entry(
         }
         entry.insert("sdkCumulative".into(), turn.cumulative);
     }
-    Ok(Value::Object(entry))
+    Value::Object(entry)
 }

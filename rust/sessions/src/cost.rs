@@ -1,7 +1,6 @@
 //! `cost-tracker.ts`. The file is kept as the JSON it is. Money is `f64`,
-//! summed in the order of the entries, as the original sums it. A value of a
-//! type the original would coerce (a cost that is a string) is `Unsupported`:
-//! only the original answers it faithfully.
+//! summed in the order of the entries, as the original sums it. An entry or a
+//! field no version of the original wrote is skipped, and said so.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -12,7 +11,6 @@ use marvin_base::paths::DataDir;
 use marvin_base::{file_lock, fsx, js, json};
 use serde_json::{Map, Value, json};
 
-use crate::jsonx;
 use crate::transcript::Unreadable;
 
 mod record;
@@ -133,25 +131,22 @@ fn inherited(key: &str) -> bool {
     )
 }
 
-/// `toISOString` output, the one form both sides read alike.
-fn is_stamp(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 24
-        && b.iter().enumerate().all(|(i, c)| match i {
-            4 | 7 => *c == b'-',
-            10 => *c == b'T',
-            13 | 16 => *c == b':',
-            19 => *c == b'.',
-            23 => *c == b'Z',
-            _ => c.is_ascii_digit(),
-        })
-}
-
-fn stamp(value: Option<&Value>) -> Result<&str, Unreadable> {
+/// The `at` of an entry, when it is a date.
+fn stamp(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
-        .filter(|s| is_stamp(s) && js::date_parse(s).is_some())
-        .ok_or(Unreadable::Unsupported)
+        .filter(|s| s.get(..10).is_some() && js::date_parse(s).is_some())
+}
+
+fn set_aside(path: &Path) {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".corrupt-{}", js::now_ms()));
+    eprintln!(
+        "[cost] {} cannot be read: kept as {}",
+        path.display(),
+        Path::new(&aside).display()
+    );
+    let _ = fs::rename(path, aside);
 }
 
 struct FileCache {
@@ -230,9 +225,16 @@ impl CostFile {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match json::parse(&raw) {
             Some(mut parsed @ (Value::Object(_) | Value::Array(_))) => {
-                if parsed.is_array() {
-                    // A list has no `entries` either, and writes back as a list.
-                    return Err(Unreadable::Unsupported);
+                // Data where the ledger should be is kept beside it, as a damaged
+                // file is, and never written over.
+                if parsed.is_array()
+                    || parsed
+                        .get("entries")
+                        .is_some_and(|e| !e.is_null() && !e.is_array())
+                {
+                    set_aside(&path);
+                    *slot = None;
+                    return Ok(Arc::new(empty_file()));
                 }
                 if !parsed.get("entries").is_some_and(Value::is_array) {
                     object_mut(&mut parsed).insert("entries".into(), json!([]));
@@ -246,12 +248,9 @@ impl CostFile {
                 });
                 Ok(parsed)
             }
-            None if jsonx::js_accepts(&raw) => Err(Unreadable::Unsupported),
             _ => {
                 *slot = None;
-                let mut aside = path.clone().into_os_string();
-                aside.push(format!(".corrupt-{}", js::now_ms()));
-                let _ = fs::rename(&path, aside);
+                set_aside(&path);
                 Ok(Arc::new(empty_file()))
             }
         }

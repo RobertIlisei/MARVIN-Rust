@@ -1,0 +1,3 @@
+# No test starts a program that writes to an outside service.
+[target.'cfg(unix)']
+runner = "guard/run.sh"

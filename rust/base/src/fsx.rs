@@ -30,6 +30,30 @@ pub fn mtime_ms(meta: &fs::Metadata) -> f64 {
     meta.mtime() as f64 * 1e3 + meta.mtime_nsec() as f64 / 1e6
 }
 
+/// Before a file of ours is written over: one that holds something its reader
+/// could not take is moved beside it, so that nothing is lost.
+pub fn keep_unreadable(path: &Path, readable: impl FnOnce(&serde_json::Value) -> bool) {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    let Ok(text) = read_text(path) else {
+        return;
+    };
+    if text.trim().is_empty() || crate::json::parse(&text).as_ref().is_some_and(readable) {
+        return;
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".unreadable-{}", crate::js::now_ms()));
+    let aside = PathBuf::from(aside);
+    if fs::rename(path, &aside).is_ok() {
+        eprintln!(
+            "[files] {} could not be read; kept as {}",
+            path.display(),
+            aside.display()
+        );
+    }
+}
+
 /// The message of the error Node would have thrown.
 /// Write a whole file so that nobody ever reads, or leaves behind, half of it:
 /// a temporary file beside the target, then a rename over it. Two processes

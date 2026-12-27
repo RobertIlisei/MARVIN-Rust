@@ -23,6 +23,10 @@ use crate::rewind_git::{Disk, Entry, Limits, Snapshot, is_marvin_state_path, pla
 use crate::{Trees, lock};
 
 pub const MAX_INTERVALS: usize = 50;
+/// A turn does not wait for its first snapshot: it is taken beside the turn,
+/// and only a call that can change the checkout waits for it. Where a turn has
+/// to wait at start after all (the user's own hooks can write before any call),
+/// this is the longest it waits. Also how long a closing session waits.
 pub const BEFORE_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 const NO_MESSAGE: &str = "That message cannot be rewound to: it is not in this conversation, or it was sent into a turn that was already running.";
@@ -122,9 +126,40 @@ struct Active {
     root: String,
     overlapped: AtomicBool,
     abandoned: AtomicBool,
+    /// Until the first snapshot is over: no rewind restores here meanwhile.
+    taking: AtomicBool,
     user_touched: Mutex<Vec<String>>,
+    /// Turns true once the first snapshot is taken and recorded, or given up.
+    recorded: watch::Receiver<bool>,
     /// Set while the closing snapshot is taken.
     settling: Mutex<Option<watch::Receiver<bool>>>,
+}
+
+/// Where a first snapshot stands. `Voided`: a change may have gone ahead
+/// without it, so it is never recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum First {
+    Pending,
+    Taken,
+    Voided,
+}
+
+/// How a wait for the first snapshot ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    Taken,
+    Voided,
+    Stopped,
+}
+
+impl Waited {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Taken => "taken",
+            Self::Voided => "voided",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 struct Open {
@@ -132,7 +167,9 @@ struct Open {
     turn_id: String,
     repo: (String, String),
     active: Arc<Active>,
-    captured: bool,
+    first: watch::Receiver<First>,
+    /// The first snapshot is in the manifest.
+    captured: Arc<AtomicBool>,
     limits: Limits,
 }
 
@@ -172,6 +209,32 @@ async fn wait_all(pending: Vec<watch::Receiver<bool>>) {
     }
 }
 
+fn late_reason(limit: Duration) -> String {
+    let seconds = (limit.as_millis() + 500) / 1000;
+    format!("it was not ready within {seconds} s (a large checkout or a busy Mac)")
+}
+
+/// Can anything of the user's write into the checkout before the first
+/// snapshot is taken, past the wait each changing call makes? Any hook of theirs
+/// can (a `PostToolUse` after a read, a `Stop` of a short turn), so any counts.
+/// MARVIN loads the `user` settings source only; project hooks are not loaded
+/// and plugin hooks are stripped (ADR-0054, ADR-0118). `settings`: the user's
+/// `settings.json`.
+pub fn user_has_hooks(settings: &std::path::Path) -> bool {
+    let text = match fs::read(settings) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let Some(value) = json::parse(&text) else {
+        return true;
+    };
+    value["hooks"].as_object().is_some_and(|hooks| {
+        hooks
+            .values()
+            .any(|set| set.as_array().is_some_and(|set| !set.is_empty()))
+    })
+}
+
 fn ref_segment(id: &str) -> String {
     id.chars()
         .map(|c| {
@@ -196,6 +259,8 @@ struct Manifest {
     root: String,
     common_dir: String,
     intervals: Vec<Value>,
+    /// Turns with no snapshot, and why, for the rewind that is then refused.
+    missing: Map<String, Value>,
 }
 
 fn snapshot_value(s: &Snapshot) -> Value {
@@ -381,6 +446,11 @@ impl Trees {
             root: text(&value, "root").to_string(),
             common_dir: text(&value, "commonDir").to_string(),
             intervals: value.get("intervals")?.as_array()?.clone(),
+            missing: value
+                .get("missing")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
@@ -388,6 +458,7 @@ impl Trees {
         let file = self
             .rewind_file(tab)
             .ok_or("invalid projectId or sessionId")?;
+        marvin_base::fsx::keep_unreadable(&file, |v| v["intervals"].is_array());
         let write = || -> std::io::Result<()> {
             if let Some(dir) = file.parent() {
                 fs::DirBuilder::new()
@@ -397,7 +468,10 @@ impl Trees {
             }
             let mut tmp = file.clone().into_os_string();
             tmp.push(".tmp");
-            let value = json!({"version": 1, "root": m.root, "commonDir": m.common_dir, "intervals": m.intervals});
+            let mut value = json!({"version": 1, "root": m.root, "commonDir": m.common_dir, "intervals": m.intervals});
+            if !m.missing.is_empty() {
+                value["missing"] = Value::Object(m.missing.clone());
+            }
             fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -443,10 +517,10 @@ impl Trees {
             .filter_map(|w| pair(&interval, w))
             .collect();
         let dropped = self.with_rewind(tab, || {
-            let mut intervals = self
+            let (mut intervals, missing) = self
                 .read_rewind(tab)
                 .filter(|m| m.root == repo.0)
-                .map(|m| m.intervals)
+                .map(|m| (m.intervals, m.missing))
                 .unwrap_or_default();
             intervals.push(interval);
             let over = intervals.len().saturating_sub(MAX_INTERVALS);
@@ -455,6 +529,7 @@ impl Trees {
                 root: repo.0.clone(),
                 common_dir: repo.1.clone(),
                 intervals,
+                missing,
             };
             self.write_rewind(tab, &m).map(|()| dropped)
         })?;
@@ -476,7 +551,14 @@ impl Trees {
         for c in captures.iter().filter(|c| c.session == tab.session_id) {
             c.abandoned.store(true, Ordering::SeqCst);
         }
-        let pending = settling(&captures, |c| c.session == tab.session_id);
+        let mine = |c: &Active| c.session == tab.session_id;
+        let mut pending = settling(&captures, mine);
+        pending.extend(
+            captures
+                .iter()
+                .filter(|c| mine(c))
+                .map(|c| c.recorded.clone()),
+        );
         let _ = tokio::time::timeout(BEFORE_DEADLINE, wait_all(pending)).await;
         let Some(m) = self.read_rewind(tab) else {
             return;
@@ -520,8 +602,31 @@ impl Trees {
         );
     }
 
-    /// The snapshot before a turn. Never fails the turn and never holds it
-    /// longer than three seconds. `None` outside git; else the id to close.
+    /// Remember why a turn has no snapshot: the newest `MAX_INTERVALS`.
+    fn note_missing(&self, tab: &Tab, repo: &(String, String), turn_id: &str, why: String) {
+        // Only the explanation is lost if this fails.
+        let _ = self.with_rewind(tab, || {
+            let mut m = self.read_rewind(tab).unwrap_or_else(|| Manifest {
+                root: repo.0.clone(),
+                common_dir: repo.1.clone(),
+                intervals: Vec::new(),
+                missing: Map::new(),
+            });
+            m.missing.insert(turn_id.to_string(), why.into());
+            while m.missing.len() > MAX_INTERVALS {
+                let Some(oldest) = m.missing.keys().next().cloned() else {
+                    break;
+                };
+                m.missing.shift_remove(&oldest);
+            }
+            self.write_rewind(tab, &m)
+        });
+    }
+
+    /// Before a turn: register it and start the snapshot of the checkout,
+    /// without waiting for it (`await_before_snapshot` does, for a call that
+    /// can change the checkout). Never fails the turn. `None` outside git; else
+    /// the id to close.
     pub async fn begin_turn_capture(
         &self,
         tab: &Tab,
@@ -529,91 +634,188 @@ impl Trees {
         cwd: &str,
         limits: Limits,
     ) -> Option<u64> {
-        let until = Instant::now() + limits.deadline.min(*lock(&self.inner.capture_deadline));
-        let left = || until.saturating_duration_since(Instant::now());
-        let repo = tokio::time::timeout(left(), self.repo_info(cwd))
+        let limit = limits.deadline.min(*lock(&self.inner.capture_deadline));
+        let until = Instant::now() + limit;
+        let repo = tokio::time::timeout(limit, self.repo_info(cwd))
             .await
             .ok()??;
         let captures = &self.inner.captures;
-        let here = |c: &Active| c.root == repo.0;
-        let pending = settling(&captures.all(), here);
-        if tokio::time::timeout(left(), wait_all(pending))
-            .await
-            .is_err()
-        {
-            lock(&captures.active).retain(|c| {
-                let stuck = c.root == repo.0 && lock(&c.settling).is_some();
-                if stuck {
-                    c.abandoned.store(true, Ordering::SeqCst);
-                }
-                !stuck
-            });
-        }
         let foreign = self.foreign_job_in(&repo.0, &tab.session_id);
+        let (first_tx, first) = watch::channel(First::Pending);
+        let (recorded_tx, recorded) = watch::channel(false);
+        // Turns that have ended here and are still taking their closing
+        // snapshot: not writing any more, and to be waited for first.
+        let mut previous = Vec::new();
         let active = {
             let mut all = lock(&captures.active);
             let mut overlapped = foreign;
             for other in all.iter().filter(|c| c.root == repo.0) {
-                other.overlapped.store(true, Ordering::SeqCst);
-                overlapped = true;
+                if lock(&other.settling).is_some() {
+                    previous.push(other.clone());
+                } else {
+                    other.overlapped.store(true, Ordering::SeqCst);
+                    overlapped = true;
+                }
             }
             let active = Arc::new(Active {
                 session: tab.session_id.clone(),
                 root: repo.0.clone(),
                 overlapped: AtomicBool::new(overlapped),
                 abandoned: AtomicBool::new(false),
+                taking: AtomicBool::new(true),
                 user_touched: Mutex::default(),
+                recorded,
                 settling: Mutex::default(),
             });
             all.push(active.clone());
             active
         };
         let id = captures.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut open = Open {
-            tab: tab.clone(),
-            turn_id: turn_id.into(),
-            repo: repo.clone(),
-            active,
-            captured: false,
-            limits,
-        };
-        // The limit is on taking it. Recording is not cut: listed and without a
-        // closing snapshot, the turn's files would count as someone else's.
-        let limited = Limits {
-            deadline: left(),
-            ..limits
-        };
-        let pre = tokio::time::timeout(left(), self.capture_snapshot(&repo.0, limited))
-            .await
-            .unwrap_or_else(|_| Err("snapshot took too long".into()));
-        let taken = match pre {
-            Ok(pre) => {
-                let interval = json!({"id": turn_id, "kind": "turn", "at": js::now_iso(), "pre": snapshot_value(&pre)});
-                self.add_interval(tab, &repo, interval).await
+        let captured = Arc::new(AtomicBool::new(false));
+        lock(&captures.open).insert(
+            id,
+            Open {
+                tab: tab.clone(),
+                turn_id: turn_id.into(),
+                repo: repo.clone(),
+                active: active.clone(),
+                first,
+                captured: captured.clone(),
+                limits,
+            },
+        );
+        let (trees, tab, turn_id) = (self.clone(), tab.clone(), turn_id.to_string());
+        tokio::spawn(async move {
+            let left = || until.saturating_duration_since(Instant::now());
+            let closings: Vec<_> = previous
+                .iter()
+                .filter_map(|c| lock(&c.settling).clone())
+                .collect();
+            if tokio::time::timeout(left(), wait_all(closings))
+                .await
+                .is_err()
+            {
+                // Not done by now: a write of this turn may be in it.
+                lock(&trees.inner.captures.active).retain(|c| {
+                    let stuck = previous.iter().any(|p| Arc::ptr_eq(p, c));
+                    if stuck {
+                        c.abandoned.store(true, Ordering::SeqCst);
+                    }
+                    !stuck
+                });
             }
-            Err(why) => Err(why),
-        };
-        match taken {
-            Ok(()) => open.captured = true,
-            Err(why) => {
-                self.capture_failed(&tab.session_id, turn_id, "before", &why);
-                self.warm_snapshot_index(&repo.0);
+            let limited = Limits {
+                deadline: left(),
+                ..limits
+            };
+            let pre = tokio::time::timeout(left(), trees.capture_snapshot(&repo.0, limited))
+                .await
+                .unwrap_or_else(|_| Err("snapshot took too long".into()));
+            let abandoned = || active.abandoned.load(Ordering::SeqCst);
+            let recording = match pre {
+                _ if abandoned() => {
+                    first_tx.send_replace(First::Voided);
+                    Ok(())
+                }
+                Ok(pre) => {
+                    // The tree is written: whatever changes from here is not in
+                    // it. Recording is not cut: listed and without a closing
+                    // snapshot, the turn's files would count as someone else's.
+                    first_tx.send_replace(First::Taken);
+                    let interval = json!({"id": turn_id, "kind": "turn", "at": js::now_iso(), "pre": snapshot_value(&pre)});
+                    let added = trees.add_interval(&tab, &repo, interval).await;
+                    captured.store(added.is_ok(), Ordering::SeqCst);
+                    added
+                }
+                Err(why) => Err(why),
+            };
+            if let Err(why) = recording {
+                trees.capture_failed(&tab.session_id, &turn_id, "before", &why);
+                if !abandoned() {
+                    let said = if why.contains("took too long") {
+                        late_reason(limit)
+                    } else {
+                        js::slice_to(&why, 200)
+                    };
+                    trees.note_missing(&tab, &repo, &turn_id, said);
+                }
+                trees.warm_snapshot_index(&repo.0);
+                first_tx.send_if_modified(|f| {
+                    let pending = *f == First::Pending;
+                    if pending {
+                        *f = First::Voided;
+                    }
+                    pending
+                });
             }
-        }
-        lock(&captures.open).insert(id, open);
+            active.taking.store(false, Ordering::SeqCst);
+            let _ = recorded_tx.send(true);
+        });
         Some(id)
     }
 
-    /// Every closing snapshot under way is written.
+    /// Held until the first snapshot is taken or given up, or `stopped` ends.
+    /// Every call of a turn waits on the same one. `None` when there was nothing
+    /// to wait for.
+    pub async fn await_before_snapshot(
+        &self,
+        id: u64,
+        stopped: impl std::future::Future<Output = ()>,
+    ) -> Option<Waited> {
+        let (mut first, session, turn_id) = {
+            let open = lock(&self.inner.captures.open);
+            let open = open.get(&id)?;
+            if *open.first.borrow() != First::Pending {
+                return None;
+            }
+            (
+                open.first.clone(),
+                open.tab.session_id.clone(),
+                open.turn_id.clone(),
+            )
+        };
+        let from = Instant::now();
+        let outcome = tokio::select! {
+            biased;
+            () = stopped => Waited::Stopped,
+            seen = first.wait_for(|f| *f != First::Pending) => match seen {
+                Ok(f) if *f == First::Taken => Waited::Taken,
+                // A sender that is gone took nothing.
+                _ => Waited::Voided,
+            },
+        };
+        self.world().telemetry(
+            json!({"kind": "rewind.capture.waited", "marvinSessionId": session,
+            "turnId": turn_id, "ms": u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "outcome": outcome.name()}),
+        );
+        Some(outcome)
+    }
+
+    /// The first snapshot of this capture is recorded or given up.
+    pub async fn capture_ready(&self, id: u64) {
+        let recorded = lock(&self.inner.captures.open)
+            .get(&id)
+            .map(|o| o.active.recorded.clone());
+        if let Some(recorded) = recorded {
+            wait_all(vec![recorded]).await;
+        }
+    }
+
+    /// Every snapshot under way is written: the closing ones, and the first one
+    /// of a turn that has not ended.
     pub async fn captures_settled(&self) {
-        wait_all(settling(&self.inner.captures.all(), |_| true)).await;
+        let captures = self.inner.captures.all();
+        let mut pending = settling(&captures, |_| true);
+        pending.extend(captures.iter().map(|c| c.recorded.clone()));
+        wait_all(pending).await;
     }
 
     /// The turn ended: the closing snapshot is taken in the background. The
     /// handle ends when it is written.
     pub fn end_turn_capture(&self, id: u64) -> Option<tokio::task::JoinHandle<()>> {
         let open = lock(&self.inner.captures.open).remove(&id)?;
-        if !open.captured {
+        if *open.first.borrow() == First::Voided {
             self.inner.captures.remove(&open.active);
             return None;
         }
@@ -621,7 +823,10 @@ impl Trees {
         *lock(&open.active.settling) = Some(watching);
         let trees = self.clone();
         Some(tokio::spawn(async move {
-            if let Err(why) = trees.close_capture(&open).await {
+            wait_all(vec![open.active.recorded.clone()]).await;
+            if open.captured.load(Ordering::SeqCst)
+                && let Err(why) = trees.close_capture(&open).await
+            {
                 trees.capture_failed(&open.tab.session_id, &open.turn_id, "after", &why);
             }
             trees.inner.captures.remove(&open.active);
@@ -742,7 +947,35 @@ impl Trees {
         };
         let pending = settling(&self.inner.captures.all(), |c| c.root == repo.0);
         wait_all(pending).await;
+        // Another session's first snapshot is being taken here, beside its
+        // turn: files restored now could be half in it.
+        if self.inner.captures.all().iter().any(|c| {
+            c.root == repo.0
+                && c.session != tab.session_id
+                && c.taking.load(Ordering::SeqCst)
+                && lock(&c.settling).is_none()
+        }) {
+            return Err(refuse(
+                "shared-busy",
+                "Another session is starting a turn in the checkout this tab uses. Try again in a moment.",
+            )
+            .into());
+        }
+        let manifest = self.read_rewind(tab).filter(|m| m.root == repo.0);
+        let why = manifest
+            .as_ref()
+            .and_then(|m| m.missing.get(turn_id))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let none = || {
+            if let Some(why) = &why {
+                return refuse(
+                    "no-checkpoint",
+                    format!(
+                        "No file snapshot for this message: {why}. Only the conversation can be rewound."
+                    ),
+                );
+            }
             refuse(
                 "no-checkpoint",
                 format!(
@@ -750,10 +983,7 @@ impl Trees {
                 ),
             )
         };
-        let m = self
-            .read_rewind(tab)
-            .filter(|m| m.root == repo.0)
-            .ok_or_else(none)?;
+        let m = manifest.ok_or_else(none)?;
         let k = m
             .intervals
             .iter()

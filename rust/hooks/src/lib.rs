@@ -2,6 +2,8 @@
 //!
 //! A panic inside a hook is a refusal, never a silent pass.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod adr;
 mod advisor;
 mod arrivals;

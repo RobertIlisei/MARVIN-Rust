@@ -1,6 +1,7 @@
 //! The original engine as a child process. Only this child, and what it
 //! started in its own process group, is ever signalled.
 
+use marvin_base::spawn::StartAsync as _;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -57,13 +58,13 @@ async fn port_is_free(port: u16) -> bool {
 }
 
 fn reaper(group: Pid) -> Result<(tokio::process::Child, Option<ChildStdin>), String> {
-    let mut child = Command::new("/bin/sh")
+    let mut child = Command::from(marvin_base::spawn::command("/bin/sh", None))
         .args(["-c", REAPER, "sh", &group.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
+        .start()
         .map_err(|e| format!("Cannot start the watcher for the original engine: {e}"))?;
     let pipe = child.stdin.take();
     Ok((child, pipe))
@@ -79,21 +80,24 @@ impl Engine {
             ));
         }
         let directory = config.server_js.parent().ok_or("server.js has no folder")?;
-        let mut child = Command::new(&config.node)
-            .arg(format!("--max-old-space-size={HEAP_LIMIT_MB}"))
-            .arg(&config.server_js)
-            .current_dir(directory)
-            .env("PATH", &config.search_path)
-            .env("PORT", config.original_port.to_string())
-            .env("HOSTNAME", "127.0.0.1")
-            .env("NODE_ENV", "production")
-            .env("MARVIN_DATA_DIR", &config.data_dir)
-            .env("NEXT_SHARP_PATH", "")
-            .env_remove("MARVIN_PORT")
-            .stdin(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("Cannot start the original engine: {e}"))?;
+        let mut child = Command::from(marvin_base::spawn::command(
+            &config.node,
+            Some(&config.search_path),
+        ))
+        .arg(format!("--max-old-space-size={HEAP_LIMIT_MB}"))
+        .arg(&config.server_js)
+        .current_dir(directory)
+        .env("PATH", &config.search_path)
+        .env("PORT", config.original_port.to_string())
+        .env("HOSTNAME", "127.0.0.1")
+        .env("NODE_ENV", "production")
+        .env("MARVIN_DATA_DIR", &config.data_dir)
+        .env("NEXT_SHARP_PATH", "")
+        .env_remove("MARVIN_PORT")
+        .stdin(Stdio::null())
+        .process_group(0)
+        .start()
+        .map_err(|e| format!("Cannot start the original engine: {e}"))?;
         let id = child.id().ok_or("The original engine ended at once")?;
         let pid = Pid::from_raw(i32::try_from(id).map_err(|e| e.to_string())?);
 

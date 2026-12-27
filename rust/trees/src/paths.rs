@@ -7,6 +7,8 @@ use marvin_base::js;
 use marvin_files::nodefs;
 
 pub const TRASH_PREFIX: &str = ".trash-";
+/// A checkout that was not removed and whose own name was taken meanwhile.
+pub const KEPT_PREFIX: &str = ".kept-";
 
 /// `realpathSync`, or the path resolved when it does not exist. An empty path
 /// stays empty and so matches no folder.
@@ -125,6 +127,19 @@ pub fn set_aside(path: &str) -> Option<String> {
     );
     fs::rename(path, &aside).ok()?;
     Some(aside)
+}
+
+/// Gives a folder set aside for `path` a name nothing deletes, and says where
+/// it is now.
+pub fn keep(aside: &str, path: &str) -> String {
+    let kept = join(
+        dirname(path),
+        &format!("{KEPT_PREFIX}{}-{}", basename(path), js::now_ms()),
+    );
+    match fs::rename(aside, &kept) {
+        Ok(()) => kept,
+        Err(_) => aside.to_string(),
+    }
 }
 
 /// Removes what was set aside without making anyone wait. `remove_dir_all`

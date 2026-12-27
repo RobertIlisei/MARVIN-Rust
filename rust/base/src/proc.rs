@@ -6,6 +6,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::spawn::Start as _;
+
 /// Its standard output when it ends well within `timeout` and `max_bytes`;
 /// otherwise one line saying why not.
 pub fn output(mut command: Command, timeout: Duration, max_bytes: u64) -> Result<String, String> {
@@ -19,7 +21,7 @@ pub fn output(mut command: Command, timeout: Duration, max_bytes: u64) -> Result
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .start()
         .map_err(|e| format!("spawn {program}: {e}"))?;
     let Some(stdout) = child.stdout.take() else {
         return Err(failed);

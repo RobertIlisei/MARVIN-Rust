@@ -43,6 +43,10 @@ final class UpdateService {
 
     /// Start the daily cadence. Idempotent; safe to call on every launch.
     func start() {
+#if MARVIN_RUST
+        // Never checks: the releases it would offer are the normal MARVIN.
+        return
+#else
         guard task == nil else { return }
         task = Task { @MainActor in
             // A few seconds after launch: the user is opening a project, and
@@ -53,6 +57,7 @@ final class UpdateService {
                 try? await Task.sleep(for: .seconds(UpdateCheck.checkInterval))
             }
         }
+#endif
     }
 
     func stop() {
@@ -70,6 +75,13 @@ final class UpdateService {
     /// daily gate and a previously skipped version — an explicit "check for
     /// updates" must always answer.
     func check(userInitiated: Bool) async {
+#if MARVIN_RUST
+        if userInitiated {
+            MarvinBridge.shared.appendNotification(
+                "MARVIN Rust does not update itself. It is built from the source.")
+        }
+        return
+#else
         guard let url = URL(string: Self.releasesURL) else { return }
         var req = URLRequest(url: url)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -93,6 +105,7 @@ final class UpdateService {
         } catch {
             // Offline / rate-limited / unparseable — stay silent (see header).
         }
+#endif
     }
 
     /// Don't ask again until something newer than this ships.

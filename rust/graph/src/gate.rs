@@ -1,6 +1,7 @@
 //! The machine-wide gate of graph refreshes (`refresh-gate.ts`): a few at once
 //! (one by default), the rest wait their turn, none when memory is short.
 
+use marvin_base::spawn::Start as _;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -37,9 +38,9 @@ pub fn refresh_min_free_pct(env: &[(String, String)]) -> u64 {
 fn total_memory() -> Option<f64> {
     static TOTAL: OnceLock<Option<f64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {
-        let out = std::process::Command::new("/usr/sbin/sysctl")
+        let out = marvin_base::spawn::command("/usr/sbin/sysctl", None)
             .args(["-n", "hw.memsize"])
-            .output()
+            .start_output()
             .ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     })

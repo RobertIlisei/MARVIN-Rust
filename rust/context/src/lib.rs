@@ -4,6 +4,8 @@
 //! A project's files are untrusted input: nothing is read through a link that
 //! leaves the project, and nothing is written through one.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod code_nav;
 mod core_skills;
 mod fingerprint;

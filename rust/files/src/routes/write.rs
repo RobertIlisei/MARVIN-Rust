@@ -1,10 +1,11 @@
 //! `/api/files/write/*`. The CSRF check comes first, in the front door; the
 //! tokens of the whole family live in one [`FsConfirms`].
 
+use marvin_base::spawn::Start as _;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use marvin_base::{fsx, js};
 use marvin_policy::fs_write_policy::{
@@ -534,12 +535,19 @@ fn trash(ctx: &Ctx, paths: &[String]) -> Result<(), String> {
         }
     }
     for chunk in wanted.chunks(1000) {
-        let output = Command::new(&ctx.trash)
-            .args(chunk)
-            .env_clear()
-            .envs(ctx.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
-            .output();
+        let output = marvin_base::spawn::command(
+            &ctx.trash,
+            ctx.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.as_str()),
+        )
+        .args(chunk)
+        .env_clear()
+        .envs(ctx.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .start_output();
         let why = match output {
             Ok(out) if out.status.success() => continue,
             Ok(out) => String::from_utf8_lossy(&out.stderr).into_owned(),

@@ -31,11 +31,16 @@
 //     `accessibilityReduceMotion`; the colour change stays, because it is
 //     comprehension, not decoration.
 
+import AppKit
+import MARVINLogic
 import SwiftUI
 
 enum ChipRole {
     /// The one action a section is FOR. Accent-filled; at most one per group.
     case primary
+    /// The one main button of a screen that shows a single thing (a library's
+    /// detail): white on the accent, darkened until it reads at 4.5:1.
+    case filled
     /// A real action that is not the headline one.
     case neutral
     /// An action that carries the colour of its own outcome — green to merge,
@@ -87,7 +92,7 @@ struct InlineChipStyle: ButtonStyle {
 
     private var tint: Color {
         switch role {
-        case .primary: return .accentColor
+        case .primary, .filled: return .accentColor
         case .neutral: return MarvinTheme.textPrimary
         case .tinted(let c): return c
         }
@@ -96,6 +101,7 @@ struct InlineChipStyle: ButtonStyle {
     private var foreground: Color {
         switch role {
         case .primary: return .accentColor
+        case .filled: return .white
         case .neutral: return isEnabled ? MarvinTheme.textPrimary : MarvinTheme.textMuted
         case .tinted(let c): return c
         }
@@ -108,6 +114,9 @@ struct InlineChipStyle: ButtonStyle {
         case .neutral:
             if pressed { return MarvinTheme.rowSelected }
             return hovering ? MarvinTheme.rowHover : MarvinTheme.elevated
+        case .filled:
+            // Darker only: anything lighter would take the text below its ratio.
+            return Self.accentFill(darker: pressed ? 0.24 : hovering ? 0.12 : 0)
         case .primary, .tinted:
             if pressed { return tint.opacity(0.32) }
             return tint.opacity(hovering ? 0.24 : 0.15)
@@ -121,8 +130,22 @@ struct InlineChipStyle: ButtonStyle {
         // secondary text colour under Increase Contrast (audit L15).
         case .neutral:
             return contrast == .increased ? MarvinTheme.textMuted : MarvinTheme.controlBorder
+        case .filled: return .clear
         case .primary, .tinted: return tint.opacity(hovering ? 0.45 : 0.28)
         }
+    }
+
+    /// Made on each draw, not stored: the accent can change while the app runs.
+    private static func accentFill(darker: Double) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            var accent = NSColor.controlAccentColor
+            appearance.performAsCurrentDrawingAppearance {
+                accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? accent
+            }
+            guard accent.colorSpace.colorSpaceModel == .rgb else { return accent }
+            let c = AccentFill.forWhiteText(red: accent.redComponent, green: accent.greenComponent, blue: accent.blueComponent)
+            return NSColor(srgbRed: c.red * (1 - darker), green: c.green * (1 - darker), blue: c.blue * (1 - darker), alpha: 1)
+        })
     }
 }
 

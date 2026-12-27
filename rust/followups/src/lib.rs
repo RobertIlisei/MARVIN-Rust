@@ -2,6 +2,8 @@
 //! tools the model arms them with, the guards of a close, the supervisor's
 //! files, and the routes a window reads and steers them through.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod checkback;
 pub mod clock;
 pub mod control;

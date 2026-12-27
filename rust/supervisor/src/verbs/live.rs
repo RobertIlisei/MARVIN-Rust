@@ -103,7 +103,14 @@ impl Deps for Live {
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
             s.followups
-                .watch_rows(&engine, &self.project, &self.work_dir, delegated, false)
+                .watch_rows(
+                    &engine,
+                    &self.project,
+                    &self.work_dir,
+                    delegated,
+                    false,
+                    None,
+                )
                 .await
                 .unwrap_or_else(|why| {
                     warn(&format!("[supervisor] the tabs could not be read: {why}"));

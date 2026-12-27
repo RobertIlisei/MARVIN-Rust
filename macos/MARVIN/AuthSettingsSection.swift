@@ -136,9 +136,17 @@ private struct AuthConfigStatus: Decodable {
                             }
                             Button("Cancel", role: .cancel) {}
                         } message: {
+#if MARVIN_RUST
+                            Text("Deletes ~/.marvin-rust/auth-config.json. MARVIN then uses ANTHROPIC_API_KEY from the environment, or your Claude Code login if there is one. A pasted API key can't be recovered.")
+#else
                             Text("Deletes ~/.marvin/auth-config.json. MARVIN then uses ANTHROPIC_API_KEY from the environment, or your Claude Code login if there is one. A pasted API key can't be recovered.")
+#endif
                         }
+#if MARVIN_RUST
+                        .help("Removes ~/.marvin-rust/auth-config.json, the saved key included.")
+#else
                         .help("Removes ~/.marvin/auth-config.json, the saved key included.")
+#endif
                     }
                 }
             }

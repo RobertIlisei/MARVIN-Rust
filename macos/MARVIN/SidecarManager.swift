@@ -34,6 +34,19 @@ final class SidecarManager {
     /// ADR-0142 — `stopped` in dev mode; otherwise what the child is doing.
     private(set) var engineState: EngineState = .stopped
 
+#if MARVIN_RUST
+    /// Spawns the engine and respawns it when it dies on its own.
+    @ObservationIgnored
+    private lazy var supervisor = EngineSupervisor(
+        makeProcess: { [unowned self] in self.makeProcess() },
+        log: { [unowned self] line in self.note(line) },
+        onState: { [unowned self] state in
+            self.engineState = state
+            if state == .running { self.recordEngine() }
+        }
+    )
+
+#else
     /// Spawns the sidecar and respawns it when it dies on its own.
     @ObservationIgnored
     private lazy var supervisor = EngineSupervisor(
@@ -45,20 +58,32 @@ final class SidecarManager {
         onState: { [unowned self] state in self.engineState = state }
     )
 
+#endif
+
     /// The resolved sidecar log path. Exposed so the menu bar /
     /// settings can offer "Open log file…".
     var logPath: URL? {
         let logsDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent("Logs/MARVIN", isDirectory: true)
+#if MARVIN_RUST
+        let own = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent(RustApp.logsFolder, isDirectory: true)
+        return own?.appendingPathComponent("engine.log")
+#else
         return logsDir?.appendingPathComponent("sidecar.log")
+#endif
     }
 
     /// Returns true if MARVIN.app was built with the bundled sidecar
     /// payload — i.e. this is a real install (Homebrew or
     /// `bin/marvin install-macos-app`), not a dev `swift run`.
     var isBundled: Bool {
+#if MARVIN_RUST
+        bundledEngineURL != nil
+#else
         bundledNodeURL != nil && bundledServerURL != nil
+#endif
     }
 
     private var bundledNodeURL: URL? {
@@ -100,9 +125,94 @@ final class SidecarManager {
         // releases whose sidecar features weren't actually live.) Reclaim
         // the port before spawning so the serving process is always the
         // one from THIS bundle. Dev builds never reach here (guard above).
+#if MARVIN_RUST
+        claimPort()
+#else
         Self.reclaimPort()
+#endif
         supervisor.start()
     }
+
+#if MARVIN_RUST
+    private var bundledEngineURL: URL? {
+        guard let candidate = Bundle.main.resourceURL?.appendingPathComponent("marvin-engine"),
+              FileManager.default.isExecutableFile(atPath: candidate.path) else { return nil }
+        return candidate
+    }
+
+    private var recordFile: URL { EngineRecord.file(in: RustApp.dataDir()) }
+
+    /// Stop the engine a vanished instance of this app left, by its record
+    /// only. A port someone else holds ends the launch: nothing is killed, and
+    /// this window never talks to a server it did not start.
+    private func claimPort() {
+        var why: String?
+        if EngineRecord.stopLeftover(recordFile) == .inUse {
+            why = "MARVIN Rust is already running."
+        } else if !EngineRecord.portIsFree(ServerConfig.port) {
+            why = "Port \(ServerConfig.port) is in use by another program, so MARVIN Rust cannot start its engine."
+        }
+        guard let why else { return }
+        note(why)
+        let alert = NSAlert()
+        alert.messageText = why
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+        exit(1)
+    }
+
+    private func recordEngine() {
+        guard let pid = supervisor.processID, let engine = ProcessIdentity(of: pid),
+              let app = ProcessIdentity(of: getpid()) else { return }
+        do {
+            try EngineRecord(engine: engine, app: app).write(recordFile)
+        } catch {
+            note("the engine could not be recorded: \(error.localizedDescription)")
+        }
+    }
+
+    /// The engine: the Rust binary in the bundle, on this app's own port and
+    /// data folder.
+    private func makeProcess() -> (process: Process, output: FileHandle?)? {
+        guard let engineURL = bundledEngineURL, let resources = Bundle.main.resourceURL else { return nil }
+        note("starting the bundled engine (\(engineURL.path))")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let claude = RustApp.claudeProgram(
+            resources: resources,
+            bytes: (Bundle.main.infoDictionary?["MarvinClaudeBytes"] as? String).flatMap { Int($0) },
+            override: ProcessInfo.processInfo.environment["MARVIN_RUST_CLAUDE"])
+        if claude == nil { reportMissingClaude() }
+        let env = RustApp.engineEnvironment(
+            ProcessInfo.processInfo.environment,
+            version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+            home: home, claude: claude)
+        let proc = Process()
+        proc.executableURL = engineURL
+        // The graph builder and the adopted skills are looked for from here up.
+        proc.currentDirectoryURL = resources
+        proc.environment = env
+        let output = logPath.flatMap { SidecarLaunch.appendHandle(at: $0) }
+        let sink = output ?? FileHandle.nullDevice
+        proc.standardOutput = sink
+        proc.standardError = sink
+        return (proc, output)
+    }
+
+    private var reportedMissingClaude = false
+
+    private func reportMissingClaude() {
+        note(RustApp.claudeMissing)
+        guard !reportedMissingClaude else { return }
+        reportedMissingClaude = true
+        // Not in the start path itself: a modal there would hold the engine back.
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "No claude program"
+            alert.informativeText = RustApp.claudeMissing
+            alert.runModal()
+        }
+    }
+#endif
 
     /// "Restart engine", offered once the automatic attempts are spent.
     func restart() {
@@ -118,6 +228,7 @@ final class SidecarManager {
         try? handle.close()
     }
 
+#if !MARVIN_RUST
     /// One configured, not yet run, sidecar process and the log it writes to.
     private func makeProcess() -> (process: Process, output: FileHandle?)? {
         guard let nodeURL = bundledNodeURL, let serverURL = bundledServerURL else { return nil }
@@ -187,14 +298,25 @@ final class SidecarManager {
         return (proc, output)
     }
 
+#endif
     /// Stop the bundled sidecar. SIGTERM with a 3 s grace, then
     /// SIGKILL, and no respawn. Safe to call from `applicationWillTerminate` —
     /// blocking the main thread up to 3 s on quit is acceptable for
     /// a cleanup path that prevents a leaked Node process.
     func stop() {
+#if MARVIN_RUST
+        // Long enough for running turns to write their ends; the engine
+        // stops what it started itself.
+        note("the app is quitting and ends its engine")
+        let began = Date()
+        supervisor.stop(grace: 20)
+        note(String(format: "the engine has ended (%.1f s)", Date().timeIntervalSince(began)))
+#else
         supervisor.stop()
+#endif
     }
 
+#if !MARVIN_RUST
     /// ADR-0035 — kill whatever is listening on the sidecar port before
     /// we spawn ours. SIGTERM first, brief grace, SIGKILL leftovers.
     ///
@@ -245,4 +367,5 @@ final class SidecarManager {
         guard let out = String(data: data, encoding: .utf8) else { return [] }
         return out.split(whereSeparator: \.isNewline).compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
     }
+#endif
 }

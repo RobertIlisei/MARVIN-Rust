@@ -242,6 +242,11 @@ enum AppDiagnosticsReport {
             "logs: ~/Library/Logs/MARVIN/",
         ]
         NSPasteboard.general.clearContents()
+#if MARVIN_RUST
+        let own = lines.dropLast() + ["logs: ~/Library/Logs/MARVIN Rust/"]
+        NSPasteboard.general.setString(own.joined(separator: "\n"), forType: .string)
+#else
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+#endif
     }
 }

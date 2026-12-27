@@ -167,3 +167,17 @@ macos/
 | Window stays in "connecting…" forever | `bin/marvin start` isn't running, or it's bound to a different port | `curl http://localhost:3030/api/health` should return JSON. If not, run `bin/marvin start` from the repo root. |
 | Gatekeeper "MARVIN is damaged" on first open | Ad-hoc-signed app; macOS doesn't trust it | Right-click → Open → confirm. One-time per build. |
 | `xcodebuild` complains "no such file: MARVIN.xcodeproj" | You haven't run `xcodegen generate` yet | Run it from `macos/`. |
+
+## "MARVIN Rust", the separate app (RUST-013)
+
+```bash
+scripts/build-rust-app.sh      # -> macos/build-rust/MARVIN Rust.app
+```
+
+Needs Xcode, `xcodegen`, `cargo` and the pinned SDK's platform package
+(`pnpm install`, or `MARVIN_CLAUDE_PACKAGE`). Nothing is installed. It runs beside the
+normal MARVIN: bundle id `net.marvin.macos.rust`, port 3130, data
+`~/.marvin-rust`, logs `~/Library/Logs/MARVIN Rust`. Turns use the
+`claude` inside the bundle, of the version the engine speaks to; an installed
+one is never used. The Swift differences are behind `MARVIN_RUST`; the Swift tests for
+them run with `swift run -Xswiftc -DMARVIN_RUST MARVINTests`.

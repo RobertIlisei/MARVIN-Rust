@@ -2,6 +2,8 @@
 //! TypeScript engine does them. Every environment value, the home folder, the
 //! keychain and the network are handed in through [`Ctx`].
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -45,7 +47,7 @@ pub struct SystemKeychain {
 
 impl Keychain for SystemKeychain {
     fn read(&self) -> Option<auth::Secret> {
-        let mut command = std::process::Command::new("security");
+        let mut command = marvin_base::spawn::command("security", Some(&self.search_path));
         command
             .args([
                 "find-generic-password",
@@ -75,6 +77,12 @@ pub trait Http: Send + Sync {
         headers: &[(&'static str, auth::Secret)],
         timeout_ms: u64,
     ) -> Result<(u16, Vec<u8>), HttpError>;
+
+    /// Starts [`models::refresh_models`] with a copy of `ctx` on another
+    /// thread. `false` where there is no such way.
+    fn refresh_elsewhere(&self, _ctx: &Ctx, _asked: models::SignIn) -> bool {
+        false
+    }
 }
 
 /// An `Http` for tests and places without a network.
@@ -95,8 +103,7 @@ impl Http for NoHttp {
 #[derive(Default)]
 pub struct Cache {
     pub(crate) host_token: Mutex<Option<(auth::Secret, i64)>>,
-    pub(crate) models: Mutex<Option<(models::ModelList, i64)>>,
-    /// Whether git tracks a file, by the state of the file and of the index.
+    pub(crate) models: Mutex<models::Catalogue>,
     pub(crate) tracked: Mutex<HashMap<PathBuf, (String, bool)>>,
 }
 
@@ -226,7 +233,7 @@ pub const UNHOLDABLE: &str =
 
 /// `JSON.parse(readFileSync(path, "utf-8"))`, or nothing.
 pub fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_str(&marvin_base::fsx::read_text(path).ok()?).ok()
+    marvin_base::json::parse(&marvin_base::fsx::read_text(path).ok()?)
 }
 
 /// `mkdirSync(dir, { recursive: true })`, with Node's error text.

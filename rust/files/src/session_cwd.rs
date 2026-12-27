@@ -1,7 +1,8 @@
 //! `session-cwd.ts`: a registered project folder, or a registered worktree of
 //! one that git still lists. Never an arbitrary folder.
 
-use std::process::{Command, Stdio};
+use marvin_base::spawn::Start as _;
+use std::process::Stdio;
 
 use marvin_base::{fsx, json};
 use serde_json::Value;
@@ -37,14 +38,21 @@ fn worktree_records(work_dir: &str) -> Vec<Value> {
 
 /// The folders `git worktree list` names, canonical.
 fn checkout_paths(ctx: &Ctx, work_dir: &str) -> Vec<String> {
-    let output = Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
-        .env_clear()
-        .envs(ctx.env.iter().map(|(k, v)| (k, v)))
-        .current_dir(work_dir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let output = marvin_base::spawn::command(
+        "git",
+        ctx.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str()),
+    )
+    .args(["worktree", "list", "--porcelain"])
+    .env_clear()
+    .envs(ctx.env.iter().map(|(k, v)| (k, v)))
+    .current_dir(work_dir)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .start_output();
     let Ok(output) = output else {
         return Vec::new();
     };

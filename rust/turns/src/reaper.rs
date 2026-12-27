@@ -6,10 +6,10 @@
 //! `/bin/sleep`), so the marker finds the program but not every command it
 //! ran: those are remembered while their parent lives.
 
+use marvin_base::spawn::Start as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -116,10 +116,10 @@ pub fn environment_words<'a>(command: &str, with_env: &'a str) -> Option<Vec<&'a
 }
 
 fn ps(args: &[&str]) -> String {
-    let out = Command::new("/bin/ps")
+    let out = marvin_base::spawn::command("/bin/ps", None)
         .args(args)
         .env("LC_ALL", "C")
-        .output();
+        .start_output();
     match out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => String::new(),
@@ -333,13 +333,37 @@ pub fn stop_own(programs: &[&Path]) -> Signalled {
     Signalled(signalled)
 }
 
+/// The sessions whose program the watchdog stopped, for the next start to
+/// name in their transcripts.
+const STOPPED_NOTE: &str = "stopped-programs.json";
+
+fn note_stopped(data: &DataDir, stopped: Vec<Stopped>) {
+    let mut sessions: HashSet<String> = take_stopped_note(data);
+    sessions.extend(stopped.into_iter().filter_map(|s| s.session));
+    if !sessions.is_empty() {
+        let _ = std::fs::write(data.0.join(STOPPED_NOTE), json!(sessions).to_string());
+    }
+}
+
+/// The note of [`watch`], read once.
+pub fn take_stopped_note(data: &DataDir) -> HashSet<String> {
+    let path = data.0.join(STOPPED_NOTE);
+    let noted = std::fs::read(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    noted
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 /// The watchdog: reads what the engine remembers until the engine is gone,
 /// however it went, then stops what is left.
-pub fn watch(input: impl BufRead, marker: &str) {
+pub fn watch(input: impl BufRead, data: &DataDir) {
     let mut remembered = Remembered::default();
     for line in input.lines() {
         let Ok(line) = line else { break };
         remembered.read_line(&line);
     }
-    stop_leftovers(marker, &remembered).1.finish(TERM_WAIT);
+    let (stopped, signalled) = stop_leftovers(&marker(data), &remembered);
+    note_stopped(data, stopped);
+    signalled.finish(TERM_WAIT);
 }

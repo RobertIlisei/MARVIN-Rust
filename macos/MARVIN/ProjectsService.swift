@@ -10,6 +10,9 @@
 // writes them after every mutation so views get one consistent update.
 
 import Foundation
+#if MARVIN_RUST
+import MARVINLogic
+#endif
 
 @MainActor
 @Observable
@@ -29,6 +32,9 @@ final class ProjectsService {
     /// No-op validation — the sidecar's `verifyWorkDir` returns 400
     /// on invalid paths; the caller should surface the error.
     func addProject(workDir: String, name: String? = nil) async throws {
+#if MARVIN_RUST
+        if ProjectOwnership.foreign(workDir) != nil { return await ForeignProject.offerCopy(of: workDir) }
+#endif
         let switching = (workDir as NSString).standardizingPath
             != (MarvinBridge.shared.projectWorkDir as NSString?)?.standardizingPath
         let unsaved = switching ? FileViewerModel.shared.unsavedPaths : []
@@ -38,7 +44,12 @@ final class ProjectsService {
         let data = try JSONSerialization.data(withJSONObject: body)
         var req = request("\(ServerConfig.baseURLString)/api/projects", method: "POST")
         req.httpBody = data
+#if MARVIN_RUST
+        let (answer, resp) = try await URLSession.shared.data(for: req)
+        if ForeignProject.refused(resp, answer) { return await ForeignProject.offerCopy(of: workDir) }
+#else
         let (_, resp) = try await URLSession.shared.data(for: req)
+#endif
         try checkHTTP(resp)
         FileViewerModel.shared.forget(unsaved)
         await load()
@@ -61,6 +72,11 @@ final class ProjectsService {
     /// Switch the active project. Applies locally first for instant
     /// UI response, then persists via the sidecar.
     func setActive(id: String) async throws {
+#if MARVIN_RUST
+        if let folder = projects.first(where: { $0.id == id })?.workDir, ProjectOwnership.foreign(folder) != nil {
+            return await ForeignProject.offerCopy(of: folder)
+        }
+#endif
         let unsaved = id == activeProjectId ? [] : FileViewerModel.shared.unsavedPaths
         if id != activeProjectId, await !UnsavedTextGate.allowLeaving(.switchProject) { return }
         FileViewerModel.shared.forget(unsaved)

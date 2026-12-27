@@ -72,6 +72,11 @@ pub fn query(text: &str) -> Query {
 impl App {
     /// Inside a tokio runtime.
     pub fn new() -> Self {
+        Self::with_path(None)
+    }
+
+    /// `bin` goes before PATH for the trees' git.
+    pub fn with_path(bin: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let data = DataDir(root.join("data"));
@@ -90,9 +95,14 @@ impl App {
         );
         let glue = Arc::new(Glue::default());
         let locks = Locks::default();
+        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        if let Some(bin) = bin {
+            let path = env.get("PATH").cloned().unwrap_or_default();
+            env.insert("PATH".into(), format!("{}:{path}", bin.display()));
+        }
         let trees = Trees::new(
             data.clone(),
-            std::env::vars().collect(),
+            env.into_iter().collect(),
             glue.clone(),
             locks.clone(),
         );

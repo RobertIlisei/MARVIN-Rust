@@ -2,13 +2,12 @@
 //! No shell; argv was guarded by the caller and is checked once more here.
 //! Default 10 s timeout (cap 60 s), 2 MB cap on each output stream.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use marvin_base::spawn::{self, StartAsync as _};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -134,36 +133,9 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Where `path`, a `PATH` value, finds `name`. Rust starts a program by
-/// fork and exec when the child's `PATH` was set and the program is a bare
-/// name, which costs over a millisecond each time; a full path does not.
-/// Nothing when a `PATH` entry is not absolute, or when none has the program.
-pub fn find_program(name: &str, path: &str) -> Option<PathBuf> {
-    for dir in path.split(':') {
-        let dir = Path::new(dir);
-        if !dir.is_absolute() {
-            return None;
-        }
-        let candidate = dir.join(name);
-        let runs = std::fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-        if runs {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 /// A command that runs `name` as `path` finds it, under its bare name.
 pub fn command_on(name: &str, path: Option<&str>) -> Command {
-    match path.and_then(|path| find_program(name, path)) {
-        Some(found) => {
-            let mut command = Command::new(found);
-            command.arg0(name);
-            command
-        }
-        None => Command::new(name),
-    }
+    Command::from(spawn::command(name, path))
 }
 
 /// Spawn `git` with `argv` in `cwd`. The caller has sandboxed `cwd` and guarded
@@ -206,7 +178,7 @@ pub async fn run_git<S: AsRef<str>>(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = command.start().map_err(|e| {
         let detail = if e.kind() == std::io::ErrorKind::InvalidInput {
             "spawn failed: an argument contains a NUL byte".to_string()
         } else {
@@ -329,53 +301,6 @@ pub async fn run_git<S: AsRef<str>>(
 
 /// Node's name for the signal that ended a child.
 fn signal_name(status: Option<&std::process::ExitStatus>) -> &'static str {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        match status.and_then(ExitStatusExt::signal) {
-            Some(1) => "SIGHUP",
-            Some(2) => "SIGINT",
-            Some(3) => "SIGQUIT",
-            Some(4) => "SIGILL",
-            Some(5) => "SIGTRAP",
-            Some(6) => "SIGABRT",
-            Some(8) => "SIGFPE",
-            Some(9) => "SIGKILL",
-            Some(11) => "SIGSEGV",
-            Some(13) => "SIGPIPE",
-            Some(14) => "SIGALRM",
-            Some(15) => "SIGTERM",
-            _ => "a signal",
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = status;
-        "a signal"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_what_exec_would_run_and_nothing_else() {
-        let root = std::env::temp_dir().join(format!("marvin-find-{}", std::process::id()));
-        let (first, second) = (root.join("a"), root.join("b"));
-        for dir in [&first, &second] {
-            std::fs::create_dir_all(dir).expect("a temporary file");
-        }
-        std::fs::write(first.join("tool"), "not a program").expect("a temporary file");
-        std::fs::write(second.join("tool"), "#!/bin/sh\n").expect("a temporary file");
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(second.join("tool"), mode).expect("a temporary file");
-        let path = format!("{}:{}", first.display(), second.display());
-        assert_eq!(find_program("tool", &path), Some(second.join("tool")));
-        assert_eq!(find_program("missing", &path), None);
-        // A relative or empty entry is read against the child's folder.
-        assert_eq!(find_program("tool", &format!(":{path}")), None);
-        assert_eq!(find_program("tool", &format!("bin:{path}")), None);
-        std::fs::remove_dir_all(&root).expect("a temporary file");
-    }
+    use std::os::unix::process::ExitStatusExt as _;
+    spawn::signal_name(status.and_then(|s| s.signal()).unwrap_or_default())
 }

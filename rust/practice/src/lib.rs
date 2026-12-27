@@ -5,6 +5,8 @@
 //! The file is read by modification time; every change keeps the fields and key
 //! order it does not touch.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod jsre;
 mod shape;
 pub mod store;
@@ -362,6 +364,12 @@ impl Rules {
             let mut file = Map::new();
             file.insert("version".into(), 1.into());
             file.insert("rules".into(), Value::Array(rules));
+            // What is no JSON at all, `store::write` keeps aside itself.
+            if marvin_base::fsx::read_text(&self.path)
+                .is_ok_and(|t| marvin_base::json::parse(&t).is_some())
+            {
+                marvin_base::fsx::keep_unreadable(&self.path, |v| v["rules"].is_array());
+            }
             store::write(&self.path, &Value::Object(file))?;
         }
         Ok(answer)

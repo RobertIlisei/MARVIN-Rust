@@ -46,6 +46,9 @@ impl Default for SetupConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetupReport {
     pub not_applied: Vec<String>,
+    /// Git did not say which files are ignored, so what depends on that was
+    /// left out.
+    pub git_unanswered: bool,
     pub symlinked: Vec<String>,
     pub copied: Vec<String>,
     pub skipped: Vec<(String, String)>,
@@ -62,6 +65,9 @@ impl SetupReport {
             json!({"symlinked": self.symlinked, "copied": self.copied, "skipped": skipped});
         if !self.not_applied.is_empty() {
             out["notApplied"] = json!(self.not_applied);
+        }
+        if self.git_unanswered {
+            out["gitUnanswered"] = json!(true);
         }
         out
     }
@@ -473,8 +479,45 @@ fn walk_files(root: &str, cap: usize) -> Vec<String> {
     out
 }
 
+/// The configuration as it is written when it was detected.
+fn detected_text(written: &Value) -> String {
+    format!("{}\n", json::stringify_pretty(written))
+}
+
+/// An empty detection as MARVIN wrote it before it could tell a failed git from
+/// an empty answer, untouched: the exact bytes, in a regular file never written
+/// again after it was made.
+fn is_unchecked_empty_detection(path: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let written_once = match (meta.modified(), meta.created()) {
+        (Ok(written), Ok(made)) => written
+            .duration_since(made)
+            .is_ok_and(|later| later < Duration::from_secs(1)),
+        _ => false,
+    };
+    if !meta.is_file() || !written_once {
+        return false;
+    }
+    let Some(text) = paths::read_small(path, MAX_CONFIG) else {
+        return false;
+    };
+    let env: &[(&str, Value)] = &[("env", json!({})), ("sparseExclude", json!([]))];
+    (0..=env.len()).any(|later| {
+        let mut shape = json!({"symlinkDirectories": [], "copyIgnored": [],
+            "honorWorktreeInclude": true});
+        for (key, value) in &env[..later] {
+            shape[*key] = value.clone();
+        }
+        shape["detected"] = json!(true);
+        text == detected_text(&shape)
+    })
+}
+
 impl Trees {
-    async fn ignored_candidates(&self, work_dir: &str) -> Vec<String> {
+    /// Nothing when git did not answer.
+    async fn ignored_candidates(&self, work_dir: &str) -> Option<Vec<String>> {
         let args = [
             "-C",
             work_dir,
@@ -490,20 +533,26 @@ impl Trees {
             ..Opts::default()
         };
         match self.git().raw(work_dir, &args, opts).await {
-            Ok(out) => String::from_utf8_lossy(&out.stdout)
-                .split('\0')
-                .filter(|p| !p.is_empty())
-                .map(str::to_string)
-                .collect(),
-            Err(_) => Vec::new(),
+            Ok(out) => Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            Err(_) => None,
         }
     }
 
-    /// What a project that says nothing is given.
-    pub async fn detect_setup(&self, work_dir: &str) -> SetupConfig {
-        let ignored: Vec<String> = self
-            .ignored_candidates(work_dir)
-            .await
+    /// What a project that says nothing is given; nothing when git did not
+    /// answer.
+    pub async fn detect_setup(&self, work_dir: &str) -> Option<SetupConfig> {
+        let found = self.ignored_candidates(work_dir).await?;
+        Some(Self::setup_of(work_dir, &found))
+    }
+
+    fn setup_of(work_dir: &str, found: &[String]) -> SetupConfig {
+        let ignored: Vec<String> = found
             .iter()
             .map(|c| c.strip_suffix('/').unwrap_or(c).to_string())
             .collect();
@@ -537,30 +586,34 @@ impl Trees {
     }
 
     /// The project's configuration, or one detected and written for the user
-    /// to edit. `true` when detected.
-    pub async fn read_or_detect_setup(&self, work_dir: &str) -> (SetupConfig, bool) {
+    /// to edit, then whether it was detected and whether git gave no answer.
+    /// What git did not say is not "nothing is ignored": nothing is written,
+    /// this tab gets the defaults, and the next one asks again.
+    pub async fn read_or_detect_setup(&self, work_dir: &str) -> (SetupConfig, bool, bool) {
         let file = setup_file(work_dir);
-        if exists(&file) {
-            return (read_setup_config(work_dir), false);
+        let stale = is_unchecked_empty_detection(&file);
+        let existing = |unanswered| (read_setup_config(work_dir), false, unanswered);
+        if exists(&file) && !stale {
+            return existing(false);
         }
-        let config = self.detect_setup(work_dir).await;
-        if exists(&file) {
-            return (read_setup_config(work_dir), false);
+        let Some(config) = self.detect_setup(work_dir).await else {
+            return existing(true);
+        };
+        // Written while git was read (another tab, the user): that one wins.
+        if exists(&file) && !(stale && is_unchecked_empty_detection(&file)) {
+            return existing(false);
         }
         // A link in its place is not ours to write through.
         if !is_link(&file) && !is_link(&join(work_dir, ".marvin")) {
             let written = json!({"symlinkDirectories": config.symlink_directories,
                 "copyIgnored": config.copy_ignored, "honorWorktreeInclude": true,
-                "env": {}, "sparseExclude": [], "detected": true});
+                "env": {}, "sparseExclude": [], "detected": true, "gitAnswered": true});
             if fs::create_dir_all(paths::dirname(&file)).is_ok() {
                 // The detected configuration applies to this tree either way.
-                let _ = fsx::write_atomic(
-                    file.as_ref(),
-                    format!("{}\n", json::stringify_pretty(&written)),
-                );
+                let _ = fsx::write_atomic(file.as_ref(), detected_text(&written));
             }
         }
-        (config, true)
+        (config, true, false)
     }
 
     /// Links and copies into a new tree. Nothing is overwritten; only a full
@@ -639,7 +692,9 @@ impl Trees {
             return Ok(report);
         }
         let (mut files, mut bytes) = (0, 0u64);
-        for candidate in self.ignored_candidates(&root).await {
+        let candidates = self.ignored_candidates(&root).await;
+        report.git_unanswered = candidates.is_none();
+        for candidate in candidates.unwrap_or_default() {
             let rel = candidate.strip_suffix('/').unwrap_or(&candidate);
             if linked
                 .iter()
@@ -706,7 +761,7 @@ impl Trees {
         title: Option<&str>,
         replace: bool,
     ) -> Result<Prepared, String> {
-        let (config, detected) = self.read_or_detect_setup(work_dir).await;
+        let (config, detected, unanswered) = self.read_or_detect_setup(work_dir).await;
         let report: std::sync::Mutex<SetupReport> = std::sync::Mutex::default();
         let prepare = |path: String| -> BoxFuture<'_, Result<(), String>> {
             let (config, report) = (&config, &report);
@@ -729,7 +784,8 @@ impl Trees {
                 },
             )
             .await?;
-        let setup = lock(&report).clone();
+        let mut setup = lock(&report).clone();
+        setup.git_unanswered |= unanswered;
         Ok(Prepared {
             record,
             setup,

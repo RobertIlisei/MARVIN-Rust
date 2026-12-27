@@ -11,13 +11,10 @@ use marvin_base::{fsx, js, json};
 use memchr::memmem;
 use serde_json::Value;
 
-use crate::{jsonx, secrets};
+use crate::secrets;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
-    /// `JSON.parse` takes a line this reader cannot hold (a lone surrogate,
-    /// nesting past 128): only the original answers it faithfully.
-    Unsupported,
     /// The original throws here, with this message.
     Thrown(String),
 }
@@ -25,7 +22,6 @@ pub enum Unreadable {
 impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unreadable::Unsupported => f.write_str("a line only JavaScript can read"),
             Unreadable::Thrown(message) => f.write_str(message),
         }
     }
@@ -203,7 +199,6 @@ fn thrown(error: &io::Error, path: &Path) -> Unreadable {
 #[derive(Debug, Clone, Default)]
 pub struct Line {
     pub json: String,
-    null: bool,
     kind: Option<Value>,
     turn_id: Option<Value>,
     target_turn_id: Option<Value>,
@@ -216,7 +211,6 @@ impl Line {
         let get = |key: &str| value.get(key).cloned();
         let mut line = Line {
             json: json::stringify(value),
-            null: value.is_null(),
             kind: get("type"),
             ..Line::default()
         };
@@ -242,18 +236,16 @@ impl Line {
     }
 }
 
-/// A stored line: trimmed, scrubbed, parsed. `Ok(None)` for one to skip.
-fn record(line: &str) -> Result<Option<Line>, Unreadable> {
+/// A stored line: trimmed, scrubbed, parsed. Nothing for one to skip.
+fn record(line: &str) -> Option<Line> {
     let trimmed = js::trim(line);
     if trimmed.is_empty() {
-        return Ok(None);
+        return None;
     }
     let scrubbed = secrets::scrub_lone_surrogates(trimmed);
-    match json::parse(&scrubbed) {
-        Some(value) => Ok(Some(Line::of(&value))),
-        None if jsonx::js_accepts(&scrubbed) => Err(Unreadable::Unsupported),
-        None => Ok(None),
-    }
+    // `null` is no record; the original fails the whole transcript on it.
+    let value = json::parse(&scrubbed).filter(|v| !v.is_null());
+    value.as_ref().map(Line::of)
 }
 
 /// The whole transcript, or nothing when there is none.
@@ -266,24 +258,25 @@ pub fn load_session(
         return Ok(None);
     };
     let mut turns = Vec::new();
-    let mut failed = None;
-    for_each_line(&path, |line| match record(line) {
-        Ok(Some(turn)) => turns.push(turn),
-        Ok(None) => {}
-        Err(e) => failed = Some(e),
+    let mut number = 0;
+    for_each_line(&path, |line| {
+        number += 1;
+        match record(line) {
+            Some(turn) => turns.push(turn),
+            None if js::trim(line).is_empty() => {}
+            None => eprintln!(
+                "[sessions] {}:{number} skipped: it cannot be read",
+                path.display()
+            ),
+        }
     })
     .map_err(|e| thrown(&e, &path))?;
-    failed.map_or(Ok(Some(turns)), Err)
+    Ok(Some(turns))
 }
 
 /// The conversation as it stands after its rewinds: a standing conversation
 /// rewind hides the target message and everything up to its marker.
 pub fn apply_rewinds(turns: Vec<Line>) -> Result<Vec<Line>, Unreadable> {
-    if turns.iter().any(|t| t.null) {
-        return Err(Unreadable::Thrown(
-            "Cannot read properties of null (reading 'type')".into(),
-        ));
-    }
     let undone: Vec<Option<Value>> = turns
         .iter()
         .filter(|t| t.is("turn.rewind-undone"))
@@ -366,7 +359,7 @@ pub fn load_session_tail(
 
     let mut turns = Vec::new();
     for line in buf[from..].split(|b| *b == b'\n') {
-        if let Some(turn) = record(&String::from_utf8_lossy(line))? {
+        if let Some(turn) = record(&String::from_utf8_lossy(line)) {
             turns.push(turn);
         }
     }
@@ -432,15 +425,13 @@ impl SdkSessionIds {
             return Ok(Value::Null);
         };
         let mut found = Value::Null;
-        let mut unsupported = false;
         for_each_line_from_end(&path, |line| {
             let t = js::trim(line);
             if t.is_empty() {
                 return false;
             }
             let Some(turn) = json::parse(t) else {
-                unsupported = jsonx::js_accepts(t);
-                return unsupported;
+                return false;
             };
             match turn.get("type").and_then(Value::as_str) {
                 Some("turn.rewound" | "turn.rewind-undone")
@@ -465,9 +456,6 @@ impl SdkSessionIds {
             !found.is_null()
         })
         .map_err(|e| thrown(&e, &path))?;
-        if unsupported {
-            return Err(Unreadable::Unsupported);
-        }
         if !found.is_null() {
             self.put(key, found.clone());
         }

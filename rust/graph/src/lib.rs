@@ -3,6 +3,8 @@
 //!
 //! All state is in [`Graph`]; one is made per engine.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod areas;
 pub mod calls;
 pub mod cross;

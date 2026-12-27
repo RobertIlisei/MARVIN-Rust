@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "a test tried to start claude, which can write to an outside service: refused (rust/guard)" >&2
+exit 97

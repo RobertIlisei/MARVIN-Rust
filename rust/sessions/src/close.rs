@@ -157,6 +157,14 @@ pub fn close_session(
         CloseAction::Discard => match trees.discard(&tree) {
             Ok(discarded) => message = discarded,
             Err(why) => {
+                // An open tab stays open with its tree; a kept one stays closed.
+                if record
+                    .as_ref()
+                    .and_then(|m| m.get("closedAt"))
+                    .is_none_or(Value::is_null)
+                {
+                    trees.reopen(session_id);
+                }
                 return Ok(answer(409, json!({"error": why, "code": "discard-failed"})));
             }
         },

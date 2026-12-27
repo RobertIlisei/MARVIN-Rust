@@ -24,6 +24,17 @@ public enum FriendlyDate {
         return f.string(from: date)
     }
 
+    /// "2 Oct 2026", for a date in a sentence; the raw text when it is not a date.
+    public static func day(_ iso: String, calendar: Calendar = .current) -> String {
+        guard let date = parse(iso) else { return iso }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        f.dateFormat = "d MMM yyyy"
+        return f.string(from: date)
+    }
+
     /// "16:30 (3 h 59 min ago)" — a time and an age, for a tooltip.
     public static func lastActive(_ iso: String, now: Date = Date(), calendar: Calendar = .current) -> String {
         guard let date = parse(iso) else { return iso }

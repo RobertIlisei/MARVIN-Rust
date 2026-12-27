@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -189,7 +188,7 @@ fn ensure_excluded(work_dir: &Path) {
         return;
     }
     let pattern = format!(".marvin/{CLOSED_INDEX_FILE}*");
-    let mut command = Command::new("git");
+    let mut command = marvin_base::spawn::command("git", None);
     command
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(work_dir);

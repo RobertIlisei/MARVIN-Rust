@@ -748,6 +748,11 @@ async fn handle(
                 guard::REFUSAL,
                 "marvin-rust-protected-project",
             ),
+            Refusal::Foreign => error(
+                StatusCode::FORBIDDEN,
+                guard::FOREIGN,
+                "marvin-rust-foreign-project",
+            ),
             Refusal::Unreadable => error(
                 StatusCode::FORBIDDEN,
                 guard::UNREADABLE,
@@ -758,6 +763,18 @@ async fn handle(
                 &json!({ "error": "invalid multipart body" }),
             ),
         };
+    }
+
+    if app.config.app && turns::is_shared_write(&parts.method, parts.uri.path()) {
+        app.refused.fetch_add(1, Ordering::Relaxed);
+        return error(
+            StatusCode::FORBIDDEN,
+            turns::SHARED_REFUSAL,
+            "marvin-rust-manage-in-marvin",
+        );
+    }
+    if parts.method == axum::http::Method::POST {
+        app.config.guard.claim(parts.uri.path(), &body);
     }
 
     if !app.config.allow_turns && turns::is_turn_request(&parts.method, parts.uri.path()) {

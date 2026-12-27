@@ -18,14 +18,12 @@ fn answer(step: Step<Reply>) -> Reply {
     step.unwrap_or_else(|reply| *reply)
 }
 
-/// A registry this reader cannot hold is left to the original, which would
-/// otherwise see it replaced by an empty one.
-fn when_readable(ctx: &Ctx, work: impl FnOnce() -> Step<Reply>) -> Option<Reply> {
-    (!projects::unreadable(&ctx.data_dir)).then(|| answer(work()))
+fn answered(work: impl FnOnce() -> Step<Reply>) -> Option<Reply> {
+    Some(answer(work()))
 }
 
 pub fn list(ctx: &Ctx) -> Option<Reply> {
-    when_readable(ctx, || {
+    answered(|| {
         let body = json!({
             "projects": projects::list_projects(&ctx.data_dir)?,
             "active": projects::active_project_id(&ctx.data_dir),
@@ -35,7 +33,7 @@ pub fn list(ctx: &Ctx) -> Option<Reply> {
 }
 
 pub fn add(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
-    when_readable(ctx, || {
+    answered(|| {
         let body = body_of(body, "Invalid JSON body")?;
         let Some(raw) = trimmed(body.get("workDir"))?.filter(|r| !r.is_empty()) else {
             return Ok(Reply::error(400, "workDir is required"));
@@ -61,7 +59,7 @@ pub fn add(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
 }
 
 pub fn remove(ctx: &Ctx, query: &Query) -> Option<Reply> {
-    when_readable(ctx, || {
+    answered(|| {
         let Some(id) = query.get("id").filter(|i| !i.is_empty()) else {
             return Ok(Reply::error(400, "id is required"));
         };
@@ -87,7 +85,7 @@ fn with_project(ctx: &Ctx, id: &Value) -> Step<Value> {
 }
 
 pub fn active(ctx: &Ctx) -> Option<Reply> {
-    when_readable(ctx, || {
+    answered(|| {
         let id = projects::active_project_id(&ctx.data_dir);
         let body = with_project(ctx, &id)?;
         Ok(Reply::ok(&body).header("cache-control", "no-store"))
@@ -95,7 +93,7 @@ pub fn active(ctx: &Ctx) -> Option<Reply> {
 }
 
 pub fn set_active(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
-    when_readable(ctx, || {
+    answered(|| {
         let body = body_of(body, "Invalid JSON body")?;
         let id = body.get("id").cloned().unwrap_or(Value::Null);
         if !id.is_null() && projects::get_project(&ctx.data_dir, &id)?.is_none() {

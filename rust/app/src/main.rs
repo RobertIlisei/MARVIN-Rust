@@ -10,9 +10,9 @@ fn main() -> ExitCode {
     serve()
 }
 
-#[tokio::main]
-async fn serve() -> ExitCode {
-    match marvin_engine::run().await {
+fn serve() -> ExitCode {
+    let served = marvin_engine::run_to_end(marvin_engine::run());
+    match served.map_err(|e| e.to_string()).and_then(|ran| ran) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             marvin_engine::log(&message);

@@ -329,6 +329,9 @@ fn user_message(text: &str) -> Value {
 struct Seen {
     result: RunResult,
     result_error: Option<String>,
+    /// The program reports a model the account lacks in an assistant message
+    /// and ends with a result that is not an error.
+    model_refused: Option<String>,
     closing: Closing,
     api_key_source: Option<String>,
 }
@@ -376,6 +379,15 @@ fn take_result(seen: &mut Seen, event: &Value) -> bool {
         seen.result_error = Some(detail.unwrap_or(subtype).to_string());
     }
     !failed
+}
+
+fn model_refused(event: &Value, model: &str) -> Option<String> {
+    let parent = event["parent_tool_use_id"].as_str().unwrap_or_default();
+    (event["error"] == "model_not_found" && parent.is_empty()).then(|| {
+        format!(
+            "The model {model} is not available to this sign-in. Pick another model for this tab, then send the message again."
+        )
+    })
 }
 
 fn take_assistant(closing: &mut Closing, cwd: &str, event: &Value) {
@@ -477,7 +489,12 @@ impl Live<'_> {
         }
         self.subagents(&event).await;
         match kind.as_str() {
-            "assistant" => take_assistant(&mut seen.closing, &self.input.cwd, &event),
+            "assistant" => {
+                take_assistant(&mut seen.closing, &self.input.cwd, &event);
+                if let Some(refused) = model_refused(&event, &self.input.model) {
+                    seen.model_refused = Some(refused);
+                }
+            }
             "system" if subtype == "init" => self.init(seen, &event),
             "result" => {
                 if take_result(seen, &event) {
@@ -1031,6 +1048,9 @@ impl AgentRunner {
         gate.forget_callers();
 
         let account = live.account.take();
+        if let Some(refused) = seen.model_refused.take() {
+            seen.result_error.get_or_insert(refused);
+        }
         if let Some(cut) = end.cut_short() {
             seen.result_error.get_or_insert_with(|| cut.into());
         }

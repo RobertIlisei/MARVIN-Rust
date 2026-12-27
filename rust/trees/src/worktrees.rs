@@ -10,10 +10,12 @@ use marvin_base::{fsx, js, json};
 use marvin_policy::containment::{BRANCH_PREFIX, is_inside_worktree};
 use serde_json::{Map, Value, json};
 
+use crate::git::GitFail;
 use crate::git::{Opts, status_path};
 use crate::lifecycle::flag;
 use crate::paths::{self, basename, canonical, exists, join, worktrees_dir};
 use crate::{BoxFuture, Trees, clone, lock};
+use marvin_base::spawn;
 
 /// One entry of `.marvin/worktrees.json`, keys in the order they were written.
 pub type Record = Map<String, Value>;
@@ -66,6 +68,18 @@ pub fn registry_path(work_dir: &str) -> String {
     join(&join(work_dir, ".marvin"), "worktrees.json")
 }
 
+/// The registry is there and does not hold what it should. It lists as empty,
+/// so nothing may be removed, or written over it, on the strength of it.
+pub(crate) fn registry_unreadable(work_dir: &str) -> bool {
+    let path = registry_path(work_dir);
+    if fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    !paths::read_small(&path, MAX_REGISTRY)
+        .and_then(|raw| json::parse(&raw))
+        .is_some_and(|v| v["worktrees"].is_array())
+}
+
 /// A registry that is missing or damaged holds nothing.
 pub fn list_worktrees(work_dir: &str) -> Vec<Record> {
     let Some(raw) = paths::read_small(&registry_path(work_dir), MAX_REGISTRY) else {
@@ -93,7 +107,9 @@ pub fn registry_text(records: &[Record]) -> String {
 
 pub(crate) fn save_worktrees(work_dir: &str, records: &[Record]) -> Result<(), String> {
     fs::create_dir_all(join(work_dir, ".marvin")).map_err(|e| e.to_string())?;
-    fsx::write_atomic(registry_path(work_dir).as_ref(), registry_text(records))
+    let path = registry_path(work_dir);
+    fsx::keep_unreadable(path.as_ref(), |v| v["worktrees"].is_array());
+    fsx::write_atomic(path.as_ref(), registry_text(records))
 }
 
 fn stringify(record: &Record) -> String {
@@ -185,6 +201,51 @@ impl Made {
 pub struct OwnChanges {
     pub files: Vec<String>,
     pub branch: String,
+}
+
+/// A checkout that is still there, and why.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    pub path: String,
+    pub why: String,
+}
+
+impl Kept {
+    fn not_removed(&self, slug: &str) -> String {
+        format!(
+            "{slug} was not removed: its checkout is still at {}. {}",
+            self.path, self.why
+        )
+    }
+
+    pub(crate) fn row(&self) -> String {
+        format!(
+            "kept — its checkout is still at {}. {}",
+            self.path, self.why
+        )
+    }
+}
+
+/// Never empty: git's first line, the signal that stopped it, or its exit code.
+pub(crate) fn git_reason(failed: &GitFail) -> String {
+    // The original's time limit ends git with SIGTERM.
+    if let Some(signal) = failed.signal.or(failed.timed_out.then_some(15)) {
+        return format!("git was stopped by signal {}", spawn::signal_name(signal));
+    }
+    let Some(line) = failed.stderr.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        let code = failed
+            .code
+            .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        return format!("git gave no reason (exit code {code})");
+    };
+    let line = ["fatal: ", "error: "]
+        .iter()
+        .find_map(|p| line.strip_prefix(p))
+        .unwrap_or(line);
+    match line.char_indices().nth(200) {
+        Some((end, _)) => format!("git says: {}…", &line[..end]),
+        None => format!("git says: {line}"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -330,33 +391,54 @@ impl Trees {
         Ok(())
     }
 
-    /// Removes one of the project's own checkouts. `false`, and nothing
-    /// touched, for any folder that is not directly inside its worktrees
-    /// folder.
-    pub(crate) async fn remove_checkout(&self, work_dir: &str, path: &str, force: &[&str]) -> bool {
+    /// Removes one of the project's own checkouts; any folder that is not
+    /// directly inside its worktrees folder is left alone. `Ok` only when the
+    /// folder is gone.
+    pub(crate) async fn remove_checkout(
+        &self,
+        work_dir: &str,
+        path: &str,
+        force: &[&str],
+    ) -> Result<(), Kept> {
+        let kept = |at: &str, why: String| Kept {
+            path: at.to_string(),
+            why,
+        };
         if !paths::owned_checkout(work_dir, path) {
-            return false;
+            return match paths::exists(path) {
+                true => Err(kept(path, "It is outside .marvin/worktrees.".into())),
+                false => Ok(()),
+            };
         }
+        // A prune while the folder is aside would take git's entry for it.
+        let _entry = self.inner.entries.lock().await;
         let aside = paths::set_aside(path);
         let mut args = vec!["worktree", "remove"];
         args.extend_from_slice(force);
         args.push(path);
-        let removed = self.git().ok(work_dir, &args).await;
+        if let Err(failed) = self.git().run(work_dir, &args).await {
+            // A name the sweep never deletes, when its own cannot be had back.
+            let at = match aside {
+                Some(aside) if fs::rename(&aside, path).is_err() => paths::keep(&aside, path),
+                _ => path.to_string(),
+            };
+            return match paths::exists(&at) {
+                true => Err(kept(&at, git_reason(&failed))),
+                false => Ok(()),
+            };
+        }
         if let Some(aside) = aside {
-            if !removed {
-                // Somebody recreated it: the sweep reclaims what was set aside.
-                let _ = fs::rename(&aside, path);
-                return false;
-            }
             paths::delete_in_background(aside);
         }
-        if removed {
-            paths::discard_directory(path);
+        paths::discard_directory(path);
+        match paths::exists(path) {
+            true => Err(kept(path, "The folder could not be deleted.".into())),
+            false => Ok(()),
         }
-        removed
     }
 
-    async fn prune(&self, work_dir: &str) {
+    pub(crate) async fn prune(&self, work_dir: &str) {
+        let _entry = self.inner.entries.lock().await;
         self.git().ok(work_dir, &["worktree", "prune"]).await;
     }
 
@@ -369,7 +451,9 @@ impl Trees {
         branch_existed: bool,
     ) {
         if !path_existed {
-            self.remove_checkout(work_dir, path, &["--force", "--force"])
+            // What is left of a half-made tree is deleted below.
+            let _ = self
+                .remove_checkout(work_dir, path, &["--force", "--force"])
                 .await;
             if paths::owned_checkout(work_dir, path) {
                 paths::discard_directory(path);
@@ -473,10 +557,12 @@ impl Trees {
         }
         let path_existed = exists(&path);
         let branch_ref = format!("refs/heads/{branch}");
+        // Only "not there" (exit 1) lets a failed creation delete the branch.
         let branch_existed = self
             .git()
-            .ok(work_dir, &["show-ref", "--verify", "--quiet", &branch_ref])
-            .await;
+            .run(work_dir, &["show-ref", "--verify", "--quiet", &branch_ref])
+            .await
+            .map_or_else(|e| e.code != Some(1), |_| true);
         let marker = join(&dir, &format!("{CREATING_PREFIX}{}.json", basename(&path)));
         let key = self.begin_creating(work_dir, &path, &slug, &branch);
         let made = self
@@ -1101,7 +1187,9 @@ impl Trees {
         if paths::foreign_checkout(work_dir, path) {
             return Ok((false, paths::outside_refusal(path)));
         }
-        self.remove_checkout(work_dir, path, &["--force"]).await;
+        if let Err(kept) = self.remove_checkout(work_dir, path, &["--force"]).await {
+            return Ok((false, kept.not_removed(slug)));
+        }
         self.prune(work_dir).await;
         let (deleted, archived) = self.delete_branch_preserving(work_dir, branch).await;
         self.edit(work_dir, |all| {
@@ -1198,7 +1286,7 @@ impl Trees {
             }
             // Removing a checkout keeps the branch and nothing else.
             let path = text(&record, "path");
-            let only = if !flag(&state, "checkoutPresent") || !paths::exists(path) {
+            let only = if !paths::exists(path) {
                 None
             } else if flag(&state, "dirty") {
                 Some("uncommitted or untracked work in its checkout (or git could not say)")
@@ -1226,8 +1314,12 @@ impl Trees {
                 refused: Some(paths::outside_refusal(path)),
             });
         }
-        self.remove_checkout(work_dir, text(&record, "path"), &["--force"])
-            .await;
+        if let Err(kept) = self.remove_checkout(work_dir, path, &["--force"]).await {
+            return Ok(Removed {
+                removed: None,
+                refused: Some(kept.not_removed(slug)),
+            });
+        }
         self.edit(work_dir, |all| {
             all.retain(|w| text(w, "slug") != slug);
             ((), true)
@@ -1293,7 +1385,8 @@ impl Trees {
 
     /// Takes back the trees of creations whose process is gone.
     pub(crate) async fn recover_interrupted(&self, work_dir: &str) {
-        if paths::linked_folder(work_dir).is_some() {
+        // A registry that cannot be read may be the one that claims a tree.
+        if paths::linked_folder(work_dir).is_some() || registry_unreadable(work_dir) {
             return;
         }
         let dir = worktrees_dir(work_dir);
@@ -1349,7 +1442,8 @@ impl Trees {
                             || js::date_parse(text(w, "createdAt")).is_some_and(|at| at > 0))
                 });
             if !claimed {
-                self.remove_checkout(work_dir, &path, &["--force", "--force"])
+                let _ = self
+                    .remove_checkout(work_dir, &path, &["--force", "--force"])
                     .await;
                 if paths::owned_checkout(work_dir, &path) {
                     paths::discard_directory(&path);

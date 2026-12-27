@@ -2,8 +2,8 @@
 //! has a shape the original would answer by accident (wrong types, JSON this
 //! reader refuses) goes to the original.
 
+use marvin_base::spawn::Start as _;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -447,10 +447,10 @@ pub fn get_groom(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
 }
 
 fn has_origin(work_dir: &str) -> bool {
-    Command::new("git")
+    marvin_base::spawn::command("git", None)
         .args(["-C", work_dir, "remote", "get-url", "origin"])
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
+        .start_output()
         .is_ok_and(|out| out.status.success())
 }
 
@@ -512,7 +512,7 @@ fn export(work_dir: &str, item: &BacklogItem, search_path: &str) -> Response<Bod
         .current_dir(work_dir)
         .stdin(std::process::Stdio::null())
         .as_std_mut()
-        .output();
+        .start_output();
     let failed = |why: String| failure(502, &format!("gh issue create failed: {why}"));
     let out = match ran {
         Ok(out) if out.status.success() => out,

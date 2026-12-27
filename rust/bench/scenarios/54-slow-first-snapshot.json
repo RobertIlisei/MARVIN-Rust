@@ -1,0 +1,81 @@
+{
+ "id": 54,
+ "group": "trees",
+ "title": "A slow first snapshot holds a change, not a read",
+ "setup": [
+  "git -C proj config filter.slow.clean 'sleep 5; cat'",
+  "printf '*.slow filter=slow\\n' >proj/.gitattributes",
+  "git -C proj add .gitattributes",
+  "git -C proj commit -qm slow",
+  "printf 'big\\n' >proj/big.slow"
+ ],
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Look then write",
+    "steps": [
+     {
+      "tool": "Read",
+      "id": "r1",
+      "input": {
+       "file_path": "$CWD/a.txt"
+      },
+      "covered": true
+     },
+     {
+      "mark": "read-done"
+     },
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/w.txt",
+       "content": "w\n"
+      }
+     },
+     {
+      "say": "Written."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Look then write"
+  },
+  {
+   "wait_mark": "read-done"
+  },
+  {
+   "sleep_ms": 1000
+  },
+  {
+   "sh": "test ! -e proj/w.txt\nif grep -qs '\"pre\":' data/rewind/bench/$T1.json; then exit 1; fi"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "sleep_ms": 7000
+  },
+  {
+   "sh": "git -C proj ls-tree --name-only \"$(git -C proj for-each-ref --format='%(refname)' 'refs/marvin/rewind/*/*-pre')\" >marks/pre-tree\nif grep -qx w.txt marks/pre-tree; then exit 1; fi\ngrep -qx big.slow marks/pre-tree"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "file proj/w.txt",
+   "w"
+  ]
+ ]
+}

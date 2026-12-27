@@ -152,7 +152,7 @@ runner.suite("watch-feed-wait-clock") {
 // One standard for every side pane: the type scale, the group disclosure state,
 // the row action rule, filter, keyboard movement, and the guards that keep a
 // pane from growing a private header, row or section header again. Rules live in
-// `MARVINLogic/PaneStandard.swift` (+ `PaneSourceScan.swift`, `InstalledGrouping.swift`,
+// `MARVINLogic/PaneStandard.swift` (+ `PaneSourceScan.swift`, `LibraryPlan.swift`,
 // `PracticeScoreBand.swift`); `docs/design/pane-standard.md` is the prose. The two
 // guards at the end read `macos/MARVIN/*.swift` from disk.
 
@@ -263,23 +263,6 @@ runner.suite("pane standard") {
         runner.expect(u.type("g", at: t0, rows: rows, from: "1"), equals: "2", "one letter again cycles to the next match")
     }
 
-    runner.test("installed things sort into the same four groups, whatever the pane") {
-        let entries = [
-            InstalledEntry(id: "z", name: "zeta", enabled: true, hasUpdate: false, blocked: false),
-            InstalledEntry(id: "a", name: "Alpha", enabled: true, hasUpdate: false, blocked: false),
-            InstalledEntry(id: "u", name: "upd", enabled: false, hasUpdate: true, blocked: false),
-            InstalledEntry(id: "o", name: "off", enabled: false, hasUpdate: false, blocked: false),
-            InstalledEntry(id: "b", name: "broken", enabled: true, hasUpdate: true, blocked: true),
-        ]
-        let g = InstalledGrouping.group(entries)
-        runner.expect(g.map { $0.group }, equals: [.attention, .needsUpdate, .enabled, .available], "attention first, then updates, on, off")
-        runner.expect(g[0].ids, equals: ["b"], "a skill the loader skipped is not 'on'")
-        runner.expect(g[1].ids, equals: ["u"], "needs update beats off")
-        runner.expect(g[2].ids, equals: ["a", "z"], "case-insensitive by name")
-        runner.expect(InstalledGrouping.group([]).isEmpty, "an empty list has no groups, not four empty ones")
-        runner.expect(InstalledGroup.enabled.title, equals: "On in this project", "title")
-    }
-
     runner.test("a score is a word first, with the number as the proof") {
         runner.expect(PracticeScoreBand.band(0.91), equals: .high, "high")
         runner.expect(PracticeScoreBand.band(0.67), equals: .medium, "meets the 0.6 proposal bar")
@@ -351,6 +334,367 @@ runner.suite("pane standard") {
         }
         for (file, owner) in PaneSourceScan.migrating {
             runner.expect(!owner.isEmpty, "\(file) names who is migrating it")
+        }
+    }
+}
+
+// MARK: - Skills and Plugins: one library layout (`MARVINLogic/LibraryPlan.swift`)
+
+private func libraryEntry(_ id: String, _ name: String? = nil, on: Bool? = true, group: String = "g", summary: String = "",
+                          publisher: String = "", keywords: [String] = [], blocked: Bool? = nil,
+                          update: LibraryUpdate = .none) -> LibraryEntry {
+    LibraryEntry(id: id, name: name ?? id, summary: summary, publisher: publisher, keywords: keywords,
+                 place: on.map { .installed(on: $0) } ?? .offered(group: group),
+                 issue: blocked.map { LibraryIssue(blocked: $0, reason: "why") }, update: update)
+}
+
+runner.suite("library: Skills and Plugins") {
+    let waiting = LibraryUpdate.waiting(from: "1.0.0", to: "1.1.0")
+    let entries = [
+        libraryEntry("z", "zeta"), libraryEntry("a", "Alpha"),
+        libraryEntry("u", "upd", on: false, update: waiting), libraryEntry("w", "wait", update: waiting),
+        libraryEntry("o", "off", on: false), libraryEntry("b", "broken", blocked: true, update: waiting),
+        libraryEntry("f", "failed", update: .failed("gone")), libraryEntry("d", "done", update: .done),
+        libraryEntry("n", "named-wrong", blocked: false),
+        libraryEntry("c1", "cat", on: nil, group: "one"), libraryEntry("c2", "bird", on: nil, group: "two"),
+    ]
+    let offers = [LibraryGroup(key: "two", title: "Two"), LibraryGroup(key: "one", title: "One"),
+                  LibraryGroup(key: "none", title: "None"), LibraryGroup(key: "ask", title: "Ask", keepWhenEmpty: true)]
+
+    runner.test("Installed: what is wrong first, then on, then off; an update does not move a row") {
+        let s = LibraryPlan.sections(.installed, entries, offers: offers)
+        runner.expect(s.map(\.key), equals: ["attention", "enabled", "available"], "three groups")
+        runner.expect(s[0].ids, equals: ["b", "f"], "not loaded, then the failed update")
+        runner.expect(s[1].ids, equals: ["a", "d", "n", "w", "z"], "on, by name whatever its case; a warning and a waiting update stay here")
+        runner.expect(s[2].ids, equals: ["o", "u"], "off")
+        runner.expect(s[1].title, equals: "On in this project", "title")
+        runner.expect(LibraryPlan.sections(.installed, []).isEmpty, "nothing installed draws no headers")
+    }
+
+    runner.test("a long Off group starts closed, a short one open") {
+        func off(_ n: Int) -> [LibraryEntry] { (0..<n).map { libraryEntry("\($0)", on: false) } }
+        runner.expect(LibraryPlan.sections(.installed, off(12)).first?.startsCollapsed == false, "12 are shown")
+        runner.expect(LibraryPlan.sections(.installed, off(13)).first?.startsCollapsed == true, "13 are folded")
+        runner.expect(LibraryPlan.sections(.installed, (0..<200).map { libraryEntry("\($0)") }).first?.startsCollapsed == false, "what is on is never folded")
+    }
+
+    runner.test("Updates: what waits, what went wrong, what is done; offers never") {
+        let s = LibraryPlan.sections(.updates, entries, offers: offers)
+        runner.expect(s.map(\.key), equals: ["waiting", "failed", "done"], "groups")
+        runner.expect(s.map(\.ids), equals: [["b", "u", "w"], ["f"], ["d"]], "rows")
+        runner.expect(LibraryPlan.waitingCount(entries), equals: 3, "the tab's number is the rows that wait")
+    }
+
+    runner.test("Browse: groups in the pane's order; an empty one only when it carries an action") {
+        let s = LibraryPlan.sections(.browse, entries, offers: offers)
+        runner.expect(s.map(\.key), equals: ["two", "one", "ask"], "order, and `none` is not drawn")
+        runner.expect(s.map(\.ids), equals: [["c2"], ["c1"], []], "rows")
+    }
+
+    runner.test("a filter in Browse ranks one list: name first, then publisher, then prose") {
+        let offered = [
+            libraryEntry("prose", "alpha", on: nil, group: "one", summary: "Finds sec issues"),
+            libraryEntry("inside", "my-sec", on: nil, group: "two"),
+            libraryEntry("start", "security-pack", on: nil, group: "two"),
+            libraryEntry("maker", "zulu", on: nil, group: "one", publisher: "SecCorp"),
+            libraryEntry("tag", "beta", on: nil, group: "one", keywords: ["security"]),
+            libraryEntry("no", "other", on: nil, group: "one"),
+        ]
+        let s = LibraryPlan.sections(.browse, offered, offers: offers, filter: "sec")
+        runner.expect(s.map(\.key), equals: ["matches"], "one list across marketplaces")
+        runner.expect(s[0].ids, equals: ["start", "inside", "maker", "prose", "tag"], "ranked, then by name")
+        runner.expect(LibraryPlan.sections(.browse, offered, offers: offers, filter: "zzz").isEmpty, "no match is no group")
+    }
+
+    runner.test("a filter looks at one tab and says where else it found something") {
+        let hits = LibraryPlan.matchesElsewhere(.installed, entries, filter: "a")
+        runner.expect(hits.map(\.tab), equals: [.browse], "Browse has a match")
+        runner.expect(hits.map(\.count), equals: [1], "one: cat")
+        runner.expect(LibraryPlan.matchesElsewhere(.browse, entries, filter: "bird").isEmpty, "nothing installed is called bird")
+        runner.expect(LibraryPlan.matchesElsewhere(.installed, entries, filter: "  ").isEmpty, "no filter, no hint")
+        runner.expect(LibraryPlan.matchesElsewhere(.updates, entries, filter: "off").map(\.tab), equals: [.installed], "from Updates to Installed")
+    }
+
+    runner.test("a tab shows its number only when there is one") {
+        runner.expect(LibraryPlan.tabTitle(.updates, browse: "Browse", waiting: 8), equals: "Updates 8", "eight")
+        runner.expect(LibraryPlan.tabTitle(.updates, browse: "Browse", waiting: 0), equals: "Updates", "quiet at zero")
+        runner.expect(LibraryPlan.tabTitle(.browse, browse: "Suggested", waiting: 8), equals: "Suggested", "the pane's own word")
+    }
+
+    runner.test("an empty Updates tab says which kind of empty it is") {
+        runner.expect(LibraryPlan.updatesIdle(installed: 0, checkable: 0, checked: false), equals: .nothingInstalled, "none")
+        runner.expect(LibraryPlan.updatesIdle(installed: 4, checkable: 0, checked: true), equals: .nothingToCheck, "no sources")
+        runner.expect(LibraryPlan.updatesIdle(installed: 4, checkable: 3, checked: false), equals: .notChecked(3), "never asked is not up to date")
+        runner.expect(LibraryPlan.updatesIdle(installed: 4, checkable: 3, checked: true), equals: .upToDate(3), "asked")
+    }
+
+    runner.test("a row's mark is its most urgent state, told by shape and words") {
+        runner.expect(LibraryMark.of(entries[5]), equals: .notLoaded, "not loaded beats a waiting update")
+        runner.expect(LibraryMark.of(entries[6]), equals: .updateFailed, "failed")
+        runner.expect(LibraryMark.of(entries[8]), equals: .advice, "loaded, with a warning")
+        runner.expect(LibraryMark.of(entries[3]), equals: .updateWaiting, "waiting")
+        runner.expect(LibraryMark.of(entries[0]) == nil, "most rows have none")
+        let all: [LibraryMark] = [.notLoaded, .updateFailed, .advice, .updateWaiting]
+        runner.expect(Set(all.map(\.symbol)).count, equals: 4, "four shapes")
+        runner.expect(Set(all.map(\.words)).count, equals: 4, "four words")
+    }
+
+    runner.test("the engine's answer becomes one state, and never an invented version") {
+        runner.expect(LibraryUpdate.from(status: "update-available", error: nil, fromVersion: "1", toVersion: "2"), equals: .waiting(from: "1", to: "2"), "waiting")
+        runner.expect(LibraryUpdate.from(status: "updated", error: nil), equals: .done, "done")
+        runner.expect(LibraryUpdate.from(status: "up-to-date", error: nil), equals: LibraryUpdate.none, "nothing to say")
+        runner.expect(LibraryUpdate.from(status: "error", error: "gone"), equals: .failed("gone"), "with the reason")
+        runner.expect(LibraryUpdate.from(status: "surprise", error: nil), equals: .failed("The server gave no reason."), "an unknown word is not success")
+        runner.expect(waiting.line(fetched: nil), equals: "1.0.0 \u{2192} 1.1.0", "versions")
+        runner.expect(LibraryUpdate.waiting(from: "1", to: "1").line(fetched: "2026-10-02T12:40:55Z"), equals: "Your copy is from 2 Oct 2026", "the same number twice says nothing")
+        runner.expect(LibraryUpdate.waiting(from: nil, to: nil).sentence(fetched: "2026-10-02T12:40:55Z"), equals: "Update available. Your copy is from 2 Oct 2026.", "one plain sentence")
+        runner.expect(waiting.sentence(fetched: nil), equals: "Update available. Your copy is 1.0.0, the newest is 1.1.0.", "with versions")
+        runner.expect(LibraryUpdate.waiting(from: nil, to: nil).line(fetched: nil), equals: "A newer version is upstream", "no date either")
+        runner.expect(LibraryUpdate.done.line(fetched: "2026-10-02T12:40:55Z") == nil, "only while it waits")
+    }
+
+    runner.test("a problem is a sentence") {
+        let issue = LibraryIssue(blocked: true, reason: "frontmatter has no `description:` \u{2014} the loader skips it.")
+        runner.expect(issue.reason, equals: "Frontmatter has no description \u{2014} the loader skips it.", "capital, no backticks")
+        runner.expect(issue.cause, equals: "Frontmatter has no description", "a row says the cause only")
+    }
+
+    runner.test("the detail sits beside the list from 640 points, and neither grows without end") {
+        runner.expect(LibraryLayout.listWidth(in: 260) == nil, "260: one column")
+        runner.expect(LibraryLayout.listWidth(in: 639) == nil, "639: one column")
+        runner.expect(LibraryLayout.listWidth(in: 640), equals: 280, "640: the narrowest list")
+        runner.expect(LibraryLayout.listWidth(in: 900), equals: 360, "in between")
+        runner.expect(LibraryLayout.listWidth(in: 1240), equals: 400, "1240: the widest list")
+        runner.expect(LibraryLayout.listWidth(in: 2560), equals: 400, "and no wider")
+        runner.expect(LibraryLayout.splitFrom - LibraryLayout.listMinimum >= 320, "the detail has room at the narrowest split")
+    }
+
+    runner.test("beside the list a selected row shows its detail; alone it opens on request") {
+        var p = LibraryPlace()
+        runner.expect(p.shown(in: ["a", "b"], split: true) == nil, "wide, nothing selected: the overview")
+        p.selection = "b"
+        runner.expect(p.shown(in: ["a", "b"], split: true), equals: "b", "wide: an arrow key is enough")
+        runner.expect(p.shown(in: ["a", "b"], split: false) == nil, "narrow: it is not")
+        p.open("b")
+        runner.expect(p.shown(in: ["a", "b"], split: false), equals: "b", "a click is")
+        runner.expect(p.shown(in: ["a"], split: true) == nil, "a row that left takes its detail along")
+        runner.expect(p.shown(in: ["a"], split: false) == nil, "and gives the list back")
+        p.back()
+        runner.expect(p.selection, equals: "b", "Back keeps the row selected")
+        runner.expect(!p.detailOpen, "and closes the detail")
+    }
+
+    runner.test("the overview counts the rows of the list's own groups") {
+        let o = LibraryOverview(entries)
+        runner.expect(o.installed, equals: 9, "installed")
+        runner.expect(o.attention, equals: 2, "attention")
+        runner.expect(o.firstAttention, equals: "b", "what its line opens")
+        runner.expect(o.on, equals: 5, "on")
+        runner.expect(o.off, equals: 2, "off")
+        runner.expect(o.on + o.off + o.attention, equals: o.installed, "every entry once")
+        runner.expect(o.waiting, equals: 3, "waiting")
+        runner.expect(LibraryOverview([]).firstAttention == nil, "nothing installed")
+    }
+
+    runner.test("white reads at 4.5:1 on any accent colour") {
+        // The system's accents (blue, purple, pink, red, orange, yellow, green, graphite) and white.
+        let accents: [(Double, Double, Double)] = [
+            (0, 0.44, 1), (0.04, 0.52, 1), (0.69, 0.32, 0.87), (1, 0.18, 0.33), (1, 0.27, 0.23), (1, 0.58, 0),
+            (1, 0.84, 0.04), (0.2, 0.78, 0.35), (0.56, 0.56, 0.58), (1, 1, 1),
+        ]
+        for a in accents {
+            let c = AccentFill.forWhiteText(red: a.0, green: a.1, blue: a.2)
+            runner.expect(AccentFill.contrastOnWhite(c.red, c.green, c.blue) >= 4.5, "\(a)")
+        }
+        let dark = AccentFill.forWhiteText(red: 0, green: 0.2, blue: 0.5)
+        runner.expect(dark.blue, equals: 0.5, "a colour that is dark enough stays as it is")
+    }
+
+    runner.test("each tab keeps its own row, and what was just added is brought into view") {
+        var p = LibraryPlace(selection: "a", detailOpen: true)
+        p.go(to: .browse)
+        runner.expect(p.selection == nil && !p.detailOpen, "a new tab starts at its list")
+        p.open("c1")
+        p.filter = "cat"
+        p.go(to: .installed)
+        runner.expect(p.selection, equals: "a", "the first tab's row is still there")
+        runner.expect(p.filter, equals: "cat", "a filter goes along")
+        p.reveal("new", in: .installed)
+        runner.expect(p.filter, equals: "", "a filter must not hide the new one")
+        runner.expect(p.shown(in: ["new"], split: false), equals: "new", "open")
+    }
+
+    runner.test("a day is written out") {
+        var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
+        runner.expect(FriendlyDate.day("2026-10-02T17:40:55Z", calendar: utc), equals: "2 Oct 2026", "date")
+        runner.expect(FriendlyDate.day("soon", calendar: utc), equals: "soon", "not a date")
+    }
+
+    // The project a list, a switch or an update belongs to (LibrarySync).
+
+    /// A sync that has read `project` with these switches on.
+    func librarySync(_ project: String, on: Set<String>) -> LibrarySync {
+        var s = LibrarySync()
+        let read = s.startRead(of: project)
+        _ = s.finishRead(read, enabled: on, open: project)
+        return s
+    }
+
+    runner.test("a late answer of the project before does not replace the open one's list") {
+        var s = LibrarySync()
+        let atlas = s.startRead(of: "/w/atlas")
+        let harbor = s.startRead(of: "/w/harbor")
+        runner.expect(s.finishRead(harbor, enabled: ["b"], open: "/w/harbor"), equals: true, "the open project's answer")
+        runner.expect(s.finishRead(atlas, enabled: ["a"], open: "/w/harbor"), equals: false, "the late one is dropped")
+        runner.expect(s.readFor, equals: "/w/harbor", "read for")
+        runner.expect(s.isOn("a", in: "/w/harbor"), equals: false, "the first project's switch")
+        runner.expect(s.isOn("b", in: "/w/harbor"), equals: true, "the open project's switch")
+        runner.expect(s.isCurrent(atlas, open: "/w/harbor"), equals: false, "a late failure is not shown either")
+    }
+
+    runner.test("nor is it shown while the open project has not answered yet") {
+        var s = librarySync("/w/harbor", on: ["b"])
+        let atlas = s.startRead(of: "/w/atlas")
+        runner.expect(s.isCurrent(atlas, open: "/w/harbor"), equals: false, "a late failure")
+        runner.expect(s.finishRead(atlas, enabled: ["a"], open: "/w/harbor"), equals: false, "a late answer")
+        runner.expect(s.shows("/w/harbor"), equals: true, "the list on screen stays")
+    }
+
+    runner.test("nor does an earlier answer of the same project replace a later one") {
+        var s = LibrarySync()
+        let first = s.startRead(of: "/w/atlas"), second = s.startRead(of: "/w/atlas")
+        runner.expect(s.finishRead(second, enabled: ["new"], open: "/w/atlas"), equals: true, "the later answer")
+        runner.expect(s.finishRead(first, enabled: ["old"], open: "/w/atlas"), equals: false, "the earlier answer")
+        runner.expect(s.isOn("new", in: "/w/atlas"), equals: true, "the later state")
+    }
+
+    runner.test("asking for a project's list is not having read it: no switch moves before") {
+        var s = librarySync("/w/atlas", on: ["a"])
+        _ = s.startRead(of: "/w/harbor")
+        runner.expect(s.readFor, equals: "/w/atlas", "still the list of the one before")
+        runner.expect(s.shows("/w/harbor"), equals: false, "not the open project's")
+        runner.expect(s.turn("b", on: true, open: "/w/harbor"), equals: false, "the switch is refused")
+        runner.expect(s.nextWrite(in: "/w/harbor"), equals: nil, "nothing to save there")
+        runner.expect(s.nextWrite(in: "/w/atlas"), equals: nil, "nor in the one before")
+        runner.expect(LibrarySync().shows(nil), equals: false, "no project")
+    }
+
+    runner.test("two quick switches are saved one after another and both stay") {
+        var s = librarySync("/w/atlas", on: ["a"])
+        runner.expect(s.turn("b", on: true, open: "/w/atlas"), equals: true, "the first switch")
+        let first = s.nextWrite(in: "/w/atlas")
+        runner.expect(first?.enabled, equals: ["a", "b"], "the first save")
+        runner.expect(s.turn("c", on: true, open: "/w/atlas"), equals: true, "the second switch")
+        // Both show at once; the second waits for the first.
+        runner.expect(s.isOn("b", in: "/w/atlas") && s.isOn("c", in: "/w/atlas"), equals: true, "both show at once")
+        runner.expect(s.nextWrite(in: "/w/atlas"), equals: nil, "the second waits")
+        s.finishWrite(first!, saved: true)
+        let second = s.nextWrite(in: "/w/atlas")
+        runner.expect(second?.enabled, equals: ["a", "b", "c"], "the second save has both")
+        s.finishWrite(second!, saved: true)
+        runner.expect(s.nextWrite(in: "/w/atlas"), equals: nil, "nothing left")
+        runner.expect(s.isOn("a", in: "/w/atlas") && s.isOn("b", in: "/w/atlas") && s.isOn("c", in: "/w/atlas"), equals: true, "all three on")
+    }
+
+    runner.test("on and off again in one go ends off") {
+        var s = librarySync("/w/atlas", on: [])
+        _ = s.turn("b", on: true, open: "/w/atlas")
+        _ = s.turn("b", on: false, open: "/w/atlas")
+        runner.expect(s.isOn("b", in: "/w/atlas"), equals: false, "shows off")
+        var sent: [[String]] = []
+        while let w = s.nextWrite(in: "/w/atlas") { sent.append(w.enabled); s.finishWrite(w, saved: true) }
+        runner.expect(sent, equals: [["b"], []], "two saves in order")
+        runner.expect(s.isOn("b", in: "/w/atlas"), equals: false, "ends off")
+    }
+
+    runner.test("a refused switch goes back, and the next one is saved without it") {
+        var s = librarySync("/w/atlas", on: ["a"])
+        _ = s.turn("b", on: true, open: "/w/atlas")
+        _ = s.turn("a", on: false, open: "/w/atlas")
+        let first = s.nextWrite(in: "/w/atlas")!
+        s.finishWrite(first, saved: false)
+        runner.expect(s.isOn("b", in: "/w/atlas"), equals: false, "goes back")
+        let second = s.nextWrite(in: "/w/atlas")!
+        runner.expect(second.enabled, equals: [], "saved without it")
+        s.finishWrite(second, saved: false)
+        runner.expect(s.isOn("a", in: "/w/atlas"), equals: true, "goes back too")
+    }
+
+    runner.test("a list read before a save does not undo the save") {
+        var s = librarySync("/w/atlas", on: ["a"])
+        let read = s.startRead(of: "/w/atlas")
+        _ = s.turn("b", on: true, open: "/w/atlas")
+        let write = s.nextWrite(in: "/w/atlas")!
+        s.finishWrite(write, saved: true)
+        runner.expect(s.finishRead(read, enabled: ["a"], open: "/w/atlas"), equals: true, "the answer is taken")
+        runner.expect(s.isOn("b", in: "/w/atlas"), equals: true, "the save holds")
+        // One asked for afterwards is believed.
+        let later = s.startRead(of: "/w/atlas")
+        _ = s.finishRead(later, enabled: ["a"], open: "/w/atlas")
+        runner.expect(s.isOn("b", in: "/w/atlas"), equals: false, "a later list is believed")
+    }
+
+    runner.test("switches still waiting when another project opens go to their own") {
+        var s = librarySync("/w/atlas", on: ["a"])
+        _ = s.turn("b", on: true, open: "/w/atlas")
+        _ = s.turn("c", on: true, open: "/w/atlas")
+        let first = s.nextWrite(in: "/w/atlas")!
+        let read = s.startRead(of: "/w/harbor")
+        runner.expect(s.finishRead(read, enabled: ["x"], open: "/w/harbor"), equals: true, "the new list")
+        s.finishWrite(first, saved: true)
+        let second = s.nextWrite(in: "/w/atlas")
+        runner.expect(second?.project, equals: "/w/atlas", "the save's own project")
+        runner.expect(second?.enabled, equals: ["a", "b", "c"], "its own list")
+        _ = s.turn("y", on: true, open: "/w/harbor")
+        runner.expect(s.nextWrite(in: "/w/harbor")?.enabled, equals: ["x", "y"], "the new project's save")
+        runner.expect(LibrarySync.elsewhere("/w/atlas", open: "/w/harbor"), equals: " in atlas", "named")
+        runner.expect(LibrarySync.elsewhere("/w/atlas", open: "/w/atlas"), equals: "", "not named while open")
+    }
+
+    runner.test("a run of updates keeps the project it began in, and says so") {
+        var run = LibraryUpdateRun(project: "/w/atlas")
+        runner.expect(run.request(name: "notes", scope: "project-local"), equals: ["name": "notes", "scope": "project-local", "workDir": "/w/atlas"], "a project's skill")
+        runner.expect(run.request(name: "notes", scope: "user-global"), equals: ["name": "notes", "scope": "user-global"], "a shared skill")
+        runner.expect(LibraryUpdateRun(project: nil).request(name: "notes", scope: "project-local"), equals: nil, "no project")
+        // The same name in two projects is two skills.
+        runner.expect(run.key(name: "notes", scope: "project-local") == LibraryUpdateRun(project: "/w/harbor").key(name: "notes", scope: "project-local"), equals: false, "two skills of one name")
+        run.record(worked: true, scope: "project-local")
+        runner.expect(run.outcome(one: "skill", open: "/w/harbor").headline, equals: "Updated 1 skill. It belongs to atlas.", "one")
+        run.record(worked: true)
+        runner.expect(run.outcome(one: "skill", open: "/w/atlas").headline, equals: "Updated 2 skills.", "the project is still open")
+        runner.expect(run.outcome(one: "skill", open: "/w/harbor").headline, equals: "Updated 2 skills. 1 of them belongs to atlas.", "one of two")
+        run.record(worked: false, scope: "project-local")
+        let end = run.outcome(one: "skill", open: "/w/harbor")
+        runner.expect(end.headline, equals: "Updated 2, 1 could not be updated. 2 of them belong to atlas.", "with a failure")
+        runner.expect(end.detail, equals: "Each says why, under Could not be updated.", "detail")
+    }
+
+    runner.test("guard: the panes store, switch and update through LibrarySync") {
+        for file in ["SkillsPane.swift", "PluginsPane.swift"] {
+            let src = paneStdSources[file] ?? ""
+            for call in ["sync.startRead(of:", "guard sync.finishRead(read", "guard sync.turn(", "sync.nextWrite(in: open)", "sync.finishWrite(write", "sync.shows(bridge.projectWorkDir)"] {
+                runner.expect(src.contains(call), equals: true, "\(file): \(call)")
+            }
+            // The list on screen is stored in one place, behind that guard.
+            let stores = src.components(separatedBy: file == "SkillsPane.swift" ? "index = parsed" : "plugins = answer.plugins").count - 1
+            runner.expect(stores, equals: 1, "one place")
+            runner.expect(src.contains("plugins = parsed.plugins"), equals: false, "not past the guard")
+        }
+        // Inside a run of updates the open project is only asked for in the last sentence.
+        let skills = paneStdSources["SkillsPane.swift"] ?? ""
+        let from = skills.range(of: "private func updateAll(")!.upperBound
+        let loop = skills[from...].components(separatedBy: "let end = run.outcome").first ?? ""
+        runner.expect(loop.contains("run.request(name:"), equals: true, "asks the run")
+        runner.expect(loop.contains("bridge.projectWorkDir"), equals: false, "not the bridge")
+    }
+
+    runner.test("guard: both panes draw through the one layout") {
+        for file in ["SkillsPane.swift", "PluginsPane.swift"] {
+            let src = paneStdSources[file] ?? ""
+            runner.expect(src.contains("PaneLibrary(words:"), "\(file) uses PaneLibrary")
+            for own in ["PaneListRow(", "PaneScrollList(", "PaneHeader(", "PaneGroup("] {
+                runner.expect(!src.contains(own), "\(file) draws no list of its own: \(own)")
+            }
         }
     }
 }
@@ -6415,9 +6759,11 @@ runner.suite("supervisor-autonomy-stats") {
 
 runner.suite("supervisor-token") {
     runner.test("the path follows the sidecar's data dir rule") {
+#if !MARVIN_RUST
         runner.expect(SupervisorToken.path(environment: [:], home: "/Users/a"), equals: "/Users/a/.marvin/supervisor/token", "default")
         runner.expect(SupervisorToken.path(environment: ["MARVIN_DATA_DIR": " /tmp/d/ "], home: "/Users/a"), equals: "/tmp/d/supervisor/token", "env, trimmed")
         runner.expect(SupervisorToken.path(environment: ["MARVIN_DATA_DIR": "  "], home: "/Users/a"), equals: "/Users/a/.marvin/supervisor/token", "blank env ignored")
+#endif
     }
     runner.test("only a well-formed token is sent as a header") {
         let hex = String(repeating: "a1", count: 32)
@@ -9589,8 +9935,10 @@ runner.suite("command-sandbox-setting") {
 
     runner.test("lives in the data directory, not in a project") {
         let home = URL(fileURLWithPath: "/h")
+#if !MARVIN_RUST
         runner.expect(CommandSandboxSetting.fileURL(environment: [:], home: home).path, equals: "/h/.marvin/sandbox.json", "default")
         runner.expect(CommandSandboxSetting.fileURL(environment: ["MARVIN_DATA_DIR": "/d"], home: home).path, equals: "/d/sandbox.json", "override")
+#endif
     }
 }
 
@@ -9989,6 +10337,151 @@ runner.suite("unsaved text") {
         runner.expect(!SaveFailureText.isMissing(status: 404, body: "<html>"), "not our answer")
     }
 }
+
+#if MARVIN_RUST
+runner.suite("MARVIN Rust, the separate app") {
+    let files = FileManager.default
+    let root = URL(fileURLWithPath: ProjectOwnership.real(NSTemporaryDirectory()))
+        .appendingPathComponent("marvin-rust-app-\(getpid())")
+    defer { try? files.removeItem(at: root) }
+    let home = root.appendingPathComponent("home")
+    func folder(_ name: String) -> String {
+        let path = home.appendingPathComponent(name).path
+        try? files.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+    func git(_ arguments: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"] + arguments
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+    func foreign(_ path: String) -> String? { ProjectOwnership.foreign(path, home: home.path) }
+
+    runner.test("names apart from the normal app") {
+        runner.expect(RustApp.port([:]), equals: 3130, "port")
+        runner.expect(RustApp.port(["MARVIN_PORT": "3030", "MARVIN_RUST_PORT": "3030"]), equals: 3130, "never 3030")
+        runner.expect(RustApp.dataDir(["MARVIN_DATA_DIR": "/x/.marvin"], home: home).lastPathComponent,
+                      equals: ".marvin-rust", "the normal app's variable is not read")
+        runner.expect(RustApp.dataDir(["MARVIN_RUST_DATA_DIR": folder(".marvin")], home: home).lastPathComponent,
+                      equals: ".marvin-rust", "never the normal data folder")
+        let env = RustApp.engineEnvironment(
+            ["MARVIN_DATA_DIR": "/x", "MARVIN_PORT": "3030", "MARVIN_CLAUDE_BIN": "/installed", "PATH": "/usr/bin"],
+            version: "1", home: home, claude: "/bundled")
+        runner.expect(env["MARVIN_DATA_DIR"] == nil, "no inherited data folder")
+        runner.expect(env["MARVIN_PORT"] ?? "", equals: "3130", "its port")
+        runner.expect(env["MARVIN_RUST_APP"] ?? "", equals: "1", "app mode")
+        runner.expect(env["MARVIN_RUST_TURNS"] ?? "", equals: "rust", "turns in Rust")
+        runner.expect(env["MARVIN_RUST_CLAUDE"] ?? "", equals: "/bundled", "the bundled claude")
+        runner.expect(env["MARVIN_CLAUDE_BIN"] ?? "", equals: "/bundled", "and no installed one")
+        let none = RustApp.engineEnvironment(
+            ["MARVIN_CLAUDE_BIN": "/installed", "MARVIN_RUST_CLAUDE": "/gone"],
+            version: nil, home: home, claude: nil)
+        runner.expect(none["MARVIN_RUST_CLAUDE"] == nil && none["MARVIN_CLAUDE_BIN"] == nil, "nothing stands in")
+    }
+
+    runner.test("only the claude the build put in the bundle runs") {
+        let resources = URL(fileURLWithPath: folder("bundle"), isDirectory: true)
+        let bundled = resources.appendingPathComponent("claude").path
+        func found(bytes: Int?, override: String? = nil) -> String? {
+            RustApp.claudeProgram(resources: resources, bytes: bytes, override: override)
+        }
+        runner.expect(found(bytes: 10) == nil, "missing")
+        _ = FileManager.default.createFile(
+            atPath: bundled, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+        runner.expect(found(bytes: 10) ?? "", equals: bundled, "the recorded one")
+        runner.expect(found(bytes: 11) == nil, "another program")
+        runner.expect(found(bytes: nil) == nil, "nothing recorded")
+        runner.expect(found(bytes: 10, override: "/no/such") == nil, "a named stand-in that is not there")
+        runner.expect(found(bytes: nil, override: "/bin/echo") ?? "", equals: "/bin/echo", "a named stand-in")
+    }
+
+    runner.test("a .marvin without the mark is the normal MARVIN's") {
+        let theirs = folder("theirs")
+        _ = folder("theirs/.marvin")
+        runner.expect(foreign(theirs) ?? "", equals: theirs, "itself")
+        runner.expect(foreign(folder("theirs/src")) ?? "", equals: theirs, "a subfolder")
+        let link = home.appendingPathComponent("link").path
+        try? files.createSymbolicLink(atPath: link, withDestinationPath: theirs)
+        runner.expect(foreign(link + "/src") ?? "", equals: theirs, "through a link")
+        runner.expect(foreign(home.path) != nil, "the home folder")
+        runner.expect(foreign(folder("plain")) == nil, "a folder without one")
+    }
+
+    runner.test("a linked worktree is judged by its repository, a tab tree by its project") {
+        let repo = folder("repo")
+        git(["-C", repo, "init", "-q"])
+        git(["-C", repo, "commit", "-q", "--allow-empty", "-m", "one"])
+        _ = folder("repo/.marvin")
+        git(["-C", repo, "worktree", "add", "-q", "../side", "-b", "side"])
+        let side = home.appendingPathComponent("side").path
+        runner.expect(foreign(side) ?? "", equals: repo, "worktree of theirs")
+        files.createFile(atPath: repo + "/.marvin/" + ProjectOwnership.marker, contents: Data())
+        runner.expect(foreign(side) == nil, "worktree of ours")
+        runner.expect(foreign(folder("repo/.marvin/worktrees/tab-a/.marvin")) == nil, "tab tree")
+    }
+
+    runner.test("the copy holds what is committed and cannot push back") {
+        let source = folder("app")
+        git(["-C", source, "init", "-q"])
+        _ = folder("app/.marvin")
+        try? "kept".write(toFile: source + "/.marvin/skills.json", atomically: true, encoding: .utf8)
+        try? ".env\n".write(toFile: source + "/.gitignore", atomically: true, encoding: .utf8)
+        try? "SECRET".write(toFile: source + "/.env", atomically: true, encoding: .utf8)
+        git(["-C", source, "add", "."])
+        git(["-C", source, "commit", "-q", "-m", "one"])
+        let copies = home.appendingPathComponent("MARVIN-Rust-projects")
+        guard let copy = try? ProjectOwnership.copy(source, into: copies) else {
+            return runner.expect(false, "copied")
+        }
+        runner.expect(foreign(copy.path) == nil, "the copy is ours")
+        runner.expect(files.fileExists(atPath: copy.path + "/.marvin/skills.json"), "committed files")
+        runner.expect(!files.fileExists(atPath: copy.path + "/.env"), "ignored files stay behind")
+        runner.expect((try? ProjectOwnership.git(["-C", copy.path, "remote"])) ?? "?", equals: "", "no origin")
+        runner.expect((try? ProjectOwnership.git(["-C", copy.path, "status", "--porcelain"])) ?? "?",
+                      equals: "", "the mark is not a change")
+        runner.expect((try? ProjectOwnership.copy(source, into: copies))?.lastPathComponent ?? "",
+                      equals: "app-2", "a second copy")
+        runner.expect((try? ProjectOwnership.copy(folder("loose"), into: copies)) == nil, "not a repository")
+        runner.expect(ProjectOwnership.offer(for: source, into: copies).contains("origin"), "says what is removed")
+    }
+
+    runner.test("only a recorded engine is stopped") {
+        let file = EngineRecord.file(in: root)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try? child.run()
+        defer { if child.isRunning { child.terminate() } }
+        guard var engine = ProcessIdentity(of: child.processIdentifier),
+              let me = ProcessIdentity(of: getpid()) else { return runner.expect(false, "identity") }
+        // A gone app: a pid with another start time.
+        var gone = me
+        gone.started -= 1
+
+        var reused = engine
+        reused.started -= 1
+        try? EngineRecord(engine: reused, app: gone).write(file)
+        runner.expect(EngineRecord.stopLeftover(file) == .none, "a reused pid is left alone")
+        runner.expect(child.isRunning, "still running")
+
+        var other = gone
+        other = ProcessIdentity(of: getppid()) ?? gone
+        try? EngineRecord(engine: engine, app: other).write(file)
+        runner.expect(EngineRecord.stopLeftover(file) == .inUse, "another app's engine")
+        runner.expect(child.isRunning, "still running")
+
+        engine = ProcessIdentity(of: child.processIdentifier) ?? engine
+        try? EngineRecord(engine: engine, app: gone).write(file)
+        runner.expect(EngineRecord.stopLeftover(file, grace: 5) == .stopped, "stopped")
+        child.waitUntilExit()
+        runner.expect(!child.isRunning, "gone")
+    }
+}
+#endif
 
 if runner.failures.isEmpty {
     print("MARVINTests · \(runner.passedAssertions) assertions passed across all suites")

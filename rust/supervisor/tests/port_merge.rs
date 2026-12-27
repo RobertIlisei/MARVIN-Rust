@@ -74,6 +74,7 @@ impl Lab {
             "#!/bin/sh\nprintf '%s ' \"$@\" >> '{at}/argv'\nprintf '\\n' >> '{at}/argv'\n\
              if [ \"$1 $2\" = 'worktree remove' ] && [ -f '{at}/revoke.json' ]; then\n\
              cat '{at}/revoke.json' > \"$(cat '{at}/merge-path')\"\nrm '{at}/revoke.json'\nfi\n\
+             if [ \"$1 $2\" = 'worktree list' ] && [ -f '{at}/no-list' ]; then exit 1; fi\n\
              exec '{}' \"$@\"\n",
             real.trim()
         );
@@ -558,6 +559,19 @@ async fn a_target_that_keeps_moving_is_given_up() {
         (&json!("skipped"), &json!("target-moving"))
     );
     assert!(lab.scratch().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worktree_list_that_failed_is_not_checked_out_nowhere() {
+    let lab = Lab::new();
+    lab.tab("feature", &[("feature.txt", "x\n")], WIDE).await;
+    lab.authorise(json!({}));
+    let before = lab.tip("integration");
+    std::fs::write(lab.shim.path().join("no-list"), "").unwrap();
+    lab.run().await;
+    assert_eq!(lab.tip("integration"), before);
+    let calls = std::fs::read_to_string(lab.shim.path().join("argv")).unwrap();
+    assert!(!calls.contains("update-ref"), "{calls}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

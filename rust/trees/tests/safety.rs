@@ -395,3 +395,66 @@ async fn a_forced_removals_card_says_which_tree_and_what_is_lost() {
         "No worktree of that name is registered."
     );
 }
+
+#[tokio::test]
+async fn a_queue_that_cannot_be_read_keeps_every_merged_branch() {
+    let repo = Repo::new();
+    let made = repo.create_worktree(&repo.dir, "waited for").await.unwrap();
+    let branch = text(&made, "branch").to_string();
+    commit_in(text(&made, "path"), "work.ts", "x\n");
+    repo.git(&["merge", "-q", "--no-ff", "-m", "integrate", &branch]);
+    let slug = marvin_base::projects::slugify_work_dir(&repo.dir);
+    let queue = format!("supervisor/{slug}/queue.json");
+    let here = || !repo.git(&["branch", "--list", &branch]).is_empty();
+
+    for damaged in ["", "{\"entries\":[", "{\"entries\":{}}", "[]"] {
+        write(&repo.data, &queue, damaged);
+        let swept = repo.sweep(&repo.dir, later()).await.unwrap();
+        assert!(here(), "{damaged:?}");
+        assert!(swept.iter().all(|s| !s.deleted_branch), "{damaged:?}");
+        assert!(
+            swept[0]
+                .reason
+                .ends_with("kept, the supervisor queue cannot be read"),
+            "{}",
+            swept[0].reason
+        );
+    }
+
+    write(&repo.data, &queue, "{\"entries\":[]}");
+    let swept = repo.sweep(&repo.dir, later()).await.unwrap();
+    assert!(swept[0].deleted_branch, "{}", swept[0].reason);
+    assert!(!here());
+}
+
+#[tokio::test]
+async fn a_registry_that_cannot_be_read_removes_nothing() {
+    let repo = Repo::new();
+    let made = repo
+        .create_worktree(&repo.dir, "still going")
+        .await
+        .unwrap();
+    repo.bind_task(&repo.dir, text(&made, "path"), "task-1")
+        .unwrap();
+    let other = repo.create_worktree(&repo.dir, "half made").await.unwrap();
+    repo.bind_task(&repo.dir, text(&other, "path"), "task-2")
+        .unwrap();
+    write(text(&other, "path"), "work.txt", "unsaved\n");
+    dead_marker(&repo, ".creating-half-made.json");
+    write(&repo.dir, ".marvin/worktrees.json", "{\"worktrees\":[");
+
+    for _ in 0..2 {
+        assert!(repo.sweep(&repo.dir, later()).await.unwrap().is_empty());
+        assert!(exists(text(&made, "path")));
+        assert!(exists(format!("{}/work.txt", text(&other, "path"))));
+        assert!(
+            !repo
+                .git(&["branch", "--list", text(&made, "branch")])
+                .is_empty()
+        );
+        assert_eq!(
+            read(&repo.dir, ".marvin/worktrees.json"),
+            "{\"worktrees\":["
+        );
+    }
+}

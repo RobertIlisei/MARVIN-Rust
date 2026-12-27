@@ -1,6 +1,10 @@
 //! The binary with `MARVIN_RUST_TURNS=rust` and the stand-in `claude`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "routes/damaged.rs"]
+mod damaged;
+mod guard;
+
 use std::io::Read;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -52,7 +56,7 @@ fn free_port() -> u16 {
 }
 
 fn command(world: &World, port: u16, extra: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_marvin-engine"));
+    let mut command = guard::engine();
     command
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap())
@@ -62,6 +66,7 @@ fn command(world: &World, port: u16, extra: &[(&str, &str)]) -> Command {
         .env("MARVIN_RUST_CLAUDE", stand_in())
         .env("MARVIN_USE_HOST_CREDENTIALS", "0")
         .env("MARVIN_CLAUDE_BIN", "/nonexistent")
+        .env("RUST_BACKTRACE", "1")
         .env("MARVIN_TEST_STANDINS_ONLY", "1")
         .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
         .env("FAKE_CLAUDE_MODE", "silent")
@@ -104,7 +109,7 @@ async fn start(world: &World, extra: &[(&str, &str)]) -> Door {
         };
         let deadline = Instant::now() + Duration::from_secs(60);
         while door.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "did not start");
+            assert!(Instant::now() < deadline, "did not start in time");
             if door
                 .client
                 .get(door.at("/api/_rust/status"))
@@ -117,7 +122,8 @@ async fn start(world: &World, extra: &[(&str, &str)]) -> Door {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    panic!("did not start");
+    let said = std::fs::read_to_string(world.home.join("engine.out")).unwrap_or_default();
+    panic!("did not start: {said}");
 }
 
 impl Door {
@@ -396,6 +402,14 @@ async fn scripted(world: &World, scripts: Value) -> Door {
 }
 
 async fn scripted_with(world: &World, scripts: Value, extra: &[(&str, &str)]) -> Door {
+    let env = script(world, &scripts);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    start(world, &[&env[..], extra].concat()).await
+}
+
+/// A repository to work in and a script for the stand-in: what the engine is
+/// told of them.
+fn script(world: &World, scripts: &Value) -> Vec<(&'static str, String)> {
     git(world, &["init", "-q"]);
     std::fs::write(world.project.join(".gitignore"), ".marvin/\n").unwrap();
     std::fs::write(world.project.join("readme.md"), "x\n").unwrap();
@@ -410,15 +424,14 @@ async fn scripted_with(world: &World, scripts: Value, extra: &[(&str, &str)]) ->
         path(root.join("log")),
         path(root),
     );
-    let env: &[(&str, &str)] = &[
-        ("MARVIN_RUST_ALLOW_TURNS", "1"),
-        ("MARVIN_WORKTREE_MIN_FREE_GB", "1"),
-        ("FAKE_CLAUDE_MODE", ""),
-        ("FAKE_CLAUDE_SCRIPT", &script),
-        ("FAKE_CLAUDE_LOG", &log),
-        ("FAKE_CLAUDE_ROOT", &root),
-    ];
-    start(world, &[env, extra].concat()).await
+    vec![
+        ("MARVIN_RUST_ALLOW_TURNS", "1".into()),
+        ("MARVIN_WORKTREE_MIN_FREE_GB", "1".into()),
+        ("FAKE_CLAUDE_MODE", String::new()),
+        ("FAKE_CLAUDE_SCRIPT", script),
+        ("FAKE_CLAUDE_LOG", log),
+        ("FAKE_CLAUDE_ROOT", root),
+    ]
 }
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -1363,7 +1376,12 @@ async fn a_forced_removal_asks_first() {
             assert_eq!(door.post("/api/confirm", &answer).await.status(), 200);
         }
         seen.push_str(&stream.text().await.unwrap());
-        assert!(!tree.exists(), "{strategy}: {seen}");
+        let left: Vec<_> = std::fs::read_dir(&tree)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert!(!tree.exists(), "{strategy}: left {left:?}: {seen}");
     }
 
     register();
@@ -1384,4 +1402,207 @@ async fn a_forced_removal_asks_first() {
     let jobs = door.client.get(door.at("/api/background-jobs?projectId=p"));
     let jobs = jobs.send().await.unwrap().text().await.unwrap();
     assert!(!jobs.contains("\"command\""), "{jobs}");
+}
+
+#[tokio::test]
+async fn a_model_the_sign_in_lacks_fails_the_turn_and_is_named() {
+    let world = world();
+    let door = scripted(
+        &world,
+        json!({"scripts": [{"name": "q", "match": "hello", "steps": [
+            {"emit": {"type": "assistant", "error": "model_not_found", "parent_tool_use_id": null,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "There's an issue."}]}}},
+            {"result": {}}]}]}),
+    )
+    .await;
+    let mut body = message(&world, "s", "hello");
+    body["model"] = "claude-opus-9".into();
+    let said = door.post("/api/chat", &body).await.text().await.unwrap();
+    assert!(
+        said.contains("The model claude-opus-9 is not available to this sign-in."),
+        "{said}"
+    );
+}
+
+/// The separate app's engine: its own projects only, and `~/.claude` read-only.
+#[tokio::test]
+async fn the_apps_engine_marks_its_project_and_refuses_the_others() {
+    let world = world();
+    let theirs = world.home.join("theirs");
+    std::fs::create_dir_all(theirs.join(".marvin")).unwrap();
+    let door = start(
+        &world,
+        &[("MARVIN_RUST_APP", "1"), ("MARVIN_RUST_ALLOW_TURNS", "1")],
+    )
+    .await;
+
+    let mut body = message(&world, "s", "hello");
+    body["cwd"] = json!(theirs);
+    let refused = door.post("/api/chat", &body).await;
+    assert_eq!(refused.status(), 403);
+    let refused: Value = refused.json().await.unwrap();
+    assert_eq!(refused["code"], "marvin-rust-foreign-project");
+
+    let add = door.post("/api/skills/add", &json!({"url": "x"})).await;
+    assert_eq!(add.status(), 403);
+    let add: Value = add.json().await.unwrap();
+    assert_eq!(add["code"], "marvin-rust-manage-in-marvin");
+
+    let started = door.post("/api/chat", &message(&world, "s", "hello")).await;
+    assert_eq!(started.status(), 200);
+    assert!(world.project.join(".marvin/marvin-rust-owner").is_file());
+    drop(started);
+    door.cancel("s").await;
+}
+
+/// An engine started by a shell that stands for the app: the shell starts it
+/// and waits for a line, so closing its input ends the shell and nothing else.
+struct UnderShell {
+    shell: Child,
+    engine: Pid,
+    url: String,
+    client: reqwest::Client,
+}
+
+impl UnderShell {
+    async fn start(world: &World, extra: &[(&str, &str)]) -> Self {
+        let port = free_port();
+        let as_the_engine = command(world, port, extra);
+        let mut shell = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "\"$0\" \"$@\" </dev/null >>\"$LOG\" 2>&1 & echo $!; read line",
+            ])
+            // The sandboxed engine, which replaces the sandbox in that process.
+            .arg(as_the_engine.get_program())
+            .args(as_the_engine.get_args())
+            .env_clear()
+            .envs(
+                as_the_engine
+                    .get_envs()
+                    .filter_map(|(k, v)| v.map(|v| (k, v))),
+            )
+            .env("LOG", world.home.join("engine.out"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first = String::new();
+        let mut out = std::io::BufReader::new(shell.stdout.take().unwrap());
+        std::io::BufRead::read_line(&mut out, &mut first).unwrap();
+        let under = Self {
+            shell,
+            engine: Pid::from_raw(first.trim().parse().unwrap()),
+            url: format!("http://127.0.0.1:{port}"),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let status = format!("{}/api/_rust/status", under.url);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while under.client.get(&status).send().await.is_err() {
+            assert!(Instant::now() < deadline, "did not start");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        under
+    }
+
+    fn end_the_shell(&mut self) {
+        drop(self.shell.stdin.take());
+        self.shell.wait().unwrap();
+    }
+
+    fn runs(&self) -> bool {
+        kill(self.engine, None).is_ok()
+    }
+}
+
+impl Drop for UnderShell {
+    fn drop(&mut self) {
+        self.end_the_shell();
+        if self.runs() {
+            let _ = kill(self.engine, Signal::SIGTERM);
+        }
+    }
+}
+
+/// The app that crashes or is force quit sends nothing: its engine sees that
+/// whoever started it is gone, and stops as it does when told to.
+#[tokio::test]
+async fn an_app_engine_left_alone_stops_as_it_does_when_told() {
+    let world = world();
+    let mark = format!("48.{}", std::process::id());
+    let command = format!("sleep {mark} & sleep {mark}; wait");
+    let root = world.project.parent().unwrap();
+    let (wrapper, pidfile) = (root.join("claude"), root.join("claude.pid"));
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec '{}' \"$@\"\n",
+            pidfile.display(),
+            stand_in().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = script(
+        &world,
+        &json!({"scripts": [{"name": "q", "match": "hello", "steps": [
+            {"tool": "Bash", "id": "b1", "input": {"command": command}}, {"result": {}}]}]}),
+    );
+    let mut env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let wrapper = wrapper.display().to_string();
+    env.push(("MARVIN_RUST_CLAUDE", &wrapper));
+    env.push(("MARVIN_RUST_APP", "1"));
+    let mut under = UnderShell::start(&world, &env).await;
+    let mut body = message(&world, "s", "hello");
+    body["permissionStrategy"] = "auto".into();
+    let _turn = under
+        .client
+        .post(format!("{}/api/chat", under.url))
+        .header("x-marvin-client", "1")
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    until("the command runs", || running(&mark).len() == 2).await;
+    let claude = Pid::from_raw(
+        std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    );
+
+    under.end_the_shell();
+    until("the engine, the program and its children end", || {
+        !under.runs() && kill(claude, None).is_err() && running(&mark).is_empty()
+    })
+    .await;
+    let log = std::fs::read_to_string(world.home.join("engine.out")).unwrap();
+    assert!(
+        log.contains("stopping: the app that started it is gone") && log.contains("stopped"),
+        "{log}"
+    );
+    let meta = world.home.join(".marvin-rust/sessions/p/s.meta.json");
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(meta).unwrap()).unwrap();
+    // What a normal quit records: interrupted, to be resumed.
+    assert_eq!(meta["lastTurn"]["outcome"], "interrupted", "{meta}");
+    let refs = Command::new("git")
+        .args(["for-each-ref", "refs/marvin/rewind"])
+        .current_dir(&world.project)
+        .output()
+        .unwrap();
+    let refs = String::from_utf8_lossy(&refs.stdout);
+    assert!(refs.contains("-post"), "the closing snapshot: {refs}");
+}
+
+/// Started from a terminal or by the bench, the engine stays when that ends.
+#[tokio::test]
+async fn an_engine_started_without_the_app_stays() {
+    let world = world();
+    let mut under = UnderShell::start(&world, &[]).await;
+    under.end_the_shell();
+    // Longer than the app's engine takes to notice.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(under.runs());
 }

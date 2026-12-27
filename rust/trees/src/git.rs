@@ -1,6 +1,8 @@
 //! Git with an argument list, a time limit, and at most four processes at
 //! once. Nothing here goes through a shell.
 
+use marvin_base::spawn::StartAsync as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,6 +26,8 @@ pub struct GitFail {
     pub timed_out: bool,
     /// The exit status, when the program ran to its end.
     pub code: Option<i32>,
+    /// The signal that ended it: then there is no answer at all.
+    pub signal: Option<i32>,
     pub message: String,
 }
 
@@ -84,7 +88,8 @@ impl Git {
 
     /// A program with this environment and no shell.
     pub fn command(&self, program: &str, cwd: &str) -> Command {
-        let mut command = Command::new(program);
+        let path = self.var("PATH").unwrap_or("/usr/bin:/bin");
+        let mut command = Command::from(marvin_base::spawn::command(program, Some(path)));
         command
             .env_clear()
             .envs(self.env.iter().map(|(n, v)| (n.as_str(), v.as_str())))
@@ -129,8 +134,9 @@ impl Git {
             stderr,
             timed_out,
             code: None,
+            signal: None,
         };
-        let mut child = command.spawn().map_err(|e| GitFail {
+        let mut child = command.start().map_err(|e| GitFail {
             message: format!("spawn {label}: {e}"),
             ..GitFail::default()
         })?;
@@ -167,7 +173,8 @@ impl Git {
         match status {
             Ok(s) if s.success() && !stdout_over && !stderr_over => Ok(Output { stdout, stderr }),
             other => Err(GitFail {
-                code: other.ok().and_then(|s| s.code()),
+                code: other.as_ref().ok().and_then(|s| s.code()),
+                signal: other.ok().and_then(|s| s.signal()),
                 ..fail(String::from_utf8_lossy(&stdout).into_owned(), stderr, false)
             }),
         }
@@ -245,7 +252,7 @@ impl Git {
     }
 }
 
-fn nul_fields(out: &[u8]) -> Vec<String> {
+pub(crate) fn nul_fields(out: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(out)
         .split('\0')
         .filter(|f| !f.is_empty())

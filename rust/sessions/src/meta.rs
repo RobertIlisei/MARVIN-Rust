@@ -11,7 +11,6 @@ use marvin_base::paths::DataDir;
 use marvin_base::{fsx, js, json};
 use serde_json::{Map, Value};
 
-use crate::jsonx;
 use crate::transcript::Unreadable;
 
 pub const SESSION_META_MAX_BYTES: usize = 64 * 1024;
@@ -36,11 +35,7 @@ pub use marvin_base::paths::is_safe_id;
 /// The one validation every reader applies; nothing for what is not a v1 meta.
 pub fn parse_session_meta(raw: &str) -> Result<Option<Meta>, Unreadable> {
     let Some(value) = json::parse(raw) else {
-        return if jsonx::js_accepts(raw) {
-            Err(Unreadable::Unsupported)
-        } else {
-            Ok(None)
-        };
+        return Ok(None);
     };
     let Value::Object(meta) = value else {
         return Ok(None);
@@ -94,6 +89,9 @@ pub fn write_session_meta(data: &DataDir, meta: &Meta) -> Result<(), String> {
         return Err("invalid projectId or sessionId".into());
     };
     fs::create_dir_all(&dir).map_err(|e| fsx::node_error(&e, "mkdir", &dir))?;
+    marvin_base::fsx::keep_unreadable(&path, |v| {
+        v["version"] == 1 && v["tree"].is_object() && v["posture"].is_object()
+    });
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -254,9 +252,9 @@ fn closed_long_ago(meta: Option<&Meta>, now: i64, ms: i64) -> Result<bool, Unrea
     if !json::truthy(closed_at) {
         return Ok(false);
     }
-    // `Date.parse` reads some numbers as dates, by rules of its own.
+    // MARVIN only ever wrote a date string.
     let Some(Value::String(at)) = closed_at else {
-        return Err(Unreadable::Unsupported);
+        return Ok(false);
     };
     Ok(js::date_parse(at).is_some_and(|at| now - at > ms))
 }

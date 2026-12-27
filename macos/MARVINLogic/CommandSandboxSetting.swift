@@ -29,8 +29,12 @@ public struct CommandSandboxSetting: Equatable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
+#if MARVIN_RUST
+        let dir = RustApp.dataDir(environment, home: home)
+#else
         let dir = environment["MARVIN_DATA_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
             ?? home.appendingPathComponent(".marvin", isDirectory: true)
+#endif
         return dir.appendingPathComponent("sandbox.json")
     }
 

@@ -88,7 +88,11 @@ enum ExceptionLog {
     private static var logURL: URL {
         let dir = FileManager.default
             .homeDirectoryForCurrentUser
+#if MARVIN_RUST
+            .appendingPathComponent("Library/" + RustApp.logsFolder, isDirectory: true)
+#else
             .appendingPathComponent("Library/Logs/MARVIN", isDirectory: true)
+#endif
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("exceptions.log")
     }

@@ -3,6 +3,8 @@
 //! Pinned to the SDK version below. The protocol is not a public contract: after
 //! a bump run the contract tests (`rust/research/claude-protocol.md`).
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod callbacks;
 mod guard;
 mod line;

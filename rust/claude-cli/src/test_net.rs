@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use marvin_base::spawn::profile_of_a_test_binary;
+
 static LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Set on a program a test starts itself (the engine), which cannot tell.
@@ -33,18 +35,6 @@ pub fn refuse_real_program_under_test(executable: &Path) {
         std::thread::current().name().unwrap_or("a test"),
         executable.display()
     );
-}
-
-/// The profile folder (`target/debug`) when `this` is a test binary. Cargo puts
-/// those in `deps/`, or in `build/<package>/<hash>/out/`; nothing else runs there.
-fn profile_of_a_test_binary(this: &Path) -> Option<&Path> {
-    let dir = this.parent()?;
-    let named = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
-    if named(dir, "deps") {
-        return dir.parent();
-    }
-    let build = dir.ancestors().nth(3)?;
-    (named(dir, "out") && named(build, "build")).then(|| build.parent())?
 }
 
 fn is_stand_in(executable: &Path, built: &Path) -> bool {

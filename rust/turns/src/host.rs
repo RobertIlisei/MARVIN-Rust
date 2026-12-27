@@ -74,6 +74,11 @@ impl RunResult {
 
 /// What runs one turn (P3).
 pub trait Runner: Send + Sync {
+    /// Why no turn may start in this checkout or project, if none may. Asked
+    /// before anything is written there.
+    fn refusal(&self, _cwd: &str, _work_dir: Option<&str>) -> Option<String> {
+        None
+    }
     fn run(&self, input: RunInput, host: Arc<dyn TurnHost>) -> BoxFuture<'_, RunResult>;
 }
 
@@ -82,6 +87,11 @@ pub trait Runner: Send + Sync {
 pub trait TurnHost: Send + Sync {
     /// The snapshot, before the program is started.
     fn before_start(&self) -> BoxFuture<'_, ()>;
+    /// Before a call that can change the checkout: until the snapshot is taken
+    /// or given up, or the turn is stopped.
+    fn before_change(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
     fn event(&self, event: Value);
     fn confirm_request(&self, payload: Value);
     fn worktree_finished(&self, payload: Value);
@@ -174,6 +184,15 @@ pub trait Trees: Send + Sync {
         _cwd: &'a str,
     ) -> BoxFuture<'a, Option<Value>> {
         ready(None)
+    }
+
+    /// Until the capture's first snapshot is taken or given up, or `stopped`.
+    fn await_capture<'a>(
+        &'a self,
+        _capture: Value,
+        _stopped: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, ()> {
+        ready(())
     }
 
     fn end_capture(&self, _capture: Value) {}

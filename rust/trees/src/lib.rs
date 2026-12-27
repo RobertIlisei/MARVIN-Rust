@@ -6,6 +6,8 @@
 //! in every module: a folder is removed only from the place the function owns
 //! and never through a link, and what cannot be established is kept.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod checkpoints;
 pub mod clone;
 pub mod git;
@@ -169,11 +171,15 @@ pub(crate) struct Inner {
     pub world: Arc<dyn World>,
     /// Waits across awaits: creation, merge, rewind.
     pub locks: Locks,
+    /// Held while git's list of worktrees loses entries.
+    pub entries: tokio::sync::Mutex<()>,
     /// One per project for its registry.
     pub registries: Keyed,
     /// Port blocks are unique across projects.
     pub ports: Mutex<()>,
     pub creations: Mutex<HashMap<String, worktrees::Creation>>,
+    /// Files already reported as unreadable.
+    pub told: Mutex<std::collections::HashSet<String>>,
     pub jobs: Mutex<HashMap<String, job::Job>>,
     pub captures: rewind::Captures,
     /// One per checkout for its captures and manifests.
@@ -206,6 +212,8 @@ impl Trees {
                 registries: Keyed::default(),
                 ports: Mutex::new(()),
                 creations: Mutex::default(),
+                told: Mutex::default(),
+                entries: tokio::sync::Mutex::default(),
                 jobs: Mutex::default(),
                 captures: rewind::Captures::default(),
                 capture_files: Keyed::default(),
@@ -214,7 +222,7 @@ impl Trees {
                 rewinding: Mutex::default(),
                 snapshot_index: rewind_git::Indexes::default(),
                 clone_tools: Mutex::new(clone::Tools::default()),
-                capture_deadline: Mutex::new(rewind::BEFORE_DEADLINE),
+                capture_deadline: Mutex::new(rewind_git::Limits::default().deadline),
             }),
         }
     }
@@ -236,8 +244,8 @@ impl Trees {
         self.inner.world.as_ref()
     }
 
-    /// How long a turn waits for its opening snapshot, `BEFORE_DEADLINE`
-    /// unless a test on a loaded machine gives it longer.
+    /// The longest an opening snapshot takes, its usual limit unless a test
+    /// sets another.
     pub fn set_capture_deadline(&self, deadline: std::time::Duration) {
         *lock(&self.inner.capture_deadline) = deadline;
     }

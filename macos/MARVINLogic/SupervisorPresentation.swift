@@ -514,8 +514,12 @@ public enum SupervisorToken {
     /// `<MARVIN_DATA_DIR>/supervisor/token`, with the sidecar's fallback to
     /// `~/.marvin` (`paths.ts`: the variable trimmed, blank ignored).
     public static func path(environment: [String: String], home: String) -> String {
+#if MARVIN_RUST
+        let dir = RustApp.dataDir(environment, home: URL(fileURLWithPath: home, isDirectory: true)).path
+#else
         let raw = environment["MARVIN_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let dir = raw.isEmpty ? (home as NSString).appendingPathComponent(".marvin") : (raw as NSString).standardizingPath
+#endif
         return ((dir as NSString).appendingPathComponent("supervisor") as NSString).appendingPathComponent("token")
     }
 

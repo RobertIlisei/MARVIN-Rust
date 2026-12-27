@@ -63,8 +63,13 @@ import SwiftUI
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: MarvinSpace.xs) {
+#if MARVIN_RUST
+                Text("MARVIN Rust")
+                    .font(MarvinFont.display.weight(.semibold))
+#else
                 Text("MARVIN")
                     .font(MarvinFont.display.weight(.semibold))
+#endif
                 Text("A pair-programming assistant for your Mac")
                     .font(MarvinFont.label)
                     .foregroundStyle(MarvinTheme.textMuted)

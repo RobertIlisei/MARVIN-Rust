@@ -34,7 +34,6 @@ pub struct TailScan {
     pub started: Option<Value>,
     pub marked_interrupted: bool,
     pub last_user_message: Option<String>,
-    unsupported: bool,
 }
 
 /// Lines arrive newest first, so the first boundary decides.
@@ -53,8 +52,6 @@ fn scan_line(out: &mut TailScan, line: &str) {
         return;
     }
     let Some(parsed) = json::parse(line) else {
-        // A cut final line is expected; one only JavaScript reads is not.
-        out.unsupported |= jsonx::js_accepts(line);
         return;
     };
     if user {
@@ -101,9 +98,6 @@ fn scan_transcript(path: &Path, include_marked: bool) -> Option<TailScan> {
     let mut after_start = 0;
     for_each_line_from_end(path, |line| {
         scan_line(&mut out, line);
-        if out.unsupported {
-            return true;
-        }
         let Some(newest) = out.newest else {
             return false;
         };
@@ -248,9 +242,6 @@ pub fn find_interrupted_sessions(
         let Some(scan) = scan_transcript(&path, find.include_marked) else {
             continue;
         };
-        if scan.unsupported {
-            return Err(Unreadable::Unsupported);
-        }
         let cut_off = scan.newest == Some("turn.started")
             || (scan.newest == Some("turn.error")
                 && scan.marked_interrupted
@@ -398,7 +389,7 @@ fn unfinished_calls(
     let mut answered = HashSet::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut skipping = before_turn_id;
-    let (mut stopped, mut model_spoke, mut unsupported) = (false, false, false);
+    let (mut stopped, mut model_spoke) = (false, false);
     let mut read = 0;
     let quoted =
         [STOPPED_BY_USER_MESSAGE, SUPERVISOR_CANCEL_MESSAGE].map(|m| Value::from(m).to_string());
@@ -438,8 +429,7 @@ fn unfinished_calls(
             return more;
         }
         let Some(record) = json::parse(line) else {
-            unsupported |= jsonx::js_accepts(line);
-            return more || unsupported;
+            return more;
         };
         if record.pointer("/event/type").and_then(Value::as_str) != Some("assistant") {
             return more;
@@ -474,9 +464,6 @@ fn unfinished_calls(
         more
     })
     .map_err(|e| Unreadable::Thrown(e.to_string()))?;
-    if unsupported {
-        return Err(Unreadable::Unsupported);
-    }
     calls.reverse();
     Ok(if stopped { Vec::new() } else { calls })
 }
@@ -548,14 +535,7 @@ pub fn build_resume_record(
     let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
     let session_id = text(record.get("marvinSessionId"));
     let project_id = text(record.get("projectId"));
-    // A damaged id is copied as it is, and names no transcript this reads.
-    if prompt.is_none()
-        && ["marvinSessionId", "projectId"]
-            .iter()
-            .any(|k| !record.get(*k).is_some_and(Value::is_string))
-    {
-        return Err(Unreadable::Unsupported);
-    }
+    // A damaged id is no id, and names no transcript this reads.
     let (cwd, _) = meta::resolve_session_cwd(record);
     let last = record.get("lastTurn").filter(|v| json::truthy(Some(v)));
     let prompt = match prompt {
