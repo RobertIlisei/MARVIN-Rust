@@ -175,8 +175,8 @@ fn content_shows_a_temp_capture_read_only_and_a_project_file_writable() {
 fn content_and_raw_refuse_what_is_outside_project_and_temp() {
     let p = project();
     let (_shots, shots) = folder();
-    // The crate's own folder: outside the project and not under a temp root.
-    let target = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+    // Outside the project and under no temp root, wherever this checkout lies.
+    let target = "/etc/hosts".to_owned();
     let ctx = p.env.ctx();
     let refused = read::content(&ctx, &p.query(&target));
     assert_eq!(refused.status, 400);
