@@ -156,8 +156,34 @@ pub fn shell_commands(command: &str, at: PathAt) -> Result<Vec<ShellCommand>, Un
 }
 
 pub fn read_shell(command: &str, at: PathAt) -> Result<Shell, Unreadable> {
+    read_following(command, at, &mut NoFollow)
+}
+
+/// Told of each command as it is read, before a `cd` in it is taken: the
+/// variables it then holds apply from there on.
+pub(crate) trait Follow {
+    fn on_command(&mut self, command: &ShellCommand) -> Result<(), Unreadable>;
+    fn vars(&self) -> Option<&HashMap<String, String>>;
+}
+
+struct NoFollow;
+
+impl Follow for NoFollow {
+    fn on_command(&mut self, _: &ShellCommand) -> Result<(), Unreadable> {
+        Ok(())
+    }
+    fn vars(&self) -> Option<&HashMap<String, String>> {
+        None
+    }
+}
+
+pub(crate) fn read_following(
+    command: &str,
+    at: PathAt,
+    follow: &mut dyn Follow,
+) -> Result<Shell, Unreadable> {
     let mut out = Shell::default();
-    walk(command, at, 0, &mut out)?;
+    walk(command, at, 0, &mut out, follow)?;
     Ok(out)
 }
 
@@ -175,7 +201,13 @@ const MAX_COMMANDS: usize = 200_000;
 /// than the work budget lets a command ask for, with plain directory names.
 const MAX_TEXT: usize = 256 << 20;
 
-fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), Unreadable> {
+fn walk(
+    command: &str,
+    at: PathAt,
+    depth: usize,
+    out: &mut Shell,
+    follow: &mut dyn Follow,
+) -> Result<(), Unreadable> {
     if depth > MAX_DEPTH || !work::charge(js::len16(command)) {
         return Ok(());
     }
@@ -184,7 +216,7 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
     // Asked of the command without its bodies: a body may only mention a shell.
     if has_shell_heredoc(&without_bodies) {
         for body in &heredocs {
-            walk(body, at, depth + 1, out)?;
+            walk(body, at, depth + 1, out, follow)?;
         }
     }
     let (marked, bodies) =
@@ -195,7 +227,7 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
     let mut markers = Vec::with_capacity(bodies.len());
     for body in &bodies {
         let from = out.commands.len();
-        walk(body, at, depth + 1, out)?;
+        walk(body, at, depth + 1, out, follow)?;
         let marker = format!("$__subst{}__", out.substitutions.len());
         out.substitutions.push(Substitution {
             marker: marker.clone(),
@@ -285,6 +317,7 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
             fed,
             pipeline,
         });
+        follow.on_command(&out.commands[index])?;
         // `env -S 'rm …'` splits one word into a command.
         let inside = PathAt {
             cwd: cwd.as_deref(),
@@ -292,7 +325,7 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
             ..at
         };
         if split_env {
-            walk(&word, inside, depth + 1, out)?;
+            walk(&word, inside, depth + 1, out, follow)?;
         }
         if tool == "pushd" {
             copied = copied.saturating_add(cwd.as_deref().map_or(0, str::len));
@@ -309,7 +342,8 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
             let next = if to == "-" {
                 old_cwd.clone()
             } else {
-                expand_path(to, inside)
+                let vars = follow.vars().or(at.vars);
+                expand_path(to, PathAt { vars, ..inside })
             };
             // A directory deeper than any real one is not followed.
             let next = next
@@ -319,10 +353,10 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
         } else if tool == "popd" {
             old_cwd = std::mem::replace(&mut cwd, stack.pop().flatten());
         } else if tool == "eval" {
-            walk(&args.join(" "), inside, depth + 1, out)?;
+            walk(&args.join(" "), inside, depth + 1, out, follow)?;
         } else if SHELLS.contains(&tool.as_str()) {
             for script in scripts_of(out, index, strings) {
-                walk(&script, inside, depth + 1, out)?;
+                walk(&script, inside, depth + 1, out, follow)?;
             }
         }
         pipeline = out.piped(pipeline, index)?;
@@ -360,7 +394,7 @@ fn walk(command: &str, at: PathAt, depth: usize, out: &mut Shell) -> Result<(), 
             None if found && !files.is_empty() => None,
             None => continue,
         };
-        walk(body, PathAt { cwd: from, ..at }, depth + 1, out)?;
+        walk(body, PathAt { cwd: from, ..at }, depth + 1, out, follow)?;
     }
     Ok(())
 }

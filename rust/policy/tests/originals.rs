@@ -18,15 +18,6 @@ fn refused(answer: &Value) -> bool {
             && ret["reason"] == Unreadable.to_string())
 }
 
-/// Refused here on purpose: every MARVIN's port is a side door, the user's own
-/// 3030 included, when this engine serves on another (plan 6.4).
-fn stricter(call: &Value, answer: &Value) -> bool {
-    call["fn"] == "supervisorBoundaryDenial"
-        && call["ret"].is_null()
-        && answer["ret"]["class"] == "deny"
-        && call["args"][1]["command"] == "curl http://localhost:3030/api/confirm"
-}
-
 #[test]
 fn every_call_the_original_tests_make_gets_the_same_answer() {
     let calls = include_str!("fixtures/originals.jsonl");
@@ -39,7 +30,7 @@ fn every_call_the_original_tests_make_gets_the_same_answer() {
         let same = if call["throw"] == true {
             refused(&answer)
         } else {
-            answer["ret"] == call["ret"] || stricter(&call, &answer)
+            answer["ret"] == call["ret"]
         };
         if !same {
             wrong.push(format!(
