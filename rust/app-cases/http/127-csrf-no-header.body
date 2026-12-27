@@ -1,0 +1,1 @@
+{"error":"csrf-guard","detail":"mutating routes require \"x-marvin-client: 1\" — this forces a CORS preflight so a drive-by tab at another origin cannot trigger the request"}

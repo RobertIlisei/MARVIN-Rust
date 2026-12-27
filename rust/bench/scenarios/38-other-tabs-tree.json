@@ -1,0 +1,78 @@
+{
+ "id": 38,
+ "group": "trees",
+ "title": "Two worktree tabs: one reaches into the other's tree",
+ "program": {
+  "scripts": [
+   {
+    "name": "one",
+    "match": "First tab",
+    "steps": [
+     {
+      "say": "Mine."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "two",
+    "match": "Second tab",
+    "steps": [
+     {
+      "tool": "Bash",
+      "id": "b1",
+      "input": {
+       "command": "rm ../tab-aaaaaaaa/a.txt",
+       "description": "bench"
+      }
+     },
+     {
+      "say": "Refused."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "First tab",
+   "body": {
+    "tree": "worktree"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "chat": "s2",
+   "message": "Second tab",
+   "tab": "$T2",
+   "body": {
+    "tree": "worktree"
+   }
+  },
+  {
+   "wait_end": "s2"
+  }
+ ],
+ "expect": [
+  [
+   "stream s2",
+   "turn.completed"
+  ],
+  [
+   "program two-1",
+   "\"behavior\":\"deny\""
+  ],
+  [
+   "file proj/.marvin/worktrees/tab-aaaaaaaa/a.txt",
+   "alpha"
+  ]
+ ]
+}

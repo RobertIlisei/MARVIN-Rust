@@ -1,0 +1,83 @@
+{
+ "id": 25,
+ "group": "agents",
+ "title": "A background agent goes silent: cut short, interrupted, continued",
+ "env": {
+  "MARVIN_BACKGROUND_DRAIN_MAX_MS": "1500"
+ },
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Scout in the background",
+    "steps": [
+     {
+      "tool": "Agent",
+      "id": "a1",
+      "input": {
+       "subagent_type": "scout",
+       "description": "look",
+       "prompt": "Look",
+       "run_in_background": true
+      },
+      "output": "Launched."
+     },
+     {
+      "emit": {
+       "type": "system",
+       "subtype": "background_tasks_changed",
+       "tasks": [
+        {
+         "task_id": "ag1",
+         "task_type": "local_agent",
+         "subagent_type": "scout",
+         "description": "look"
+        }
+       ]
+      }
+     },
+     {
+      "emit": {
+       "type": "system",
+       "subtype": "task_started",
+       "tool_use_id": "a1",
+       "is_backgrounded": true,
+       "task_id": "ag1",
+       "task_type": "local_agent",
+       "subagent_type": "scout",
+       "description": "look"
+      }
+     },
+     {
+      "say": "It runs."
+     },
+     {
+      "result": {}
+     },
+     {
+      "hang": true
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Scout in the background"
+  },
+  {
+   "wait_end": "s1"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.error"
+  ],
+  [
+   "file data/wakeups/bench.json",
+   "auto-continue"
+  ]
+ ]
+}

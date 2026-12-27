@@ -1,0 +1,97 @@
+{
+ "id": 13,
+ "group": "gate",
+ "title": "Ask mode and Plan mode refuse a mutation; Plan runs on the advisor",
+ "program": {
+  "scripts": [
+   {
+    "name": "ask",
+    "match": "Ask about it",
+    "steps": [
+     {
+      "tool": "Bash",
+      "id": "b1",
+      "input": {
+       "command": "touch ask-mode",
+       "description": "bench"
+      }
+     },
+     {
+      "say": "Read only."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "plan",
+    "match": "Plan the change",
+    "steps": [
+     {
+      "tool": "Bash",
+      "id": "b2",
+      "input": {
+       "command": "touch plan-mode",
+       "description": "bench"
+      }
+     },
+     {
+      "say": "Planned."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Ask about it",
+   "body": {
+    "mode": "ask"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "chat": "s2",
+   "message": "Plan the change",
+   "tab": "$T2",
+   "body": {
+    "mode": "plan",
+    "advisorModel": "claude-fable-5-1"
+   }
+  },
+  {
+   "wait_end": "s2"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "stream s2",
+   "turn.completed"
+  ],
+  [
+   "program plan-1",
+   "--model=claude-fable-5-1"
+  ]
+ ],
+ "absent": [
+  [
+   "file proj/ask-mode",
+   ""
+  ],
+  [
+   "file proj/plan-mode",
+   ""
+  ]
+ ]
+}

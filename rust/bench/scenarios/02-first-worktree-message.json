@@ -1,0 +1,72 @@
+{
+ "id": 2,
+ "group": "turn",
+ "title": "First message of a worktree tab",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "worktree tab",
+    "steps": [
+     {
+      "say": "In my own tree."
+     },
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/new.txt",
+       "content": "made in the tab\n"
+      }
+     },
+     {
+      "say": "Done."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "listen": "feed",
+   "path": "/api/chat/announce?projectId=bench"
+  },
+  {
+   "chat": "s1",
+   "message": "Work in a worktree tab",
+   "body": {
+    "tree": "worktree"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "wait": "feed",
+   "contains": "turn.ended"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "stream feed",
+   "session.tree"
+  ],
+  [
+   "file proj/.marvin/worktrees/tab-aaaaaaaa/new.txt",
+   "made in the tab"
+  ]
+ ],
+ "absent": [
+  [
+   "file proj/new.txt",
+   ""
+  ]
+ ]
+}

@@ -1,0 +1,75 @@
+node_modules/
+.next/
+.turbo/
+dist/
+*.tsbuildinfo
+
+# MARVIN runtime data (transcripts, cost, cache) — not checked in
+data/.marvin/
+.env
+.env.local
+
+# graphify — generated artefacts, regenerated locally per project via
+# `/graphify . --update`. Not source of truth, don't track.
+graphify-out/
+**/graphify-out/
+
+# Claude Code — local-only settings
+.claude/settings.local.json
+
+# macOS Swift build cache
+macos/.build/
+macos/build-spm/
+
+# Bundled Node binary fetched by scripts/fetch-node.sh — too big to
+# commit (~90 MB stripped) and reproducible from the pinned SHA.
+# Lives only inside the .app bundle in the release artefact.
+vendor/node/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.marvin/
+
+# Skills — only the 5 MARVIN-adopted skills (ports with no upstream source)
+# are vendored at .claude/skills/. The upstream anthropics/skills are large
+# (~10 MB) and fetched on demand by scripts/install-skills.sh — not committed
+# (open-source tidy 2026-06-15). New skill dirs are ignored by default; add a
+# `!` negation here only for ones with no upstream clone source.
+.claude/skills/*/
+!.claude/skills/pr-review/
+!.claude/skills/security-audit/
+!.claude/skills/systematic-debugging/
+!.claude/skills/test-driven-development/
+!.claude/skills/verification-before-completion/
+
+# Commercial strategy docs — kept local, out of the public repo. vision.md
+# stays public (project ethos); these two are private.
+docs/business/cost-model.md
+docs/business/licensing.md
+
+# Private keys / secrets — never committed, no exceptions. The 2026-07-02
+# incident (an SSH private key swept into a commit by `git add -A`) is why
+# this section + the gitleaks pre-commit hook (scripts/hooks/pre-commit)
+# exist. Content-based scanning is the real guard; these patterns are the
+# cheap first line.
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.p12
+*.pfx
+*-prod
+*-prod.pub
+
+# Working files of the Impeccable design plugin
+.impeccable/

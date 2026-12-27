@@ -1,0 +1,25 @@
+[package]
+name = "marvin-notes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT/Apache-2.0: the units the slices share.
+marvin-base = { path = "../base" }
+# MIT/Apache-2.0: the in-process MCP servers the tools are served by.
+marvin-claude = { path = "../claude-cli" }
+marvin-files = { path = "../files" }
+# MIT/Apache-2.0: the original's regular expressions.
+regex = "1"
+# MIT/Apache-2.0: JSON, keys in the order written.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# MIT: tool calls run off the async threads.
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/sessions/plans?projectId=private-tmp-marvin-rust-fixture-demo&sessionId=22222222-2222-4222-8222-222222222222"
+body = '{"plans": []}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

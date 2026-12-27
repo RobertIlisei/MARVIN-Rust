@@ -1,0 +1,271 @@
+[
+ {
+  "name": "backlog_add",
+  "description": "Park an ACTIONABLE deferred-work item to the project backlog — a follow-up, an out-of-scope improvement, or a blocker you noticed in flight but won't do now. AUTO-CAPTURE AT DISCOVERY (ADR-0047): the moment you notice such an item — even mid-task, unrelated to what you're doing — call this with `provisional: true` IMMEDIATELY (no user go-ahead needed); it parks as provisional and you batch keep/dismiss it at the scope-met handoff. Do NOT wait for the handoff to capture — that loses items. Omit `provisional` (or pass false) only for an item the user has explicitly confirmed. NOT for durable facts (→ remember), verification/commit status (→ git), or decisions (→ ADR) — those are rejected. A parking lot the user revisits, never an auto-executed queue. When a commit COMPLETES an item, end its message with the trailer `Fixes-Backlog: <slug>[, <slug>…]` (the whole value a comma-separated list of existing slugs, nothing else on the line): the item resolves itself, with the commit as evidence, once that commit is on the project's branch. A plain `Backlog: <slug>` is a reference and closes nothing. An item whose notes are full takes no more: file the next point as a new item with `relatesTo: <slug>`.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "title": {
+     "type": "string",
+     "minLength": 1,
+     "description": "One actionable line; the dedup key (≤120 chars)."
+    },
+    "force": {
+     "description": "Only after a capture was refused as a near-duplicate: set true if the item really IS distinct despite the similar wording. Never set it pre-emptively.",
+     "type": "boolean"
+    },
+    "body": {
+     "description": "Optional: why it matters + the concrete change (≤2000 chars).",
+     "type": "string"
+    },
+    "severity": {
+     "description": "low | medium | high — exactly these. Default medium. Anything else is refused. (`priority` is accepted as another name for it.)",
+     "type": "string"
+    },
+    "priority": {
+     "description": "Alias of `severity`; same three values.",
+     "type": "string"
+    },
+    "type": {
+     "description": "Alias of `kind`, not a second field: bug → bug, chore → chore, debt → chore, idea → feature. `kind` wins when both are given.",
+     "type": "string",
+     "enum": [
+      "bug",
+      "chore",
+      "debt",
+      "idea"
+     ]
+    },
+    "release": {
+     "description": "Free text: the release it was found in or is aimed at, e.g. \"v3.2\".",
+     "type": "string"
+    },
+    "origin": {
+     "description": "Where it came from: a session id or a review name.",
+     "type": "string"
+    },
+    "waitsOn": {
+     "description": "Alias of `blockedOn` (and marks the item blocked): owner, authority, reviewer, another item's slug, or one line.",
+     "type": "string"
+    },
+    "relatesTo": {
+     "description": "Slug of an existing item this one follows up — use it when that item's notes are full and cannot take more.",
+     "type": "string"
+    },
+    "kind": {
+     "description": "What SORT of work: bug | feature | investigate | test | docs | chore. SET THIS ON EVERY CAPTURE — you already judge severity, which is harder, and you have the context for why you parked it. `investigate` is for items whose output is a DECISION rather than a diff (verify / model / recheck). Use `unspecified` ONLY when the item genuinely spans kinds; a best-guess kind is one click for the user to correct, whereas an unclassified backlog makes the filters useless (ADR-0064 addendum).",
+     "type": "string",
+     "enum": [
+      "unspecified",
+      "bug",
+      "feature",
+      "investigate",
+      "test",
+      "docs",
+      "chore"
+     ]
+    },
+    "blocked": {
+     "description": "True when the item waits on something OUTSIDE the repo — a sign-off, a legal cutoff, a third party. Not a status: a blocked item is still open, it just isn't pickable. Always pair with `blockedOn`.",
+     "type": "boolean"
+    },
+    "blockedOn": {
+     "description": "What unblocks it, one line. Required in practice whenever blocked is true.",
+     "type": "string"
+    },
+    "provisional": {
+     "description": "true = auto-capture at discovery (no go-ahead); awaits keep/dismiss at the handoff. Default false (user-confirmed).",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "title"
+   ]
+  }
+ },
+ {
+  "name": "backlog_list",
+  "description": "List backlog items. By default the OPEN ones — provisional, open, doing — read from the open files and the open index; closed files are not read. `status` narrows to one of provisional | open | doing, or reads the CLOSED items from the closed index: done | dismissed | all (paged: `limit` default 50, `offset`, newest first). Use on intake, when the user asks what's parked, and at the scope-met handoff (`status: provisional`) to batch keep/dismiss what was auto-captured this turn. Before listing, open items whose fix is on the project's branch (a commit with a `Fixes-Backlog: <slug>` trailer) are closed, and the answer names them.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "status": {
+     "description": "Filter; omit for every open item. done | dismissed | all read the closed items, paged.",
+     "type": "string",
+     "enum": [
+      "provisional",
+      "open",
+      "doing",
+      "done",
+      "dismissed",
+      "all"
+     ]
+    },
+    "limit": {
+     "description": "Closed-item reads only: page size, default 50.",
+     "type": "integer",
+     "exclusiveMinimum": 0,
+     "maximum": 200
+    },
+    "offset": {
+     "description": "Closed-item reads only: how many to skip, newest first.",
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    }
+   }
+  }
+ },
+ {
+  "name": "backlog_resolve",
+  "description": "Resolve or review a backlog item by id — `keep` (confirm a provisional item → open), `dismissed` (won't do), or `done` (completed). Use `keep`/`dismissed` at the handoff to clear provisional auto-captures. A done/dismissed item drops from the open index and moves to the closed index (its file stays where it is; `backlog_list status: done | dismissed | all` reads it). Do not resolve by hand an item you fixed in a commit: put `Fixes-Backlog: <slug>` in that commit's message and it resolves itself once the commit is on the project's branch.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "description": "The item slug (from backlog_list)."
+    },
+    "resolution": {
+     "type": "string",
+     "enum": [
+      "keep",
+      "done",
+      "dismissed"
+     ],
+     "description": "keep (provisional → open) | done | dismissed."
+    },
+    "note": {
+     "description": "Optional one-line note appended to the item.",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "resolution"
+   ]
+  }
+ },
+ {
+  "name": "backlog_update",
+  "description": "EDIT an existing backlog item's fields by id: `severity` (low | medium | high, nothing else; `priority` is another name for it), `kind` (bug | feature | investigate | test | docs | chore | unspecified; `type` is an alias), `release`, `origin`, `blocked`/`blockedOn` (`waitsOn` is an alias), or REPLACE its `body`. The title and id never change (a rename is a new item). The description (every line that is not a `> ` note) is capped at 2000 chars and the `> ` notes at 4000; an overflow of either is REFUSED and nothing is written — condense and retry. To add a dated progress note without changing status or claim, pass `note` (it is appended; the body is untouched). When the notes are full the call is refused: file the next point as a new item with `backlog_add` and `relatesTo: <this slug>`. Replacing a body must keep every outcome, exit-gate, blocker and build-order line: move history to a pointer (ADR, doc), never drop it. Only change what the user approved; never re-prioritise or rewrite items on the strength of `backlog_groom` alone (ADR-0063).",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "description": "The item slug (from backlog_list)."
+    },
+    "severity": {
+     "description": "low | medium | high — exactly these; anything else is refused.",
+     "type": "string"
+    },
+    "priority": {
+     "description": "Alias of `severity`.",
+     "type": "string"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "unspecified",
+      "bug",
+      "feature",
+      "investigate",
+      "test",
+      "docs",
+      "chore"
+     ]
+    },
+    "type": {
+     "description": "Alias of `kind`: bug, chore, debt (→ chore), idea (→ feature).",
+     "type": "string",
+     "enum": [
+      "bug",
+      "chore",
+      "debt",
+      "idea"
+     ]
+    },
+    "release": {
+     "description": "Free text, e.g. \"v3.2\". Empty string clears it.",
+     "type": "string"
+    },
+    "origin": {
+     "description": "A session id or a review name. Empty string clears it.",
+     "type": "string"
+    },
+    "waitsOn": {
+     "description": "Alias of `blockedOn` (and marks the item blocked). Empty string clears it.",
+     "type": "string"
+    },
+    "blocked": {
+     "type": "boolean"
+    },
+    "blockedOn": {
+     "description": "Who or what it waits on; an item id where the blocker is another item. Empty string clears it.",
+     "type": "string",
+     "maxLength": 200
+    },
+    "note": {
+     "description": "A progress note appended as a dated `> note` line; status and claim unchanged.",
+     "type": "string",
+     "minLength": 1
+    },
+    "body": {
+     "description": "The full replacement body (description ≤ 2000 chars, `> ` notes ≤ 4000).",
+     "type": "string",
+     "minLength": 1
+    }
+   },
+   "required": [
+    "id"
+   ]
+  }
+ },
+ {
+  "name": "backlog_groom",
+  "description": "REVIEW the backlog and report what looks wrong — near-duplicates, auto-captured items never reviewed, items untouched for weeks, references to files that no longer exist, and HIGH-severity items left sitting. READ-ONLY: it changes nothing. Use it when the user asks to review / tidy / groom the backlog, at the start of a session that will work through parked items, or when the backlog has grown enough that the user can't scan it. Every finding is a HEURISTIC — relay them and let the user decide. You MUST NOT resolve, merge, re-prioritise, or edit any item on the strength of this report alone (ADR-0063).",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "staleDays": {
+     "description": "Days untouched before an item counts as stale. Default 30.",
+     "type": "integer",
+     "exclusiveMinimum": 0,
+     "maximum": 9007199254740991
+    },
+    "maxFindings": {
+     "description": "Cap on findings returned. Default 25.",
+     "type": "integer",
+     "exclusiveMinimum": 0,
+     "maximum": 9007199254740991
+    }
+   }
+  }
+ },
+ {
+  "name": "backlog_claim",
+  "description": "CLAIM a backlog item before you start working it: marks it `doing` with THIS tab as the holder, so other tabs running at the same time see it is taken (`backlog_list` shows `doing · tab: …`). Refused, naming the holder, when another tab already holds it — then tell the user and do not start it here. Call it as the first step of working any backlog item, including one you just parked yourself.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "description": "The item slug (from backlog_list)."
+    }
+   },
+   "required": [
+    "id"
+   ]
+  }
+ }
+]

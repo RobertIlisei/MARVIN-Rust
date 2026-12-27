@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+  "app",
+  "base",
+  "bench",
+  "claude-cli",
+  "context",
+  "files",
+  "followups",
+  "graph",
+  "hooks",
+  "notes",
+  "policy",
+  "practice",
+  "practice/loop",
+  "runner",
+  "sessions",
+  "settings",
+  "supervisor",
+  "trees",
+  "turns",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"

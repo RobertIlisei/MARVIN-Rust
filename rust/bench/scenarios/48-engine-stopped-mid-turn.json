@@ -1,0 +1,83 @@
+{
+ "id": 48,
+ "group": "restart",
+ "title": "The engine is stopped during a turn; the next start shows it interrupted",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Think forever",
+    "steps": [
+     {
+      "say": "Thinking."
+     },
+     {
+      "mark": "thinking"
+     },
+     {
+      "hang": true
+     }
+    ]
+   },
+   {
+    "name": "two",
+    "match": "Are you there",
+    "steps": [
+     {
+      "say": "Yes."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Think forever",
+   "body": {
+    "tree": "shared"
+   }
+  },
+  {
+   "wait_mark": "thinking"
+  },
+  {
+   "wait": "s1",
+   "event": "cli.event",
+   "contains": "Thinking."
+  },
+  {
+   "stop_engine": "term"
+  },
+  {
+   "start_engine": "same"
+  },
+  {
+   "wait_file": "data/sessions/bench/aaaaaaaa-0000-4000-8000-000000000001.jsonl",
+   "contains": "interrupted"
+  },
+  {
+   "chat": "s2",
+   "message": "Are you there",
+   "body": {
+    "tree": "shared"
+   }
+  },
+  {
+   "wait_end": "s2"
+  }
+ ],
+ "expect": [
+  [
+   "file data/sessions/bench/",
+   "\"interrupted\":true"
+  ],
+  [
+   "stream s2",
+   "turn.completed"
+  ]
+ ]
+}

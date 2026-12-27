@@ -1,0 +1,25 @@
+[package]
+name = "marvin-practice"
+description = "The practice loop's rule table and how a tool call is judged against it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT/Apache-2.0: the units the slices share.
+marvin-base = { path = "../base" }
+# MIT/Apache-2.0: a project's areas, for the plan-shape trigger.
+marvin-graph = { path = "../graph" }
+# MIT/Apache-2.0: the original's regular expressions.
+regex = "1"
+# MIT: lookaround, which a rule's own pattern may use.
+fancy-regex = "0.14"
+# MIT/Apache-2.0: JSON, keys in the order written.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

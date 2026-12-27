@@ -1,0 +1,85 @@
+{
+ "id": 50,
+ "group": "restart",
+ "title": "The engine is stopped while the program dies by the signal",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Think forever",
+    "steps": [
+     {
+      "say": "Thinking."
+     },
+     {
+      "mark": "thinking"
+     },
+     {
+      "hang": true
+     }
+    ]
+   },
+   {
+    "name": "two",
+    "match": "Are you there",
+    "steps": [
+     {
+      "say": "Yes."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ],
+  "die_by_signal": true
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Think forever",
+   "body": {
+    "tree": "shared"
+   }
+  },
+  {
+   "wait_mark": "thinking"
+  },
+  {
+   "wait": "s1",
+   "event": "cli.event",
+   "contains": "Thinking."
+  },
+  {
+   "stop_engine": "term"
+  },
+  {
+   "start_engine": "same"
+  },
+  {
+   "wait_file": "data/sessions/bench/aaaaaaaa-0000-4000-8000-000000000001.jsonl",
+   "contains": "turn.error"
+  },
+  {
+   "chat": "s2",
+   "message": "Are you there",
+   "body": {
+    "tree": "shared"
+   }
+  },
+  {
+   "wait_end": "s2"
+  }
+ ],
+ "expect": [
+  [
+   "file data/sessions/bench/",
+   "\"interrupted\":true"
+  ],
+  [
+   "stream s2",
+   "turn.completed"
+  ]
+ ],
+ "known_fail": "the original records it as a plain error: session-recovery.ts:172 does not match `terminated by signal SIGTERM`"
+}

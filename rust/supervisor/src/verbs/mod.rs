@@ -1,0 +1,457 @@
+//! The verbs of `supervisor-mcp.ts`: all the supervisor can do. Each asks the
+//! policy, writes what it is about to do to the ledger, and only then does it.
+
+pub mod live;
+mod queue;
+mod tabs;
+mod talk;
+mod trees;
+mod turns;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use marvin_base::js;
+use marvin_sessions::posture::{ModelCost, Patch};
+use marvin_turns::confirms::Rule;
+use marvin_turns::host::BoxFuture;
+use serde_json::{Value, json};
+
+use crate::Supervisor;
+use crate::inbox::Draft;
+use crate::policy::{GroundContext, GroundRef, Messages, Outcome, resolve_ground};
+use crate::util::{lock, str_of};
+
+pub const MAX_MESSAGE_CHARS: usize = crate::send::MAX_SUPERVISOR_MESSAGE_CHARS;
+
+/// A card waiting in a tab, as the gate holds it.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub tool: String,
+    pub rule: Option<Rule>,
+    pub input: Value,
+    pub user_only: bool,
+}
+
+/// What the verbs read and the hands they act with. A test stands in for it.
+pub trait Deps: std::marker::Send + Sync {
+    /// The watch rows of the delegated tabs.
+    fn list_rows(&self) -> BoxFuture<'_, Vec<Value>>;
+    fn pending(&self, turn: &str, tool_use: &str) -> Option<Pending>;
+    fn transcript_tail(&self, session: &str) -> String;
+    fn brief(&self, session: &str) -> Option<String>;
+    fn tab_started_at(&self, session: &str) -> Option<i64>;
+    fn plan_text(&self, session: &str) -> String;
+    fn model_costs(&self) -> BoxFuture<'_, HashMap<String, ModelCost>>;
+    /// (code, reason).
+    fn send_refusal(&self, session: &str) -> Option<(String, String)>;
+    fn queued_duplicate(&self, session: &str, text: &str) -> bool;
+    /// How long the tab is idle and how large its transcript is.
+    fn cold_tab(&self, session: &str) -> (Option<i64>, Option<u64>);
+    fn scope_met_at(&self, session: &str) -> Option<String>;
+    fn failed_turns_in_a_row(&self, session: &str) -> u64;
+    fn last_user_turn_at(&self, session: &str) -> Option<String>;
+    fn model_label(&self, model: &str) -> BoxFuture<'_, String>;
+    fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
+    fn preview(&self, slugs: Option<Vec<String>>) -> BoxFuture<'_, Value>;
+    fn sweep(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
+    /// The user's message of that id: (when, text).
+    fn user_request(&self, id: &str) -> Option<(String, String)>;
+    /// `posture`, `baseRef`, `baseSha` of a tab opened now.
+    fn new_tab_base(&self) -> BoxFuture<'_, Option<Value>>;
+    fn post_reply(
+        &self,
+        text: &str,
+        items: &[String],
+        refs: &[Value],
+        follow: Option<&str>,
+    ) -> Result<String, String>;
+    /// The open tabs: (id, title).
+    fn tabs(&self) -> Vec<(String, Option<String>)>;
+
+    fn answer(&self, answer: Answered) -> Result<(), String>;
+    /// True: it waits for the tab's turn to end.
+    fn send(&self, message: Outgoing) -> BoxFuture<'_, Result<bool, (String, String)>>;
+    fn cancel(&self, session: &str) -> bool;
+    fn set_posture(
+        &self,
+        session: &str,
+        patch: Patch,
+    ) -> BoxFuture<'_, Result<(), (String, String)>>;
+    fn confirm(&self, confirm: Confirmed) -> Result<(), String>;
+}
+
+pub struct Answered {
+    pub turn: String,
+    pub tool_use: String,
+    pub answers: serde_json::Map<String, Value>,
+    pub other: serde_json::Map<String, Value>,
+    pub grounds: Vec<Value>,
+    pub ledger_id: String,
+}
+
+pub struct Outgoing {
+    pub session: String,
+    pub text: String,
+    pub kind: &'static str,
+    pub grounds: Vec<Value>,
+    pub ledger_id: String,
+}
+
+pub struct Confirmed {
+    pub turn: String,
+    pub tool_use: String,
+    pub allow: bool,
+    pub message: Option<String>,
+    pub grounds: Vec<Value>,
+    pub ledger_id: String,
+}
+
+/// A follow the wake carries.
+#[derive(Debug, Clone)]
+pub struct WakeFollow {
+    pub id: String,
+    pub session: String,
+    pub until: String,
+}
+
+#[derive(Debug, Default)]
+pub struct WakeCount {
+    pub acts: u64,
+    /// The user wrote during this wake: acts wait for them.
+    pub message_hold: bool,
+}
+
+/// One wake, or one turn of the conversation.
+pub struct Context {
+    pub project: String,
+    pub work_dir: String,
+    pub wake_id: Option<String>,
+    pub wake: Mutex<WakeCount>,
+    /// The user's messages that started it.
+    pub conversation: Option<Vec<String>>,
+    pub follows: Vec<WakeFollow>,
+    pub deps: Arc<dyn Deps>,
+}
+
+pub struct Verbs {
+    pub supervisor: Arc<Supervisor>,
+    pub cx: Context,
+}
+
+/// Why an act may not happen now, although the policy allowed it.
+struct Hold {
+    code: &'static str,
+    reason: &'static str,
+    escalate: bool,
+}
+
+/// The reply for a decision that did not change anything.
+fn told(decision: &str, reason: &str) -> String {
+    match decision {
+        "propose" => "Recorded as a proposal (shadow mode). Nothing was answered — the question stays pending for the user, and your proposal is compared with their answer later.".into(),
+        "act" => "Answered (the questions category is autonomous). The tab reads the answer as yours, not the user's, and this turn is now supervisor-touched.".into(),
+        "escalate" => format!("Escalated to the user: {reason}. The question stays pending for them."),
+        "refuse" => format!("Refused: {reason}."),
+        _ => format!("Dropped: {reason}."),
+    }
+}
+
+const UNWRITTEN: &str = "the ledger could not be written; nothing was performed";
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Adds `value` unless it is nothing.
+fn put(line: &mut Value, key: &str, value: Option<impl Into<Value>>) {
+    if let Some(value) = value {
+        line[key] = value.into();
+    }
+}
+
+fn text_arg(args: &Value, key: &str) -> String {
+    match args.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => crate::util::show(v),
+    }
+}
+
+fn trimmed_arg(args: &Value, key: &str) -> String {
+    js::trim(&text_arg(args, key)).to_string()
+}
+
+fn head(text: &str, units: usize) -> String {
+    js::slice_to(text, units)
+}
+
+fn escalation_code(code: Option<&str>) -> String {
+    match code {
+        Some(
+            c @ ("heuristic"
+            | "nudge-cap"
+            | "repeated-failures"
+            | "weak-grounds-only"
+            | "ungrounded"
+            | "unresolvable-citation"
+            | "message-hold"
+            | "delegation-observe"
+            | "shadow"),
+        ) => c.into(),
+        _ => "human-only".into(),
+    }
+}
+
+impl Verbs {
+    fn state(&self) -> Value {
+        self.supervisor.state(&self.cx.project)
+    }
+
+    fn mode_of(&self, state: &Value, category: &str) -> Value {
+        match crate::control::category_mode(state, category) {
+            "off" => state["mode"].clone(),
+            mode => mode.into(),
+        }
+    }
+
+    /// The tab is delegated and is not a supervisor.
+    fn visible(&self, id: &str) -> bool {
+        !self.supervisor.is_supervisor_session(id)
+            && marvin_base::json::truthy(self.state()["delegation"].get(id))
+    }
+
+    fn message_wake(&self) -> bool {
+        self.cx.conversation.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    fn message_ids(&self) -> &[String] {
+        self.cx.conversation.as_deref().unwrap_or_default()
+    }
+
+    /// The line that says what is about to be done. Without it, nothing is.
+    fn intent(&self, id: &str, verb: &str, tab: Option<&str>, extra: &Value) -> bool {
+        let mut line = json!({"id": id, "verb": verb, "tab": tab, "wakeId": self.cx.wake_id,
+            "mode": self.state()["mode"], "reason": format!("about to: {verb}")});
+        if let Some(extra) = extra.as_object() {
+            for (k, v) in extra {
+                line[k.as_str()] = v.clone();
+            }
+        }
+        self.supervisor
+            .followups
+            .ledger
+            .intent(&self.cx.project, &line)
+            .is_ok()
+    }
+
+    fn append(&self, line: &Value) {
+        self.supervisor
+            .followups
+            .ledger
+            .append(&self.cx.project, line);
+    }
+
+    /// A line of a verb that only has a decision, and its reply.
+    fn note(
+        &self,
+        verb: &str,
+        tab: Option<&str>,
+        decision: &str,
+        code: &str,
+        reason: &str,
+        extra: Value,
+    ) -> String {
+        let mut line = json!({"kind": "verb", "verb": verb, "tab": tab, "wakeId": self.cx.wake_id,
+            "mode": self.state()["mode"], "decision": decision, "reason": reason, "reasonCode": code});
+        if let Value::Object(extra) = extra {
+            for (k, v) in extra {
+                line[k] = v;
+            }
+        }
+        self.append(&line);
+        told(decision, reason)
+    }
+
+    /// A card, after the line that announces it. `None`: nothing was raised.
+    fn raise(&self, mut draft: Draft, mode: &str, ledger_id: &str, verb: &str) -> Option<String> {
+        let follow = (!self.message_wake())
+            .then_some(draft.session.as_deref())
+            .flatten()
+            .and_then(|s| self.cx.follows.iter().find(|f| f.session == s));
+        if draft.origin.is_null()
+            && let Some(f) = follow
+        {
+            draft.origin = json!({"kind": "follow", "followId": f.id});
+        }
+        draft.mode = if mode == "autonomous" {
+            "autonomous"
+        } else {
+            "shadow"
+        };
+        draft.wake = self.cx.wake_id.clone();
+        draft.ledger_id = Some(ledger_id.into());
+        if !self.intent(
+            ledger_id,
+            verb,
+            draft.session.as_deref(),
+            &json!({"decision": "escalate"}),
+        ) {
+            return None;
+        }
+        self.supervisor
+            .add_inbox_item(&self.cx.project, draft)
+            .inspect_err(|why| crate::util::warn(&format!("[supervisor] card not saved: {why}")))
+            .ok()
+            .map(|item| str_of(&item, "id").to_string())
+    }
+
+    /// State may have changed since the wake started.
+    fn act_hold(&self) -> Option<Hold> {
+        let now = self.state();
+        let hold = |code, reason| {
+            Some(Hold {
+                code,
+                reason,
+                escalate: false,
+            })
+        };
+        let budget = "the daily cap was reached during this wake; nothing was performed";
+        if now["mode"] == "off" {
+            return hold(
+                "off",
+                "the supervisor was turned off during this wake; nothing was performed",
+            );
+        }
+        if now["paused"] == true {
+            return if now["pause"]["reason"] == "budget" {
+                hold("budget", budget)
+            } else {
+                hold(
+                    "paused",
+                    "the supervisor was paused during this wake; nothing was performed",
+                )
+            };
+        }
+        if self.supervisor.over_budget(&now) {
+            return hold("budget", budget);
+        }
+        lock(&self.cx.wake).message_hold.then_some(Hold {
+            code: "message-hold",
+            reason: "the user wrote to you during this wake — the act waits for their decision",
+            escalate: true,
+        })
+    }
+
+    /// Counts the act against the caps, or says why it is one too many.
+    fn limit(&self, tab: &str, key: &str) -> Result<(), String> {
+        let caps = self.state()["caps"].clone();
+        let now = self.supervisor.now_ms();
+        let mut wake = lock(&self.cx.wake);
+        let mut limiter = lock(&self.supervisor.limiter);
+        limiter.check(&self.cx.project, tab, key, wake.acts, &caps, now)?;
+        wake.acts += 1;
+        limiter.record(&self.cx.project, tab, key, now);
+        Ok(())
+    }
+
+    /// Runs `f` with what a ground of this tab (or of the project) is checked
+    /// against.
+    fn with_ground<T>(&self, row: Option<&Value>, f: impl FnOnce(&GroundContext) -> T) -> T {
+        let charter = str_of(&self.state(), "charter").to_string();
+        let session = row.map(|r| str_of(r, "marvinSessionId"));
+        let brief = session.and_then(|s| self.cx.deps.brief(s));
+        let lookup = |id: &str| self.cx.deps.user_request(id).map(|(_, text)| text);
+        f(&GroundContext {
+            main_root: &self.cx.work_dir,
+            tab_root: row
+                .filter(|r| r["tree"]["mode"] == "worktree")
+                .and_then(|r| r["tree"]["path"].as_str()),
+            charter: &charter,
+            brief: brief.as_deref(),
+            plan_step_count: row.and_then(|r| r["plan"]["total"].as_u64()).unwrap_or(0),
+            plan_seeded: row.is_some_and(|r| r["plan"]["seeded"] == true),
+            tab_started_at: session.and_then(|s| self.cx.deps.tab_started_at(s)),
+            messages: Messages {
+                lookup: &lookup,
+                wake_ids: self.message_ids(),
+            },
+        })
+    }
+
+    /// Grounds as a card keeps them.
+    fn grounds(&self, args: &Value, row: Option<&Value>) -> Vec<Value> {
+        let refs = GroundRef::list(args.get("grounds"));
+        self.with_ground(row, |ctx| {
+            refs.iter()
+                .take(10)
+                .map(|g| resolve_ground(g, ctx).plain())
+                .collect()
+        })
+    }
+
+    async fn row(&self, tab: &str) -> Option<Value> {
+        if self.supervisor.is_supervisor_session(tab) {
+            return None;
+        }
+        self.cx
+            .deps
+            .list_rows()
+            .await
+            .into_iter()
+            .find(|r| r["marvinSessionId"] == tab)
+    }
+
+    /// Runs one tool.
+    pub async fn call(&self, name: &str, args: &Value) -> String {
+        match name {
+            "sessions" => self.sessions().await,
+            "read" => self.read(args).await,
+            "answer" => self.answer(args).await,
+            "set_posture" => self.set_posture(args).await,
+            "send" => self.send(args).await,
+            "cancel" => self.cancel(args).await,
+            "confirm" => self.confirm(args).await,
+            "post_notice" => self.post_notice(args).await,
+            "worktrees" => self.worktrees(args).await,
+            "close_session" => self.close_session(args).await,
+            "review_scope" => self.review_scope(args).await,
+            "new_session" => self.new_session(args).await,
+            "propose_queue" => self.propose_queue(args).await,
+            "propose_guard" => self.propose_guard(args),
+            "lower_cap" => self.lower_cap(args),
+            "restore_cap" => self.restore_cap(),
+            "hold_queue_entry" => self.hold_queue_entry(args),
+            "hold_merge" => self.hold_merge(args),
+            "release_merge" => self.release_merge(args),
+            "reply" => self.reply(args),
+            "follow" => self.follow(args),
+            "unfollow" => self.unfollow(args),
+            _ => format!("Refused: {name} is not a verb of yours."),
+        }
+    }
+}
+
+/// The reply of a proposal for a nudge, a cancel, a confirm or a notice.
+pub(crate) fn outcome_reply(verb: &str, outcome: &Outcome, denied: bool) -> String {
+    match outcome.decision {
+        "act" => match verb {
+            "confirm" => format!(
+                "{} (the confirms category is autonomous). The tab reads it as yours, and this turn is now supervisor-touched.",
+                if denied { "Denied" } else { "Allowed" }
+            ),
+            "post_notice" => "Posted (the nudges category is autonomous). Every tab in the project carries it from its next turn, marked as the supervisor's; it is information, never consent.".into(),
+            "send" => "Sent (the nudges category is autonomous). It reaches the tab marked as yours, after any live turn ends.".into(),
+            _ => "Cancelled the tab's running turn (the nudges category is autonomous).".into(),
+        },
+        "propose" => {
+            let what = match verb {
+                "send" => "Nothing was sent",
+                "cancel" => "Nothing was cancelled",
+                "post_notice" => "Nothing was posted",
+                _ => "Nothing was answered — the confirm stays pending for the user",
+            };
+            format!("Recorded as a proposal (shadow mode). {what}; your proposal is compared with what the user does later.")
+        }
+        other => told(other, &outcome.reason),
+    }
+}

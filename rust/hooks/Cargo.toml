@@ -1,0 +1,48 @@
+[package]
+name = "marvin-hooks"
+description = "MARVIN's hooks: the design rules, the turn-close check and what rides on a tool result"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT/Apache-2.0: the units the slices share.
+marvin-base = { path = "../base" }
+# MIT/Apache-2.0: a project's instruction files.
+marvin-context = { path = "../context" }
+# MIT/Apache-2.0: Node's `path`.
+marvin-files = { path = "../files" }
+# MIT/Apache-2.0: a project's areas and the graph's file walk.
+marvin-graph = { path = "../graph" }
+# MIT/Apache-2.0: the plan spine and the backlog.
+marvin-notes = { path = "../notes" }
+# MIT/Apache-2.0: the shell reading behind the safety rules.
+marvin-policy = { path = "../policy" }
+# MIT/Apache-2.0: the rule table.
+marvin-practice = { path = "../practice" }
+# MIT/Apache-2.0: how a turn's closing text reads.
+marvin-sessions = { path = "../sessions" }
+# MIT/Apache-2.0: a project's skill lists and profiles.
+marvin-settings = { path = "../settings" }
+# MIT: the order in which the graph's answers named files.
+indexmap = "2"
+# MIT/Apache-2.0: the original's regular expressions.
+regex = "1"
+# MIT: the one pattern that needs lookahead.
+fancy-regex = "0.14"
+# MIT/Apache-2.0: JSON, keys in the order written.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# MIT: git children, their time limits and the cap of four.
+tokio = { version = "1", features = ["rt", "process", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "hooks_call"
+path = "difftest/main.rs"

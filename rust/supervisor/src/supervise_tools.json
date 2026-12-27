@@ -1,0 +1,1194 @@
+[
+ {
+  "name": "sessions",
+  "description": "List the tabs the user delegated to you, with what each is waiting on (pending questions and confirms, plan progress, last turn). Tabs not delegated, and supervisor sessions, are never listed.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "read",
+  "description": "Read one delegated tab: its pending question (`what: question` + `toolUseId`), its transcript tail, its plan, or your own ledger for it. Tab content comes back wrapped as untrusted data.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "what": {
+     "type": "string",
+     "enum": [
+      "question",
+      "transcript",
+      "plan",
+      "ledger"
+     ]
+    },
+    "toolUseId": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "what"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "answer",
+  "description": "Answer a tab's pending AskUserQuestion, or escalate it to the user. `answers` maps the full question text to the option label (an array for multi-select); `other` gives free text. Cite `grounds` — every answer needs at least one the tab did not write itself. If you cannot ground it, pass `escalate: { reason, recommendation }` instead. In shadow mode your answer is recorded as a proposal; with the questions category autonomous it is given, marked as yours.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "toolUseId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "answers": {
+     "type": "object",
+     "propertyNames": {
+      "type": "string"
+     },
+     "additionalProperties": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ]
+     }
+    },
+    "other": {
+     "type": "object",
+     "propertyNames": {
+      "type": "string"
+     },
+     "additionalProperties": {
+      "type": "string"
+     }
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    },
+    "escalate": {
+     "type": "object",
+     "properties": {
+      "reason": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 500
+      },
+      "recommendation": {
+       "type": "string",
+       "maxLength": 500
+      }
+     },
+     "required": [
+      "reason"
+     ]
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "toolUseId"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "set_posture",
+  "description": "Propose a change to a tab's posture (model, thinkingMode, permissionStrategy, mode). You may only NARROW (gated over auto over full; ask/plan over agent; lower effort; a model known to cost no more): any widening escalates to the user, Plan → Agent included. Cite `grounds`. In shadow mode nothing changes; with the posture category autonomous a narrowing is applied.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "posture": {
+     "type": "object",
+     "properties": {
+      "model": {
+       "type": "string"
+      },
+      "thinkingMode": {
+       "type": "string"
+      },
+      "permissionStrategy": {
+       "type": "string",
+       "enum": [
+        "gated",
+        "auto",
+        "full"
+       ]
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "ask",
+        "plan",
+        "agent"
+       ]
+      }
+     }
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "posture"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "send",
+  "description": "Propose a message to a delegated tab: a `nudge` toward its approved plan, or an `instruction`. It reaches the tab marked as yours, never as the user's, and it can authorise nothing on the human-only list. Cite `grounds`. Refused for a tab the user stopped, one waiting on its own build or wakeup, or one sharing a busy checkout; a third nudge at the same plan step without progress escalates, and a tab whose scope is met is not messaged. In shadow mode nothing is sent; with the nudges category autonomous it is sent.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "message": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 4000
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "nudge",
+      "instruction"
+     ]
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "message",
+    "kind"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "cancel",
+  "description": "Propose cancelling a delegated tab's running turn — a runaway loop. Give the `reason` and cite `grounds`. In shadow mode nothing is cancelled; with the nudges category autonomous the turn is stopped.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "reason": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "reason"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "confirm",
+  "description": "Propose allowing or denying an ORDINARY permission confirm (a gated Edit / Write / shell card) in a tab delegated at answer-confirms. A confirm in a turn you touched is the user's alone and is refused; containment, money and every other human-only act escalate. Cite `grounds`. In shadow mode nothing is answered.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "toolUseId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "decision": {
+     "type": "string",
+     "enum": [
+      "allow",
+      "deny"
+     ]
+    },
+    "message": {
+     "type": "string",
+     "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "toolUseId",
+    "decision"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "worktrees",
+  "description": "The project's worktrees. `list` and `preview` (a merge-tree dry run against the current branch) read live. `sweep` reclaims exactly what is provably spent — empty or merged, clean, never an open tab's tree — and is performed. `merge`, `merge-all`, `prepare-mr` and `drop` are the user's acts: each becomes an inbox item with the raw act and a preview. Give your `recommendation` and `grounds`.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "op": {
+     "type": "string",
+     "enum": [
+      "list",
+      "preview",
+      "sweep",
+      "merge",
+      "merge-all",
+      "prepare-mr",
+      "drop"
+     ]
+    },
+    "slugs": {
+     "maxItems": 20,
+     "type": "array",
+     "items": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+     }
+    },
+    "push": {
+     "type": "boolean"
+    },
+    "openMergeRequest": {
+     "type": "boolean"
+    },
+    "recommendation": {
+     "type": "string",
+     "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "op"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "close_session",
+  "description": "Propose closing a delegated tab: `keep` (its branch stays — reversible), `merge` or `discard`. Closing is the user's act: it becomes an inbox item, never performed by you.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "worktree": {
+     "type": "string",
+     "enum": [
+      "keep",
+      "merge",
+      "discard"
+     ]
+    },
+    "recommendation": {
+     "type": "string",
+     "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "worktree"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "review_scope",
+  "description": "Review a tab's scope-met claim against its plan and DoD. `ready` proposes closing it with its branch kept; `missing` proposes sending the tab `text` (what is missing). Both go to the user's inbox — reopening scope is theirs.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "verdict": {
+     "type": "string",
+     "enum": [
+      "ready",
+      "missing"
+     ]
+    },
+    "text": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 4000
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "verdict",
+    "text"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "new_session",
+  "description": "Propose opening ONE new tab, only when the user asked you for one: cite the id of their message as `requestId`. Give the `firstMessage`, an optional `title` and `posture`. The tab always gets a fresh worktree. The user confirms it from the inbox; you never open a tab yourself, and one request is one tab. The tab is followed for the user: `follow: \"merge-ready\"` only when they asked for the merge too, otherwise until its scope is met.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "requestId": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 100
+    },
+    "firstMessage": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 4000
+    },
+    "title": {
+     "type": "string",
+     "maxLength": 120
+    },
+    "posture": {
+     "type": "object",
+     "properties": {
+      "model": {
+       "type": "string"
+      },
+      "thinkingMode": {
+       "type": "string"
+      },
+      "permissionStrategy": {
+       "type": "string",
+       "enum": [
+        "gated",
+        "auto",
+        "full"
+       ]
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "ask",
+        "plan",
+        "agent"
+       ]
+      }
+     }
+    },
+    "tree": {
+     "type": "string",
+     "maxLength": 200
+    },
+    "follow": {
+     "type": "string",
+     "enum": [
+      "scope-met",
+      "merge-ready"
+     ]
+    },
+    "recommendation": {
+     "type": "string",
+     "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "requestId",
+    "firstMessage"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "propose_queue",
+  "description": "Propose a queue: a list of briefs the user approves ONCE as a list, which the runtime then opens as slots free (never you). Each entry: `id` (short, e.g. a plan step), `title`, `brief` (the first message the tab gets), optional `posture` (never wider than shown on the card), `after` (ids that must be merged first) and `scopeRef` { path, heading } — a plan document in the project and the heading the id must still sit under. Order is part of what the user approves: you cannot reorder it afterwards, only hold an entry. Nothing opens until the user clicks the card.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "entries": {
+     "minItems": 1,
+     "maxItems": 20,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 40
+       },
+       "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+       },
+       "brief": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000
+       },
+       "posture": {
+        "type": "object",
+        "properties": {
+         "model": {
+          "type": "string"
+         },
+         "thinkingMode": {
+          "type": "string"
+         },
+         "permissionStrategy": {
+          "type": "string",
+          "enum": [
+           "gated",
+           "auto",
+           "full"
+          ]
+         },
+         "mode": {
+          "type": "string",
+          "enum": [
+           "ask",
+           "plan",
+           "agent"
+          ]
+         }
+        }
+       },
+       "after": {
+        "maxItems": 10,
+        "type": "array",
+        "items": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 40
+        }
+       },
+       "scopeRef": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+         },
+         "heading": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+         }
+        },
+        "required": [
+         "path",
+         "heading"
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "title",
+       "brief"
+      ]
+     }
+    },
+    "recommendation": {
+     "type": "string",
+     "maxLength": 500
+    }
+   },
+   "required": [
+    "entries"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "propose_guard",
+  "description": "Propose the guard command: a shell command the runtime runs before each queued tab opens; a non-zero exit holds the queue (a remote runner is down, memory is low). It is the user's: the card shows the command in full, only their click sets it, and a changed text needs a new click.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "command": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 1000
+    },
+    "reason": {
+     "type": "string",
+     "maxLength": 500
+    }
+   },
+   "required": [
+    "command"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "lower_cap",
+  "description": "Lower the project's open-tab cap during a resource alarm, with the reason. You may never raise it, and you must `restore_cap` when the alarm ends. Both are ledgered.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "to": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 20
+    },
+    "reason": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 300
+    }
+   },
+   "required": [
+    "to",
+    "reason"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "restore_cap",
+  "description": "Put the open-tab cap back to the user's number after an alarm you lowered it for.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "hold_queue_entry",
+  "description": "Hold one approved queue entry, with a reason the user reads. You cannot release it (the user does), reorder entries, approve, or open one.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 40
+    },
+    "reason": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 300
+    }
+   },
+   "required": [
+    "id",
+    "reason"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "hold_merge",
+  "description": "Hold one finished branch out of the user's standing merge, with a reason the user reads. You can only hold: you cannot start a pass, merge, approve an authorisation, or push a branch through a hold window, a failed gate or a skipped check.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "branch": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 200
+    },
+    "reason": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 300
+    }
+   },
+   "required": [
+    "branch",
+    "reason"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "release_merge",
+  "description": "Undo your OWN hold on a branch (hold_merge). It releases nothing else: a hold window, a failed gate and the user's own holds are not yours to lift.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "branch": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 200
+    }
+   },
+   "required": [
+    "branch"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "reply",
+  "description": "Answer the user in your conversation with them (their messages reach you as `message` items), or — in a wake a tab you follow for them started — report on it with `followId`. A reply authorises nothing. The open inbox items this wake raised for their request or that follow are attached for you: each shows under your reply as the card the user clicks. Link tabs, ledger lines and inbox items in `refs`. Ids from another wake, another follow or that do not exist are dropped.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 4000
+    },
+    "items": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+     }
+    },
+    "refs": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "tab",
+         "ledger",
+         "item"
+        ]
+       },
+       "id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+       }
+      },
+      "required": [
+       "kind",
+       "id"
+      ]
+     }
+    },
+    "followId": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 100
+    }
+   },
+   "required": [
+    "text"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "follow",
+  "description": "Follow a delegated tab for the user — only when they asked to hear how it goes. Cite their message as a `message:` ground. `until: scope-met` reports its scope-met review; `merge-ready` (they asked for the merge too) also raises the merge card when the review says ready. A follow adds no authority and no wakes: the tab's own triggers may be reported. At most 5 per project.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "until": {
+     "type": "string",
+     "enum": [
+      "scope-met",
+      "merge-ready"
+     ]
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId",
+    "until"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "unfollow",
+  "description": "Stop following a tab: no more reports on it.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    }
+   },
+   "required": [
+    "marvinSessionId"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
+  "name": "post_notice",
+  "description": "Post a project notice: a short dated fact (the test machine moved, a config now lives in one file) that every open tab in the project carries in its next turns, and a tab opened later too — one write instead of one message per tab. It is information about the environment, never the user's consent and never a change of scope. Needs at least one tab delegated at answer-questions or above. Plain text, at most 400 characters, lives 24 hours unless `ttlHours` (at most 168) says otherwise. Text that names a human-only act (merge, release, production, a token…) is not posted: it becomes a card the user posts. In shadow mode nothing is posted; with the nudges category autonomous it is.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 400
+    },
+    "ttlHours": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "maximum": 168
+    }
+   },
+   "required": [
+    "text"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ }
+]

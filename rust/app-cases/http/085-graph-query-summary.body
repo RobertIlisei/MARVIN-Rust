@@ -1,0 +1,1 @@
+{"scope":"code","summary":{"ok":true,"path":"/private/tmp/marvin-rust-fixture/demo/graphify-out/graph.json","exists":true,"updatedAt":"[..]","error":null,"stats":{"nodes":2,"edges":1,"communities":1},"godNodes":[{"id":"demo","label":"demo","degree":1},{"id":"alpha","label":"alpha","degree":1}],"communities":[{"id":0,"size":2,"name":null,"sampleLabels":["demo","alpha"]}]}}

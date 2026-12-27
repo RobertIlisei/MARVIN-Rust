@@ -1,0 +1,316 @@
+// TodoListView — ADR-0036. The live to-do checklist, Cursor / Claude-Code
+// style. MARVIN's model emits a `TodoWrite` tool call (each call rewrites
+// the WHOLE list with per-item status); we capture the latest from the
+// turn's cli.event stream and render it as a checklist that ticks off as
+// items move pending → in_progress → completed. Most visible in Plan mode
+// (the plan's steps) but works in Agent mode too.
+
+import MARVINLogic
+import SwiftUI
+
+
+/// The checklist strip, hosted above the chat input by ChatPreviewView.
+///
+/// ADR-0036 (two-tier addendum) — Cursor keeps two distinct things:
+///   • **Tier 1 — Task list**: a bare `TodoWrite` checklist the agent emits
+///     for any multi-step Agent-mode task. Ephemeral, no plan behind it,
+///     neutral styling.
+///   • **Tier 2 — Plan**: a plan-backed checklist (Plan mode, approved). The
+///     plan IS the to-do list — it persists, ticks off in place, and links to
+///     the saved plan file. Purple, titled, with an "Open plan" affordance.
+/// A non-nil `steps` selects tier 2; otherwise the strip is tier 1.
+@MainActor struct TodoListStrip: View {
+    /// Tier 1 — a bare `TodoWrite` checklist (no plan behind it).
+    var todos: [TodoItem] = []
+    /// Tier 2 (ADR-0046) — the active plan's top-level steps, each with nested
+    /// sub-tasks. Non-nil selects tier 2 (overrides `todos`).
+    var steps: [PlanStep]? = nil
+    /// Non-nil => tier 2 (plan-backed). The plan's title, shown in the header.
+    var planTitle: String? = nil
+    /// ADR-0046 — all session plans, for the header picker. Shown only when
+    /// more than one exists so the user can switch the active plan.
+    var plans: [Plan] = []
+    var activePlanId: String? = nil
+    var onSelectPlan: ((String) -> Void)? = nil
+    /// Re-open the saved plan markdown in the editor pane (tier 2 only).
+    var onOpenPlanFile: (() -> Void)? = nil
+    /// Open the session Plans panel (tier 2 only). nil hides the button.
+    var onOpenPlansPanel: (() -> Void)? = nil
+    /// Dismiss the plan checklist entirely (the ✕). nil hides the close button.
+    var onClose: (() -> Void)? = nil
+
+    /// Collapse to just the header. Auto-set true once the plan completes so a
+    /// finished plan shrinks to a one-line "✓ Plan complete" the user can keep
+    /// or dismiss — instead of a stale full checklist lingering.
+    @State private var collapsed: Bool = false
+
+    /// Height of the checklist body, in points, dragged by the grip below it.
+    ///
+    /// Was a hardcoded `maxHeight: 132` — fine for a three-step task list,
+    /// useless for a seven-step plan with sub-tasks, which is exactly when you
+    /// want to see the whole thing (user, 2026-08-29: "we should also be able
+    /// to resize the plan pane, currently it's static size"). `@AppStorage`
+    /// rather than `@State` because a height you dragged once should still be
+    /// there next launch.
+    @AppStorage("marvin.planStripHeight") private var bodyHeight: Double = 132
+
+    /// Drag bounds. The floor keeps at least a couple of rows visible so the
+    /// strip can't be dragged into a sliver that looks broken; the ceiling
+    /// stops it eating the chat it sits above — collapse is the ✕ / chevron,
+    /// not a zero-height drag.
+    private static let minBodyHeight: Double = 64
+    private static let maxBodyHeight: Double = 520
+
+    /// Height at the moment the current drag began — see `resizeGrip`.
+    @State private var dragStartHeight: Double = 132
+    @State private var dragging = false
+    private static let stepCap = 5
+
+    /// Tier 2 (plan-backed) vs tier 1 (bare task list). Drives every
+    /// styling fork below so the two never read as the same artifact.
+    /// Tier 2 is selected by the presence of `steps`.
+    private var isPlan: Bool { steps != nil }
+
+    /// Count / completion is computed over the active unit — top-level plan
+    /// steps in tier 2 (sub-tasks deliberately excluded, ADR-0046), todos in
+    /// tier 1. So a sub-task-only `TodoWrite` can never read as "Plan complete".
+    private var total: Int { isPlan ? (steps?.count ?? 0) : todos.count }
+    private var done: Int {
+        isPlan ? (steps?.filter { $0.status == "completed" }.count ?? 0)
+               : todos.filter { $0.status == "completed" }.count
+    }
+    private var allDone: Bool { total > 0 && done == total }
+    private var tint: Color { isPlan ? MarvinTheme.plan : MarvinTheme.info }
+
+    private var headerIcon: String {
+        if allDone { return "checkmark.seal.fill" }
+        return isPlan ? "map" : "checklist"
+    }
+    private var headerLabel: String {
+        if isPlan {
+            return allDone ? "Plan complete" : (planTitle ?? "Plan")
+        }
+        return allDone ? "Tasks complete" : "Task list"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Button { MarvinMotion.with(.easeInOut(duration: 0.12)) { collapsed.toggle() } } label: {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(MarvinTheme.textMuted)
+                        .frame(width: MarvinIcon.hitMinimum, height: MarvinIcon.hitMinimum)
+                        .contentShape(Rectangle())
+                        .padding(.horizontal, -4)
+                }
+                .help("Show or hide the steps")
+                .buttonStyle(.plain)
+                .accessibilityLabel(collapsed ? "Expand plan" : "Collapse plan")
+                Image(systemName: headerIcon)
+                    .font(.system(size: 10))
+                    .foregroundStyle(allDone ? MarvinTheme.success : tint)
+                Text(headerLabel)
+                    .font(MarvinFont.detail.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                    .help(headerLabel)
+                // "3 / 12" and a quiet bar. The count is of top-level steps
+                // (sub-steps never drive it, ADR-0046); the bar says it at a glance.
+                PlanProgressMeter(done: done, total: total, tint: tint, barWidth: 44)
+                // ADR-0046 — switch the active plan when more than one exists,
+                // so a newer plan never strands the earlier ones.
+                if isPlan, plans.count > 1, let onSelectPlan {
+                    Menu {
+                        ForEach(plans) { plan in
+                            Button {
+                                onSelectPlan(plan.id)
+                            } label: {
+                                Label("\(plan.title)  ·  \(plan.doneCount)/\(plan.steps.count)",
+                                      systemImage: plan.id == activePlanId ? "checkmark" : "map")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down.circle")
+                            .font(.system(size: 10))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .foregroundStyle(tint)
+                    .help("Switch the active plan (\(plans.count) plans this session)")
+                }
+                Spacer(minLength: 0)
+                // Tier 2 only — the two links drop to their icons before the
+                // plan's title gives up any of its width.
+                if isPlan {
+                    ViewThatFits(in: .horizontal) {
+                        planLinks(labelled: true)
+                        planLinks(labelled: false)
+                    }
+                    .layoutPriority(1)
+                }
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(MarvinTheme.textMuted)
+                            .frame(width: MarvinIcon.hitMinimum, height: MarvinIcon.hitMinimum)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Dismiss")
+                    .buttonStyle(.plain)
+                    .help(isPlan ? "Dismiss the plan" : "Dismiss the task list")
+                }
+            }
+            // Plans are short; cap the height and scroll if a long one
+            // shows up so the strip never crowds the input bar.
+            if !collapsed {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let steps {
+                            // Tier 2 — top-level steps, each with its nested
+                            // sub-tasks beneath (ADR-0046). Five rows, then
+                            // "Show all N" (R2-08): eight paragraphs read as a
+                            // wall inside a scrolling card. A step is its lead;
+                            // the whole text is one click away.
+                            PlanStepsView(steps: steps, limit: Self.stepCap, tint: tint, compact: true)
+                        } else {
+                            ForEach(Array(todos.enumerated()), id: \.offset) { _, item in
+                                row(item)
+                            }
+                        }
+                    }
+                }
+                .frame(minHeight: Self.minBodyHeight, idealHeight: bodyHeight, maxHeight: bodyHeight)
+                resizeGrip
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background((allDone ? MarvinTheme.success : tint).opacity(0.06))
+        .onChange(of: allDone) { _, done in
+            if done { MarvinMotion.with(.easeInOut(duration: 0.15)) { collapsed = true } }
+        }
+    }
+
+    /// Drag handle under the checklist. A hairline with a wider invisible hit
+    /// strip — the visible affordance should be a hairline, but a 1pt grab
+    /// target is unusable, so the `contentShape` is 8pt tall.
+    private var resizeGrip: some View {
+        Rectangle()
+            .fill(MarvinTheme.border)
+            .frame(height: 1)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 3)
+            .contentShape(Rectangle().inset(by: -4))
+            .onHover { inside in
+                // The cursor IS the affordance here; the hairline alone gives
+                // no hint that the strip is draggable.
+                if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        // Anchor on the height the drag STARTED from and apply
+                        // the gesture's total translation each frame. Adding
+                        // per-frame deltas instead would drift as soon as the
+                        // clamp bites and the pointer keeps travelling.
+                        if !dragging {
+                            dragging = true
+                            dragStartHeight = bodyHeight
+                        }
+                        // INVERTED, like the composer's grip in ChatInputView.
+                        //
+                        // The grip sits at the BOTTOM of the checklist, but the
+                        // whole tray is bottom-anchored above the input bar: the
+                        // pane grows UPWARD and the grip stays where it is. With
+                        // the natural sign, dragging down grew the pane upward
+                        // and the handle never followed the pointer — "I drag
+                        // down and the size goes up" (user, 2026-08-30).
+                        // Dragging in the direction the pane actually expands is
+                        // the readable gesture.
+                        bodyHeight = DragResize.height(
+                            start: dragStartHeight,
+                            translation: Double(value.translation.height),
+                            min: Self.minBodyHeight,
+                            max: Self.maxBodyHeight
+                        )
+                    }
+                    .onEnded { _ in dragging = false }
+            )
+            .accessibilityLabel("Resize the plan checklist")
+            .accessibilityValue("\(Int(bodyHeight)) points")
+            .accessibilityAdjustableAction { direction in
+                // Grows upward, like the drag (see above): "increment" = taller.
+                let step = 24.0
+                switch direction {
+                case .increment: bodyHeight = min(Self.maxBodyHeight, bodyHeight + step)
+                case .decrement: bodyHeight = max(Self.minBodyHeight, bodyHeight - step)
+                @unknown default: break
+                }
+            }
+    }
+
+    private func planLinks(labelled: Bool) -> some View {
+        HStack(spacing: MarvinSpace.m) {
+            if let onOpenPlansPanel {
+                planLink("Plans", "list.bullet.rectangle", labelled: labelled,
+                         help: "Browse this session's plans (\(plans.count))", action: onOpenPlansPanel)
+            }
+            if let onOpenPlanFile {
+                planLink("Open Plan", "doc.text", labelled: labelled,
+                         help: "Open the saved plan file in the editor", action: onOpenPlanFile)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func planLink(_ title: String, _ symbol: String, labelled: Bool, help: String,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: MarvinSpace.xs) {
+                Image(systemName: symbol)
+                if labelled { Text(title) }
+            }
+            .font(MarvinFont.detail)
+            .frame(minWidth: MarvinIcon.hitMinimum, minHeight: MarvinIcon.hitMinimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(tint)
+        .help(help)
+        .accessibilityLabel(title)
+    }
+
+    private func row(_ item: TodoItem, indent: Bool = false) -> some View {
+        let running = item.status == "in_progress"
+        // Superseded (ADR-0106) reads like completed here — closed, struck
+        // through, out of the way — with its own icon so it never passes as done.
+        let completed = item.status == "completed" || item.status == TodoItem.superseded
+        let full = running ? (item.activeForm ?? item.content) : item.content
+        // R2-08 — a step is an action: its lead, not the paragraph of the brief
+        // it came from. The whole text stays in the tooltip.
+        let label = PlanStepTitle.lead(full)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            PlanStateGlyph(state: PlanStepState(status: item.status), tint: tint, size: indent ? 10 : 11)
+            // The tick already says "done", so a finished step is dimmed, not
+            // struck through (a struck-through paragraph is the loudest thing in
+            // the strip), and the step in progress is the one at full weight.
+            Text(label)
+                .font(MarvinFont.detail.weight(running ? .semibold : .regular))
+                .foregroundStyle(completed ? MarvinTheme.textMuted : MarvinTheme.textPrimary)
+                .lineLimit(2)
+                .help(full)
+            Spacer(minLength: 0)
+        }
+        // Nested sub-tasks (ADR-0046) sit indented under their plan step.
+        // Padding, NOT a clear Rectangle spacer: a width-only frame has
+        // unconstrained height, and under `.firstTextBaseline` it inflated the
+        // row so a wrapped sub-task drew over the rows below it (verified by
+        // the MARVIN_SNAPSHOT_TODO probe bisect, 2026-09-08 — same lesson as
+        // v0.1.93's WidthReporter: don't insert views to do geometry's job).
+        .padding(.leading, indent ? 20 : 0)
+    }
+}

@@ -1,0 +1,11 @@
+{
+ "id": 26,
+ "group": "agents",
+ "title": "An implementer in its worktree, and outside it",
+ "needs": "recording R9 (how the program reports an implementer's binding); then worktree_create, an Agent dispatch with a write inside and one outside the tree, worktree.finished",
+ "program": {
+  "scripts": []
+ },
+ "steps": [],
+ "expect": []
+}

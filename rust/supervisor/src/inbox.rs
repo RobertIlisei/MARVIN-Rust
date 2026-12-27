@@ -1,0 +1,686 @@
+//! `supervisor-inbox.ts`: the cards. An act the supervisor may not perform is a
+//! card, and only the user's click on its raw act is consent.
+
+use std::sync::LazyLock;
+
+use marvin_base::{js, json};
+use marvin_followups::supervisor::acts::{shell_write_targets, without_git_global_options};
+use marvin_followups::supervisor::ledger::digest_args;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+use crate::Supervisor;
+use crate::policy::WS;
+use crate::util::{append_line, ellipsis, lock, read_lines, show, str_of};
+use crate::view::GroundView;
+
+pub const MAX_RECOMMENDATION_CHARS: usize = 500;
+pub const MAX_REPLY_ITEMS: usize = 10;
+
+fn first_line(text: &str, most: usize) -> String {
+    ellipsis(text.split('\n').next().unwrap_or_default(), most)
+}
+
+static OUTWARD_SHELL: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let s = format!("[{WS}]+");
+    let b = r"(?-u:\b)";
+    [
+        format!("{b}git{s}push{b}"),
+        format!("{b}(gh{s}pr|glab{s}mr){s}(create|merge){b}"),
+        format!("{b}(gh|glab){s}(workflow|ci|pipeline|run){b}"),
+    ]
+    .iter()
+    .filter_map(|p| Regex::new(p).ok())
+    .collect()
+});
+
+/// `String(value ?? "")`.
+fn string_of(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => show(v),
+    }
+}
+
+/// The act as a card shows it: built from the input, never the model's words.
+pub fn build_raw_act(tool: &str, input: &Value) -> Value {
+    let digest = digest_args(&json!({"toolName": tool, "input": input}));
+    let make = |summary: String, outward: bool, destructive: bool, paths: Vec<String>| {
+        let mut out = json!({"toolName": tool, "input": input, "digest": digest,
+            "summary": summary, "outward": outward, "destructive": destructive});
+        if !paths.is_empty() {
+            out["paths"] = paths.into();
+        }
+        out
+    };
+    let plain = |summary: String| make(summary, false, false, Vec::new());
+    let slugs: Vec<&str> = input["slugs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let tab = || string_of(input.get("marvinSessionId"));
+    match tool {
+        "Bash" => {
+            let command = input["command"].as_str().map_or("", js::trim);
+            let bare = without_git_global_options(command);
+            make(
+                first_line(command, 160),
+                OUTWARD_SHELL.iter().any(|r| r.is_match(&bare)),
+                false,
+                shell_write_targets(&bare),
+            )
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let path = string_of(
+                ["file_path", "notebook_path", "path"]
+                    .iter()
+                    .find_map(|k| input.get(k).filter(|v| !v.is_null())),
+            );
+            let paths = if path.is_empty() {
+                Vec::new()
+            } else {
+                vec![path.clone()]
+            };
+            make(format!("{tool} {path}"), false, false, paths)
+        }
+        "worktrees.merge" => plain(format!(
+            "Merge {} into the current branch, locally",
+            slugs.join(", ")
+        )),
+        "worktrees.merge-all" => {
+            plain("Merge every finished branch into the current branch, locally".into())
+        }
+        "worktrees.prepare-mr" => {
+            let push = input["push"] == true;
+            let request = input["openMergeRequest"] == true;
+            make(
+                format!(
+                    "Squash {} branch{} into one merge-request branch{}{}",
+                    slugs.len(),
+                    if slugs.len() == 1 { "" } else { "es" },
+                    if push { ", push it" } else { "" },
+                    if request {
+                        ", open a merge request"
+                    } else {
+                        ""
+                    },
+                ),
+                push || request,
+                false,
+                Vec::new(),
+            )
+        }
+        "worktrees.drop" => make(
+            format!(
+                "Drop worktree {} and its branch, with its commits and changes",
+                slugs.join(", ")
+            ),
+            false,
+            true,
+            Vec::new(),
+        ),
+        "close_session" => {
+            let how = match input["worktree"].as_str() {
+                Some("merge") => "merge its branch into the current branch",
+                Some("discard") => "discard its worktree and branch",
+                _ => "keep its branch",
+            };
+            make(
+                format!("Close tab {} and {how}", tab()),
+                false,
+                input["worktree"] == "discard",
+                Vec::new(),
+            )
+        }
+        "set_posture" => {
+            let set = input["posture"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k} {}", show(v)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let set = if set.is_empty() { "no change" } else { &set };
+            plain(format!("Set {set} on tab {}", tab()))
+        }
+        "send" => plain(format!(
+            "Send to tab {}: {}",
+            tab(),
+            first_line(&string_of(input.get("message")), 120)
+        )),
+        "post_notice" => plain(format!(
+            "Post a notice to every tab in the project: {}",
+            first_line(&string_of(input.get("text")), 120)
+        )),
+        "cancel" => plain(format!("Stop the running turn in tab {}", tab())),
+        "queue_hold" => plain(format!(
+            "Queued brief \"{}\" held: {}",
+            string_of(input.get("id")),
+            string_of(input.get("detail"))
+        )),
+        "new_session" => plain("Open a new tab in a fresh worktree".into()),
+        "propose_queue" => {
+            let n = input["entries"].as_array().map_or(0, Vec::len);
+            plain(format!(
+                "Approve a queue of {n} brief{}: the runtime opens each in a fresh worktree as slots free",
+                if n == 1 { "" } else { "s" }
+            ))
+        }
+        "propose_guard" => plain(format!(
+            "Run this command before each queued tab opens (a non-zero exit holds the queue): {}",
+            string_of(input.get("command"))
+        )),
+        "propose_merge" => {
+            let holds = input["holds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| {
+                    let word = |v: Option<&Value>| v.map_or_else(|| "undefined".into(), show);
+                    format!(
+                        "{} only {}–{}",
+                        word(x.get("pathGlob")),
+                        word(x["window"].get("from")),
+                        word(x["window"].get("to"))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let minutes = (input["timeoutMs"].as_f64().unwrap_or(0.0) / 60000.0 + 0.5).floor();
+            let zone = input
+                .get("timeZone")
+                .filter(|v| !v.is_null())
+                .map_or_else(|| "local time".into(), show);
+            let held = if holds.is_empty() {
+                String::new()
+            } else {
+                format!(". Holds ({zone}): {holds}")
+            };
+            plain(format!(
+                "Merge finished tab branches into {} (local only — no push, tag, merge request or CI), each only after this gate command exits 0 within {} min: {}{held}. Valid for {} hours from your click.",
+                string_of(input.get("target")),
+                js::number_to_string(minutes),
+                string_of(input.get("gate")),
+                string_of(input.get("validForHours")),
+            ))
+        }
+        _ if tool.starts_with("mcp__") => {
+            plain(format!("{tool} (a server MARVIN did not register)"))
+        }
+        _ => plain(tool.to_string()),
+    }
+}
+
+/// What a card is raised from.
+pub struct Draft {
+    pub id: Option<String>,
+    pub session: Option<String>,
+    pub kind: String,
+    pub because: Value,
+    pub heuristic: Value,
+    pub raw_act: Value,
+    pub preview: Value,
+    pub question: Value,
+    pub linked_confirm: Value,
+    pub recommendation: Value,
+    pub grounds: Vec<Value>,
+    pub new_tab: Value,
+    pub posture_change: Value,
+    pub guardrail: Value,
+    pub queue: Value,
+    pub mode: &'static str,
+    pub wake: Option<String>,
+    pub ledger_id: Option<String>,
+    pub tab_title: Value,
+    pub act: Value,
+    pub dedupe_key: Option<String>,
+    pub origin: Value,
+}
+
+impl Draft {
+    pub fn new(session: Option<&str>, kind: &str, because: Value, mode: &'static str) -> Self {
+        Self {
+            id: None,
+            session: session.map(str::to_string),
+            kind: kind.into(),
+            because,
+            heuristic: Value::Null,
+            raw_act: Value::Null,
+            preview: Value::Null,
+            question: Value::Null,
+            linked_confirm: Value::Null,
+            recommendation: Value::Null,
+            grounds: Vec::new(),
+            new_tab: Value::Null,
+            posture_change: Value::Null,
+            guardrail: Value::Null,
+            queue: Value::Null,
+            mode,
+            wake: None,
+            ledger_id: None,
+            tab_title: Value::Null,
+            act: Value::Null,
+            dedupe_key: None,
+            origin: Value::Null,
+        }
+    }
+}
+
+fn action(id: &str, label: &str, role: &str, recommended: bool, expanded: bool) -> Value {
+    json!({"id": id, "label": label, "role": role, "recommended": recommended, "requiresExpanded": expanded})
+}
+
+/// What a card offers.
+pub fn actions_for(item: &Value) -> Vec<Value> {
+    let dismiss = action("dismiss", "Dismiss", "dismiss", false, false);
+    let act = &item["act"];
+    if !json::truthy(Some(act)) {
+        return vec![dismiss];
+    }
+    let outward = item["rawAct"]["outward"] == true;
+    let recommended = item["recommendation"]["actionId"].as_str();
+    let kind = str_of(act, "type");
+    match kind {
+        "answer" => {
+            let mut all = Vec::new();
+            if json::truthy(item["recommendation"].get("answer")) {
+                all.push(action(
+                    "answer",
+                    "Answer as recommended",
+                    "consent",
+                    true,
+                    false,
+                ));
+            }
+            all.push(action("answer-edit", "Answer…", "edit", false, false));
+            all.push(dismiss);
+            all
+        }
+        "confirm" => vec![
+            action(
+                "allow",
+                "Allow",
+                "consent",
+                recommended == Some("allow"),
+                outward,
+            ),
+            action("deny", "Deny", "refuse", recommended == Some("deny"), false),
+            dismiss,
+        ],
+        "new-tab" => vec![
+            action("open", "Open tab", "consent", true, false),
+            action("edit", "Edit…", "edit", false, false),
+            dismiss,
+        ],
+        "send" => vec![
+            action("perform", "Send to the tab", "consent", true, false),
+            action("edit", "Edit…", "edit", false, false),
+            dismiss,
+        ],
+        "queue" => {
+            let what = str_of(act, "what");
+            let label = match what {
+                "guard" => "Approve command",
+                "merge" => "Approve standing merge",
+                _ => "Approve all",
+            };
+            let mut all = vec![action("approve", label, "consent", true, what != "entries")];
+            if what == "entries" {
+                all.push(action(
+                    "approve-subset",
+                    "Approve selected…",
+                    "edit",
+                    false,
+                    false,
+                ));
+            }
+            all.push(dismiss);
+            all
+        }
+        "guardrail" => {
+            if item["guardrail"]["verb"] == "raise-cap" {
+                vec![
+                    action("raise-cap", "Raise cap…", "edit", true, false),
+                    action("resume", "Resume", "consent", false, false),
+                    dismiss,
+                ]
+            } else {
+                vec![action("resume", "Resume", "consent", true, false), dismiss]
+            }
+        }
+        _ => {
+            let key = match kind {
+                "worktrees" => format!("worktrees:{}", str_of(act, "op")),
+                "close" => format!("close:{}", str_of(act, "worktree")),
+                other => other.to_string(),
+            };
+            let label = match key.as_str() {
+                "worktrees:merge" => "Merge",
+                "worktrees:merge-all" => "Merge all",
+                "worktrees:prepare-mr" => "Prepare MR",
+                "worktrees:drop" => "Drop worktree",
+                "close:keep" => "Close tab, keep branch",
+                "close:merge" => "Close tab, merge branch",
+                "close:discard" => "Close tab, discard work",
+                "posture" => "Apply posture",
+                "cancel" => "Stop the turn",
+                "notice" => "Post to every tab",
+                _ => "Perform",
+            };
+            let expanded = outward || item["rawAct"]["destructive"] == true;
+            vec![action("perform", label, "consent", true, expanded), dismiss]
+        }
+    }
+}
+
+fn origin_messages(origin: &Value) -> Option<Vec<&str>> {
+    (origin["kind"] == "message").then(|| {
+        let mut ids: Vec<&str> = origin["messageIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        ids.sort_unstable();
+        ids
+    })
+}
+
+impl Supervisor {
+    fn load_inbox(&self, project: &str) -> Map<String, Value> {
+        let mut items = Map::new();
+        let Some(dir) = self.dir(project) else {
+            return items;
+        };
+        for line in read_lines(&dir.join("inbox.jsonl")) {
+            let item = &line["item"];
+            if let Some(id) = item["id"].as_str().filter(|i| !i.is_empty()) {
+                items.insert(id.into(), item.clone());
+            }
+        }
+        items
+    }
+
+    /// The caller holds `inbox_file`.
+    fn write_item(&self, project: &str, item: Value, change: &str) -> Result<Value, String> {
+        let dir = self.ensure_dir(project)?;
+        append_line(
+            &dir.join("inbox.jsonl"),
+            &json!({"at": self.now_iso(), "item": item}),
+        )?;
+        self.announce(
+            "supervisor.inbox",
+            json!({
+                "projectId": project,
+                "change": change,
+                "id": item["id"],
+                "revision": item["revision"],
+                "sessionId": item["sessionId"],
+                "kind": item["kind"],
+                "state": item["state"],
+                "resolvedBy": item["resolvedBy"],
+            }),
+        );
+        Ok(item)
+    }
+
+    pub fn inbox_item(&self, project: &str, id: &str) -> Option<Value> {
+        self.load_inbox(project).get(id).cloned()
+    }
+
+    /// Oldest first.
+    pub fn list_inbox(&self, project: &str) -> Vec<Value> {
+        let mut all: Vec<Value> = self
+            .load_inbox(project)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        all.sort_by(|a, b| js::locale_compare(str_of(a, "createdAt"), str_of(b, "createdAt")));
+        all
+    }
+
+    pub fn open_inbox(&self, project: &str) -> Vec<Value> {
+        let mut all = self.list_inbox(project);
+        all.retain(|i| i["state"] == "open");
+        all
+    }
+
+    pub fn add_inbox_item(&self, project: &str, draft: Draft) -> Result<Value, String> {
+        let _held = lock(&self.inbox_file);
+        if let Some(key) = draft.dedupe_key.as_deref().filter(|k| !k.is_empty())
+            && let Some((_, same)) = self
+                .load_inbox(project)
+                .into_iter()
+                .find(|(_, i)| i["dedupeKey"] == key)
+        {
+            return Ok(same);
+        }
+        let mut recommendation = draft.recommendation;
+        if let Some(text) = recommendation.get("text").and_then(Value::as_str) {
+            recommendation["text"] = js::slice_to(text, MAX_RECOMMENDATION_CHARS).into();
+        }
+        let origin = self
+            .followups
+            .ledger
+            .wake_origin(draft.wake.as_deref())
+            .unwrap_or(draft.origin);
+        let item = json!({
+            "id": draft.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            "revision": 1,
+            "createdAt": self.now_iso(),
+            "sessionId": draft.session,
+            "kind": draft.kind,
+            "escalatedBecause": draft.because,
+            "heuristic": draft.heuristic,
+            "rawAct": draft.raw_act,
+            "preview": draft.preview,
+            "question": draft.question,
+            "linkedConfirm": draft.linked_confirm,
+            "recommendation": recommendation,
+            "grounds": draft.grounds,
+            "newTab": draft.new_tab,
+            "postureChange": draft.posture_change,
+            "guardrail": draft.guardrail,
+            "queue": draft.queue,
+            "modeAtCreation": draft.mode,
+            "wakeId": draft.wake,
+            "origin": origin,
+            "ledgerId": draft.ledger_id,
+            "tabTitle": draft.tab_title,
+            "act": draft.act,
+            "dedupeKey": draft.dedupe_key,
+            "state": "open",
+            "resolvedBy": null,
+            "resolvedAt": null,
+        });
+        self.write_item(project, item, "added")
+    }
+
+    fn revise(
+        &self,
+        project: &str,
+        id: &str,
+        change: &str,
+        f: impl FnOnce(&mut Value),
+    ) -> Option<Value> {
+        let _held = lock(&self.inbox_file);
+        let mut item = self
+            .inbox_item(project, id)
+            .filter(|i| i["state"] == "open")?;
+        f(&mut item);
+        item["revision"] = (item["revision"].as_u64().unwrap_or(0) + 1).into();
+        self.write_item(project, item, change)
+            .inspect_err(|why| crate::util::warn(&format!("[supervisor] inbox not saved: {why}")))
+            .ok()
+    }
+
+    /// `preview`, `recommendation` and `newTab` of an open card.
+    pub fn update_inbox_item(&self, project: &str, id: &str, patch: &Value) -> Option<Value> {
+        self.revise(project, id, "updated", |item| {
+            for key in ["preview", "recommendation", "newTab"] {
+                if let Some(value) = patch.get(key) {
+                    item[key] = value.clone();
+                }
+            }
+        })
+    }
+
+    pub fn settle_inbox_item(
+        &self,
+        project: &str,
+        id: &str,
+        state: &str,
+        resolved_by: &str,
+    ) -> Option<Value> {
+        let at = self.now_iso();
+        self.revise(project, id, "resolved", |item| {
+            item["state"] = state.into();
+            item["resolvedBy"] = resolved_by.into();
+            item["resolvedAt"] = at.into();
+        })
+    }
+
+    pub fn inbox_in_flight(&self, id: &str) -> bool {
+        lock(&self.in_flight).contains(id)
+    }
+
+    /// A card whose confirm was answered, or is gone.
+    pub fn resolve_inbox_for_confirm(
+        &self,
+        project: &str,
+        tool_use: &str,
+        answered: bool,
+    ) -> usize {
+        let (state, by) = if answered {
+            ("resolved", "tab")
+        } else {
+            ("superseded", "expired")
+        };
+        self.open_inbox(project)
+            .iter()
+            .filter(|i| i["linkedConfirm"]["toolUseId"] == tool_use)
+            .filter(|i| !self.inbox_in_flight(str_of(i, "id")))
+            .filter_map(|i| self.settle_inbox_item(project, str_of(i, "id"), state, by))
+            .count()
+    }
+
+    pub fn supersede_inbox(
+        &self,
+        project: &str,
+        pick: impl Fn(&Value) -> bool,
+        resolved_by: &str,
+    ) -> usize {
+        self.open_inbox(project)
+            .iter()
+            .filter(|i| !self.inbox_in_flight(str_of(i, "id")) && pick(i))
+            .filter_map(|i| {
+                self.settle_inbox_item(project, str_of(i, "id"), "superseded", resolved_by)
+            })
+            .count()
+    }
+
+    fn items_where(
+        &self,
+        project: &str,
+        ids: &[Value],
+        keep: impl Fn(&Value) -> bool,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in ids.iter().filter_map(Value::as_str) {
+            if out.iter().any(|o| o == id) || out.len() >= MAX_REPLY_ITEMS {
+                continue;
+            }
+            if self
+                .inbox_item(project, id)
+                .is_some_and(|i| keep(&i["origin"]))
+            {
+                out.push(id.into());
+            }
+        }
+        out
+    }
+
+    pub fn items_for_conversation(
+        &self,
+        project: &str,
+        ids: &[Value],
+        message_ids: &[String],
+    ) -> Vec<String> {
+        let mut want: Vec<&str> = message_ids.iter().map(String::as_str).collect();
+        want.sort_unstable();
+        want.dedup();
+        self.items_where(project, ids, |o| {
+            origin_messages(o).is_some_and(|m| m == want)
+        })
+    }
+
+    pub fn items_for_follow(&self, project: &str, ids: &[Value], follow: &str) -> Vec<String> {
+        self.items_where(project, ids, |o| {
+            o["kind"] == "follow" && o["followId"] == follow
+        })
+    }
+
+    /// A card as the window shows it.
+    pub fn project_inbox_item(&self, item: &Value, view: &GroundView, all: &[Value]) -> Value {
+        let session = item["sessionId"].as_str();
+        let rank = all
+            .iter()
+            .filter(|x| x["state"] == "open" && x["sessionId"] == item["sessionId"])
+            .position(|x| x["id"] == item["id"])
+            .unwrap_or(0);
+        let mut out = Map::new();
+        let copy = |out: &mut Map<String, Value>, keys: &[&str]| {
+            for key in keys {
+                if let Some(value) = item.get(*key) {
+                    out.insert((*key).into(), value.clone());
+                }
+            }
+        };
+        copy(
+            &mut out,
+            &[
+                "id",
+                "revision",
+                "createdAt",
+                "wakeId",
+                "sessionId",
+                "tabTitle",
+                "kind",
+                "escalatedBecause",
+                "heuristic",
+                "rawAct",
+                "preview",
+                "question",
+                "linkedConfirm",
+                "recommendation",
+            ],
+        );
+        let grounds: Vec<Value> = item["grounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|g| self.project_ground(g, view, session))
+            .collect();
+        out.insert("grounds".into(), grounds.into());
+        let actions = if item["state"] == "open" {
+            actions_for(item)
+        } else {
+            Vec::new()
+        };
+        out.insert("actions".into(), actions.into());
+        copy(&mut out, &["newTab", "postureChange", "guardrail"]);
+        out.insert("queue".into(), item["queue"].clone());
+        copy(
+            &mut out,
+            &["modeAtCreation", "state", "resolvedBy", "resolvedAt"],
+        );
+        out.insert("burstRank".into(), rank.into());
+        copy(&mut out, &["ledgerId"]);
+        out.insert("origin".into(), item["origin"].clone());
+        Value::Object(out)
+    }
+}

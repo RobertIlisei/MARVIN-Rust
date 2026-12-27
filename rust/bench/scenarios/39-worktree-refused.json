@@ -1,0 +1,43 @@
+{
+ "id": 39,
+ "group": "trees",
+ "title": "A worktree below the disk floor is refused and nothing is left",
+ "env": {
+  "MARVIN_WORKTREE_MIN_FREE_GB": "100000000"
+ },
+ "program": {
+  "scripts": []
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Make me a tree",
+   "body": {
+    "tree": "worktree"
+   }
+  },
+  {
+   "wait_end": "s1"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "409"
+  ],
+  [
+   "stream s1",
+   "worktree-failed"
+  ]
+ ],
+ "absent": [
+  [
+   "file data/sessions/bench/",
+   ""
+  ],
+  [
+   "git refs",
+   "marvin/tab"
+  ]
+ ]
+}

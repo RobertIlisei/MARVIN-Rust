@@ -1,0 +1,58 @@
+{
+ "id": 52,
+ "group": "graph",
+ "title": "The graph query route with a body",
+ "setup": [
+  "mkdir -p proj/graphify-out/knowledge && printf '%s' '{\"directed\":false,\"multigraph\":false,\"graph\":{},\"nodes\":[{\"id\":\"a\",\"label\":\"OrdersService\",\"file_type\":\"code\",\"source_file\":\"src/orders.ts\",\"community\":0},{\"id\":\"b\",\"label\":\"ordersRepository\",\"file_type\":\"code\",\"source_file\":\"src/repo.ts\",\"community\":0},{\"id\":\"c\",\"label\":\"Mailer\",\"file_type\":\"code\",\"source_file\":\"src/mail.ts\",\"community\":1,\"community_name\":\"Sending mail\"}],\"links\":[{\"source\":\"a\",\"target\":\"b\",\"relation\":\"calls\"},{\"source\":\"a\",\"target\":\"c\",\"relation\":\"imports\"}]}' >proj/graphify-out/graph.json && cp proj/graphify-out/graph.json proj/graphify-out/knowledge/"
+ ],
+ "program": {
+  "scripts": []
+ },
+ "steps": [
+  {
+   "http": "POST /api/graph/query",
+   "body": {
+    "cwd": "$PROJ",
+    "q": "orders"
+   }
+  },
+  {
+   "http": "POST /api/graph/query",
+   "body": {
+    "cwd": "$PROJ",
+    "scope": "knowledge",
+    "limit": "2"
+   }
+  },
+  {
+   "http": "POST /api/graph/query",
+   "body": {
+    "q": "orders"
+   }
+  },
+  {
+   "http": "POST /api/graph/query",
+   "body": null
+  },
+  {
+   "http": "POST /api/graph/query",
+   "body": {
+    "cwd": 7
+   }
+  }
+ ],
+ "expect": [
+  [
+   "http",
+   "ordersRepository"
+  ],
+  [
+   "http",
+   "cwd is required"
+  ],
+  [
+   "http",
+   "-> 500"
+  ]
+ ]
+}

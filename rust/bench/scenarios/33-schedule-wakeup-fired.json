@@ -1,0 +1,78 @@
+{
+ "id": 33,
+ "group": "followups",
+ "title": "schedule_wakeup, then it fires",
+ "program": {
+  "scripts": [
+   {
+    "name": "woke",
+    "match": "look again",
+    "steps": [
+     {
+      "say": "Looked."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "q",
+    "match": "Remind yourself",
+    "steps": [
+     {
+      "tool": "mcp__marvin-control__schedule_wakeup",
+      "id": "c1",
+      "input": {
+       "delaySeconds": 60,
+       "reason": "bench",
+       "prompt": "look again"
+      }
+     },
+     {
+      "say": "Scheduled."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Remind yourself"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "wait_file": "data/wakeups/bench.json",
+   "contains": "look again"
+  },
+  {
+   "stop_engine": "term"
+  },
+  {
+   "sh": "sed -i '' \"s/\\\"fireAt\\\": *[0-9]*/\\\"fireAt\\\": $(($(date +%s)*1000))/\" data/wakeups/bench.json"
+  },
+  {
+   "start_engine": "same"
+  },
+  {
+   "wait_file": "log/woke-1.jsonl",
+   "contains": "\"ev\":\"exit\""
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "program woke-1",
+   "[scheduled wakeup"
+  ]
+ ]
+}

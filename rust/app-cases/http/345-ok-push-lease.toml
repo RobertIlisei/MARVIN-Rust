@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/api/git/push"
+body = '{"cwd": "/private/tmp/marvin-rust-fixture/demo", "branch": "topic/pushed", "forceWithLease": true}'
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "application/json"
+x-marvin-confirmed = "{confirm-token}"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

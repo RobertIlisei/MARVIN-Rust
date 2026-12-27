@@ -1,0 +1,20 @@
+[package]
+name = "marvin-claude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT: async process, pipes, timers.
+tokio = { version = "1", features = ["process", "io-util", "rt", "macros", "sync", "time", "signal"] }
+# MIT/Apache-2.0: messages; `preserve_order` and `float_roundtrip` keep lines as the program wrote them.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+# MIT/Apache-2.0: SIGTERM to the child without `unsafe`.
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

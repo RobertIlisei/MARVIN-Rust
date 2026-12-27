@@ -1,0 +1,1 @@
+{"error":"csrf-guard-fetch-site","detail":"Sec-Fetch-Site \"cross-site\" indicates a cross-origin request"}

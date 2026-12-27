@@ -1,0 +1,88 @@
+{
+ "id": 27,
+ "group": "events",
+ "title": "Compaction: reminders and nested instructions again",
+ "setup": [
+  "mkdir proj/sub && printf 'Nested rule.\\n' >proj/sub/CLAUDE.md && printf 'b\\n' >proj/sub/b.txt"
+ ],
+ "program": {
+  "scripts": [
+   {
+    "name": "one",
+    "match": "First look",
+    "steps": [
+     {
+      "tool": "Read",
+      "id": "r1",
+      "input": {
+       "file_path": "$CWD/sub/b.txt"
+      },
+      "covered": true
+     },
+     {
+      "emit": {
+       "type": "system",
+       "subtype": "compact_boundary",
+       "compact_metadata": {
+        "trigger": "auto",
+        "pre_tokens": 1000
+       }
+      }
+     },
+     {
+      "tool": "Read",
+      "id": "r2",
+      "input": {
+       "file_path": "$CWD/sub/b.txt"
+      },
+      "covered": true
+     },
+     {
+      "say": "Read twice."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "two",
+    "match": "Second look",
+    "steps": [
+     {
+      "say": "Again."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "First look"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "chat": "s2",
+   "message": "Second look"
+  },
+  {
+   "wait_end": "s2"
+  }
+ ],
+ "expect": [
+  [
+   "stream s2",
+   "turn.completed"
+  ],
+  [
+   "program one-1",
+   "Nested rule."
+  ]
+ ]
+}

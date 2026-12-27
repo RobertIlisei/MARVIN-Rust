@@ -1,0 +1,64 @@
+{
+ "id": 44,
+ "group": "switch",
+ "title": "The engine is killed during a shell command; the command goes on; the next start marks the turn",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Run something long",
+    "steps": [
+     {
+      "tool": "Bash",
+      "id": "b1",
+      "input": {
+       "command": "touch $ROOT/marks/started; sleep 3; echo finished >late.txt",
+       "description": "bench"
+      }
+     },
+     {
+      "say": "Done."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Run something long"
+  },
+  {
+   "wait_mark": "started"
+  },
+  {
+   "stop_engine": "kill"
+  },
+  {
+   "sleep_ms": 4000
+  },
+  {
+   "start_engine": "same"
+  },
+  {
+   "wait_file": "data/sessions/bench/aaaaaaaa-0000-4000-8000-000000000001.jsonl",
+   "contains": "interrupted"
+  },
+  {
+   "http": "GET /api/sessions/interrupted?projectId=bench"
+  }
+ ],
+ "expect": [
+  [
+   "file proj/late.txt",
+   "finished"
+  ],
+  [
+   "file data/sessions/bench/",
+   "interrupted"
+  ]
+ ]
+}

@@ -1,0 +1,84 @@
+{
+ "id": 47,
+ "group": "input",
+ "title": "A message during a turn started by a past-due wakeup at boot: queued, one program per session, Stop reaches it",
+ "setup": [
+  "now=$(($(date +%s)*1000+0))\nmkdir -p data/wakeups\nprintf '{\"wakeups\":[{\"id\":\"wake-bench\",\"marvinSessionId\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"projectId\":\"bench\",\"cwd\":\"%s/proj\",\"workDir\":\"%s/proj\",\"model\":\"claude-opus-5\",\"advisorModel\":null,\"personality\":\"neutral\",\"permissionStrategy\":\"auto\",\"thinkingMode\":\"high\",\"prompt\":\"Check the build\",\"reason\":\"bench\",\"createdAt\":\"2026-01-05T10:00:00.000Z\",\"fireAt\":%s,\"depth\":0}]}' \"$PWD\" \"$PWD\" \"$now\" >data/wakeups/bench.json\n"
+ ],
+ "known_fail": "the original up to 1.4.1: a wakeup fired at boot runs in a turn registry the chat route does not see",
+ "program": {
+  "scripts": [
+   {
+    "name": "follow",
+    "match": "first note",
+    "steps": [
+     {
+      "say": "Yours."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "machine",
+    "match": "Check the build",
+    "steps": [
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/m.txt",
+       "content": "x\n"
+      }
+     },
+     {
+      "mark": "wrote"
+     },
+     {
+      "hang": true
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "listen": "feed",
+   "path": "/api/chat/announce?projectId=bench"
+  },
+  {
+   "wait_mark": "wrote"
+  },
+  {
+   "chat": "s1",
+   "message": "first note"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "http": "POST /api/chat/cancel",
+   "body": {
+    "marvinSessionId": "$T1"
+   }
+  },
+  {
+   "sleep_ms": 1500
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "queued-behind-turn"
+  ],
+  [
+   "http",
+   "\"cancelled\":true"
+  ],
+  [
+   "stream feed",
+   "turn.registered"
+  ]
+ ]
+}

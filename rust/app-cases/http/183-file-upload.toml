@@ -1,0 +1,32 @@
+[request]
+method = "POST"
+path = "/api/files/write/upload"
+body = """
+--fixture-boundary\r
+Content-Disposition: form-data; name="cwd"\r
+\r
+/private/tmp/marvin-rust-fixture/demo\r
+--fixture-boundary\r
+Content-Disposition: form-data; name="destDir"\r
+\r
+src\r
+--fixture-boundary\r
+Content-Disposition: form-data; name="file"; filename="up.txt"\r
+Content-Type: text/plain\r
+\r
+uploaded ünï
+\r
+--fixture-boundary--\r
+"""
+
+[request.headers]
+X-Marvin-Client = "1"
+content-type = "multipart/form-data; boundary=fixture-boundary"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

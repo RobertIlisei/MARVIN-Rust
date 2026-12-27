@@ -1,0 +1,161 @@
+//! The turn core's view of `marvin-trees`: what the chat route does about a
+//! tab's tree, and the snapshot around a turn.
+
+use std::path::Path;
+
+use marvin_base::js;
+use marvin_trees::Trees;
+use marvin_trees::checkpoints::Key;
+use marvin_trees::rewind::Tab;
+use marvin_trees::rewind_git::Limits;
+use marvin_trees::worktrees::text;
+use serde_json::{Value, json};
+
+use crate::host::{BoxFuture, NewTree};
+
+/// A prepared tree for the tab, and the telemetry of the chat route.
+async fn cut(
+    trees: &Trees,
+    work_dir: &str,
+    session: &str,
+    title: Option<&str>,
+    replace: bool,
+) -> Result<NewTree, String> {
+    let made = trees
+        .create_prepared_session_worktree(work_dir, session, title, replace)
+        .await?;
+    let record = &made.record;
+    let report = &made.setup;
+    let mut tree = json!({"mode": "worktree"});
+    for key in ["slug", "path", "branch", "base"] {
+        tree[key] = text(record, key).into();
+    }
+    if !text(record, "baseRef").is_empty() {
+        tree["baseRef"] = text(record, "baseRef").into();
+    }
+    let mut setup = json!({"symlinked": report.symlinked, "copied": report.copied,
+        "skipped": report.skipped.len(), "detected": made.detected});
+    if !made.sparse_exclude.is_empty() {
+        setup["sparseExclude"] = made.sparse_exclude.clone().into();
+    }
+    if !report.not_applied.is_empty() {
+        setup["notApplied"] = report.not_applied.clone().into();
+    }
+    let mut event = json!({"kind": "worktree.session.created", "marvinSessionId": session,
+        "slug": text(record, "slug"), "branch": text(record, "branch")});
+    if replace {
+        event["kind"] = "worktree.session.recut".into();
+    } else {
+        event["detected"] = made.detected.into();
+        event["symlinked"] = report.symlinked.len().into();
+        event["copied"] = report.copied.len().into();
+        event["skipped"] = report.skipped.len().into();
+        event["sparse"] = made.sparse_exclude.len().into();
+    }
+    trees.world().telemetry(event);
+    Ok(NewTree {
+        cwd: text(record, "path").to_string(),
+        tree,
+        setup: (!replace).then_some(setup),
+    })
+}
+
+impl crate::host::Trees for Trees {
+    fn create<'a>(
+        &'a self,
+        work_dir: &'a str,
+        session: &'a str,
+        title: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<NewTree, String>> {
+        Box::pin(cut(self, work_dir, session, title, false))
+    }
+
+    fn reopen<'a>(
+        &'a self,
+        work_dir: &'a str,
+        session: &'a str,
+        tree: &'a Value,
+        title: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<NewTree>, String>> {
+        Box::pin(async move {
+            let all = self.reconcile(work_dir, js::now_ms()).await?;
+            let merged = all.iter().any(|w| {
+                text(w, "kind") == "session"
+                    && text(w, "sessionId") == session
+                    && text(w, "state") == "merged"
+            });
+            let present = tree["path"].as_str().is_some_and(|p| Path::new(p).exists());
+            if merged || !present {
+                return cut(self, work_dir, session, title, true).await.map(Some);
+            }
+            self.reopen_session_record(work_dir, session)?;
+            Ok(None)
+        })
+    }
+
+    fn port_base(&self, work_dir: &str, tree_path: &str) -> Option<u64> {
+        self.ensure_port_block(work_dir, tree_path)
+    }
+
+    fn name_branch<'a>(
+        &'a self,
+        work_dir: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, Option<(String, String)>> {
+        Box::pin(self.name_session_branch(work_dir, session))
+    }
+
+    fn begin_capture<'a>(
+        &'a self,
+        project: &'a str,
+        session: &'a str,
+        turn: &'a str,
+        cwd: &'a str,
+    ) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(async move {
+            let tab = Tab {
+                project_id: project.into(),
+                session_id: session.into(),
+            };
+            let id = self
+                .begin_turn_capture(&tab, turn, cwd, Limits::default())
+                .await;
+            id.map(Value::from)
+        })
+    }
+
+    fn is_rewinding(&self, session: &str) -> bool {
+        Trees::is_rewinding(self, session)
+    }
+
+    fn end_capture(&self, capture: Value) {
+        if let Some(id) = capture.as_u64() {
+            // The closing snapshot runs on; nothing waits for it.
+            drop(self.end_turn_capture(id));
+        }
+    }
+
+    fn turn_over(&self, project: &str, session: &str) {
+        self.forget_unchanged(&Key {
+            project_id: project.into(),
+            session_id: session.into(),
+        });
+    }
+}
+
+/// The `onPreWrite` of the runner: the file as it was before the first write.
+pub fn record_pre_image(
+    trees: &Trees,
+    project: &str,
+    session: &str,
+    turn: &str,
+    cwd: &str,
+    path: &str,
+) {
+    let key = Key {
+        project_id: project.into(),
+        session_id: session.into(),
+    };
+    // A checkpoint that cannot be taken never fails a write.
+    let _ = trees.record_pre_image(&key, cwd, turn, path);
+}

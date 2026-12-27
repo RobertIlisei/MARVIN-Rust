@@ -1,0 +1,162 @@
+//! Paths, and the only ways a folder is removed here.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use marvin_base::js;
+use marvin_files::nodefs;
+
+pub const TRASH_PREFIX: &str = ".trash-";
+
+/// `realpathSync`, or the path resolved when it does not exist. An empty path
+/// stays empty and so matches no folder.
+pub fn canonical(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    match fs::canonicalize(path) {
+        Ok(real) => real.to_string_lossy().into_owned(),
+        Err(_) => {
+            let cwd = std::env::current_dir()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/".into());
+            nodefs::resolve(&cwd, path)
+        }
+    }
+}
+
+pub fn join(dir: &str, name: &str) -> String {
+    nodefs::join(dir, name)
+}
+
+pub fn basename(path: &str) -> &str {
+    nodefs::basename(path)
+}
+
+pub fn dirname(path: &str) -> &str {
+    nodefs::dirname(path)
+}
+
+pub fn exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+pub fn is_link(path: &str) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+pub fn worktrees_dir(work_dir: &str) -> String {
+    join(&join(work_dir, ".marvin"), "worktrees")
+}
+
+/// `.marvin` or `.marvin/worktrees` when it is a link. A repository can carry
+/// either as one, and then nothing is removed by folder name behind it.
+pub fn linked_folder(work_dir: &str) -> Option<&'static str> {
+    if is_link(&join(work_dir, ".marvin")) {
+        Some(".marvin")
+    } else {
+        is_link(&worktrees_dir(work_dir)).then_some(".marvin/worktrees")
+    }
+}
+
+/// `realpathSync` of the longest part that exists, with the rest appended.
+fn resolved(path: &str) -> String {
+    let full = canonical(path);
+    if Path::new(&full).exists() {
+        return full;
+    }
+    let parent = dirname(&full);
+    if parent == full {
+        return full;
+    }
+    join(&resolved(parent), basename(&full))
+}
+
+/// Writing or deleting at `path` would act outside `root`: a folder on the way
+/// is a link that leaves it, or `path` is a link whose target is outside it or
+/// not there.
+pub fn leaves_tree(root: &str, path: &str) -> bool {
+    let base = resolved(root);
+    if !Path::new(&resolved(dirname(path))).starts_with(&base) {
+        return true;
+    }
+    is_link(path) && !fs::canonicalize(path).is_ok_and(|real| real.starts_with(&base))
+}
+
+/// A plain folder name: not `.`, not `..`, no separator.
+pub fn is_plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+}
+
+/// `path` names an entry directly inside the project's worktrees folder and
+/// is not a link: the only kind of checkout that is ever removed.
+pub fn owned_checkout(work_dir: &str, path: &str) -> bool {
+    let raw = path.trim_end_matches('/');
+    let Some((parent, name)) = raw.rsplit_once('/') else {
+        return false;
+    };
+    path.starts_with('/')
+        && is_plain_name(name)
+        && canonical(parent) == canonical(&worktrees_dir(work_dir))
+        && !is_link(raw)
+}
+
+/// A folder that is there and is not MARVIN's to delete.
+pub fn foreign_checkout(work_dir: &str, path: &str) -> bool {
+    exists(path) && !owned_checkout(work_dir, path)
+}
+
+pub fn outside_refusal(path: &str) -> String {
+    format!(
+        "{path} is outside .marvin/worktrees, so MARVIN does not delete it. Remove it yourself with `git worktree remove`."
+    )
+}
+
+/// Renames a folder aside, in the same folder. A rename never follows a link.
+pub fn set_aside(path: &str) -> Option<String> {
+    let aside = join(
+        dirname(path),
+        &format!(
+            "{TRASH_PREFIX}{}-{}-{}",
+            basename(path),
+            std::process::id(),
+            js::now_ms()
+        ),
+    );
+    fs::rename(path, &aside).ok()?;
+    Some(aside)
+}
+
+/// Removes what was set aside without making anyone wait. `remove_dir_all`
+/// removes a link itself and never what it points to.
+pub fn delete_in_background(aside: String) {
+    let path = PathBuf::from(aside);
+    if !basename(&path.to_string_lossy()).starts_with(TRASH_PREFIX) {
+        return;
+    }
+    // A thread that cannot start leaves the folder for the next sweep.
+    let _ = std::thread::Builder::new()
+        .name("marvin-trash".into())
+        .spawn(move || {
+            let _ = fs::remove_dir_all(path);
+        });
+}
+
+pub fn discard_directory(path: &str) {
+    if let Some(aside) = set_aside(path) {
+        delete_in_background(aside);
+    }
+}
+
+/// What a file of the user's repository may hold before it is not read.
+pub const MAX_PROJECT_FILE: u64 = 1024 * 1024;
+
+/// A regular file of at most `max` bytes; a pipe, a device or a huge file is
+/// not read at all.
+pub fn read_small(path: &str, max: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    marvin_base::fsx::read_text(Path::new(path)).ok()
+}

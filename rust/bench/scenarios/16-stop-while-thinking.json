@@ -1,0 +1,69 @@
+{
+ "id": 16,
+ "group": "stop",
+ "title": "Stop while the model thinks",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Think long",
+    "steps": [
+     {
+      "say": "Let me think."
+     },
+     {
+      "mark": "thinking"
+     },
+     {
+      "hang": true
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Think long"
+  },
+  {
+   "wait": "s1",
+   "contains": "Let me think"
+  },
+  {
+   "wait_mark": "thinking"
+  },
+  {
+   "http": "POST /api/chat/cancel",
+   "body": {
+    "marvinSessionId": "$T1"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "sleep_ms": 4000
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.error"
+  ],
+  [
+   "http",
+   "\"cancelled\":true"
+  ],
+  [
+   "file data/sessions/bench/",
+   "Stopped."
+  ]
+ ],
+ "absent": [
+  [
+   "stream s1",
+   "turn.completed"
+  ]
+ ]
+}

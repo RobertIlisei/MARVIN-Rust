@@ -1,0 +1,42 @@
+{
+ "id": 51,
+ "group": "graph",
+ "title": "The graph query route: summary, hits, the knowledge graph and no folder",
+ "setup": [
+  "mkdir -p proj/graphify-out/knowledge && printf '%s' '{\"directed\":false,\"multigraph\":false,\"graph\":{},\"nodes\":[{\"id\":\"a\",\"label\":\"OrdersService\",\"file_type\":\"code\",\"source_file\":\"src/orders.ts\",\"community\":0},{\"id\":\"b\",\"label\":\"ordersRepository\",\"file_type\":\"code\",\"source_file\":\"src/repo.ts\",\"community\":0},{\"id\":\"c\",\"label\":\"Mailer\",\"file_type\":\"code\",\"source_file\":\"src/mail.ts\",\"community\":1,\"community_name\":\"Sending mail\"}],\"links\":[{\"source\":\"a\",\"target\":\"b\",\"relation\":\"calls\"},{\"source\":\"a\",\"target\":\"c\",\"relation\":\"imports\"}]}' >proj/graphify-out/graph.json && cp proj/graphify-out/graph.json proj/graphify-out/knowledge/"
+ ],
+ "program": {
+  "scripts": []
+ },
+ "steps": [
+  {
+   "http": "GET /api/graph/query?cwd=$PROJ"
+  },
+  {
+   "http": "GET /api/graph/query?cwd=$PROJ&q=orders&limit=1"
+  },
+  {
+   "http": "GET /api/graph/query?cwd=$PROJ&scope=knowledge"
+  },
+  {
+   "http": "GET /api/graph/query?cwd=$ROOT/nowhere&q=orders"
+  },
+  {
+   "http": "GET /api/graph/query"
+  }
+ ],
+ "expect": [
+  [
+   "http",
+   "OrdersService"
+  ],
+  [
+   "http",
+   "Sending mail"
+  ],
+  [
+   "http",
+   "cwd is required"
+  ]
+ ]
+}

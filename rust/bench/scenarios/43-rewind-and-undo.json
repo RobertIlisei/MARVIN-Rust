@@ -1,0 +1,114 @@
+{
+ "id": 43,
+ "group": "trees",
+ "title": "Rewind and undo, with a user edit in between",
+ "program": {
+  "scripts": [
+   {
+    "name": "one",
+    "match": "First change",
+    "steps": [
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/one.txt",
+       "content": "1\n"
+      }
+     },
+     {
+      "say": "One."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "two",
+    "match": "Second change",
+    "steps": [
+     {
+      "tool": "Write",
+      "id": "w2",
+      "input": {
+       "file_path": "$CWD/two.txt",
+       "content": "2\n"
+      }
+     },
+     {
+      "say": "Two."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "First change"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "chat": "s2",
+   "message": "Second change"
+  },
+  {
+   "wait_end": "s2"
+  },
+  {
+   "sleep_ms": 1000
+  },
+  {
+   "sh": "printf 'the user was here\\n' >proj/user.txt"
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "token_header": "data/supervisor/token",
+   "as": "preview",
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "preview",
+    "turnId": "${s2:turn.started:turnId}"
+   }
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "token_header": "data/supervisor/token",
+   "as": "apply",
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "apply",
+    "turnId": "${s2:turn.started:turnId}",
+    "scope": "both"
+   }
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "token_header": "data/supervisor/token",
+   "as": "undo",
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "undo"
+   }
+  }
+ ],
+ "expect": [
+  [
+   "http",
+   "rewind -> 200"
+  ],
+  [
+   "file proj/user.txt",
+   "user was here"
+  ]
+ ]
+}

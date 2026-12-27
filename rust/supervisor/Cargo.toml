@@ -1,0 +1,44 @@
+[package]
+name = "marvin-supervisor"
+description = "The supervisor (ADR-0127, ADR-0128): policy, inbox, verbs, sends, views and its routes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+marvin-base = { path = "../base" }
+marvin-claude = { path = "../claude-cli" }
+marvin-files = { path = "../files" }
+marvin-followups = { path = "../followups" }
+marvin-graph = { path = "../graph" }
+marvin-notes = { path = "../notes" }
+marvin-policy = { path = "../policy" }
+marvin-sessions = { path = "../sessions" }
+marvin-settings = { path = "../settings" }
+marvin-trees = { path = "../trees" }
+marvin-turns = { path = "../turns" }
+# MIT. Process groups, a live pid and free disk space.
+nix = { version = "0.31", features = ["fs", "signal"] }
+# MIT OR Apache-2.0. The original's regular expressions.
+regex = "1"
+# MIT OR Apache-2.0.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# MIT OR Apache-2.0. A queue proposal's digest.
+sha2 = "0.10"
+# MIT: the git probe of the merge route and the tests' runtime.
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+# MIT OR Apache-2.0. Ids.
+uuid = { version = "1", features = ["v4"] }
+# MIT OR Apache-2.0. An attached image.
+base64 = "0.22"
+
+[dev-dependencies]
+form_urlencoded = "1"
+marvin-practice-loop = { path = "../practice/loop" }
+marvin-runner = { path = "../runner" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

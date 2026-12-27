@@ -1,0 +1,13 @@
+[request]
+method = "GET"
+path = "/api/sessions/meta?sessionId=33333333-3333-4333-8333-333333333333&projectId=private-tmp-marvin-rust-fixture-demo"
+
+[response]
+status = 200
+literal = ["body"]
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json"
+vary = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding"

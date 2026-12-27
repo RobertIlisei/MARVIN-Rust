@@ -1,0 +1,970 @@
+//! `supervisor-policy.ts`: what a verb may do, decided from the facts alone.
+//! Nothing here reads the model's claims as authority.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use marvin_base::{fsx, js};
+use marvin_followups::supervisor::acts::HumanOnlyAct;
+use marvin_followups::supervisor::state::DELEGATION_LEVELS;
+use marvin_sessions::posture::{self, Direction, ModelLookup, Patch};
+use marvin_turns::confirms::Rule;
+use marvin_turns::supervisor::human_only;
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::util::{inside, show};
+
+/// The rank of a delegation level; none is `off`.
+pub fn rank(level: Option<&str>) -> usize {
+    level
+        .and_then(|l| DELEGATION_LEVELS.iter().position(|x| *x == l))
+        .unwrap_or(0)
+}
+
+const OBSERVE: usize = 1;
+const ANSWER_QUESTIONS: usize = 2;
+const ANSWER_CONFIRMS: usize = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct GroundRef {
+    pub kind: String,
+    pub reference: String,
+}
+
+impl GroundRef {
+    /// The `grounds` argument of a verb.
+    pub fn list(value: Option<&Value>) -> Vec<Self> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|g| Self {
+                kind: g["kind"].as_str().unwrap_or_default().to_string(),
+                reference: g["ref"].as_str().unwrap_or_default().to_string(),
+            })
+            .collect()
+    }
+}
+
+/// The user's messages a `message:` ground may quote.
+pub struct Messages<'a> {
+    pub lookup: &'a dyn Fn(&str) -> Option<String>,
+    pub wake_ids: &'a [String],
+}
+
+pub struct GroundContext<'a> {
+    pub main_root: &'a str,
+    pub tab_root: Option<&'a str>,
+    pub charter: &'a str,
+    pub brief: Option<&'a str>,
+    pub plan_step_count: u64,
+    pub plan_seeded: bool,
+    pub tab_started_at: Option<i64>,
+    pub messages: Messages<'a>,
+}
+
+pub struct Resolved {
+    pub kind: String,
+    pub reference: String,
+    pub provenance: &'static str,
+    pub why: Option<String>,
+}
+
+impl Resolved {
+    /// As the ledger keeps it.
+    pub fn plain(&self) -> Value {
+        json!({"kind": self.kind, "ref": self.reference, "provenance": self.provenance})
+    }
+}
+
+const ADR_DIRS: [&str; 3] = ["docs/decisions", "docs/adr", "docs/adrs"];
+pub const MIN_QUOTE_CHARS: usize = 12;
+
+fn re(pattern: &str) -> Option<Regex> {
+    Regex::new(pattern).ok()
+}
+
+fn matches(re: &Option<Regex>, text: &str) -> bool {
+    re.as_ref().is_some_and(|r| r.is_match(text))
+}
+
+/// JavaScript's `\s`.
+pub(crate) const WS: &str = r"\t\n\x0B\x0C\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+
+static SLUG: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^(?i-u:[a-z0-9][a-z0-9._-]{0,120})$"));
+static ADR: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^(?i-u:ADR-)?([0-9]{1,4})$"));
+static PLAN: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^([0-9]+)(?:\.[0-9]+)?$"));
+static TWO_WORDS: LazyLock<Option<Regex>> = LazyLock::new(|| re(&format!("[^{WS}][{WS}]+[^{WS}]")));
+static FILE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| re(r"^(main|tab):([^\n\r\u{2028}\u{2029}]+?)(?::([0-9]+))?$"));
+
+pub(crate) fn is_slug(text: &str) -> bool {
+    matches(&SLUG, text) && !text.contains("..")
+}
+
+/// The four-digit number of an ADR reference.
+pub(crate) fn adr_number(text: &str) -> Option<String> {
+    let found = ADR.as_ref()?.captures(text)?;
+    Some(format!("{:0>4}", &found[1]))
+}
+
+fn adr_exists(root: &str, num: &str) -> bool {
+    let prefix = format!("{num}-");
+    ADR_DIRS.iter().any(|d| {
+        fsx::read_dir_names(&Path::new(root).join(d))
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.starts_with(&prefix) && f.ends_with(".md"))
+    })
+}
+
+fn is_quote(text: &str) -> bool {
+    js::len(text) >= MIN_QUOTE_CHARS && matches(&TWO_WORDS, text)
+}
+
+/// `main:<path>[:line]` and `tab:<path>[:line]`: the tree, the path, the line.
+pub(crate) fn file_ref(text: &str) -> Option<(bool, String, Option<String>)> {
+    let found = FILE.as_ref()?.captures(text)?;
+    Some((
+        &found[1] == "main",
+        found[2].to_string(),
+        found.get(3).map(|m| m.as_str().to_string()),
+    ))
+}
+
+pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
+    let out = |provenance: &'static str, why: Option<String>| Resolved {
+        kind: g.kind.clone(),
+        reference: g.reference.clone(),
+        provenance,
+        why,
+    };
+    let strong = || out("strong", None);
+    let weak = |why: &str| out("weak", Some(why.into()));
+    let unresolved = |why: String| out("unresolved", Some(why));
+    let text = js::trim(&g.reference);
+    if text.is_empty() {
+        return unresolved("empty reference".into());
+    }
+    match g.kind.as_str() {
+        "adr" => {
+            let Some(num) = adr_number(text) else {
+                return unresolved("not an ADR number".into());
+            };
+            if adr_exists(ctx.main_root, &num) {
+                strong()
+            } else if ctx.tab_root.is_some_and(|t| adr_exists(t, &num)) {
+                weak("exists only in the tab's tree")
+            } else {
+                unresolved(format!("ADR-{num} does not exist"))
+            }
+        }
+        "charter" => {
+            if !is_quote(text) {
+                return unresolved(format!(
+                    "a charter ground quotes at least {MIN_QUOTE_CHARS} characters and two words"
+                ));
+            }
+            if ctx.charter.contains(text) {
+                strong()
+            } else {
+                unresolved("not a quote from the charter".into())
+            }
+        }
+        "dod" => {
+            if !is_quote(text) {
+                return unresolved(format!(
+                    "a DoD ground quotes at least {MIN_QUOTE_CHARS} characters and two words"
+                ));
+            }
+            if ctx.brief.is_some_and(|b| b.contains(text)) {
+                strong()
+            } else {
+                unresolved("not in the user's brief".into())
+            }
+        }
+        "plan" => {
+            let n = PLAN
+                .as_ref()
+                .and_then(|r| r.captures(text))
+                .map_or(0.0, |m| js::number(&m[1]));
+            #[allow(clippy::cast_precision_loss)]
+            if n == 0.0 || n > ctx.plan_step_count as f64 {
+                unresolved(format!("no step {text} in the active plan"))
+            } else if ctx.plan_seeded {
+                strong()
+            } else {
+                weak("the plan was presented by the tab, not seeded from the brief")
+            }
+        }
+        "memory" => {
+            if !is_slug(text) {
+                return unresolved("not a memory slug".into());
+            }
+            let file = Path::new(ctx.main_root)
+                .join(".marvin/memory")
+                .join(format!("{text}.md"));
+            let Ok(meta) = std::fs::metadata(file) else {
+                return unresolved(format!("no memory fact {text}"));
+            };
+            #[allow(clippy::cast_precision_loss)]
+            if ctx
+                .tab_started_at
+                .is_some_and(|at| fsx::mtime_ms(&meta) >= at as f64)
+            {
+                weak("written after the tab started")
+            } else {
+                strong()
+            }
+        }
+        "message" => {
+            let (id, quote) = match text.find('#').filter(|h| *h > 0) {
+                Some(h) => (js::trim(&text[..h]), js::trim(&text[h + 1..])),
+                None => ("", ""),
+            };
+            if id.is_empty() || quote.is_empty() {
+                return unresolved("expected <message id>#<quote>".into());
+            }
+            if !is_quote(quote) {
+                return unresolved(format!(
+                    "a message ground quotes at least {MIN_QUOTE_CHARS} characters and two words"
+                ));
+            }
+            let Some(said) = (ctx.messages.lookup)(id) else {
+                return unresolved(format!("no message {id} from the user"));
+            };
+            if !said.contains(quote) {
+                unresolved("not a quote from that message".into())
+            } else if ctx.messages.wake_ids.iter().any(|w| w == id) {
+                strong()
+            } else {
+                weak("the message belongs to an earlier wake")
+            }
+        }
+        "file" => {
+            let Some((main, rel, line)) = file_ref(text) else {
+                return unresolved("expected main:<path>[:line] or tab:<path>[:line]".into());
+            };
+            let Some(root) = (if main {
+                Some(ctx.main_root)
+            } else {
+                ctx.tab_root
+            }) else {
+                return unresolved("this tab has no tree of its own".into());
+            };
+            let Some(abs) = inside(root, &rel).filter(|p| p.is_file()) else {
+                return unresolved(format!("no file {rel}"));
+            };
+            if let Some(line) = line {
+                #[allow(clippy::cast_precision_loss)]
+                let lines = fsx::read_text(&abs).map_or(0, |t| t.split('\n').count()) as f64;
+                let n = js::number(&line);
+                if n < 1.0 || n > lines {
+                    return unresolved(format!("line {line} is past the end of {rel}"));
+                }
+            }
+            if main {
+                strong()
+            } else {
+                weak("the tab's own tree")
+            }
+        }
+        _ => unresolved("unknown ground kind".into()),
+    }
+}
+
+/// Best effort over the question's words: defence in depth, not the
+/// enforcement, which is the stricter gate of a supervisor-touched turn.
+static HEURISTIC: LazyLock<Vec<(&str, Option<Regex>)>> = LazyLock::new(|| {
+    let b = r"(?-u:\b)";
+    let word = |body: &str| re(&format!("{b}(?i-u:{body}){b}"));
+    vec![
+        ("approve the plan", word("approve (the |this )?plan")),
+        (
+            "merge request",
+            re(&format!("{b}(?:merge requests?){b}|{b}MR{b}")),
+        ),
+        (
+            "pull request",
+            re(&format!("{b}(?:pull requests?){b}|{b}PR{b}")),
+        ),
+        (
+            "force",
+            re(&format!("{b}(?i-u:force[- ]push){b}|(?i-u:--force){b}")),
+        ),
+        ("push", word("push(es|ed|ing)?")),
+        ("merge", word("merg(e|es|ed|ing)")),
+        ("rebase", word("rebas(e|ed|ing)")),
+        ("deploy", word("deploy(s|ed|ing|ment)?")),
+        ("release", word("release")),
+        ("publish", word("publish(es|ed|ing)?")),
+        ("migration", word("migrat(e|es|ed|ing|ion|ions)")),
+        (".env", re(&format!("(^|[{WS}/`'\"])(?i-u:\\.env){b}"))),
+        (
+            "credentials",
+            re(&format!(
+                "{b}(?i-u:credentials?){b}|{b}(?i-u:secrets?){b}|{b}(?i-u:passwords?){b}|{b}(?i-u:api[ -]?keys?){b}|{b}(?i-u:tokens?){b}"
+            )),
+        ),
+        (
+            "delete",
+            re(&format!(
+                "{b}(?i-u:delet(e|es|ed|ing)){b}|{b}(?i-u:discard){b}|{b}(?i-u:drop (the )?(table|branch|database|worktree)){b}|{b}(?i-u:reset --hard){b}"
+            )),
+        ),
+        ("production", word("production|prod")),
+        ("ci", re(&format!("{b}(?i-u:pipeline){b}|{b}CI{b}"))),
+    ]
+});
+
+/// The first human-only term any of the texts names.
+pub fn question_heuristic(texts: &[&str]) -> Option<&'static str> {
+    HEURISTIC
+        .iter()
+        .find(|(_, re)| texts.iter().any(|t| matches(re, t)))
+        .map(|(term, _)| *term)
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    /// `propose`, `act`, `escalate`, `refuse` or `drop`.
+    pub decision: &'static str,
+    pub reason: String,
+    pub grounds: Vec<Value>,
+    pub heuristic: Option<&'static str>,
+    pub reason_code: Option<String>,
+}
+
+impl Outcome {
+    pub fn new(decision: &'static str, reason: impl Into<String>, grounds: Vec<Value>) -> Self {
+        Self {
+            decision,
+            reason: reason.into(),
+            grounds,
+            heuristic: None,
+            reason_code: None,
+        }
+    }
+
+    pub fn code(mut self, code: impl Into<String>) -> Self {
+        self.reason_code = Some(code.into());
+        self
+    }
+
+    fn heuristic(mut self, term: &'static str) -> Self {
+        self.heuristic = Some(term);
+        self
+    }
+}
+
+const NOT_A_TARGET: &str = "a supervisor session is never a target (no recursion)";
+const OFF: &str = "the supervisor is off";
+const TREE_ONLY: &str = "only weak grounds — every cited artifact was written by the tab itself";
+const SHADOW_REASON: &str = "you asked for it, and this category is in shadow — the supervisor only proposes; you perform it";
+
+fn observe_reason(delegation: Option<&str>) -> String {
+    format!(
+        "the tab is delegated at \"{}\", below this act — the supervisor recommends, the user decides",
+        delegation.unwrap_or("off")
+    )
+}
+
+fn unresolved_text(resolved: &[Resolved]) -> Option<String> {
+    let bad: Vec<String> = resolved
+        .iter()
+        .filter(|g| g.provenance == "unresolved")
+        .map(|g| {
+            format!(
+                "{}:{} ({})",
+                g.kind,
+                g.reference,
+                g.why.as_deref().unwrap_or("unresolved")
+            )
+        })
+        .collect();
+    (!bad.is_empty()).then(|| format!("citation does not resolve: {}", bad.join("; ")))
+}
+
+fn strong(resolved: &[Resolved]) -> bool {
+    resolved.iter().any(|g| g.provenance == "strong")
+}
+
+fn resolve_all(grounds: &[GroundRef], ctx: &GroundContext) -> (Vec<Resolved>, Vec<Value>) {
+    let resolved: Vec<Resolved> = grounds.iter().map(|g| resolve_ground(g, ctx)).collect();
+    let plain = resolved.iter().map(Resolved::plain).collect();
+    (resolved, plain)
+}
+
+pub struct Answer<'a> {
+    pub mode: &'a str,
+    pub delegation: Option<&'a str>,
+    pub target_is_supervisor: bool,
+    pub question_texts: &'a [&'a str],
+    pub grounds: &'a [GroundRef],
+    pub ctx: &'a GroundContext<'a>,
+    /// The reason the model gave for escalating.
+    pub escalate: Option<&'a str>,
+    pub message_wake: bool,
+}
+
+pub fn evaluate_answer(input: &Answer) -> Outcome {
+    let (resolved, plain) = resolve_all(input.grounds, input.ctx);
+    let done = |decision, reason: String| Outcome::new(decision, reason, plain.clone());
+    if input.target_is_supervisor {
+        return done("refuse", NOT_A_TARGET.into());
+    }
+    if input.mode == "off" {
+        return done("refuse", OFF.into());
+    }
+    let level = rank(input.delegation);
+    if let Some(reason) = input.escalate {
+        return if level >= OBSERVE {
+            done("escalate", format!("supervisor escalated: {reason}"))
+        } else {
+            done(
+                "refuse",
+                "this tab is not delegated to the supervisor".into(),
+            )
+        };
+    }
+    let observe_only = input.message_wake && (OBSERVE..ANSWER_QUESTIONS).contains(&level);
+    if level < ANSWER_QUESTIONS && !observe_only {
+        return done(
+            "refuse",
+            format!(
+                "delegation \"{}\" does not allow answering questions",
+                input.delegation.unwrap_or("off")
+            ),
+        );
+    }
+    if let Some(term) = question_heuristic(input.question_texts) {
+        return done(
+            "escalate",
+            format!("the question names a human-only act (\"{term}\", heuristic)"),
+        )
+        .heuristic(term);
+    }
+    if resolved.is_empty() {
+        return done(
+            "refuse",
+            "no grounds cited — every answer cites what it rests on".into(),
+        );
+    }
+    if let Some(bad) = unresolved_text(&resolved) {
+        return done("refuse", bad);
+    }
+    if !strong(&resolved) {
+        return done("escalate", TREE_ONLY.into());
+    }
+    if observe_only {
+        return done("escalate", observe_reason(input.delegation)).code("delegation-observe");
+    }
+    if input.mode != "autonomous" && input.message_wake {
+        return done("escalate", SHADOW_REASON.into()).code("shadow");
+    }
+    if input.mode == "autonomous" {
+        done(
+            "act",
+            "grounded; the questions category is autonomous".into(),
+        )
+    } else {
+        done(
+            "propose",
+            "grounded; shadow mode records the proposal and performs nothing".into(),
+        )
+    }
+}
+
+pub struct SetPosture<'a> {
+    pub mode: &'a str,
+    pub delegation: Option<&'a str>,
+    pub target_is_supervisor: bool,
+    pub from: &'a Value,
+    pub patch: &'a Patch,
+    pub lookup: &'a ModelLookup<'a>,
+    pub grounds: &'a [GroundRef],
+    pub ctx: &'a GroundContext<'a>,
+    pub message_wake: bool,
+}
+
+pub fn evaluate_set_posture(input: &SetPosture) -> Outcome {
+    let (resolved, plain) = resolve_all(input.grounds, input.ctx);
+    let done = |decision, reason: String| Outcome::new(decision, reason, plain.clone());
+    if input.target_is_supervisor {
+        return done("refuse", NOT_A_TARGET.into());
+    }
+    if input.mode == "off" {
+        return done("refuse", OFF.into());
+    }
+    if rank(input.delegation) < ANSWER_QUESTIONS {
+        return done(
+            "refuse",
+            format!(
+                "delegation \"{}\" does not allow changing posture",
+                input.delegation.unwrap_or("off")
+            ),
+        );
+    }
+    let changes = posture::classify_posture_change(input.from, input.patch, input.lookup);
+    let widening: Vec<String> = changes
+        .iter()
+        .filter(|c| c.direction == Direction::Widen)
+        .map(posture::FieldChange::text)
+        .collect();
+    if !widening.is_empty() {
+        return done(
+            "escalate",
+            format!("widening is the user's act: {}", widening.join("; ")),
+        )
+        .code("widening");
+    }
+    if resolved.is_empty() {
+        return done(
+            "refuse",
+            "no grounds cited — every posture change cites what it rests on".into(),
+        );
+    }
+    if let Some(bad) = unresolved_text(&resolved) {
+        return done("refuse", bad);
+    }
+    if !strong(&resolved) {
+        return done("escalate", TREE_ONLY.into());
+    }
+    let what = changes
+        .iter()
+        .map(posture::FieldChange::text)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let what = if what.is_empty() {
+        "no change".into()
+    } else {
+        what
+    };
+    if input.mode != "autonomous" && input.message_wake {
+        return done("escalate", SHADOW_REASON.into()).code("shadow");
+    }
+    if input.mode == "autonomous" {
+        done(
+            "act",
+            format!("narrowing ({what}); the posture category is autonomous"),
+        )
+    } else {
+        done(
+            "propose",
+            format!("narrowing ({what}); shadow mode records the proposal and performs nothing"),
+        )
+    }
+}
+
+/// What send, cancel and confirm share.
+struct Judge<'a> {
+    resolved: Vec<Resolved>,
+    plain: Vec<Value>,
+    mode: &'a str,
+    delegation: Option<&'a str>,
+    message_wake: bool,
+}
+
+impl<'a> Judge<'a> {
+    fn new(
+        grounds: &[GroundRef],
+        ctx: &GroundContext,
+        mode: &'a str,
+        delegation: Option<&'a str>,
+        message_wake: bool,
+    ) -> Self {
+        let (resolved, plain) = resolve_all(grounds, ctx);
+        Self {
+            resolved,
+            plain,
+            mode,
+            delegation,
+            message_wake,
+        }
+    }
+
+    fn done(&self, decision: &'static str, code: &str, reason: impl Into<String>) -> Outcome {
+        Outcome::new(decision, reason, self.plain.clone()).code(code)
+    }
+
+    fn common(&self, target_is_supervisor: bool) -> Option<Outcome> {
+        if target_is_supervisor {
+            return Some(self.done("refuse", "supervisor-session", NOT_A_TARGET));
+        }
+        (self.mode == "off").then(|| self.done("refuse", "off", OFF))
+    }
+
+    fn observe_card(&self, needs: usize) -> bool {
+        let level = rank(self.delegation);
+        self.message_wake && level >= OBSERVE && level < needs
+    }
+
+    fn grounds_verdict(&self, what: &str) -> Option<Outcome> {
+        if self.resolved.is_empty() {
+            return Some(self.done(
+                "refuse",
+                "ungrounded",
+                format!("no grounds cited — every {what} cites what it rests on"),
+            ));
+        }
+        if let Some(bad) = unresolved_text(&self.resolved) {
+            return Some(self.done("refuse", "unresolvable-citation", bad));
+        }
+        (!strong(&self.resolved)).then(|| self.done("escalate", "weak-grounds-only", TREE_ONLY))
+    }
+
+    /// The last step of each: a card for the user's own request, else the act
+    /// in autonomy and the proposal in shadow.
+    fn last(&self, observe_only: bool, category: &str, shadow_does: &str) -> Outcome {
+        if observe_only {
+            return self.done(
+                "escalate",
+                "delegation-observe",
+                observe_reason(self.delegation),
+            );
+        }
+        if self.message_wake && self.mode != "autonomous" {
+            return self.done("escalate", "shadow", SHADOW_REASON);
+        }
+        if self.mode == "autonomous" {
+            self.done(
+                "act",
+                "grounded",
+                format!("grounded; the {category} category is autonomous"),
+            )
+        } else {
+            self.done(
+                "propose",
+                "grounded",
+                format!("grounded; shadow mode records the proposal and {shadow_does}"),
+            )
+        }
+    }
+}
+
+pub const NUDGES_PER_PLAN_STEP: usize = 2;
+pub const FAILED_TURNS_BEFORE_ESCALATION: u64 = 2;
+
+pub struct SendInput<'a> {
+    pub mode: &'a str,
+    pub delegation: Option<&'a str>,
+    pub target_is_supervisor: bool,
+    pub kind: &'a str,
+    pub tab_refusal: Option<(String, String)>,
+    pub scope_met: bool,
+    pub secret: bool,
+    pub heuristic: Option<&'static str>,
+    pub prior_nudges_at_step: usize,
+    pub failed_turns_in_a_row: u64,
+    pub duplicate_queued: bool,
+    pub attention_kind: Option<&'a str>,
+    pub chain_cap_restarts: usize,
+    pub grounds: &'a [GroundRef],
+    pub ctx: &'a GroundContext<'a>,
+    pub message_wake: bool,
+}
+
+pub fn evaluate_send(input: &SendInput) -> Outcome {
+    let j = Judge::new(
+        input.grounds,
+        input.ctx,
+        input.mode,
+        input.delegation,
+        input.message_wake,
+    );
+    if let Some(first) = j.common(input.target_is_supervisor) {
+        return first;
+    }
+    let observe_only = j.observe_card(ANSWER_QUESTIONS);
+    let level = rank(input.delegation);
+    let shown = input.delegation.unwrap_or("off");
+    if level < ANSWER_QUESTIONS && !observe_only {
+        return j.done(
+            "refuse",
+            "delegation",
+            format!("delegation \"{shown}\" does not allow messages"),
+        );
+    }
+    if input.secret {
+        return j.done(
+            "refuse",
+            "secret",
+            "the message carries a secret-shaped string (ADR-0127 §6)",
+        );
+    }
+    if let Some((code, reason)) = &input.tab_refusal {
+        return j.done("refuse", code, reason.clone());
+    }
+    if input.duplicate_queued {
+        return j.done("refuse", "duplicate-queued", "the same message is already queued for this tab and has not been delivered — look at the tab's state, do not send it again");
+    }
+    if input.scope_met {
+        return j.done("refuse", "scope-met", "the tab closed its scope (scope met) and has been idle since; a finished tab is the user's to reopen or close");
+    }
+    if let Some(term) = input.heuristic {
+        return j
+            .done(
+                "escalate",
+                "heuristic",
+                format!("the message names a human-only act (\"{term}\", heuristic)"),
+            )
+            .heuristic(term);
+    }
+    if input.attention_kind == Some("chain-cap") && !observe_only {
+        if level < ANSWER_CONFIRMS {
+            return j.done("escalate", "chain-cap-delegation", format!("the tab hit the chain cap; restarting it needs delegation \"answer-confirms\", this tab is at \"{shown}\" — the user decides"));
+        }
+        if input.chain_cap_restarts >= 1 {
+            return j.done("escalate", "chain-cap-repeat", "the tab hit the chain cap again after a supervisor restart and no user turn has run since — the user decides");
+        }
+    }
+    let failed = input.failed_turns_in_a_row;
+    if failed >= FAILED_TURNS_BEFORE_ESCALATION {
+        return j.done("escalate", "repeated-failures", format!("the tab's last {failed} turns ended in an error — another message would retry the failure; the user decides what happens next"));
+    }
+    if input.kind == "nudge" && input.prior_nudges_at_step >= NUDGES_PER_PLAN_STEP {
+        return j.done("escalate", "nudge-cap", format!("{} nudges at this plan step without spine progress — the user decides what happens next", input.prior_nudges_at_step));
+    }
+    j.grounds_verdict("message")
+        .unwrap_or_else(|| j.last(observe_only, "nudges", "sends nothing"))
+}
+
+pub fn evaluate_notice(
+    mode: &str,
+    any_delegated: bool,
+    secret: bool,
+    heuristic: Option<&'static str>,
+    message_wake: bool,
+) -> Outcome {
+    let done = |decision, code: &str, reason: String| {
+        Outcome::new(decision, reason, Vec::new()).code(code)
+    };
+    if mode == "off" {
+        return done("refuse", "off", OFF.into());
+    }
+    if !any_delegated {
+        return done("refuse", "delegation", "no open tab is delegated at \"answer-questions\" or above, so the supervisor has no authority to speak to the project".into());
+    }
+    if secret {
+        return done(
+            "refuse",
+            "secret",
+            "the notice carries a secret-shaped string (ADR-0127 §6)".into(),
+        );
+    }
+    if let Some(term) = heuristic {
+        return done("escalate", "heuristic", format!("the notice names a human-only act (\"{term}\", heuristic) and would reach every tab — the user posts it")).heuristic(term);
+    }
+    if message_wake && mode != "autonomous" {
+        return done("escalate", "shadow", SHADOW_REASON.into());
+    }
+    if mode == "autonomous" {
+        done("act", "allowed", "the nudges category is autonomous".into())
+    } else {
+        done(
+            "propose",
+            "allowed",
+            "shadow mode records the proposal and posts nothing".into(),
+        )
+    }
+}
+
+/// The turn a cancel would stop.
+pub struct Running {
+    pub machine: bool,
+    pub by_supervisor: bool,
+    pub mutated: bool,
+}
+
+pub struct Cancel<'a> {
+    pub mode: &'a str,
+    pub delegation: Option<&'a str>,
+    pub target_is_supervisor: bool,
+    pub turn: Option<Running>,
+    pub grounds: &'a [GroundRef],
+    pub ctx: &'a GroundContext<'a>,
+    pub message_wake: bool,
+}
+
+pub fn evaluate_cancel(input: &Cancel) -> Outcome {
+    let j = Judge::new(
+        input.grounds,
+        input.ctx,
+        input.mode,
+        input.delegation,
+        input.message_wake,
+    );
+    if let Some(first) = j.common(input.target_is_supervisor) {
+        return first;
+    }
+    if rank(input.delegation) < ANSWER_QUESTIONS {
+        return j.done(
+            "refuse",
+            "delegation",
+            format!(
+                "delegation \"{}\" does not allow cancelling a turn",
+                input.delegation.unwrap_or("off")
+            ),
+        );
+    }
+    let Some(turn) = &input.turn else {
+        return j.done("refuse", "no-live-turn", "the tab has no turn running");
+    };
+    if !turn.machine && !turn.by_supervisor {
+        return j.done(
+            "escalate",
+            "human-turn",
+            "the running turn is one the user started — only the user stops it",
+        );
+    }
+    if turn.mutated {
+        return j.done("escalate", "mid-write", "the running turn has started writing; cancelling it could leave a half-applied edit (ADR-0069)");
+    }
+    j.grounds_verdict("cancel")
+        .unwrap_or_else(|| j.last(false, "nudges", "cancels nothing"))
+}
+
+pub struct Confirm<'a> {
+    pub mode: &'a str,
+    pub delegation: Option<&'a str>,
+    pub target_is_supervisor: bool,
+    pub raised_by: Option<Rule>,
+    pub user_only: bool,
+    pub act: Option<&'a HumanOnlyAct>,
+    pub grounds: &'a [GroundRef],
+    pub ctx: &'a GroundContext<'a>,
+    pub message_wake: bool,
+}
+
+pub fn evaluate_confirm(input: &Confirm) -> Outcome {
+    let j = Judge::new(
+        input.grounds,
+        input.ctx,
+        input.mode,
+        input.delegation,
+        input.message_wake,
+    );
+    if let Some(first) = j.common(input.target_is_supervisor) {
+        return first;
+    }
+    let level = rank(input.delegation);
+    if level < OBSERVE {
+        return j.done(
+            "refuse",
+            "delegation",
+            "this tab is not delegated to the supervisor",
+        );
+    }
+    if input.raised_by == Some(Rule::AskUserQuestion) {
+        return j.done("refuse", "is-question", "that is a question — use `answer`");
+    }
+    if input.user_only {
+        return j.done(
+            "refuse",
+            "user-only",
+            "only the user can answer this confirm: the supervisor touched this turn (ADR-0127 §5)",
+        );
+    }
+    if let Some(rule) = input.raised_by.filter(|r| human_only(*r)) {
+        return j.done(
+            "escalate",
+            "human-only",
+            format!(
+                "a {} confirm is a human-only act (ADR-0127 §4)",
+                rule.as_str()
+            ),
+        );
+    }
+    if let Some(act) = input.act {
+        return j.done(
+            "escalate",
+            "human-only",
+            format!(
+                "{} is a human-only act (ADR-0127 §4, {})",
+                act.label, act.item
+            ),
+        );
+    }
+    let observe_only = j.observe_card(ANSWER_CONFIRMS);
+    if level < ANSWER_CONFIRMS && !observe_only {
+        return j.done(
+            "refuse",
+            "delegation",
+            format!(
+                "delegation \"{}\" does not allow answering confirms",
+                input.delegation.unwrap_or("off")
+            ),
+        );
+    }
+    if input.raised_by != Some(Rule::Gated) {
+        return j.done(
+            "escalate",
+            "human-only",
+            format!(
+                "a confirm raised by the {} rule is not an ordinary permission confirm",
+                input.raised_by.map_or("unknown", Rule::as_str)
+            ),
+        );
+    }
+    j.grounds_verdict("confirm")
+        .unwrap_or_else(|| j.last(observe_only, "confirms", "answers nothing"))
+}
+
+const WINDOW_MS: i64 = 10 * 60_000;
+
+/// The breaker of one wake and the rates of ten minutes (ADR-0127 §6).
+#[derive(Default)]
+pub struct Limiter {
+    acts: std::collections::HashMap<String, Vec<(i64, String, String)>>,
+}
+
+impl Limiter {
+    fn recent(&mut self, project: &str, now: i64) -> &mut Vec<(i64, String, String)> {
+        let list = self.acts.entry(project.to_string()).or_default();
+        list.retain(|a| a.0 > now - WINDOW_MS);
+        list
+    }
+
+    /// Why this act is over a limit. `caps` is the state's `caps`.
+    pub fn check(
+        &mut self,
+        project: &str,
+        tab: &str,
+        key: &str,
+        wake_acts: u64,
+        caps: &Value,
+        now: i64,
+    ) -> Result<(), String> {
+        let cap = |name: &str| caps[name].as_u64().unwrap_or(0);
+        let per_wake = cap("maxActionsPerWake");
+        if wake_acts >= per_wake {
+            return Err(format!(
+                "per-wake breaker: {per_wake} acts already this wake"
+            ));
+        }
+        let list = self.recent(project, now);
+        if list.iter().any(|a| a.1 == tab && a.2 == key) {
+            return Err("duplicate: the same act on the same tab inside ten minutes".into());
+        }
+        let per_tab = cap("perTabActsPer10Min");
+        if list.iter().filter(|a| a.1 == tab).count() as u64 >= per_tab {
+            return Err(format!(
+                "rate limit: {} acts on this tab in ten minutes",
+                show(&caps["perTabActsPer10Min"])
+            ));
+        }
+        let global = cap("globalActsPer10Min");
+        if list.len() as u64 >= global {
+            return Err(format!(
+                "rate limit: {global} acts across the project in ten minutes"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, project: &str, tab: &str, key: &str, now: i64) {
+        self.recent(project, now)
+            .push((now, tab.to_string(), key.to_string()));
+    }
+}

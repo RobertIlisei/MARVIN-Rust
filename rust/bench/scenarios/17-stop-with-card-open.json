@@ -1,0 +1,64 @@
+{
+ "id": 17,
+ "group": "stop",
+ "title": "Stop while a card is open",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Write a file",
+    "steps": [
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/new.txt",
+       "content": "hello\n"
+      }
+     },
+     {
+      "hang": true
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Write a file",
+   "body": {
+    "permissionStrategy": "gated"
+   }
+  },
+  {
+   "wait": "s1",
+   "event": "confirm.request",
+   "count": 1
+  },
+  {
+   "http": "POST /api/chat/cancel",
+   "body": {
+    "marvinSessionId": "$T1"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "sleep_ms": 4000
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.error"
+  ]
+ ],
+ "absent": [
+  [
+   "file proj/new.txt",
+   ""
+  ]
+ ]
+}

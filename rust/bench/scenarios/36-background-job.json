@@ -1,0 +1,65 @@
+{
+ "id": 36,
+ "group": "followups",
+ "title": "A background job: success wakes the tab",
+ "program": {
+  "scripts": [
+   {
+    "name": "result",
+    "match": "A background job you started earlier",
+    "steps": [
+     {
+      "say": "Seen the result."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "q",
+    "match": "Run it",
+    "steps": [
+     {
+      "tool": "mcp__marvin-control__run_background_job",
+      "id": "j1",
+      "input": {
+       "command": "sleep 1; echo job-output",
+       "label": "bench job",
+       "reason": "bench"
+      }
+     },
+     {
+      "say": "Started."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Run it"
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "wait_file": "log/result-1.jsonl",
+   "contains": "\"ev\":\"exit\""
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ],
+  [
+   "program result-1",
+   "job-output"
+  ]
+ ]
+}

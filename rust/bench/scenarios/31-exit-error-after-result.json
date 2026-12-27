@@ -1,0 +1,46 @@
+{
+ "id": 31,
+ "group": "errors",
+ "title": "The program exits with an error after the result: the turn is complete",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Finish badly",
+    "steps": [
+     {
+      "say": "All done."
+     },
+     {
+      "result": {}
+     },
+     {
+      "exit": 1,
+      "stderr": "crashed on the way out"
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Finish badly"
+  },
+  {
+   "wait_end": "s1"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ]
+ ],
+ "absent": [
+  [
+   "stream s1",
+   "turn.error"
+  ]
+ ]
+}
