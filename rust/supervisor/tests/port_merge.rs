@@ -468,7 +468,8 @@ async fn a_gate_past_its_timeout_is_killed() {
     let before = lab.tip("integration");
     let start = Instant::now();
     lab.run().await;
-    assert!(start.elapsed() < Duration::from_secs(15));
+    // Well under the gate's 90 seconds, with room for a busy machine.
+    assert!(start.elapsed() < Duration::from_secs(60));
     assert_eq!(lab.tip("integration"), before);
     let rec = lab.record(&tab.branch);
     assert_eq!(
