@@ -503,3 +503,42 @@ async fn the_trees_are_told_when_a_turn_is_over_however_it_ended() {
         assert_eq!(*told.0.lock().expect("lock"), ["tab"]);
     }
 }
+
+/// The separate app's folder that was taken from it: no turn starts, the
+/// wakeup's too, and the transcript says why.
+#[tokio::test]
+async fn a_refused_checkout_starts_no_turn() {
+    use marvin_turns::engine::{Engine, Parts};
+    use marvin_turns::host::{BoxFuture, RunInput, Runner, TurnHost};
+
+    struct Closed;
+    impl Runner for Closed {
+        fn refusal(&self, _: &str, _: Option<&str>) -> Option<String> {
+            Some("This folder is not this app's.".into())
+        }
+        fn run(&self, _: RunInput, _: Arc<dyn TurnHost>) -> BoxFuture<'_, RunResult> {
+            Box::pin(async { panic!("the program was started in a refused folder") })
+        }
+    }
+
+    let bench = Bench::new(always(cut()));
+    bench.tab("tab", &[]);
+    let policy = marvin_policy::PolicyEnv {
+        home: bench.work_dir(),
+        cwd: bench.work_dir(),
+        sidecar_port: "3999".into(),
+        data_dir: bench.work_dir(),
+    };
+    let engine = Arc::new(Engine::new(
+        marvin_base::paths::DataDir(bench.dir.path().to_path_buf()),
+        policy,
+        Parts::with_runner(Arc::new(Closed)),
+        None,
+    ));
+    let done = engine.start_scheduled(bench.wakeup("tab", json!({}))).await;
+    done.expect("started").await.expect("turn");
+
+    let lines = bench.transcript("tab");
+    assert_eq!(types(&lines), ["turn.user", "turn.started", "turn.error"]);
+    assert_eq!(lines[2]["error"], "This folder is not this app's.");
+}

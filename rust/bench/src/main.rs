@@ -10,6 +10,9 @@
 //!   marvin-bench list                    the scenarios and what they need
 //!   marvin-bench clean                   remove the fixture
 
+// A test tool in one thread: how it starts a program does not matter.
+#![allow(clippy::disallowed_methods)]
+
 mod engine;
 mod faults;
 mod observe;
@@ -190,7 +193,10 @@ async fn command(options: Options) -> Result<bool, String> {
     let fixture = Fixture::new()?;
     match options.positional.first().map(String::as_str) {
         Some("prepare") => {
-            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let repo = std::env::var("MARVIN_BENCH_ORIGINAL").map_or_else(
+                |_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+                PathBuf::from,
+            );
             let repo = repo.canonicalize().map_err(|e| e.to_string())?;
             engine::prepare(&fixture, &repo)?;
             println!("the original is ready in {}", fixture.root.display());

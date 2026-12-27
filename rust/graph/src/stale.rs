@@ -1,6 +1,7 @@
 //! The guard of `graphify update` (`stale-guard.ts`): a refused shrink is seen,
 //! retried once when source files are gone, and told to the next graph answer.
 
+use marvin_base::spawn::StartAsync as _;
 use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -203,7 +204,7 @@ impl Graph {
         if update.background {
             command.process_group(0);
         }
-        let mut child = command.spawn().map_err(|e| NotStarted {
+        let mut child = command.start().map_err(|e| NotStarted {
             missing: e.kind() == std::io::ErrorKind::NotFound,
         })?;
         if update.background {

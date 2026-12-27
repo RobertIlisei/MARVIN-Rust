@@ -3,6 +3,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use marvin_base::spawn::StartAsync as _;
 use marvin_policy::exec::command_on;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -34,7 +35,7 @@ pub fn command(ctx: &Ctx, program: &str, cwd: &str) -> Command {
 
 /// `Err` when the program could not be started.
 pub async fn run(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
-    let mut child = command.spawn()?;
+    let mut child = command.start()?;
     let mut pipe = child.stdout.take();
     let mut stdout = Vec::new();
     let finished = tokio::time::timeout(timeout, async {

@@ -8,6 +8,9 @@
 // where the user can change those — this panel is for the things
 // that only make sense at the SwiftUI shell layer.
 
+#if MARVIN_RUST
+import MARVINLogic
+#endif
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -51,8 +54,12 @@ import SwiftUI
     /// Built fresh per access so the path resolves correctly on a
     /// fresh user (no caching).
     private var dataDirectoryURL: URL {
+#if MARVIN_RUST
+        RustApp.dataDir()
+#else
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".marvin", isDirectory: true)
+#endif
     }
 
     enum Tab: String { case general, authentication, permissions, advanced }
@@ -129,11 +136,19 @@ import SwiftUI
             // Toggle reverting to its previous state — quiet,
             // matches what System Settings does on a similar
             // failure, and the help tooltip explains the fix.
+#if MARVIN_RUST
+            Toggle("Open MARVIN Rust at login", isOn: $launchAtLogin)
+                .help("Adds MARVIN Rust to your login items. Move the app to Applications first: login items can't run from a Downloads folder.")
+                .onChange(of: launchAtLogin) { _, newValue in
+                    applyLaunchAtLogin(newValue)
+                }
+#else
             Toggle("Open MARVIN at login", isOn: $launchAtLogin)
                 .help("Adds MARVIN to your login items. Move the app to Applications first: login items can't run from a Downloads folder.")
                 .onChange(of: launchAtLogin) { _, newValue in
                     applyLaunchAtLogin(newValue)
                 }
+#endif
             // Only a build without its own engine can start one: the
             // installed app always runs and restarts its own.
             if !SidecarManager.shared.isBundled {

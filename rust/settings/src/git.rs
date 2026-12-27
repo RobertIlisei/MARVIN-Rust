@@ -1,6 +1,7 @@
 //! The clones of the two installers: same argv, environment, time limit and
 //! messages. Nothing inside a clone is ever run.
 
+use marvin_base::spawn::Start as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,7 +42,8 @@ pub fn clone(ctx: &Ctx, url: &str, branch: Option<&str>, into: &str) -> Result<(
     }
     args.extend(["--", url, into]);
     let command_line = format!("git {}", args.join(" "));
-    let mut command = Command::new("git");
+    let path = ctx.env.get("PATH").map(String::as_str);
+    let mut command = marvin_base::spawn::command("git", path);
     command
         .args(&args)
         .env_clear()
@@ -51,7 +53,7 @@ pub fn clone(ctx: &Ctx, url: &str, branch: Option<&str>, into: &str) -> Result<(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let spawn_error = |code: &str| format!("spawnSync git {code}");
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = command.start().map_err(|e| {
         spawn_error(match e.kind() {
             std::io::ErrorKind::NotFound => "ENOENT",
             std::io::ErrorKind::PermissionDenied => "EACCES",
@@ -151,7 +153,8 @@ pub fn is_tracked(ctx: &Ctx, file: &Path) -> bool {
     }
     // `icase`: a committed `Honeycomb.json` opens as this file on macOS.
     // `fsmonitor`: the repository's configuration must not start a program.
-    let mut command = Command::new("git");
+    let path = ctx.env.get("PATH").map(String::as_str);
+    let mut command = marvin_base::spawn::command("git", path);
     command
         .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(folder)
@@ -184,7 +187,7 @@ pub fn is_tracked(ctx: &Ctx, file: &Path) -> bool {
 }
 
 fn exit_code(mut command: Command, limit: Duration) -> Option<i32> {
-    let mut child = command.spawn().ok()?;
+    let mut child = command.start().ok()?;
     let started = Instant::now();
     loop {
         match child.try_wait() {

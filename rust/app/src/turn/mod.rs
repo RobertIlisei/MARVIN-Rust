@@ -6,6 +6,7 @@ mod around;
 mod chat;
 mod extra;
 mod followups;
+mod owned;
 mod practice;
 mod proxy;
 mod routes;
@@ -14,10 +15,10 @@ mod supervisor;
 pub use supervisor::{supervisor_role, tell_supervisor};
 mod trees;
 
-use std::collections::HashSet;
+use marvin_base::spawn::Start as _;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -411,14 +412,14 @@ fn node_dir(config: &Config) -> Option<String> {
 fn watchdog(data: &DataDir) -> Result<ChildStdin, String> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = Command::new(exe)
+    let mut child = marvin_base::spawn::command(exe, None)
         .arg(WATCHDOG_ARGUMENT)
         .arg(&data.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         // A group of its own: a signal for the engine's group passes it by.
         .process_group(0)
-        .spawn()
+        .start()
         .map_err(|e| format!("Cannot start the watchdog of the programs: {e}"))?;
     child
         .stdin
@@ -494,7 +495,13 @@ impl TurnService {
                 after: Arc::new(after::Arms(followups.clone())),
             },
         ));
-        let mut parts = Parts::with_runner(runner.clone());
+        let mut parts = Parts::with_runner(match config.app {
+            true => Arc::new(owned::Owned {
+                runner: runner.clone(),
+                guard: config.guard.clone(),
+            }),
+            false => runner.clone(),
+        });
         parts.prompts = prompts;
         parts.trees = Arc::new(worktrees.clone());
         parts.followups = followups.clone();
@@ -525,7 +532,8 @@ impl TurnService {
         .await
         .map_err(|e| e.to_string())?;
         tokio::task::spawn_blocking(move || signalled.finish(reaper::TERM_WAIT));
-        let sessions: HashSet<String> = stopped.into_iter().filter_map(|s| s.session).collect();
+        let mut sessions = reaper::take_stopped_note(&data);
+        sessions.extend(stopped.into_iter().filter_map(|s| s.session));
         match mark_interrupted_at_boot(&data, &projects(&data), js::now_ms(), &sessions) {
             Ok(0) => {}
             Ok(marked) => crate::log(&format!(

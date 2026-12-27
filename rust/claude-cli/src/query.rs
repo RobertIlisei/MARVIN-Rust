@@ -1,6 +1,7 @@
 //! One run of the program: start, `initialize`, messages both ways, shutdown.
 
 use crate::BoxFuture;
+use marvin_base::spawn::StartAsync as _;
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -338,7 +339,10 @@ impl Query {
     pub fn start(mut options: Options, prompt: Prompt) -> Result<Self, Error> {
         let command = options.command().map_err(Error::Options)?;
         crate::refuse_real_program_under_test(&options.executable);
-        let mut process = tokio::process::Command::new(&options.executable);
+        let mut process = tokio::process::Command::from(marvin_base::spawn::command(
+            &options.executable,
+            command.env.get("PATH").map(String::as_str),
+        ));
         process
             .args(&command.args)
             .env_clear()
@@ -350,7 +354,7 @@ impl Query {
         if let Some(cwd) = &options.cwd {
             process.current_dir(cwd);
         }
-        let mut child = process.spawn().map_err(|e| Error::Spawn(e.to_string()))?;
+        let mut child = process.start().map_err(|e| Error::Spawn(e.to_string()))?;
         let pid = child
             .id()
             .ok_or_else(|| Error::Spawn("no process id".into()))?;

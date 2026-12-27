@@ -8,15 +8,22 @@
 // a rebuild. Default is 3030 when the env var is absent (dev loop).
 
 import Foundation
+#if MARVIN_RUST
+import MARVINLogic
+#endif
 
 enum ServerConfig {
     /// Port the Next.js sidecar listens on.
     /// Reads MARVIN_PORT from the process environment; falls back to 3030.
+#if MARVIN_RUST
+    static let port: Int = RustApp.port()
+#else
     static let port: Int = {
         if let raw = ProcessInfo.processInfo.environment["MARVIN_PORT"],
            let n = Int(raw), n > 0 { return n }
         return 3030
     }()
+#endif
 
     /// Base URL for all loopback requests (no trailing slash).
     static let baseURL: URL = URL(string: "http://localhost:\(port)")!

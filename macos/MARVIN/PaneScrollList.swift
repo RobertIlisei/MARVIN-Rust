@@ -26,6 +26,8 @@ import SwiftUI
     /// are not in the list).
     let rows: [(id: String, title: String)]
     @Binding var selection: String?
+    /// Change it to hand the list the keyboard (↓ in a filter field, Back).
+    var focusRequest: Int = 0
     var onActivate: ((String) -> Void)? = nil
     var onSpace: ((String) -> Void)? = nil
     /// Return true if it used the key (cleared a filter); false lets the list
@@ -47,8 +49,16 @@ import SwiftUI
             .focused($focused)
             .environment(\.paneListHasFocus, focused)
             .onKeyPress(phases: [.down, .repeat]) { press in handle(press, proxy: proxy) }
+            .onAppear { if let selection { proxy.scrollTo(selection) } }
             .onChange(of: selection) { _, new in
-                if new != nil { focused = true }
+                guard let new else { return }
+                focused = true
+                // Moves only when the row is out of sight (it was selected from elsewhere).
+                proxy.scrollTo(new)
+            }
+            .onChange(of: focusRequest) {
+                focused = true
+                if let selection { proxy.scrollTo(selection) }
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)

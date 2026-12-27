@@ -136,7 +136,7 @@ import SwiftUI
                     .foregroundStyle(MarvinTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                bullet("Runs on your own API key, from the Claude Console or from OpenRouter. Use is billed to that key.")
+                bullet("Runs on your Claude Code login on this Mac, or on an API key from the Claude Console or OpenRouter.")
                 bullet("Local-first. Your code leaves this Mac only in the model requests MARVIN makes for you.")
                 bullet(PermissionStrategyChoice.onboardingNote)
             }

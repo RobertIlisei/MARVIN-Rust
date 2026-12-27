@@ -57,13 +57,10 @@ not do, from this app.
  ┌──────────────────────────────────────┐
  │ ⌕ Filter skills                      │             filter, only if the pane has search
  └──────────────────────────────────────┘
- ⌄ Needs update  3               [ Update all (3) ]   group header: disclosure, count, ONE bulk action
-   ◉  graphify                 [ Update ]  …        row
-      Build and query a knowledge graph…              ONE secondary line
- ⌄ On in this project  12
-   ◉  pdf-extract                                …
-      No description
- › Off in this project  25                            closed: draws nothing below its header
+ ⌄ Findings  3                        [ Run now ]    group header: disclosure, count, ONE bulk action
+   ⚑  ship.unreviewed          [ Approve ]  …       row
+      3 sessions · 10 % of sessions                   ONE secondary line
+ › Dismissed  25                                      closed: draws nothing below its header
  ───────────────────────────────────────────────
  ⚠ All up to date, but 2 could not be checked.        notice, at the bottom, kind visible
 ```
@@ -87,7 +84,7 @@ here, how do I get out*) is answered by the same four places in every pane.
 |---|---|
 | **Is** | Disclosure chevron, label (11 pt semibold, muted, not uppercase: the pane title is the uppercase line), a count capsule (tinted: orange for "needs attention", accent for an update; hidden at zero), and **at most one bulk action** on the right ("Update all (3)", "Discover"). Click, Space or Return opens and closes it. The choice is remembered per pane and per group. A filter that is active shows its matches even in a closed group. |
 | **Convention** | Source lists and disclosure groups (Finder sidebar, Xcode navigator): disclosure is how a long list is made short; the state is remembered across launches. Agency: the person decides what is in the way. |
-| **Do** | Skills opens with *Off in this project (25)* and *Suggested (4)* closed: 46 skills read as 20 rows. |
+| **Do** | Skills opens with *Off in this project (25)* closed: 46 skills read as 20 rows. |
 | **Do not** | Sessions' "Finished" list: forty rows, no way to minimise them (the owner's first complaint). A paragraph under every header explaining the group: it is the header's tooltip (`help:`). |
 | **Kit** | `PaneGroup(store:id:title:count:tint:help:startsCollapsed:filterActive:trailing:content:)`, `PaneCollapseStore(pane:)`, `PaneSectionHeader` (the header alone, with `onToggle`). |
 
@@ -105,7 +102,7 @@ a height transition inside a mounted pane slot re-lays out the whole sidebar
 
 | Part | Rule |
 |---|---|
-| **Leading** | A glyph that says what the row *is* (a shape, never colour alone), or the enable switch. One width, so titles align down a group. |
+| **Leading** | A glyph that says what the row *is* (a shape, never colour alone). One width, so titles align down a group. |
 | **Title** | One line, 12 pt, truncated in the middle. An identifier (skill, plugin, rule id) is monospaced. |
 | **Secondary** | **One** line, 11 pt, muted, truncated at the tail. What would be a second and third line is a *detail*: shown under the row when it is selected. A missing description is a dim, italic "No description", never a blank and never a stray ">" (the YAML marker the sidecar once passed through). |
 | **Trailing state** | State as **text**, with a glyph when it is a warning or an error ("⚠ Not loaded", "✓ Updated"). If it does not fit, the text goes and the glyph stays. Colour only agrees with the words. |
@@ -212,7 +209,7 @@ Convention: a source list. The rules are `PaneKeyNav` and `PaneTypeAhead`
 
 Every control has a name: the "…" is "More actions for graphify", the switch is
 the skill's name, the clear button is "Clear filter", a group header reads
-"Needs update, 3 items" with the value "collapsed" or "expanded". State is in
+"Findings, 3 items" with the value "collapsed" or "expanded". State is in
 the words and the glyph, never in colour alone. A row's text is one element
 (title, secondary and trailing read together); its buttons stay separate.
 Reduced motion drops the scale on press and keeps the colour change.
@@ -269,6 +266,28 @@ waits there and narrows nothing here, so switching scope never leaves a hidden
 filter on the list. A row leads its second line with where the item stands, when
 it is not plain open: "In progress · tab: fix-it", "Blocked · waits on the lawyer".
 
+### 2.14 A library: installed things, their updates, and more of them
+
+Skills and Plugins draw through `PaneLibrary` and hold no list of their own (a
+test checks it). The layout replaced two lists that mixed six kinds of group in
+one scroll and put a button on nearly every row. At 1,240 pt, half of a large
+window, those rows had their switch at the far left and their buttons some 900 pt
+away at the far right.
+
+| Rule | |
+|---|---|
+| **Three tabs** | Installed, Updates, Browse (Skills: Suggested). A filter looks at one tab and names the others it has matches in ("Show 3 in Browse"). |
+| **Installed** | Needs attention, On in this project, Off in this project. A waiting update does not move a row; it adds a mark. Off starts closed above 12 rows. |
+| **Row** | Mark, name, one line, switch at the right edge. The exception to 2.4: no visible action, and no "No description" line. In Browse the row under the pointer and the selected one show the main verb ("Install"). |
+| **Detail** | Name, description, whose it is, what is wrong and what to do, on or off, actions, what it loads, where it comes from. Always in this order. |
+| **Two columns from 640 pt** | List 280 to 400, detail content at most 600. With nothing selected, an overview of the tab (what is on, off and wrong; what an update does; what is offered and from where), its lines leading to the rows they count. |
+| **One column below** | The detail covers the list, which stays mounted, so Back finds it scrolled and selected as it was. |
+| **Keys** | As in 2.10. Return opens a row; on one that is open it presses the detail's main button. Space moves the switch in Installed. Esc goes back, then clears the filter, then the selection. |
+| **Updates when empty** | "Not checked yet" is not "up to date", and neither is "nothing has a source": three texts. |
+
+The width comes from one `GeometryReader` at the root of the pane, which writes no
+state (ADR-0062) and asks for no width (ADR-0114).
+
 ## 3. The kit on one screen
 
 Existing components keep their signatures; everything below was added with
@@ -290,8 +309,9 @@ PaneListRow(rowID:, title:, titleIsIdentifier: = false, leading: = .none, second
             trailingHelp: = nil, selected: = false, busy: = false, items: = [], menuLabel: = nil,
             onSelect: = nil, showsDetail: = false) { detail }
 PaneRowItem(id:, title:, systemImage: = nil, role: = .normal | .primary | .destructive,
-            enabled: = true, help: = nil, perform:)
-PaneRowLeading: .none | .glyph(symbol, tint) | .toggle(isOn:, name:, help:, onToggle:)
+            enabled: = true, help: = nil, menuOnly: = false, perform:)
+PaneActionMenu(items:)                       // the same verbs, for a "…" and a context menu
+PaneRowLeading: .none | .glyph(symbol, tint)
 PaneRowSecondaryStyle: .normal | .placeholder | .warning | .error
 .paneRow(selected:, hovering:)               // the shared rectangle, for rows that do not fit the anatomy
 
@@ -303,7 +323,11 @@ PaneEnableToggle(isOn:, name:, help:, onToggle:)
 .paneIconButton(size)
 
 // The scrolling body, with the keyboard
-PaneScrollList(rows: [(id, title)], selection: $id, onActivate:, onSpace:, onEscape:) { content }
+PaneScrollList(rows: [(id, title)], selection: $id, focusRequest: = 0,
+               onActivate:, onSpace:, onEscape:) { content }
+
+// Skills and Plugins (2.14)
+PaneLibrary(words:, model:, place: $place, groups:)
 
 // Active filters (2.13)
 PaneFilterChips(chips: [BacklogFilterChip], onRemove:, onClearAll:)
@@ -314,7 +338,8 @@ PaneNoticeStrip(notice:, actionTitle:, onAction:, onDismiss:)
 
 // MARVINLogic: the decisions, tested
 PaneTypeScale  PaneSpacing  PaneFilter.matches(_:in:)  PaneCollapseState  PaneRowActionPlan.plan
-PaneBulkAction.title(_:count:)  PaneKeyNav.move  PaneTypeAhead  InstalledGrouping.group  PracticeScoreBand
+PaneBulkAction.title(_:count:)  PaneKeyNav.move  PaneTypeAhead  PracticeScoreBand
+LibraryPlan  LibraryLayout  LibraryPlace  LibraryMark (2.14)
 PaneEmptyState (.noProject .nothingYet .filtered .couldNotLoad .notARepo .noResults .awaitingInput)
 PaneBandPlan.contentHeights(available:sections:) + PaneBandSection (2.12)
 PaneSourceScan (the allowlist `migrating`; `fixedHeightViolations`)

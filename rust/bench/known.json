@@ -1,0 +1,11 @@
+{
+ "18": "a program that ignores SIGTERM is signalled once before SIGKILL, the original signals it twice",
+ "27": "one hook does the work of the original's four after a tool, so a nested instruction file comes back on the first of those callbacks, not the third",
+ "28": "accounts and claudeRateLimits are written into cost-tracker.json by two things that race, so which comes first is not fixed in either engine",
+ "29": "1.4.5 is stopped before the first turn's first snapshot is recorded and keeps no rewind point for it; a quit of this engine waits for it (d44c94c8)",
+ "33": "1.4.5 is stopped before the first turn's first snapshot is recorded and keeps no rewind point for it; a quit of this engine waits for it (d44c94c8)",
+ "37": "the stopped turn's closing record and snapshot can be on disk before the original's",
+ "39": "the refusal names the free disk space, which is another number in each run",
+ "44": "the watchdog ends a command under way with the engine; the original leaves it until its next start",
+ "46": "1.4.5 is stopped before the first turn's first snapshot is recorded and keeps no rewind point for it; a quit of this engine waits for it (d44c94c8)"
+}

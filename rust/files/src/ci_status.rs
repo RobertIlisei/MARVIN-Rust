@@ -1,7 +1,6 @@
 //! `ci-status.ts`: CI as audit evidence — a pure reading of `gh run list` and a
 //! best-effort collector.
 
-use std::process::Command;
 use std::time::Duration;
 
 use marvin_base::{js, json, proc};
@@ -120,7 +119,14 @@ pub fn render_ci_status(ci: &CiStatus) -> String {
 
 /// Trimmed output, or nothing on any failure.
 fn run(ctx: &Ctx, cwd: &str, program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
+    let mut command = marvin_base::spawn::command(
+        program,
+        ctx.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str()),
+    );
     command
         .args(args)
         .current_dir(cwd)

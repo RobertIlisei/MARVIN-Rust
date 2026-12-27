@@ -408,6 +408,9 @@ final class ChatPreviewModel {
               let wd = MarvinBridge.shared.projectWorkDir, !wd.isEmpty else { return }
         let dir = (wd as NSString).appendingPathComponent(".marvin/plans")
         let path = (dir as NSString).appendingPathComponent("\(plan.id).md")
+#if MARVIN_RUST
+        if ProjectOwnership.foreign(wd) != nil { return }
+#endif
         // The file is a live projection of the plan text + step progress
         // (checkboxes + nested sub-tasks), not the raw presented markdown.
         let body = PlanFile.render(plan)
@@ -3380,8 +3383,8 @@ final class ChatPreviewModel {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(MarvinTheme.warning))
-                            // White on orange is ~2:1; dark text on the same fill is ~9:1 (audit C17).
-                            .foregroundStyle(Color.black.opacity(0.85))
+                            // The fill is orange in dark and brown in light: text in the window colour reads on both.
+                            .foregroundStyle(MarvinTheme.background)
                     } else if state == .interrupted {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 9, weight: .semibold))
@@ -3521,7 +3524,7 @@ final class ChatPreviewModel {
                     .font(MarvinFont.detail.weight(.medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(Color.black.opacity(0.85))
+            .foregroundStyle(MarvinTheme.background)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(Capsule().fill(MarvinTheme.warning))

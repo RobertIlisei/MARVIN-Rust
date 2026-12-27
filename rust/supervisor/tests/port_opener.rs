@@ -506,11 +506,26 @@ async fn after_waits_for_a_branch_git_reads_as_merged_and_the_sweep_keeps_it() {
     git(&tree, &["add", "a.txt"]);
     git(&tree, &["commit", "-qm", "a"]);
     let repo = w.repo();
+    let work_dir = repo.display().to_string();
+    // The sweep finds the queue by the folder's own name for the project.
+    let slug = marvin_base::projects::slugify_work_dir(&work_dir);
+    let copy = |w: &World| {
+        let held = queue(w);
+        w.supervisor
+            .update_queue(&slug, "opened", |q| {
+                *q = held;
+                Ok(())
+            })
+            .unwrap();
+    };
     // The user merges in a terminal and closes the tab.
     git(
         &repo,
         &["merge", "-q", "--no-ff", "-m", "integrate", &branch],
     );
+    // Closing the tab starts a sweep of its own, so the copy is there first, as
+    // the queue itself is in the app.
+    copy(&w);
     close_tab(&w, &session).await;
     let later = w.supervisor.now_ms() + 48 * 3_600_000;
     let state = async |w: &World| {
@@ -525,19 +540,6 @@ async fn after_waits_for_a_branch_git_reads_as_merged_and_the_sweep_keeps_it() {
             .and_then(|r| r.get("state").cloned())
     };
     assert_eq!(state(&w).await, Some(json!("merged")));
-    let work_dir = repo.display().to_string();
-    // The sweep finds the queue by the folder's own name for the project.
-    let slug = marvin_base::projects::slugify_work_dir(&work_dir);
-    let copy = |w: &World| {
-        let held = queue(w);
-        w.supervisor
-            .update_queue(&slug, "opened", |q| {
-                *q = held;
-                Ok(())
-            })
-            .unwrap();
-    };
-    copy(&w);
     w.followups.trees.sweep(&work_dir, later).await.unwrap();
     assert!(
         git(&repo, &["branch", "--list", &branch]).contains(&branch),

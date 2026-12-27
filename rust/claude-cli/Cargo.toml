@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+marvin-base = { path = "../base" }
 # MIT: async process, pipes, timers.
 tokio = { version = "1", features = ["process", "io-util", "rt", "macros", "sync", "time", "signal"] }
 # MIT/Apache-2.0: messages; `preserve_order` and `float_roundtrip` keep lines as the program wrote them.

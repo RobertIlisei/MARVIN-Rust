@@ -1,0 +1,15 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "marvin_base::spawn::command: a bare name can make std fork" },
+    { path = "std::process::Command::spawn", reason = "marvin_base::spawn::Start::start never forks" },
+    { path = "std::process::Command::output", reason = "marvin_base::spawn::Start::start_output never forks" },
+    { path = "std::process::Command::status", reason = "marvin_base::spawn::Start::start_status never forks" },
+    { path = "tokio::process::Command::new", reason = "Command::from(marvin_base::spawn::command(..))" },
+    { path = "tokio::process::Command::spawn", reason = "marvin_base::spawn::StartAsync::start never forks" },
+    { path = "tokio::process::Command::output", reason = "marvin_base::spawn::StartAsync::start_output never forks" },
+    { path = "tokio::process::Command::status", reason = "marvin_base::spawn::StartAsync::start_status never forks" },
+    { path = "std::os::unix::process::CommandExt::uid", reason = "makes std fork" },
+    { path = "std::os::unix::process::CommandExt::gid", reason = "makes std fork" },
+    { path = "std::os::unix::process::CommandExt::exec", reason = "replaces the engine" },
+    { path = "tokio::process::Command::uid", reason = "makes std fork" },
+    { path = "tokio::process::Command::gid", reason = "makes std fork" },
+]

@@ -28,6 +28,21 @@ original runs from a copy of `sidecar/.next/standalone` in which the bundled
 this machine's. `HOME` and `MARVIN_DATA_DIR` are inside the fixture, and ports
 3000 to 3200 are never used.
 
+`MARVIN_BENCH_ORIGINAL=<folder>` takes the original from another source tree
+(a release, say), built there, or from a built `MARVIN.app`, which is only read.
+The port is compared with 1.4.5 (9ea84843), so give `prepare` that app.
+
+## Every scenario, original against Rust
+
+```bash
+python3 rust/bench/all.py prepare   # copies, one fixture per part
+python3 rust/bench/all.py run       # two parts side by side, then the rest alone
+```
+
+The scenarios that stop, kill or time an engine run alone, after the parts.
+`rust/bench/known.json` holds the reason for each difference that is expected;
+a difference with none is `unexplained`, and the run fails.
+
 ## A scenario
 
 One JSON file in `scenarios/`:
@@ -90,6 +105,7 @@ engine's own answers need no recording: build the new original, `prepare`,
 `python3 rust/bench/load.py [seconds] [tabs]` (default 120 s, 7 tabs) sends turn
 after turn from every tab, the original first, then the Rust engine: memory
 peak, time from a message to the first event, event order, and whether every
-message and result is in the transcript. It needs `prepare`, a debug
+message and result is in the transcript, and how many programs (the stand-in,
+and every `git`, from its own trace files) a turn starts. It needs `prepare`, a debug
 `marvin-engine` and `fake-claude`. It keeps the machine busy; run it when
 nothing else needs it.

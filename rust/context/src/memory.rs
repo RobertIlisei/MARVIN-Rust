@@ -3,6 +3,7 @@
 //! nothing to warn about: the fields the health route shows stay, the heap ones
 //! at zero, and only resident memory is measured.
 
+use marvin_base::spawn::StartAsync as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,10 +51,9 @@ impl Memory {
 
     async fn sample(&self) -> u64 {
         let pid = std::process::id().to_string();
-        let run = tokio::process::Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &pid])
-            .kill_on_drop(true)
-            .output();
+        let mut ps = tokio::process::Command::from(marvin_base::spawn::command("/bin/ps", None));
+        ps.args(["-o", "rss=", "-p", &pid]).kill_on_drop(true);
+        let run = ps.start_output();
         let kib = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .ok()

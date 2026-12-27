@@ -146,6 +146,10 @@ enum SidecarDevLauncher {
     /// hides the "Start Sidecar" button and the user falls back to
     /// "Open Terminal" + manual run. Phase 1d.16.
     static var binaryPath: String? {
+#if MARVIN_RUST
+        // `bin/marvin start` starts the normal MARVIN, on its port and data.
+        return nil
+#else
         let home = NSHomeDirectory()
         let candidates = [
             "\(home)/marvin/bin/marvin",
@@ -154,6 +158,7 @@ enum SidecarDevLauncher {
             "\(home)/Documents/marvin/bin/marvin",
         ]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+#endif
     }
 
     /// Spawn `bin/marvin start` from the MARVIN repo root via

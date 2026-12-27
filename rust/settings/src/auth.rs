@@ -131,6 +131,7 @@ pub fn write_config(
         next.insert("apiKey".into(), key.into());
     }
     next.insert("savedAt".into(), now.into());
+    fsx::keep_unreadable(&path, Value::is_object);
     write_private(&path, &json::stringify_pretty(&Value::Object(next))).map_err(WriteError::Refused)
 }
 
@@ -251,21 +252,30 @@ fn has_host_credentials(ctx: &Ctx) -> bool {
 
 const HOST_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
 
+pub(crate) fn forget_host_token(ctx: &Ctx) {
+    *ctx.cache
+        .host_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The CLI's own token from the keychain, cached five minutes.
 pub fn read_host_token(ctx: &Ctx, now_ms: i64) -> Option<Secret> {
     if !ctx.macos || host_login_blocked(ctx) {
         return None;
     }
-    let mut cache = ctx
-        .cache
-        .host_token
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some((token, read_at)) = cache.as_ref()
+    let cache = || {
+        ctx.cache
+            .host_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    if let Some((token, read_at)) = cache().as_ref()
         && now_ms - read_at < HOST_TOKEN_TTL_MS
     {
         return Some(token.clone());
     }
+    // Not under the lock: the keychain can take seconds.
     let raw = ctx.keychain.read()?;
     let parsed: Value = serde_json::from_str(js::trim(raw.expose())).ok()?;
     let oauth = parsed.get("claudeAiOauth")?;
@@ -280,7 +290,7 @@ pub fn read_host_token(ctx: &Ctx, now_ms: i64) -> Option<Secret> {
         return None;
     }
     let token = Secret::new(token);
-    *cache = Some((token.clone(), now_ms));
+    *cache() = Some((token.clone(), now_ms));
     Some(token)
 }
 

@@ -119,3 +119,42 @@ Consequences: the first use has no supervisor, practice pane, auditor, skill dis
 messages; they follow. Up to 22 short calls to a real model are allowed for this work: ten recordings,
 twelve checks at the end. The hooks package waits for 1.4.2's final read-only shell rule. Faults F1 to F6
 of the plan are fixed in 1.4.2 first and ported fixed.
+
+## RUST-012: Programs are started by posix_spawn only (2026-12-27)
+
+A fork in an engine with many threads can die before its program runs (macOS, `os_once_t is corrupt`),
+and the caller then sees a program killed by a signal. Every start goes through `marvin_base::spawn`,
+which looks a bare name up itself and refuses what `std` would fork for; `rust/clippy.toml` bans the
+other ways in every library. A child that was stopped is never an answer.
+
+## RUST-013: "MARVIN Rust" is a separate app beside MARVIN
+
+`scripts/build-rust-app.sh` builds it from the same Swift sources with one build
+setting, `MARVIN_RUST`; the normal build is not changed. It has no Node: the
+engine is the Rust binary (`MARVIN_RUST_APP=1`, `MARVIN_RUST_TURNS=rust`), port
+3130, data `~/.marvin-rust`, its own bundle id, logs and icon, no update check.
+
+- A `.marvin/` without the file `marvin-rust-owner` is the normal MARVIN's: the
+  folder is refused (links, subfolders and linked worktrees included) and a copy
+  is offered. A folder without `.marvin/` is claimed.
+- The normal MARVIN may take a folder up later. The engine still reads
+  `~/.marvin/projects.json` (RUST-002; folder paths only, never logged) on every
+  request and before every turn. Unreadable or missing: the mark alone decides.
+- `~/.claude` is shared with the normal MARVIN, so installing, updating and
+  removing skills or plugins is refused here.
+- The app stops only an engine it recorded (pid, start time, path), never by
+  name or port. A port held by someone else ends the launch.
+- The `claude` program is inside the bundle: the pinned SDK platform package's,
+  version checked at build, size recorded in Info.plist. The installed one is
+  not a fallback (`MARVIN_RUST_CLAUDE` names a stand-in for tests).
+
+## RUST-014: Nobody waits for the model list (2026-12-27)
+
+One list, in `marvin-settings`, for turns, health and the roles. A read answers at once: the last live
+list of this sign-in, else the built-in one, while at most one refresh runs on a thread of its own. A
+live list counts for 10 minutes, a failure is remembered for 60 s, and no lock is held across the fetch
+or the keychain call. Lists are kept per digest of the sign-in the engine can see, in memory only.
+`GET /api/auth/config` forgets failures, and a 401 or 403 drops the cached keychain token. The picker's
+own request always asks. The last live list is also kept in `<data folder>/model-list.json`, with
+nothing of the sign-in in it, and stands in (as not live) until this sign-in has its own. A model the
+account lacks fails the turn by name. The same as TypeScript (`fix/model-list-wait`, 7f22cd86).

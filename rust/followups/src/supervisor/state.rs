@@ -378,6 +378,7 @@ impl SupervisorState {
         let dir = self.root().join(project);
         private_dir(&self.root())?;
         private_dir(&dir)?;
+        marvin_base::fsx::keep_unreadable(&dir.join("state.json"), Value::is_object);
         write_private(
             &dir.join("state.json"),
             &format!("{}\n", json::stringify_pretty(&state)),

@@ -1,11 +1,12 @@
 //! Where the graphify program is, what it is given, and the gates on its version
 //! (`graphify-bin.ts`, `lookup.ts`, `cycles.ts`).
 
+use marvin_base::spawn::Start as _;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -42,14 +43,14 @@ pub fn extras_hint(message: &str, stderr: &str) -> Option<&'static str> {
 pub fn version(bin: &str, env: &[(String, String)]) -> Option<Version> {
     static RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"([0-9]+)\.([0-9]+)\.([0-9]+)").ok());
-    let mut child = Command::new(bin)
+    let mut child = marvin_base::spawn::command(bin, None)
         .arg("--version")
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .start()
         .ok()?;
     let mut pipe = child.stdout.take()?;
     let (send, receive) = std::sync::mpsc::channel();

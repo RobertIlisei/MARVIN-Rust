@@ -46,7 +46,7 @@ impl Log {
     /// The first free `<key>-<n>.jsonl`; `n` counts the programs of one script.
     fn open(&mut self, folder: &Path, key: &str) -> Result<u64, String> {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        for n in 1..1000 {
+        for n in 1..100_000 {
             let path = folder.join(format!("{key}-{n}.jsonl"));
             if let Ok(mut file) = OpenOptions::new().create_new(true).append(true).open(path) {
                 for line in self.early.drain(..) {

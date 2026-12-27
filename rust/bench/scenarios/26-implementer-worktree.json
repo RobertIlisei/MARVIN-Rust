@@ -2,10 +2,94 @@
  "id": 26,
  "group": "agents",
  "title": "An implementer in its worktree, and outside it",
- "needs": "recording R9 (how the program reports an implementer's binding); then worktree_create, an Agent dispatch with a write inside and one outside the tree, worktree.finished",
  "program": {
-  "scripts": []
+  "scripts": [
+   {
+    "name": "q",
+    "match": "build it",
+    "steps": [
+     {
+      "emit": {
+       "type": "system",
+       "subtype": "task_started",
+       "task_id": "task-1",
+       "subagent_type": "implementer",
+       "prompt": "Work in $CWD/.marvin/worktrees/impl",
+       "session_id": "$SESSION"
+      }
+     },
+     {
+      "sleep_ms": 1000
+     },
+     {
+      "tool": "Write",
+      "id": "w1",
+      "agent": {
+       "id": "task-1",
+       "type": "implementer"
+      },
+      "input": {
+       "file_path": "$CWD/.marvin/worktrees/impl/made.txt",
+       "content": "x\n"
+      }
+     },
+     {
+      "tool": "Write",
+      "id": "w2",
+      "agent": {
+       "id": "task-1",
+       "type": "implementer"
+      },
+      "input": {
+       "file_path": "$CWD/outside.txt",
+       "content": "x\n"
+      }
+     },
+     {
+      "emit": {
+       "type": "system",
+       "subtype": "task_notification",
+       "task_id": "task-1",
+       "status": "completed",
+       "session_id": "$SESSION"
+      }
+     },
+     {
+      "say": "Done."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
  },
- "steps": [],
- "expect": []
+ "steps": [
+  {
+   "sh": "git -C proj worktree add -q .marvin/worktrees/impl -b marvin/impl\nprintf 'x\\n' >proj/.marvin/worktrees/impl/work.txt\ngit -C proj/.marvin/worktrees/impl add -A\ngit -C proj/.marvin/worktrees/impl commit -qm work\nprintf '%s' '{\"worktrees\": [{\"slug\": \"impl\", \"path\": \"$PROJ/.marvin/worktrees/impl\", \"branch\": \"marvin/impl\", \"base\": \"main\", \"createdAt\": \"2026-01-01T00:00:00.000Z\", \"task\": \"build it\", \"state\": \"running\"}]}' >proj/.marvin/worktrees.json"
+  },
+  {
+   "chat": "s1",
+   "message": "build it",
+   "body": {
+    "permissionStrategy": "auto"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "sh": "test -f proj/.marvin/worktrees/impl/made.txt\ntest ! -e proj/outside.txt"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "worktree.finished"
+  ],
+  [
+   "file proj/.marvin/worktrees.json",
+   "task-1"
+  ]
+ ]
 }

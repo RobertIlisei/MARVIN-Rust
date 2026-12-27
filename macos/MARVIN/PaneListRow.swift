@@ -3,7 +3,7 @@
 //   [leading]  Title ..................... trailing state   [action]  […]
 //              one secondary line, truncated
 //
-//   - leading: a glyph (a shape, never colour alone) or the enable switch;
+//   - leading: a glyph (a shape, never colour alone);
 //   - title: one line, the name of the thing, truncated in the middle;
 //   - secondary: ONE line. What would be a second and third line is a detail,
 //     shown under the row when it is selected (`showsDetail` + `detail`);
@@ -33,6 +33,8 @@ struct PaneRowItem: Identifiable {
     var role: PaneRowAction.Role = .normal
     var enabled: Bool = true
     var help: String? = nil
+    /// Rare enough that a detail keeps it in its "…" (Copy Name).
+    var menuOnly: Bool = false
     let perform: () -> Void
 
     var action: PaneRowAction { PaneRowAction(id: id, role: role) }
@@ -43,8 +45,6 @@ enum PaneRowLeading {
     case none
     /// A symbol that says what the row IS. Tinted, but the shape carries it.
     case glyph(String, Color = MarvinTheme.textMuted)
-    /// The enable switch (skills, plugins).
-    case toggle(isOn: Bool, name: String, help: String?, onToggle: (Bool) -> Void)
 }
 
 /// How the one secondary line reads.
@@ -142,8 +142,6 @@ enum PaneRowSecondaryStyle { case normal, placeholder, warning, error }
                 .foregroundStyle(tint)
                 .frame(width: 18)
                 .accessibilityHidden(true)
-        case .toggle(let isOn, let name, let help, let onToggle):
-            PaneEnableToggle(isOn: isOn, name: name, help: help, onToggle: onToggle)
         }
     }
 
@@ -152,7 +150,6 @@ enum PaneRowSecondaryStyle { case normal, placeholder, warning, error }
         switch leading {
         case .none: return 0
         case .glyph: return 26
-        case .toggle: return 36
         }
     }
 
@@ -232,10 +229,17 @@ enum PaneRowSecondaryStyle { case normal, placeholder, warning, error }
         }
     }
 
-    @ViewBuilder private var menuContent: some View {
-        let list = menuItems
-        let firstDestructive = list.firstIndex { $0.role == .destructive }
-        ForEach(Array(list.enumerated()), id: \.element.id) { index, item in
+    private var menuContent: some View { PaneActionMenu(items: menuItems) }
+}
+
+/// The menu of a row's verbs: the "…" and the context menu draw the same one.
+/// The caller orders them, destructive last.
+@MainActor struct PaneActionMenu: View {
+    let items: [PaneRowItem]
+
+    var body: some View {
+        let firstDestructive = items.firstIndex { $0.role == .destructive }
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             if index == firstDestructive, index > 0 { Divider() }
             Button(role: item.role == .destructive ? .destructive : nil, action: item.perform) {
                 if let img = item.systemImage { Label(item.title, systemImage: img) } else { Text(item.title) }

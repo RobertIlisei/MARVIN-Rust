@@ -477,9 +477,14 @@ enum ClipboardImage {
     /// data dir today; the global folder is fine for the first cut.
     static var saveDirectory: URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
+#if MARVIN_RUST
+        let dir = RustApp.dataDir(home: home)
+            .appendingPathComponent("attachments", isDirectory: true)
+#else
         let dir = home
             .appendingPathComponent(".marvin", isDirectory: true)
             .appendingPathComponent("attachments", isDirectory: true)
+#endif
         try? FileManager.default.createDirectory(
             at: dir,
             withIntermediateDirectories: true

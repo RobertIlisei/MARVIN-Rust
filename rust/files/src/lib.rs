@@ -1,6 +1,8 @@
 //! Projects, the file tree, file reads and writes, and git, ported from the
 //! TypeScript engine and answered as its routes answer them.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod canonicalize_op;
 pub mod changes_helpers;
 pub mod ci_status;

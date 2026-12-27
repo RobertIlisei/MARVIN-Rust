@@ -619,7 +619,7 @@ impl Supervisor {
             "prepare-mr" => {
                 let prepare: Prepare = Box::new(move |path: String| {
                     Box::pin(async move {
-                        let (config, _) = trees.read_or_detect_setup(work_dir).await;
+                        let (config, ..) = trees.read_or_detect_setup(work_dir).await;
                         trees
                             .prepare_setup(work_dir, &path, &config)
                             .await

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use marvin_base::paths::DataDir;
 use marvin_turns::reaper::{
     ENGINE_CHILD_ENV, Remembered, Row, descendants, environment_words, list, marker, parse_rows,
-    stop_leftovers,
+    stop_leftovers, take_stopped_note, watch,
 };
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -177,4 +177,22 @@ fn the_marked_orphan_and_its_commands_stop_and_nothing_else() {
     for pid in [other_engine, theirs] {
         let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
     }
+}
+
+#[test]
+fn the_watchdog_leaves_the_next_start_the_sessions_it_stopped_once() {
+    let folder = std::env::temp_dir().join(format!("reaper-note-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("folder");
+    let data = DataDir(folder.clone());
+    let left = orphan(&marker(&data));
+
+    watch(&b""[..], &data);
+
+    until(|| !alive(left));
+    assert_eq!(
+        take_stopped_note(&data),
+        HashSet::from(["tab-1".to_string()])
+    );
+    assert!(take_stopped_note(&data).is_empty());
+    let _ = std::fs::remove_dir_all(folder);
 }

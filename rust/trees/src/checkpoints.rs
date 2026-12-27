@@ -84,6 +84,7 @@ impl Store {
     fn write(&self, m: &Manifest) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let text = json::stringify_pretty(&Value::Object(m.value.clone()));
+        fsx::keep_unreadable(&self.manifest(), |v| v["files"].is_object());
         fsx::write_atomic(&self.manifest(), text)
     }
 

@@ -2,6 +2,7 @@
 //! (`watchdog.ts`, `knowledge-watchdog.ts`) and a tab worktree's own
 //! (`worktree-graph.ts`). Every run passes the one gate.
 
+use marvin_base::spawn::StartAsync as _;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -421,7 +422,7 @@ impl Graph {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .process_group(0);
-        let child = command.spawn().ok()?;
+        let child = command.start().ok()?;
         set_background_priority(child.id());
         let graph = self.clone();
         Some(Box::pin(async move {

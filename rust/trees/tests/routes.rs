@@ -70,6 +70,8 @@ async fn say(repo: &Repo, project: &str, turn: &str, text: &str) {
         .begin_turn_capture(&tab, turn, &repo.dir, Limits::default())
         .await
         .unwrap();
+    // As the gate does before a write.
+    repo.capture_ready(capture).await;
     write(&repo.dir, "a.txt", text);
     repo.world
         .conversations

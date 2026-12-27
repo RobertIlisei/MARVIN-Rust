@@ -8,7 +8,7 @@ The engine behind [MARVIN](https://github.com/RobertIlisei/MARVIN), a macOS app 
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](./LICENSE)
 
 > [!IMPORTANT]
-> There is no release yet, and turns with Claude are switched off by default. For daily work, use the original MARVIN.
+> There is no release yet. The first real conversations work, but the final checks are not finished. For daily work, use the original MARVIN.
 
 <p align="center">
   <picture>
@@ -37,23 +37,27 @@ The engine behind [MARVIN](https://github.com/RobertIlisei/MARVIN), a macOS app 
 
 The original engine is a Node.js server bundled with the app. The Rust engine is one program with no runtime to ship, and it is meant to behave the same.
 
-First measurements, from release builds on a Mac that was busy with other work:
+Release builds of both engines on the same Mac. The original is MARVIN 1.4.4:
 
 | | Original | Rust |
 |---|---|---|
-| Time to start (three runs) | 0.7 to 1.0 s | about 0.3 s |
-| Memory when idle | 210 to 223 MB | 11 MB |
+| Time to start | 0.4 to 0.5 s | about 0.2 s |
+| Memory when idle | 174 to 179 MB | 9 MB |
+| Memory after about 740 requests | 210 to 212 MB | 13 MB |
+| Highest memory with seven busy tabs | 309 MB | 58 MB |
+| First event after a message, seven tabs | 81 ms | 12 ms |
 
-Claude itself does not get faster: most of a turn is spent waiting for the model. The figures will be measured again on an idle machine.
+The runs with tabs use a stand-in for Claude, so they show the engine's own work only. Claude itself does not get faster: most of a turn is spent waiting for the model. The figures will be measured again against 1.4.5.
 
 ## Status
 
 | Part | State |
 |---|---|
 | Engine: files, Git, sessions, settings, code graph, safety rules, turns, worktrees, practice, supervisor | Written and connected |
-| Comparison with the original | Each part compared on its own; the full run over 53 scenarios is still to be repeated |
-| Turns with the real Claude | Off by default until the final check |
-| "MARVIN Rust" as a separate Mac app | In progress |
+| Comparison with MARVIN 1.4.5 | 55 scenarios of whole turns: 47 equal, 8 differ for a [known reason](./rust/bench/known.json) |
+| Large comparison of the safety rules | Running |
+| Turns with the real Claude | The first ones completed; the final check is still open. The engine on its own refuses them unless they are allowed |
+| "MARVIN Rust" as a separate Mac app | Builds and runs; not released |
 | Releases | None |
 
 [`rust/MAP.md`](./rust/MAP.md) has the details: what each crate covers, how it was compared and what differs.
@@ -118,7 +122,11 @@ curl http://localhost:3130/api/health
 Stop it with `Ctrl+C`. Its data is in `~/.marvin-rust`.
 
 > [!WARNING]
-> Do not use `bin/marvin` or the scripts in `scripts/` from this repository. They come from the original and build or replace the normal MARVIN app.
+> Do not use `bin/marvin` or the other scripts in `scripts/` from this repository. They come from the original and build or replace the normal MARVIN app. Only `scripts/build-rust-app.sh` belongs to MARVIN Rust.
+
+### Build the Mac app
+
+`scripts/build-rust-app.sh` builds `macos/build-rust/MARVIN Rust.app` and installs nothing. It needs Xcode, `xcodegen` and the `claude` program of the Agent SDK version the engine speaks to; `MARVIN_CLAUDE_PACKAGE` names the folder of that package. The app runs beside the normal MARVIN, with its own port, data folder, settings and icon. It allows turns with Claude, and it does not open projects that belong to the normal MARVIN. See [`macos/BUILD.md`](./macos/BUILD.md).
 
 ## Configuration
 
@@ -137,9 +145,9 @@ The engine reads its settings from environment variables:
 | Path | Content |
 |---|---|
 | [`rust/`](./rust) | The Cargo workspace with the engine |
-| [`macos/`](./macos) | The Mac app of the original, in Swift. The separate app will be built from it |
+| [`macos/`](./macos) | The Mac app, in Swift. Both apps are built from it |
 | [`docs/`](./docs) | Guides, reference and decision records, written for the original |
-| `bin/`, `scripts/` | Tools of the original |
+| `bin/`, `scripts/` | Tools of the original, and `build-rust-app.sh` |
 
 <details>
 <summary><strong>The crates in <code>rust/</code></strong></summary>

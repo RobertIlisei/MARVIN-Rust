@@ -1,6 +1,8 @@
 //! The turn core: the running turns, their cards and queued messages, how a
 //! turn ends, and what starts one.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod answer;
 pub mod background;
 pub mod confirms;

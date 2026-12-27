@@ -7,7 +7,8 @@
 #![allow(clippy::unwrap_used)] // Tests: a failed unwrap is a failed test.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use marvin_base::paths::DataDir;
@@ -57,7 +58,11 @@ impl Snapshots for Kept {
 }
 
 #[derive(Default)]
-struct Cards(Mutex<Vec<Value>>);
+struct Cards(Mutex<Vec<Value>>, Holds);
+
+/// The calls held for the snapshot, and a turn to stop while one is held.
+#[derive(Default)]
+struct Holds(AtomicUsize, OnceLock<Arc<LiveTurn>>);
 
 impl Cards {
     fn all(&self) -> Vec<Value> {
@@ -70,6 +75,13 @@ impl Cards {
 
 impl TurnHost for Cards {
     fn before_start(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn before_change(&self) -> BoxFuture<'_, ()> {
+        self.1.0.fetch_add(1, Ordering::SeqCst);
+        if let Some(turn) = self.1.1.get() {
+            turn.abort();
+        }
         Box::pin(std::future::ready(()))
     }
     fn event(&self, _: Value) {}
@@ -1510,4 +1522,58 @@ async fn an_input_edited_in_a_card_is_judged_again() {
             }
         }
     }
+}
+
+/// ADR-0144: an allowed call that can change the checkout waits for the turn's
+/// first snapshot. The commands here are only read by the gate, never run.
+#[tokio::test]
+async fn only_an_allowed_change_waits_for_the_snapshot() {
+    let f = Fixture::new();
+    let held = || f.cards.1.0.load(Ordering::SeqCst);
+    let file = format!("{}/a", f.root);
+    let write = json!({"file_path": file, "content": "x"});
+    let allowed = |r: &PermissionResult| matches!(r, PermissionResult::Allow { .. });
+    let reads = [
+        ("Read", json!({"file_path": file})),
+        ("Grep", json!({"pattern": "x"})),
+        ("Bash", json!({"command": "ls"})),
+        (
+            "Agent",
+            json!({"subagent_type": "implementer", "prompt": "x"}),
+        ),
+    ];
+    let changes = [
+        ("Write", write.clone()),
+        ("Bash", json!({"command": "npm install"})),
+        ("Bash", json!({"command": "echo x > a.txt"})),
+    ];
+    for (tool, input) in reads {
+        let out = f
+            .gate("auto", None, true)
+            .decide(call(tool, input, None))
+            .await;
+        assert!(allowed(&out), "{tool}");
+        assert_eq!(held(), 0, "{tool}");
+    }
+    for (n, (tool, input)) in changes.into_iter().enumerate() {
+        let out = f
+            .gate("auto", None, true)
+            .decide(call(tool, input, None))
+            .await;
+        assert!(allowed(&out), "{tool}");
+        assert_eq!(held(), n + 1, "{tool}");
+    }
+    let asked = f.gate_in("ask", "auto", None, true);
+    let out = asked.decide(call("Write", write.clone(), None)).await;
+    assert!(!allowed(&out));
+    assert_eq!(held(), 3, "a denied call waited");
+
+    // Stopped while held: the call is not run.
+    assert!(f.cards.1.1.set(f.turn.clone()).is_ok());
+    let out = f
+        .gate("auto", None, true)
+        .decide(call("Write", write, None))
+        .await;
+    assert!(!allowed(&out));
+    assert_eq!(held(), 4);
 }

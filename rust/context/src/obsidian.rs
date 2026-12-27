@@ -1,6 +1,7 @@
 //! The project folder as an Obsidian vault (`obsidian-vault.ts`,
 //! `obsidian-mcp.ts`). Nothing is written through a link out of the project.
 
+use marvin_base::spawn::StartAsync as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -261,7 +262,14 @@ impl Server {
         let folder = stage.to_string_lossy().into_owned();
         let args = ["export", "obsidian", "--dir", folder.as_str()];
         let failed = format!("Command failed: {program} {}", args.join(" "));
-        let mut command = tokio::process::Command::new(&program);
+        let mut command = tokio::process::Command::from(marvin_base::spawn::command(
+            &program,
+            self.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.as_str()),
+        ));
         command
             .args(args)
             .current_dir(&self.cwd)
@@ -271,7 +279,7 @@ impl Server {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        match tokio::time::timeout(EXPORT_LIMIT, command.status()).await {
+        match tokio::time::timeout(EXPORT_LIMIT, command.start_status()).await {
             Ok(Ok(status)) if status.success() => {}
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(graphify::MISSING_HINT.to_string());

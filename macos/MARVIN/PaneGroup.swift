@@ -10,7 +10,7 @@
 //   - while a filter is active a closed group shows its matches (a search that
 //     hides its own results behind a chevron looks broken);
 //   - an empty group draws nothing, not a header over nothing (the caller
-//     simply does not make one — `InstalledGrouping` drops them);
+//     simply does not make one — `LibraryPlan` drops them);
 //   - collapsing is instant, not animated: a height transition inside a mounted
 //     pane slot re-lays out the whole sidebar (ADR-0062). Only the chevron turns.
 

@@ -5,6 +5,7 @@
 //! The model is offered no tools, no MCP server and no hook, as in the
 //! original since 1.4.4: the prompt holds a diff from the repository.
 
+use marvin_base::spawn::StartAsync as _;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -131,7 +132,9 @@ fn timeout_of(host: &Host) -> Duration {
 
 async fn run_cli(host: &Host<'_>, root: &str, prompt: &str, model: &str) -> Ran {
     marvin_claude::refuse_real_program_under_test(&host.executable);
-    let spawned = tokio::process::Command::new(&host.executable)
+    let mut claude =
+        tokio::process::Command::from(marvin_base::spawn::command(&host.executable, None));
+    let spawned = claude
         .args(cli_args(prompt, model))
         .current_dir(root)
         .env_clear()
@@ -140,7 +143,7 @@ async fn run_cli(host: &Host<'_>, root: &str, prompt: &str, model: &str) -> Ran 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn();
+        .start();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {

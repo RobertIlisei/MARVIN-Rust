@@ -144,6 +144,9 @@ fn setup_patch(made: &Prepared) -> Value {
     if !made.setup.not_applied.is_empty() {
         out["notApplied"] = made.setup.not_applied.clone().into();
     }
+    if made.setup.git_unanswered {
+        out["gitUnanswered"] = true.into();
+    }
     out
 }
 
@@ -410,6 +413,7 @@ impl Followups {
             Some("discard") => {
                 let out = self.trees.discard_worktree(work_dir, &slug).await;
                 if let Ok((false, message)) | Err(message) = out {
+                    let _ = self.trees.reopen_session_record(work_dir, session);
                     return stop(Reply::json(
                         409,
                         &json!({"error": message, "code": "discard-failed"}),

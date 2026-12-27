@@ -694,6 +694,7 @@ dependencies = [
 name = "marvin-claude"
 version = "0.1.0"
 dependencies = [
+ "marvin-base",
  "rustix",
  "serde_json",
  "tokio",
@@ -858,6 +859,7 @@ name = "marvin-policy"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "marvin-base",
  "regex",
  "serde",
  "serde_json",

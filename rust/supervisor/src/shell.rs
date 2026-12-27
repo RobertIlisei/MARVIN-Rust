@@ -2,6 +2,7 @@
 //! commands the user wrote and approved on a card. No model writes or edits
 //! them. Each runs in its own process group, which is killed as a whole.
 
+use marvin_base::spawn::StartAsync as _;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -41,7 +42,7 @@ impl Outcome {
 
 fn command(project_dir: &str, cwd: &str, line: &str) -> Command {
     let env = setup::read_setup_config(project_dir).env;
-    let mut command = Command::new("/bin/sh");
+    let mut command = Command::from(marvin_base::spawn::command("/bin/sh", None));
     command
         .args(["-c", line])
         .current_dir(cwd)
@@ -119,7 +120,7 @@ async fn run(
         out.aborted = true;
         return out;
     }
-    let mut child = match command.spawn() {
+    let mut child = match command.start() {
         Ok(child) => child,
         Err(why) => return Outcome::failed(why.to_string()),
     };

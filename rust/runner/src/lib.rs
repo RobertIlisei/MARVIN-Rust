@@ -1,6 +1,8 @@
 //! The runner: one turn of the `claude` program behind MARVIN's gate, as
 //! `sdk-runner.ts` runs it.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod acts;
 pub mod audit;
 pub mod baseline;

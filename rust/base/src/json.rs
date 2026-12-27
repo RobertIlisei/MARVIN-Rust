@@ -9,7 +9,59 @@ use crate::js;
 /// (a lone surrogate, nesting deeper than 128, a number beyond `f64`) is also
 /// nothing: the caller then treats it like a damaged document.
 pub fn parse(text: &str) -> Option<Value> {
-    serde_json::from_str(text).ok()
+    serde_json::from_str(text)
+        .ok()
+        .or_else(|| serde_json::from_str(&repaired(text)?).ok())
+}
+
+/// `text` without what `JSON.parse` takes and a `Value` cannot hold: half a
+/// surrogate pair becomes U+FFFD, a number past `f64` becomes `null` (what the
+/// original writes back for it). Nothing when there is neither.
+fn repaired(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let unit = |at: usize| {
+        let hex = b.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut out = String::new();
+    let (mut done, mut i, mut quoted) = (0, 0, false);
+    while i < b.len() {
+        let (end, with) = match b[i] {
+            b'"' => {
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            b'\\' if quoted => match unit(i) {
+                Some(0xD800..0xDC00) if matches!(unit(i + 6), Some(0xDC00..0xE000)) => {
+                    i += 12;
+                    continue;
+                }
+                Some(0xD800..0xE000) => (i + 6, "\\ufffd"),
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            },
+            b'-' | b'0'..=b'9' if !quoted => {
+                let number = |c: &u8| matches!(c, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9');
+                let end = i + b[i..].iter().take_while(|c| number(c)).count();
+                if !text[i..end].parse::<f64>().is_ok_and(f64::is_infinite) {
+                    i = end;
+                    continue;
+                }
+                (end, "null")
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&text[done..i]);
+        out.push_str(with);
+        (done, i) = (end, end);
+    }
+    (done > 0).then(|| out + &text[done..])
 }
 
 /// An array index, which JavaScript lists before every other key.
@@ -179,5 +231,24 @@ mod tests {
             stringify_pretty(&parse(r#"{"a":[1,{}]}"#).unwrap_or_default()),
             "{\n  \"a\": [\n    1,\n    {}\n  ]\n}"
         );
+    }
+}
+
+#[cfg(test)]
+mod repaired_tests {
+    use super::parse;
+
+    #[test]
+    fn what_only_javascript_holds_is_still_read() {
+        let v = parse(
+            r#"{"a":"cut \ud83d","b":"\udc00x","c":1e400,"d":"\ud83d\ude00 \\ud800","e":-1e999}"#,
+        )
+        .expect("read");
+        assert_eq!(v["a"], "cut \u{fffd}");
+        assert_eq!(v["b"], "\u{fffd}x");
+        assert!(v["c"].is_null() && v["e"].is_null());
+        assert_eq!(v["d"], "\u{1f600} \\ud800");
+        assert_eq!(parse("{broken"), None);
+        assert_eq!(parse(r#""\ud800" x"#), None);
     }
 }

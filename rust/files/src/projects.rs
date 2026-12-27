@@ -80,14 +80,6 @@ fn active_file(data: &DataDir) -> std::path::PathBuf {
     data_dir(data).join("active-project.json")
 }
 
-/// Whether a registry file holds what this reader cannot read (it may still be
-/// JSON to JavaScript), so that the original should be asked instead.
-pub fn unreadable(data: &DataDir) -> bool {
-    [data.projects(), active_file(data)]
-        .iter()
-        .any(|p| matches!(read_json(p), Stored::Broken))
-}
-
 /// The whole file, or `{ projects: [] }`.
 fn read_projects_file(data: &DataDir) -> Map<String, Value> {
     data_dir(data);
@@ -129,42 +121,26 @@ fn write(path: &Path, content: &str) -> Result<(), Thrown> {
 
 fn write_projects_file(data: &DataDir, file: &Map<String, Value>) -> Result<(), Thrown> {
     let text = json::stringify_pretty(&Value::Object(file.clone()));
+    fsx::keep_unreadable(&data.projects(), |v| v["projects"].is_array());
     write(&data.projects(), &text)
-}
-
-/// A property of a record; reading one of `null` throws.
-fn field<'a>(record: &'a Value, name: &str) -> Result<Option<&'a Value>, Thrown> {
-    match record {
-        Value::Null => Err(Thrown(format!(
-            "TypeError: Cannot read properties of null (reading '{name}')"
-        ))),
-        other => Ok(other.get(name)),
-    }
-}
-
-/// `lastUsedAt ?? createdAt`.
-fn last_used(record: &Value) -> Result<Option<&Value>, Thrown> {
-    Ok(match field(record, "lastUsedAt")? {
-        None | Some(Value::Null) => field(record, "createdAt")?,
-        some => some,
-    })
 }
 
 /// Newest-used first, falling back to `createdAt`.
 pub fn list_projects(data: &DataDir) -> Result<Vec<Value>, Thrown> {
     let file = read_projects_file(data);
-    let records = records(&file);
-    if records.len() < 2 {
-        return Ok(records.to_vec());
-    }
-    let mut keyed = Vec::with_capacity(records.len());
-    for record in records {
-        let Some(Value::String(key)) = last_used(record)? else {
-            return Err(Thrown(
-                "TypeError: bLast.localeCompare is not a function".into(),
-            ));
-        };
-        keyed.push((key.as_str(), record));
+    let mut keyed = Vec::new();
+    for record in records(&file) {
+        // It stays in the file; it is only not a project.
+        if record.get("workDir").and_then(Value::as_str).is_none() {
+            eprintln!(
+                "[projects] a record with no folder is skipped: {}",
+                record.get("id").unwrap_or(&Value::Null)
+            );
+            continue;
+        }
+        let used = record.get("lastUsedAt").filter(|v| !v.is_null());
+        let used = used.or_else(|| record.get("createdAt"));
+        keyed.push((used.and_then(Value::as_str).unwrap_or_default(), record));
     }
     keyed.sort_by(|a, b| js::locale_compare(b.0, a.0));
     Ok(keyed.into_iter().map(|(_, r)| r.clone()).collect())
@@ -172,7 +148,7 @@ pub fn list_projects(data: &DataDir) -> Result<Vec<Value>, Thrown> {
 
 /// `resolve(workDir)` of a stored record, from the original's own folder.
 pub fn resolved_work_dir(ctx: &Ctx, record: &Value) -> Result<String, Thrown> {
-    match field(record, "workDir")? {
+    match record.get("workDir") {
         Some(Value::String(dir)) => Ok(nodefs::resolve(&ctx.server_dir, dir)),
         _ => Err(Thrown(
             "TypeError: The \"paths[0]\" argument must be of type string".into(),
@@ -200,14 +176,14 @@ pub fn validate_project_cwd(
     Ok(Err((403, "workDir is not a registered project")))
 }
 
-fn has_id(record: &Value, id: &Value) -> Result<bool, Thrown> {
-    Ok(json::strict_eq(field(record, "id")?, Some(id)))
+fn has_id(record: &Value, id: &Value) -> bool {
+    json::strict_eq(record.get("id"), Some(id))
 }
 
 /// `getProject(id)`; `id` is whatever the file or the request held.
 pub fn get_project(data: &DataDir, id: &Value) -> Result<Option<Value>, Thrown> {
     for record in records(&read_projects_file(data)) {
-        if has_id(record, id)? {
+        if has_id(record, id) {
             return Ok(Some(record.clone()));
         }
     }
@@ -232,7 +208,7 @@ pub fn add_project(data: &DataDir, name: Option<&Value>, work_dir: &str) -> Resu
     let wanted = Value::from(id.clone());
     let mut found = None;
     for (i, record) in list.iter().enumerate() {
-        if has_id(record, &wanted)? {
+        if has_id(record, &wanted) {
             found = Some(i);
             break;
         }
@@ -277,7 +253,7 @@ pub fn remove_project(data: &DataDir, id: &str) -> Result<bool, Thrown> {
     let before = records(&file).len();
     let mut kept = Vec::with_capacity(before);
     for record in records(&file) {
-        if !has_id(record, &wanted)? {
+        if !has_id(record, &wanted) {
             kept.push(record.clone());
         }
     }
@@ -299,7 +275,7 @@ pub fn touch_project(data: &DataDir, id: &str) -> Result<(), Thrown> {
     let wanted = Value::from(id);
     let mut list = records(&file).to_vec();
     for record in &mut list {
-        if has_id(record, &wanted)? {
+        if has_id(record, &wanted) {
             if let Some(map) = record.as_object_mut() {
                 map.insert("lastUsedAt".into(), js::now_iso().into());
             }
@@ -320,6 +296,7 @@ pub fn active_project_id(data: &DataDir) -> Value {
 
 fn write_active(data: &DataDir, id: &Value) -> Result<(), Thrown> {
     let text = json::stringify_pretty(&value!({ "projectId": id }));
+    fsx::keep_unreadable(&active_file(data), Value::is_object);
     write(&active_file(data), &text)
 }
 

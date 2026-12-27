@@ -1,6 +1,7 @@
 //! `execFile` as Node runs it: arguments as a list, a time limit, a cap on the
 //! output, and its error texts, which reach the model.
 
+use marvin_base::spawn::StartAsync as _;
 use std::io;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -109,7 +110,13 @@ pub fn signal(child: &Child, what: Signal) {
 }
 
 pub fn command(program: &str, args: &[String], env: &[(String, String)]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = Command::from(marvin_base::spawn::command(
+        program,
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str()),
+    ));
     command
         .args(args)
         .env_clear()
@@ -144,7 +151,7 @@ pub async fn run(run: Run<'_>) -> Result<Output, Failure> {
         command.current_dir(cwd);
     }
     let mut child = command
-        .spawn()
+        .start()
         .map_err(|e| spawn_failure(run.program, &e))?;
     drop(child.stdin.take());
     let out: Buffer = Arc::default();

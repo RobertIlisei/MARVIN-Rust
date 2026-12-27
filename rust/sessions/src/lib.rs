@@ -2,6 +2,8 @@
 //! the runtime's session units. Nothing here holds a running turn: what only
 //! the process that runs turns knows is handed in by the caller.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod activity;
 pub mod attention;
 pub mod close;

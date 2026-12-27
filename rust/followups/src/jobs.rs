@@ -6,6 +6,7 @@
 //! (`marvin_policy::gate::as_shell_call`); the two path refusals below are the
 //! second line the original keeps.
 
+use marvin_base::spawn::StartAsync as _;
 use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -220,6 +221,7 @@ impl Jobs {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = json::stringify_pretty(&json!({ "jobs": jobs }));
+        fsx::keep_unreadable(&path, |v| v["jobs"].is_array());
         if let Err(why) = fsx::write_atomic(&path, text) {
             warn(&format!(
                 "[background-jobs] the ledger was not saved: {why}"
@@ -333,7 +335,7 @@ impl Jobs {
         args.pop();
         args.push(format!("trap : EXIT\n{command}"));
         args.push(self.job_marker(&id));
-        let mut spawn = Command::new(&program);
+        let mut spawn = Command::from(marvin_base::spawn::command(&program, None));
         spawn
             .args(&args)
             .current_dir(&cwd)
@@ -348,7 +350,7 @@ impl Jobs {
             };
         }
         let mut child = spawn
-            .spawn()
+            .start()
             .map_err(|e| refuse(format!("spawn failed: {e}")))?;
         let pid = child.id().and_then(|p| i32::try_from(p).ok()).unwrap_or(-1);
         let output = Arc::new(Mutex::new(Output::default()));
@@ -803,9 +805,9 @@ fn is_running(state: &State, job: &Value) -> bool {
 }
 
 async fn run(program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
+    let mut command = Command::from(marvin_base::spawn::command(program, None));
     command.args(args).env("LC_ALL", "C").kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(2), command.output())
+    let out = tokio::time::timeout(Duration::from_secs(2), command.start_output())
         .await
         .ok()?
         .ok()?;

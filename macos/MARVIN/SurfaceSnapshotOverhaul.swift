@@ -268,7 +268,7 @@ enum OverhaulFixtures {
                     content: "---\nname: pr-review\n---\n\n# Pre-landing review\n\n- Read the diff.\n- Name every boundary path.\n"))
             },
             live("skills-source-sheet", "Skills: set source sheet", [520]) {
-                SkillsPane().bindSourceSheet(.init(name: "pr-review", scope: "user-global"))
+                SkillsPane().bindSourceSheet(.init(name: "pr-review", scope: "user-global", project: nil))
             },
         ]
         if let s = decode(SkillsIndexResponse.DiscoveredSuggestion.self, suggestion) {

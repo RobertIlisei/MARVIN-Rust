@@ -6,6 +6,8 @@
 //! is created, changed or adopted only by the verbs the user's click reaches;
 //! a run never touches `rules.json`.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod actions;
 pub mod audit;
 pub mod audit_supervisor;

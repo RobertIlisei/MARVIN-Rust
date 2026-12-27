@@ -1,6 +1,8 @@
 //! The binary against a stand-in original, with `HOME` in a temporary folder.
 #![allow(clippy::unwrap_used)]
 
+mod guard;
+
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -55,7 +57,7 @@ fn free_port() -> u16 {
 
 fn command(world: &World, port: u16, original: u16, extra: &[(&str, &str)]) -> Command {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-original.js");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_marvin-engine"));
+    let mut command = guard::engine();
     command
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap())

@@ -1,7 +1,8 @@
 //! `keep-awake.ts`: one `caffeinate -i` from the first live turn to the end of
 //! the last one, counted, and dying with this process.
 
-use std::process::{Command, Stdio};
+use marvin_base::spawn::Start as _;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use marvin_base::js;
@@ -98,12 +99,12 @@ impl KeepAwake {
     }
 
     fn start(&self, state: &mut State) {
-        let spawned = Command::new(&self.settings.program)
+        let spawned = marvin_base::spawn::command(&self.settings.program, None)
             .args(["-i", "-w", &self.settings.own_pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .start();
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {

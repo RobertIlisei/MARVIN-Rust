@@ -6,6 +6,8 @@
 //!
 //! Start at [`gate::classify_tool_call`].
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod env;
 mod js;
 mod posix;

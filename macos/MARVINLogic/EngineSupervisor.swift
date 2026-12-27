@@ -47,6 +47,11 @@ public final class EngineSupervisor {
         self.onState = onState
     }
 
+#if MARVIN_RUST
+    /// The running child, for the record that lets a later launch stop it.
+    public var processID: Int32? { process?.processIdentifier }
+#endif
+
     /// Spawn now, on the calling thread. No-op unless stopped.
     public func start() {
         guard state == .stopped else { return }

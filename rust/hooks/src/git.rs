@@ -1,6 +1,7 @@
 //! The git calls the commit rules make, each with the original's time limit, at
 //! most four at once.
 
+use marvin_base::spawn::StartAsync as _;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ pub(crate) async fn status(
     limit_ms: u64,
 ) -> Result<String, Option<i32>> {
     let _permit = cap.acquire().await.map_err(|_| None)?;
-    let mut child = Command::new("git")
+    let mut child = Command::from(marvin_base::spawn::command("git", None))
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -28,7 +29,7 @@ pub(crate) async fn status(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()
+        .start()
         .map_err(|_| None)?;
     let out = child.stdout.take().ok_or(None)?;
     let work = async move {

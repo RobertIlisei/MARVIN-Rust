@@ -124,6 +124,7 @@ fn write_notices(work_dir: &str, notices: &[Notice]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    marvin_base::fsx::keep_unreadable(&path, Value::is_array);
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let value = serde_json::to_value(notices).map_err(io::Error::other)?;

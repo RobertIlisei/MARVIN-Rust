@@ -1,5 +1,6 @@
 //! `GET /api/health`, ported: auth, the installed `claude`, the default model.
 
+use marvin_base::spawn::StartAsync as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use marvin_policy::exec::command_on;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::models::{self, AuthConfig, ModelState};
+use crate::models::AuthConfig;
 use crate::proxy;
 use crate::routes::{Answer, App, Behind, NEXT_VARY, json_response};
 
@@ -27,7 +28,6 @@ const NO_CREDENTIALS: &str = "No credentials configured. Run `claude auth login`
 #[derive(Default)]
 pub struct HealthState {
     claude: Mutex<Option<String>>,
-    pub models: ModelState,
 }
 
 /// Trimmed, and one pair of surrounding quotes removed.
@@ -132,7 +132,7 @@ pub async fn output(program: &str, args: &[&str], path: &str) -> Option<String> 
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(5), command.output())
+    let out = tokio::time::timeout(Duration::from_secs(5), command.start_output())
         .await
         .ok()?
         .ok()?;
@@ -158,6 +158,12 @@ async fn claude_binary(config: &Config, cache: &Mutex<Option<String>>) -> Option
         return Some(found);
     }
     let exists = |p: &str| std::path::Path::new(p).exists();
+    // The separate app runs only the program in its bundle (RUST-013).
+    if config.app {
+        return std::env::var("MARVIN_RUST_CLAUDE")
+            .ok()
+            .filter(|p| exists(p));
+    }
     let pinned = std::env::var("MARVIN_CLAUDE_BIN").unwrap_or_default();
     let pinned = pinned.trim();
     let mut best: Option<(String, Option<[u64; 3]>)> = None;
@@ -197,12 +203,27 @@ async fn claude_binary(config: &Config, cache: &Mutex<Option<String>>) -> Option
     found
 }
 
+/// The model a turn would use, and whether the provider's list names it.
+async fn default_model(config: &Config) -> (String, bool) {
+    let (config, handle) = (config.clone(), tokio::runtime::Handle::current());
+    tokio::task::spawn_blocking(move || {
+        crate::settings::with_ctx(&config, handle, |ctx| {
+            (
+                marvin_settings::models::resolve_default_model(ctx),
+                marvin_settings::models::default_model_is_live(ctx),
+            )
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
 pub fn route(app: Arc<App>, _: request::Parts, _: Bytes) -> Answer {
     Box::pin(async move {
         let config = &app.config;
         let auth = auth(config);
         let binary = claude_binary(config, &app.health.claude).await;
-        let (model, live) = models::default_model(config, &app.health.models).await;
+        let (model, live) = default_model(config).await;
         // Where the turns run. The original's heap is the one that can run out.
         let memory = match (&app.behind, app.child()) {
             (Behind::Rust(service), _) => Some(service.memory.state()),

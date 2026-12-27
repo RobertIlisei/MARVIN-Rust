@@ -1,6 +1,8 @@
 //! The small units every ported slice needs: JavaScript's string, JSON and date
 //! behaviour, Node's file errors, the data folder and the project list.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod async_lock;
 pub mod file_lock;
 pub mod fsx;
@@ -13,4 +15,5 @@ pub mod paths;
 pub mod proc;
 pub mod projects;
 pub mod sha1;
+pub mod spawn;
 pub mod tz;

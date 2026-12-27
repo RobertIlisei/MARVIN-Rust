@@ -92,7 +92,12 @@ fn find(folder: &Path, prefix: &str) -> Result<PathBuf, String> {
 /// program. Next's standalone tree lacks the link the SDK finds the program
 /// through; the app's `scripts/bundle-sidecar.sh` adds the same one.
 pub fn prepare(fixture: &Fixture, repo: &Path) -> Result<(), String> {
-    let built = repo.join("sidecar/.next/standalone");
+    // A built MARVIN.app carries the same tree. It is copied, never touched.
+    let built = if repo.extension().is_some_and(|e| e == "app") {
+        repo.join("Contents/Resources/sidecar")
+    } else {
+        repo.join("sidecar/.next/standalone")
+    };
     if !built.join("sidecar/server.js").exists() {
         return Err("build the original first: (cd sidecar && next build)".into());
     }
@@ -288,8 +293,9 @@ impl Running {
             .and_then(rustix::process::Pid::from_raw)
     }
 
-    /// `hard` is SIGKILL to the engine alone, as a crash; otherwise SIGTERM and,
-    /// three seconds later, SIGKILL, as the app does.
+    /// `hard` is SIGKILL to the engine alone, as a crash; otherwise SIGTERM to
+    /// the engine alone, as the app does, and three seconds later SIGKILL to
+    /// whatever of its group is left.
     pub fn stop(mut self, hard: bool) {
         let Some(group) = self.group() else { return };
         if hard {
@@ -297,7 +303,7 @@ impl Running {
             let _ = self.child.wait();
             return;
         }
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+        let _ = rustix::process::kill_process(group, rustix::process::Signal::TERM);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
             if matches!(self.child.try_wait(), Ok(Some(_)))

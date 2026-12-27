@@ -15,6 +15,9 @@
 // the UI (keeping the note is a side-effect, not a barrier to
 // continuing the conversation).
 
+#if MARVIN_RUST
+import MARVINLogic
+#endif
 import Foundation
 
 enum MemoryLog {
@@ -28,7 +31,12 @@ enum MemoryLog {
         let url = URL(fileURLWithPath: workDir)
             .appendingPathComponent(".marvin", isDirectory: true)
             .appendingPathComponent("session-notes.md")
+#if MARVIN_RUST
+        if ProjectOwnership.foreign(workDir) != nil { return false }
         let dir = url.deletingLastPathComponent()
+#else
+        let dir = url.deletingLastPathComponent()
+#endif
         do {
             try FileManager.default.createDirectory(
                 at: dir,

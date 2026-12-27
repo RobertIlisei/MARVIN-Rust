@@ -181,6 +181,8 @@ pub fn patch_roles_as(ctx: &Ctx, body: &Value, runs_supervisor: bool) -> Reply {
 pub const AUTH_MAX_BYTES: f64 = 8192.0;
 
 pub fn get_auth(ctx: &Ctx) -> Reply {
+    // Opened after `claude auth login`: the next turn asks for the models again.
+    models::forget_failures(ctx);
     ok(auth::payload(ctx))
 }
 

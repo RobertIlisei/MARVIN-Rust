@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use marvin_base::{git, js, proc};
@@ -67,7 +66,7 @@ pub fn resolution_notice_text(
 }
 
 fn branch_files(work_dir: &Path, branch: &str, base: &str) -> HashSet<String> {
-    let mut command = Command::new("git");
+    let mut command = marvin_base::spawn::command("git", None);
     command
         .args(["diff", "--name-only", &format!("{base}..{branch}")])
         .current_dir(work_dir);

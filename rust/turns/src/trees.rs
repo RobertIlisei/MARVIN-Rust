@@ -1,17 +1,26 @@
 //! The turn core's view of `marvin-trees`: what the chat route does about a
 //! tab's tree, and the snapshot around a turn.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use marvin_base::js;
 use marvin_trees::Trees;
 use marvin_trees::checkpoints::Key;
-use marvin_trees::rewind::Tab;
+use marvin_trees::rewind::{BEFORE_DEADLINE, Tab, user_has_hooks};
 use marvin_trees::rewind_git::Limits;
 use marvin_trees::worktrees::text;
 use serde_json::{Value, json};
 
 use crate::host::{BoxFuture, NewTree};
+
+/// The user's `settings.json`.
+fn user_settings() -> Option<PathBuf> {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude")))?;
+    Some(dir.join("settings.json"))
+}
 
 /// A prepared tree for the tab, and the telemetry of the chat route.
 async fn cut(
@@ -40,6 +49,9 @@ async fn cut(
     }
     if !report.not_applied.is_empty() {
         setup["notApplied"] = report.not_applied.clone().into();
+    }
+    if report.git_unanswered {
+        setup["gitUnanswered"] = true.into();
     }
     let mut event = json!({"kind": "worktree.session.created", "marvinSessionId": session,
         "slug": text(record, "slug"), "branch": text(record, "branch")});
@@ -117,15 +129,36 @@ impl crate::host::Trees for Trees {
                 project_id: project.into(),
                 session_id: session.into(),
             };
-            let id = self
-                .begin_turn_capture(&tab, turn, cwd, Limits::default())
-                .await;
+            // The user's own hooks can write without any call the gate holds:
+            // then, and only then, the turn waits here, and no longer than it
+            // used to.
+            let hooked = user_settings().is_some_and(|path| user_has_hooks(&path));
+            let mut limits = Limits::default();
+            if hooked {
+                limits.deadline = BEFORE_DEADLINE;
+            }
+            let id = self.begin_turn_capture(&tab, turn, cwd, limits).await;
+            if let (true, Some(id)) = (hooked, id) {
+                self.await_before_snapshot(id, std::future::pending()).await;
+            }
             id.map(Value::from)
         })
     }
 
     fn is_rewinding(&self, session: &str) -> bool {
         Trees::is_rewinding(self, session)
+    }
+
+    fn await_capture<'a>(
+        &'a self,
+        capture: Value,
+        stopped: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(id) = capture.as_u64() {
+                self.await_before_snapshot(id, stopped).await;
+            }
+        })
     }
 
     fn end_capture(&self, capture: Value) {

@@ -2,12 +2,15 @@
 //! rules that choose from it.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::MutexGuard;
 
-use marvin_base::js;
+use marvin_base::{fsx, js, json};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::auth::{self, Secret};
-use crate::{Ctx, HttpError, js_string};
+use crate::{Cache, Ctx, HttpError, js_string};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
@@ -339,8 +342,26 @@ fn js_compare(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// `listModels()`. The error never carries what was sent.
+/// `listModels()`: always asks, and what it learns is kept. The error never
+/// carries what was sent.
 pub fn list_models(ctx: &Ctx) -> ModelList {
+    let key = sign_in(ctx);
+    let list = fetch_models(ctx);
+    // A list asked for under another sign-in says nothing about this one.
+    if sign_in(ctx) == key {
+        let keep = catalogue(ctx.cache)
+            .0
+            .entry(key)
+            .or_default()
+            .remember(&list, js::now_ms());
+        if keep {
+            store_list(ctx, &list);
+        }
+    }
+    list
+}
+
+fn fetch_models(ctx: &Ctx) -> ModelList {
     let status = auth::anthropic_auth(ctx);
     let now = js::now_ms();
     let fetched_at = js::iso(now);
@@ -389,6 +410,10 @@ pub fn list_models(ctx: &Ctx) -> ModelList {
             Err(HttpError::Timeout) => return fallback("This operation was aborted".into()),
             Err(HttpError::Failed) => return fallback("fetch failed".into()),
         };
+        // A token that is refused is not kept for its five minutes.
+        if status == 401 || status == 403 {
+            auth::forget_host_token(ctx);
+        }
         if !(200..300).contains(&status) {
             return fallback(format!("anthropic /v1/models returned {status}"));
         }
@@ -411,21 +436,240 @@ pub fn list_models(ctx: &Ctx) -> ModelList {
 }
 
 const CACHE_TTL_MS: i64 = 10 * 60 * 1000;
+/// How long a failed refresh is remembered.
+const RETRY_MS: i64 = 60 * 1000;
 
-/// Only a live result is kept, ten minutes.
+/// The sign-ins seen and what is known of each one's list. In memory only.
+#[derive(Default)]
+pub(crate) struct Catalogue(HashMap<SignIn, Known>);
+
+/// A digest of a sign-in. Never logged or stored.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignIn([u8; 32]);
+
+#[derive(Default)]
+struct Known {
+    live: Option<(ModelList, i64)>,
+    failed: Option<(String, i64)>,
+    refreshing: bool,
+}
+
+impl Known {
+    fn due(&self, now: i64) -> bool {
+        !self.refreshing
+            && self
+                .failed
+                .as_ref()
+                .is_none_or(|(_, at)| now - at >= RETRY_MS)
+    }
+
+    /// `true` when the list is a live one worth keeping.
+    fn remember(&mut self, list: &ModelList, now: i64) -> bool {
+        if list.source == "anthropic-api" {
+            self.live = Some((list.clone(), now));
+            self.failed = None;
+            !list.models.is_empty()
+        } else {
+            self.failed = Some((list.error.clone().unwrap_or_default(), now));
+            false
+        }
+    }
+}
+
+/// The last live list, in the data folder. Nothing of the sign-in goes in it.
+const STORE_FILE: &str = "model-list.json";
+const STORE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The id ends up in the program's argv.
+fn is_stored_id(id: &str) -> bool {
+    id.len() <= 200
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/[]-".contains(c))
+}
+
+/// One stored entry, rebuilt from the fields we know. Never `live`: the account
+/// it was fetched with may not be this one.
+fn stored_model(raw: &Value) -> Option<Model> {
+    let id = raw["id"].as_str().filter(|id| is_stored_id(id))?;
+    let name = raw.get("displayName").filter(|v| v.is_string())?;
+    let tier = raw["tier"].as_str()?;
+    let tier = ["opus", "sonnet", "haiku", "other"]
+        .into_iter()
+        .find(|t| *t == tier)?;
+    let created = raw
+        .get("createdAt")
+        .filter(|v| v.is_null() || v.is_string())?;
+    let price = &raw["pricing"];
+    let pricing = (price["prompt"].is_string() && price["completion"].is_string()).then(|| {
+        let mut kept = Map::new();
+        for key in [
+            "prompt",
+            "completion",
+            "input_cache_read",
+            "input_cache_write",
+        ] {
+            if let Some(v) = price.get(key).filter(|v| v.is_string()) {
+                kept.insert(key.into(), v.clone());
+            }
+        }
+        Value::Object(kept)
+    });
+    Some(Model {
+        id: id.into(),
+        display_name: name.clone(),
+        tier,
+        created_at: created.clone(),
+        live: false,
+        context_window: raw.get("contextWindow").filter(|v| v.is_number()).cloned(),
+        pricing,
+    })
+}
+
+fn parse_store(text: &str) -> Option<(String, Vec<Model>)> {
+    let raw: Value = serde_json::from_str(text).ok()?;
+    if raw["version"].as_f64() != Some(1.0) {
+        return None;
+    }
+    let fetched_at = raw["fetchedAt"].as_str()?.to_string();
+    let models: Option<Vec<Model>> = raw["models"].as_array()?.iter().map(stored_model).collect();
+    models.filter(|m| !m.is_empty()).map(|m| (fetched_at, m))
+}
+
+/// The stored list, if there is one for the active provider. A file that is not
+/// ours is set aside.
+fn stored_list(ctx: &Ctx) -> Option<(String, Vec<Model>)> {
+    let path = ctx.data_file(STORE_FILE);
+    // A pipe, a device or a huge file is not read at all.
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > STORE_MAX_BYTES {
+        return None;
+    }
+    let text = fsx::read_text(&path).ok()?;
+    let Some(held) = parse_store(&text) else {
+        let mut aside = path.clone().into_os_string();
+        aside.push(format!(".damaged-{}", js::now_ms()));
+        let _ = std::fs::rename(&path, aside);
+        return None;
+    };
+    // Only OpenRouter ids carry a vendor prefix.
+    let slugs = active_provider(ctx) == "openrouter";
+    held.1
+        .iter()
+        .all(|m| m.id.contains('/') == slugs)
+        .then_some(held)
+}
+
+/// A failed write leaves the next start with only the built-in list.
+fn store_list(ctx: &Ctx, list: &ModelList) {
+    let models: Vec<Value> = list
+        .models
+        .iter()
+        .map(|m| {
+            let mut entry = m.to_json();
+            if let Some(entry) = entry.as_object_mut() {
+                entry.shift_remove("live");
+            }
+            entry
+        })
+        .collect();
+    let held = json!({ "version": 1, "fetchedAt": list.fetched_at, "models": models });
+    let path = ctx.data_file(STORE_FILE);
+    let _ = std::fs::create_dir_all(ctx.data_dir);
+    let _ = fsx::write_atomic(&path, format!("{}\n", json::stringify_pretty(&held)));
+}
+
+/// A digest of every sign-in that can be seen without asking the keychain.
+fn sign_in(ctx: &Ctx) -> SignIn {
+    let cfg = auth::read_config(ctx);
+    let cfg = cfg.as_ref();
+    let parts = json!([
+        cfg.map(|c| c.mode),
+        cfg.map(|c| c.provider),
+        cfg.and_then(|c| c.api_key.as_ref()).map(Secret::expose),
+        cfg.and_then(|c| c.saved_at.as_deref()),
+        ctx.var("CLAUDE_CODE_OAUTH_TOKEN"),
+        ctx.var("ANTHROPIC_API_KEY"),
+        auth::host_login_blocked(ctx),
+    ]);
+    SignIn(Sha256::digest(parts.to_string()).into())
+}
+
+fn catalogue<'a>(cache: &'a Cache) -> MutexGuard<'a, Catalogue> {
+    cache.models.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The user may have just signed in: the next read asks again.
+pub fn forget_failures(ctx: &Ctx) {
+    for known in catalogue(ctx.cache).0.values_mut() {
+        known.failed = None;
+    }
+}
+
+/// The list without waiting for it where it can be asked elsewhere: the last
+/// live one of this sign-in, else the built-in one, while at most one refresh
+/// runs for a list older than ten minutes. Where nothing can ask elsewhere it
+/// is asked here, with no lock held.
 pub fn list_models_cached(ctx: &Ctx) -> ModelList {
     let now = js::now_ms();
-    let mut cache = ctx.cache.models.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((list, at)) = cache.as_ref()
-        && now - at < CACHE_TTL_MS
-    {
-        return list.clone();
+    let key = sign_in(ctx);
+    let (held, mut failure, due) = {
+        let mut all = catalogue(ctx.cache);
+        let known = all.0.entry(key).or_default();
+        let fresh = known
+            .live
+            .as_ref()
+            .is_some_and(|(_, at)| now - at < CACHE_TTL_MS);
+        let due = !fresh && known.due(now);
+        known.refreshing |= due;
+        (
+            known.live.as_ref().map(|(list, _)| list.clone()),
+            known.failed.as_ref().map(|(error, _)| error.clone()),
+            due,
+        )
+    };
+    if due {
+        let asked = Asked(ctx.cache, key);
+        if !ctx.http.refresh_elsewhere(ctx, key) {
+            let list = list_models(ctx);
+            drop(asked);
+            if list.source == "anthropic-api" {
+                return list;
+            }
+            failure = list.error;
+        } else {
+            // The refresh that runs elsewhere takes the mark down.
+            std::mem::forget(asked);
+        }
     }
-    let list = list_models(ctx);
-    if list.source == "anthropic-api" {
-        *cache = Some((list.clone(), now));
+    held.unwrap_or_else(|| {
+        let (fetched_at, models) = stored_list(ctx)
+            .unwrap_or_else(|| (js::iso(now), fallback_models(active_provider(ctx))));
+        ModelList {
+            models,
+            source: "fallback",
+            error: Some(failure.unwrap_or_else(|| "the model list has not arrived yet".into())),
+            fetched_at,
+        }
+    })
+}
+
+/// Takes down the mark of a running refresh, also after a panic.
+struct Asked<'a>(&'a Cache, SignIn);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        if let Some(known) = catalogue(self.0).0.get_mut(&self.1) {
+            known.refreshing = false;
+        }
     }
-    list
+}
+
+/// The work of one refresh, for [`Http::refresh_elsewhere`]. Blocking.
+pub fn refresh_models(ctx: &Ctx, asked: SignIn) {
+    let _asked = Asked(ctx.cache, asked);
+    list_models(ctx);
 }
 
 /// `latestForTier` over a list already in hand.
@@ -525,4 +769,21 @@ pub fn calculate_estimated_cost(list: &ModelList, model_id: &str, usage: &Value)
         .pricing
         .as_ref()?;
     estimate_cost_from_pricing(pricing, usage)
+}
+
+#[cfg(test)]
+mod catalogue_tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_remembered_for_a_short_time_and_one_asks_at_a_time() {
+        let mut known = Known::default();
+        assert!(known.due(0));
+        known.refreshing = true;
+        assert!(!known.due(0));
+        known.refreshing = false;
+        known.failed = Some(("x".into(), 1000));
+        assert!(!known.due(1000 + RETRY_MS - 1));
+        assert!(known.due(1000 + RETRY_MS));
+    }
 }

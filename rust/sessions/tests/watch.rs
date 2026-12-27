@@ -430,6 +430,11 @@ fn every_way_a_close_can_go() {
     };
     assert_eq!(
         close(stuck, Discard, false, false),
-        want(409, "discard-failed", &["closed", "discard"], false)
+        want(
+            409,
+            "discard-failed",
+            &["closed", "discard", "reopen"],
+            false
+        )
     );
 }

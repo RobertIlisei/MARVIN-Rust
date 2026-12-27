@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -85,7 +84,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 fn run_git(work_dir: &str, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = marvin_base::spawn::command("git", None);
     command
         .args(args)
         .current_dir(work_dir)

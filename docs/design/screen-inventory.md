@@ -127,6 +127,7 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | About | AboutView | AboutView.swift | app menu | — | about |
 | Update available | UpdatePromptView | UpdatePromptView.swift | newer release | — | update-prompt |
 | Settings | SettingsView, AuthSettingsSection | SettingsView.swift, AuthSettingsSection.swift | ⌘, | General, Authentication, Permissions, Advanced | settings, settings-empty, settings-authentication, settings-authentication-empty, settings-permissions, settings-advanced |
+| Shared settings note (MARVIN Rust only) | SharedSettingsNote | RustAppViews.swift | top of Skills and Plugins | — | — |
 | Shell sandbox rows | CommandSandboxSettingsRows | CommandSandboxSettingsRows.swift | Settings ▸ Permissions | off, on, save failed, ignored folder | settings-permissions |
 | Remove credentials dialog | AuthSettingsSection | AuthSettingsSection.swift | Settings | — | X1 |
 | Layout popover, models dialog | LayoutPopoverContent, ModelsDialog | TopBarPopovers.swift | toolbar, footer | defaults, live models | topbar-layout-popover, topbar-layout-popover-empty, topbar-models-dialog, topbar-models-dialog-empty |
@@ -142,10 +143,10 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | Symbol search | SymbolSearchSheet | SymbolSearchSheet.swift | ⌘T | loading, results, none | symbol-search |
 | Run task palette | BuildTaskSheet | BuildTaskSheet.swift | ⇧⌘B | tasks, none | build-task |
 | Keyboard shortcuts | ShortcutsHelpSheet | ShortcutsHelpSheet.swift | Help | — | shortcuts-sheet |
-| Skills pane | SkillsPane | SkillsPane.swift | left rail | no project, error, empty, groups, selected, filtered | pane-skills, pane-skills-empty, panekit-skills, panekit-skills-default, panekit-skills-selected, panekit-skills-filtered, panekit-skills-nomatch, panekit-skills-empty, panekit-skills-error |
+| Skills pane | SkillsPane, on PaneLibrary | SkillsPane.swift, PaneLibrary.swift | left rail | no project, loading, error, stale, empty, one, 200, Installed, Updates, Suggested, detail, filtered | pane-skills, pane-skills-empty, panekit-skills, panekit-skills-selected, panekit-skills-problem, panekit-skills-failed, panekit-skills-updates, panekit-skills-updates-failed, panekit-skills-updates-idle, panekit-skills-suggested, panekit-skills-suggested-selected, panekit-skills-filtered, panekit-skills-nomatch, panekit-skills-one, panekit-skills-many, panekit-skills-empty, panekit-skills-error, panekit-skills-stale, panekit-skills-back, panekit-skills-stale, panekit-skills-loading |
 | Skills sheets (add, view, suggestion, source) | SkillsPane | SkillsPane.swift | row actions | — | skills-add-sheet, skills-view-sheet, skills-suggestion-sheet, skills-source-sheet |
-| Plugins pane | PluginsPane | PluginsPane.swift | left rail | error, empty, groups, selected, filtered | pane-plugins, pane-plugins-empty, panekit-plugins, panekit-plugins-default, panekit-plugins-selected, panekit-plugins-filtered, panekit-plugins-empty, panekit-plugins-error |
-| Plugin install sheet | PluginsPane | PluginsPane.swift | Install… | URL, pick list | plugins-install-sheet |
+| Plugins pane | PluginsPane, on PaneLibrary | PluginsPane.swift, PaneLibrary.swift | left rail | no project, loading, error, empty, 200, Installed, Updates, Browse, detail, filtered | pane-plugins, pane-plugins-empty, panekit-plugins, panekit-plugins-selected, panekit-plugins-hooks, panekit-plugins-updates, panekit-plugins-updates-idle, panekit-plugins-browse, panekit-plugins-browse-selected, panekit-plugins-browse-filtered, panekit-plugins-filtered, panekit-plugins-many, panekit-plugins-empty, panekit-plugins-error |
+| Plugin install sheet | PluginsPane | PluginsPane.swift | Add… | URL, pick list | plugins-install-sheet |
 | Practice pane | PracticePane | PracticePane.swift | left rail | findings, working, rules, runs, empty, error | pane-practice, pane-practice-empty, pane-practice-working, pane-practice-rules, panekit-practice, panekit-practice-default, panekit-practice-selected, panekit-practice-rules, panekit-practice-runs, panekit-practice-empty, panekit-practice-error |
 | Practice sheets and reset dialog | PracticePane | PracticePane.swift | row actions | fixed, dismiss, rule, fit, draft | practice-fixed-sheet, practice-dismiss-sheet, practice-rule-sheet, practice-fit-sheet, practice-draft-sheet; reset dialog X1 |
 | Backlog window | BacklogPanel, BacklogRowView, BacklogDetailView | BacklogPanel.swift, BacklogRowView.swift, BacklogDetailView.swift | chat header, strip | groups, selected, review, filtered, empty, no results | backlog-window, backlog-window-selected, backlog-window-review, backlog-window-filtered, backlog-window-status-groups, backlog-window-empty, backlog-window-no-results, backlog-detail |
@@ -166,7 +167,8 @@ Owned by area C if it must change again.
 | Theme, divider | MarvinDivider | MarvinTheme.swift | every surface |
 | Sheet header and footer, section label, badge, popover and floating panel | MarvinSheetHeader, MarvinSheetFooter, MarvinSectionLabel, MarvinBadge, PaletteSearchBar, PaletteFooter, PaletteMessage | SheetKit.swift | lane-sheet, file-new-entry, file-rename, notice-sheet, bottom-tab-strip |
 | Pane header, section header, disclosure, group | PaneHeader, PaneSectionHeader, PaneDisclosureHeader, PaneGroup, PaneNote | Pane*.swift | panekit-gallery |
-| Rows and lists | PaneListRow, PaneScrollList, PaneOverflowMenu | Pane*.swift | panekit-gallery |
+| Rows and lists | PaneListRow, PaneActionMenu, PaneScrollList, PaneOverflowMenu | Pane*.swift | panekit-gallery |
+| Library (Skills, Plugins) | PaneLibrary, PaneLibraryRow, PaneLibraryDetail, PaneAnthropicMark | PaneLibrary.swift | panekit-skills, panekit-plugins and their states |
 | Controls | PaneEnableToggle, PaneActionButton, InlineChipStyle | PaneControls.swift, InlineActionChip.swift | panekit-gallery |
 | Fields and filters | PaneSearchField, PaneFilterField, PaneFilterChips | Pane*.swift | panekit-gallery |
 | Notices and states | PaneNoticeStrip, PaneEmptyView, PaneLoadingView, SkeletonRows | PaneNoticeStrip.swift, PaneStateViews.swift, SkeletonRows.swift | panekit-gallery and each pane's empty state |
