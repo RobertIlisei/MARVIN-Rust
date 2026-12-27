@@ -15,12 +15,40 @@ in the [development log](./development-log.md). Current work is in the
 - A home folder with `$` in its name was not protected after a `cd` into it:
   `cd ~ && rm -rf .` was not refused, because the name was taken for something
   only a shell could fill in.
+- A target held in a variable that the same command line sets is now seen:
+  `d=~; rm -rf "$d"`, `export d=$HOME/x/..`, one variable through another, and
+  `$OLDPWD`. A value only a shell could tell is read as before.
+- A tab can no longer drive another MARVIN on the same machine: the control
+  routes on ports 3030, 3130 and 3131 are closed beside the tab's own, and so
+  are the supervisor folder and the engine lock in `~/.marvin` and
+  `~/.marvin-rust`.
 
 ### Changed
 
 - The test that runs what the gate calls read-only now runs a seeded sample on a
   developer's machine. The full set runs on CI and with `MARVIN_CANARY_FULL=1`,
   and on macOS for `main` and by hand.
+
+## [1.4.4] - 2026-12-27
+
+### Fixed
+
+- The "Generate" button for a commit message could use every tool. It was meant
+  to have none, but the setting used only said which tools need no question,
+  and questions were switched off. The model read the staged diff, which can
+  hold text somebody else wrote, with the shell, file editing and web access in
+  the project folder. It now has no tool, no MCP server and no permission
+  bypass, and your Claude hooks no longer run for this one call. Sign-in
+  settings are read as before.
+- The change review could lose an agent's edit: a look at the list between the
+  moment MARVIN saved a file's earlier text and the write forgot the file. It
+  was never offered for review, and a later edit took the agent's own text as
+  the earlier one. Listing no longer forgets anything; what was saved and never
+  written is dropped when the turn ends.
+- Rejecting a change in a tab whose worktree folder is gone is refused. It used
+  to create the folder again, with the file in it and no checkout.
+- The command check misread a home or project folder with `$&` or a similar mark
+  in its name, so deleting that folder was not recognised as such.
 
 ## [1.4.3] - 2026-12-27
 

@@ -174,7 +174,10 @@ function check(fn: string, args: any[], env: Env = pick(envs)) {
   if (queue.length >= 4000 || queued > 24_000_000) flush();
 }
 
-const repeat = (n: number, f: () => void) => {
+// POLICY_ONLY=assignments runs that block (and the fixed cases) alone.
+const ONLY = process.env.POLICY_ONLY;
+const repeat = (n: number, f: () => void, name?: string) => {
+  if (ONLY && name !== ONLY) return;
   for (let i = Math.ceil(n * SCALE); i > 0; i--) f();
 };
 
@@ -275,6 +278,24 @@ test("differential", () => {
     check("protectedPathDenial", [C.anyCommand(), { home: env.home }], env);
     check("toolPolicy", ["Bash", { command: C.anyCommand() }], env);
   });
+  // Commands that set the variables they then use.
+  repeat(40_000, () => {
+    const env = pick(envs);
+    const name = () => pick(["d", "e", "dir", "HOME", "OLDPWD", "_x", "d2"]);
+    const value = () => pick([
+      "~", "$HOME", "${HOME}", '"$HOME"', "'$HOME'", '"~"', "~/x", "$HOME/x/..", "/", "/usr", "/tmp/x", ".", "..", "", "x y", "$d", "$e", '"$d/.."', "$OLDPWD", "$PWD",
+      "$(mktemp -d)", "$(pwd)", "`pwd`", "a}b", "}", '"a"b', "${d:-x}", "$1", "~user", "*", "{a,b}", "$d$d$d$d$d$d$d$d$d", "é🙂", "a".repeat(rnd(3000)),
+    ]);
+    const lead = () => pick(["", "", "", "export ", "local ", "declare -x ", "readonly ", "typeset -r ", "then ", "do ", "{ ", "( ", "exportx ", "export= "]);
+    const set = () => `${lead()}${name()}${pick(["=", "=", "=", "=", "+="])}${value()}${pick(["", "", ` ${name()}=${value()}`, "}", ")"])}`;
+    const use = () => `${pick(["rm -rf", "mv", "rm", "cd", "find", "echo x >", "dd", "d=1 rm -rf"])} ${pick(['"$d"', "$d", "${d}", '"$e"', "$dir/.", "$d/*", "$OLDPWD", '"$HOME"', "'$d'", "$d$e", "$_x", "$d2", "$d -delete", "of=$d", "a$d", "\\$d", ".", "-"])}`;
+    const other = () => pick([
+      "cd ~", "cd /tmp", "cd \"$d\"", "read d", "while read -r e; do :; done", "unset d", "source x", ". ./x", "printf -v d x", "getopts a d", "for d in a b", "echo \"for e in\"", "bash -c 'd=~'", "x=$(d=/usr; echo)", "eval d=/", "f() { d=~; }", C.junk(8),
+    ]);
+    const command = Array.from({ length: 2 + rnd(6) }, () => pick([set, set, use, use, other])()).join(pick(["; ", " && ", "\n", " | ", " || ", " & "]));
+    if (chance(75)) check("protectedPathDenial", [command, { home: env.home }], env);
+    else check("toolPolicy", ["Bash", { command }], env);
+  }, "assignments");
   repeat(30_000, () => {
     check("siblingTreeDenial", [commandText(), { worktree: tree(), workDir: root(), home: HOME }]);
     check("mainTreeRedirect", [commandText(), root(), tree()]);

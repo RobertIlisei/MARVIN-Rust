@@ -711,3 +711,54 @@ fn links_on_disk_are_read_anew_at_each_decision() {
     symlink(format!("{root}/.marvin/notices.json"), &note).unwrap();
     assert_eq!(ask(), Decision::Deny);
 }
+
+/// Commands here are only ever read by the gate, never run.
+#[test]
+fn a_target_in_a_variable_the_line_sets_is_followed() {
+    let denied = |cmd: &str| protected_path_denial(cmd, "/Users/someone").unwrap_or(None);
+    for cmd in [
+        r#"d=~; rm -rf "$d""#,
+        r#"d=$HOME/x/..; rm -rf "$d""#,
+        r#"export d=~ && rm -rf "$d""#,
+        r#"a=1 d=~; rm -rf ${d}"#,
+        r#"d=$HOME; e=$d; rm -rf "$e""#,
+        r#"local d="$HOME"; mv "$d" /tmp/old"#,
+        r#"d=~; cd "$d" && rm -rf ."#,
+        r#"cd ~; cd /tmp; rm -rf "$OLDPWD""#,
+        r#"cd ~ && cd /tmp && d=$OLDPWD && rm -rf "$d""#,
+        r#"d=/usr; rm -rf $d/*"#,
+        r#"d=/usr; dd of=$d"#,
+        r#"d=~; find "$d" -delete"#,
+        r#"d=~; chmod -R 000 "$d""#,
+        r#"d=~; rsync --delete x/ "$d""#,
+        r#"if true; then d=~; fi; rm -rf "$d""#,
+        r#"bash -c 'd=~; rm -rf "$d"'"#,
+    ] {
+        assert!(denied(cmd).is_some(), "not refused: {cmd}");
+    }
+    let long = "x".repeat(2000);
+    let doubled = format!(r#"a={long}; b=$a$a$a$a; c=$b$b$b$b; rm -rf "$c$c$c$c""#);
+    for cmd in [
+        r#"rm -rf "$d"; d=~"#,
+        r#"d=~ rm -rf "$d""#,
+        r#"d='$HOME'; rm -rf "$d""#,
+        r#"d="~"; rm -rf "$d""#,
+        r#"d=~; d=$(mktemp -d); rm -rf "$d""#,
+        r#"d=~; d=/tmp/build; rm -rf "$d""#,
+        r#"d=~; a=1 d=/tmp/build; rm -rf "$d""#,
+        r#"d=~; read -r d; rm -rf "$d""#,
+        r#"d=~; unset d; rm -rf "$d""#,
+        r#"d=~; for d in a b; do rm -rf "$d"; done"#,
+        r#"d=~; d+=/build; rm -rf "$d""#,
+        r#"d=~; source ./env.sh; rm -rf "$d""#,
+        r#"d=~; rm -rf "$d/build""#,
+        r#"cd ~; d=; rm -rf "$d""#,
+        r#"d=$(pwd); rm -rf "$d""#,
+        r#"d=$HOME; rm -rf "${d:-build}/out""#,
+        &doubled,
+    ] {
+        assert_eq!(denied(cmd), None, "{cmd}");
+    }
+    let costly = format!("d=/{}; rm {}", "a".repeat(4000), "$d ".repeat(3000));
+    assert!(denied(&costly).is_some_and(|r| r.contains("too many parts")));
+}

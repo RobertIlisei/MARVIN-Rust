@@ -2,7 +2,9 @@
 # Each seed cut into independent parts of a few minutes, two at a time, one
 # line per finished part.
 #   sh rust/policy/difftest/parts.sh <out dir> <seed>...
-#   PARTS (8) per seed, SCALE (0.5) per seed, JOBS (2)
+#   PARTS (8) per seed, SCALE (0.5) per seed, JOBS (2), ONLY_PARTS (all)
+# Run again to resume: a part that has its report is not run again. A report is
+# of the code it was made with, so use a new folder after a change.
 set -eu
 cd "$(dirname "$0")/../../.."
 command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
@@ -18,10 +20,8 @@ cp "$(cd rust && cargo build --release -j 3 -p marvin-policy --example policy_ca
   sed -n 's/.*"executable":"\([^"]*policy_call[^"]*\)".*/\1/p' | tail -1)" "$POLICY_BIN"
 export POLICY_BIN
 for seed in "$@"; do
-  part=1
-  while [ "$part" -le "$parts" ]; do
-    echo "$seed $part"
-    part=$((part + 1))
+  for part in ${ONLY_PARTS:-$(seq 1 "$parts")}; do
+    [ -f "$out/seed$seed-part$part.json" ] || echo "$seed $part"
   done
 done | xargs -n 2 -P "${JOBS:-2}" sh -c '
   name="$1/seed$3-part$4"
