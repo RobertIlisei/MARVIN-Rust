@@ -165,6 +165,7 @@ line says which parts are built or were later amended.
 | [0148](./0148-browser-checks-leave-a-recording.md) | Browser checks leave a recording | Accepted | 2026-12-27 |
 | [0149](./0149-the-ui-standard-after-the-2026-12-overhaul.md) | The UI standard after the 2026-12 overhaul: one scale, AA-checked colour tokens, a shared sheet kit, every screen listed | Accepted | 2026-12-27 |
 | [0150](./0150-an-opt-in-sandbox-for-the-shell-commands.md) | An opt-in OS sandbox for the shell commands | Accepted | 2026-12-27 |
+| [0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md) | A mandate lets the supervisor act for the user, by category, and only the user can give one | Proposed | 2026-12-28 |
 
 ## Template
 
