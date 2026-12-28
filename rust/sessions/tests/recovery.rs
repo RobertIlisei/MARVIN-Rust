@@ -235,3 +235,29 @@ fn builds_a_resume_record_from_posture_and_tree() {
     assert!(prompt.contains("t-abc123") && prompt.contains("git status"));
     assert_ne!(record["id"], Value::Null);
 }
+
+#[test]
+fn a_process_ended_from_outside_is_an_interrupted_turn() {
+    for error in [
+        "Claude Code process terminated by signal SIGTERM",
+        "Claude Code process terminated by signal SIGKILL",
+    ] {
+        let got = classify_turn_failure(error, false);
+        assert!(got.interrupted, "{error}");
+        assert_eq!(got.error, INTERRUPTED_BY_SHUTDOWN_MESSAGE);
+    }
+    for error in [
+        "Turn killed (subprocess received SIGKILL — likely out-of-memory).",
+        "Claude Code process exited with code 137",
+    ] {
+        let got = classify_turn_failure(error, false);
+        assert!(got.interrupted, "{error}");
+        assert_eq!(got.error, error);
+    }
+    for error in [
+        "Claude Code process terminated by signal SIGSEGV",
+        "Claude Code process exited with code 1370",
+    ] {
+        assert!(!classify_turn_failure(error, false).interrupted, "{error}");
+    }
+}

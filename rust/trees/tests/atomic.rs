@@ -377,3 +377,50 @@ fn min_free_gb_is_a_number_in_range_or_nothing() {
         assert_eq!(read_setup_config(&repo.dir).min_free_gb, None, "{value}");
     }
 }
+
+/// An engine-wide limit, as the original's `git-slots.ts`.
+#[tokio::test]
+async fn at_most_two_git_processes_run_at_once() {
+    let (_temp, dir) = temp();
+    let log = format!("{dir}/log");
+    let shim = format!("{dir}/git");
+    fs::write(
+        &shim,
+        format!("#!/bin/sh\necho start >> '{log}'\nsleep 0.3\necho end >> '{log}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let git = marvin_trees::git::Git::new(vec![("PATH".into(), format!("{dir}:/usr/bin:/bin"))]);
+    let one = || git.raw(&dir, &["status"], marvin_trees::git::Opts::default());
+    let all = tokio::join!(one(), one(), one(), one(), one());
+    assert!(all.0.is_ok() && all.4.is_ok());
+    let (mut running, mut most) = (0, 0);
+    for line in fs::read_to_string(&log).unwrap().lines() {
+        running += if line == "start" { 1 } else { -1 };
+        most = most.max(running);
+    }
+    assert_eq!(most, 2);
+}
+
+#[tokio::test]
+async fn the_probe_time_limit_can_be_set_in_the_environment() {
+    let repo = repo();
+    let slow = "case \"$*\" in *--ignored*) exec sleep 4;; esac";
+    let _ = shimmed(&repo, slow, "0");
+    let dir = format!(
+        "{}/shim",
+        fs::canonicalize(repo.root.path()).unwrap().display()
+    );
+    let mut env = environment(&repo.dir);
+    for (key, value) in &mut env {
+        if key == "PATH" {
+            *value = format!("{dir}:{value}");
+        }
+    }
+    env.push(("MARVIN_GIT_PROBE_TIMEOUT_MS".into(), "200".into()));
+    let trees = repo.restarted(env);
+    let started = std::time::Instant::now();
+    assert!(trees.detect_setup(&repo.dir).await.is_none());
+    // The usual limit is five seconds.
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}

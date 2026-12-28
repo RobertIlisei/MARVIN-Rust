@@ -286,8 +286,28 @@ fn only_a_report_in_the_projects_audits_is_read() {
     ] {
         assert_eq!(audit::read_report(&work, &path), None, "{path}");
     }
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/x.md"), "deeper").unwrap();
+    fs::write(dir.join("x.txt"), "not a report").unwrap();
+    for name in ["sub/x.md", "x.txt"] {
+        let path = format!("{work}/.marvin/audits/{name}");
+        assert_eq!(audit::read_report(&work, &path), None, "{path}");
+    }
+    fs::remove_dir_all(dir.join("sub")).unwrap();
     assert_eq!(audit::list_reports(&work, Some("s")), [inside]);
     assert_eq!(audit::list_reports(&work, None).len(), 3);
+}
+
+#[test]
+fn an_audits_folder_that_leads_out_of_the_project_serves_nothing() {
+    let w = World::new();
+    let work = w.work(P).to_string_lossy().into_owned();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("s-1.md"), "elsewhere").unwrap();
+    fs::create_dir_all(w.work(P).join(".marvin")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), w.work(P).join(".marvin/audits")).unwrap();
+    let path = format!("{work}/.marvin/audits/s-1.md");
+    assert_eq!(audit::read_report(&work, &path), None);
 }
 
 #[test]
@@ -502,6 +522,19 @@ fn discovery_is_one_turn_with_no_tools_and_writes_one_cache_file() {
     let w = World::new();
     let work = w.work(P);
     fs::write(work.join("Cargo.toml"), "[package]\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["commit", "-q", "--allow-empty", "-m", "an invented subject"],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
     let answer = "<suggestion><name>Deploy Runbook!</name><description>d</description><rationale>r</rationale><suggestedBody>b</suggestedBody></suggestion>";
     let model = Fake::saying(answer);
     let dir = work.to_string_lossy().into_owned();
@@ -513,6 +546,11 @@ fn discovery_is_one_turn_with_no_tools_and_writes_one_cache_file() {
     assert_eq!(out["costCents"], 25);
     assert!(work.join(".marvin/discovered-skills.json").exists());
     let asked = model.asked.lock().unwrap();
+    assert!(
+        asked[0].0.contains("(last 1):\n  - an invented subject\n"),
+        "{}",
+        asked[0].0
+    );
     let options = &asked[0].1;
     assert_eq!(options.tools.as_deref(), Some(&[][..]));
     assert!(options.allowed_tools.is_empty());

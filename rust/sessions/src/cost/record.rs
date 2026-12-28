@@ -5,8 +5,7 @@ use marvin_base::{js, json};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CostFile, SIGNALS, account_signals, cumulative_delta, entries, inherited, non_neg, object_mut,
-    to_number,
+    CostFile, Ledger, SIGNALS, account_signals, cumulative_delta, inherited, non_neg, to_number,
 };
 use crate::transcript::Unreadable;
 
@@ -56,10 +55,7 @@ impl CostFile {
         }
         self.change(data, |file| {
             let entry = turn_entry(file, input, &sdk, id, at_ms);
-            // `read` leaves a list here.
-            if let Some(Value::Array(list)) = object_mut(file).get_mut("entries") {
-                list.push(entry.clone());
-            }
+            file.push(&entry);
             Ok((true, Some(entry)))
         })
     }
@@ -72,8 +68,8 @@ impl CostFile {
         at_ms: i64,
     ) -> Result<(), Unreadable> {
         self.change(data, |file| {
-            object_mut(file).insert(
-                "openRouter".into(),
+            file.set(
+                "openRouter",
                 json!({"totalCredits": total_credits, "totalUsage": total_usage, "fetchedAt": js::iso(at_ms)}),
             );
             Ok((true, ()))
@@ -106,10 +102,9 @@ impl CostFile {
             }
             let mut row = signals.clone();
             row.insert("at".into(), js::iso(at_ms).into());
-            let file = object_mut(file);
             let mut accounts = json::spread(file.get("accounts").unwrap_or(&Value::Null));
             accounts.insert(project_id.into(), Value::Object(row));
-            file.insert("accounts".into(), Value::Object(accounts));
+            file.set("accounts", Value::Object(accounts));
             Ok((true, ()))
         })
     }
@@ -123,7 +118,7 @@ impl CostFile {
         self.change(data, |file| {
             let mut row = usage.clone();
             row.insert("fetchedAt".into(), js::iso(at_ms).into());
-            object_mut(file).insert("openRouterKey".into(), Value::Object(row));
+            file.set("openRouterKey", Value::Object(row));
             Ok((true, ()))
         })
     }
@@ -182,7 +177,7 @@ impl CostFile {
         let at = Value::from(js::iso(at_ms));
         self.change(data, |file| {
             // A gauge, filled again by the next report.
-            let existing = present(file, "claudeRateLimits").and_then(Value::as_object);
+            let existing = file.get("claudeRateLimits").and_then(Value::as_object);
             let existing = existing.cloned().unwrap_or_default();
             let mut next = existing.clone();
             let mut headline = None;
@@ -252,11 +247,10 @@ impl CostFile {
                     .cloned()
                     .unwrap_or_default()
             });
-            let file = object_mut(file);
-            file.insert("claudeRateLimits".into(), Value::Object(next));
+            file.set("claudeRateLimits", Value::Object(next));
             if !sized.is_empty() {
-                file.insert(
-                    "claudeRateLimitsLatestSet".into(),
+                file.set(
+                    "claudeRateLimitsLatestSet",
                     json!({"types": sized, "at": at}),
                 );
             }
@@ -273,11 +267,14 @@ pub fn rate_limit_payload(event: &Value) -> Option<&Value> {
 }
 
 /// The newest entry of an SDK session that carries cumulative totals.
-fn baseline_for<'a>(entries: &'a [Value], sdk_session: &Value) -> Option<&'a Value> {
-    entries.iter().rev().find(|e| {
-        json::strict_eq(e.get("sdkSessionId"), Some(sdk_session))
-            && json::truthy(e.get("sdkCumulative"))
-    })
+fn baseline_for(file: &Ledger, sdk_session: &Value) -> Option<Value> {
+    let wanted = sdk_session.as_str()?;
+    let entry = file.entries().iter().rev().find(|e| {
+        e.row
+            .as_ref()
+            .is_some_and(|row| row.has_cumulative && row.sdk_session.as_deref() == Some(wanted))
+    })?;
+    entry.value().get_mut("sdkCumulative").map(Value::take)
 }
 
 struct Turn {
@@ -290,7 +287,7 @@ struct Turn {
 /// This turn's SDK figures from the cumulative totals. A zero total is never a
 /// baseline: crash results carry zeroes.
 fn from_cumulative(
-    file: &Value,
+    file: &Ledger,
     input: &Value,
     sdk: &Value,
     sdk_session: Option<&Value>,
@@ -320,15 +317,16 @@ fn from_cumulative(
     }
     let base = sdk_session
         .filter(|s| json::truthy(Some(s)))
-        .and_then(|s| baseline_for(entries(file), s));
+        .and_then(|s| baseline_for(file, s));
     let session = input.get("marvinSessionId");
     let starts_chain_mid_session = base.is_none()
         && json::truthy(session)
-        && entries(file).iter().any(|e| {
-            e.get("v").and_then(Value::as_f64) != Some(2.0)
-                && json::strict_eq(e.get("marvinSessionId"), session)
+        && file.entries().iter().any(|e| {
+            e.row.as_ref().is_some_and(|row| {
+                !row.v2 && row.session.as_deref() == session.and_then(Value::as_str)
+            })
         });
-    let base = base.and_then(|b| b.get("sdkCumulative"));
+    let base = base.as_ref();
     let base_total = base.and_then(|b| b.get("costUsd")).and_then(Value::as_f64);
     let base_models = base.and_then(|b| present(b, "models"));
     // A total that restarted voids every model's baseline too.
@@ -373,7 +371,7 @@ fn from_cumulative(
     })
 }
 
-fn turn_entry(file: &Value, input: &Value, sdk: &Value, id: &str, at_ms: i64) -> Value {
+fn turn_entry(file: &Ledger, input: &Value, sdk: &Value, id: &str, at_ms: i64) -> Value {
     let tokens = present(input, "tokenUsage").cloned().unwrap_or_default();
     let sdk_session = present(sdk, "sessionId");
     let turn = from_cumulative(file, input, sdk, sdk_session);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Response, request};
 use bytes::Bytes;
-use marvin_base::paths::{DataDir, is_safe_id};
+use marvin_base::paths::{DataDir, is_safe_project_dir};
 use marvin_base::{js, projects};
 use marvin_files::session_cwd::{SessionCwd, validate_session_cwd};
 use marvin_graph::Refresh;
@@ -198,7 +198,7 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
     let project =
         trimmed(&body, "projectId").unwrap_or_else(|| projects::slugify_work_dir(&place.work_dir));
     let data = DataDir(service.config.data_dir.clone());
-    if !is_safe_id(&project) || data.session_file(&project, &session).is_none() {
+    if !is_safe_project_dir(&project) || data.session_file(&project, &session).is_none() {
         return error(400, "invalid projectId or marvinSessionId");
     }
     let chat = Chat {

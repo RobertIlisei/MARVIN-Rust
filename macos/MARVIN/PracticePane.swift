@@ -199,6 +199,8 @@ import SwiftUI
             ViewThatFits(in: .horizontal) {
                 sectionPicker(counts: true)
                 sectionPicker(counts: false)
+                // Narrower than four labels: a menu, which shrinks.
+                sectionPicker(counts: false, menu: true)
             }
             .padding(.horizontal, PaneSpace.gutter)
             .padding(.bottom, PaneSpace.compact)
@@ -218,16 +220,20 @@ import SwiftUI
         }
     }
 
-    private func sectionPicker(counts: Bool) -> some View {
-        Picker("", selection: $section) {
+    @ViewBuilder
+    private func sectionPicker(counts: Bool, menu: Bool = false) -> some View {
+        let picker = Picker("", selection: $section) {
             ForEach(Section.allCases) { s in
                 Text(counts ? sectionLabel(s) : s.label).tag(s)
             }
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(.small)
-        .fixedSize(horizontal: true, vertical: false)
+        if menu {
+            picker.pickerStyle(.menu)
+        } else {
+            picker.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
+        }
     }
 
     private func sectionLabel(_ s: Section) -> String {

@@ -30,7 +30,7 @@ pub fn matches_safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-pub use marvin_base::paths::is_safe_id;
+pub use marvin_base::paths::{is_safe_id, is_safe_project_dir};
 
 /// The one validation every reader applies; nothing for what is not a v1 meta.
 pub fn parse_session_meta(raw: &str) -> Result<Option<Meta>, Unreadable> {
@@ -55,7 +55,7 @@ pub fn read_session_meta(
     project_id: &str,
     session_id: &str,
 ) -> Result<Option<Meta>, Unreadable> {
-    if !is_safe_id(project_id) {
+    if !is_safe_project_dir(project_id) {
         return Ok(None);
     }
     let Some(path) = data.session_meta_file(project_id, session_id) else {
@@ -75,7 +75,7 @@ fn text<'a>(meta: &'a Meta, key: &str) -> &'a str {
 pub fn write_session_meta(data: &DataDir, meta: &Meta) -> Result<(), String> {
     let project_id = text(meta, "projectId");
     let session_id = text(meta, "marvinSessionId");
-    if !is_safe_id(project_id) || !is_safe_id(session_id) {
+    if !is_safe_project_dir(project_id) || !is_safe_id(session_id) {
         return Err("invalid projectId or sessionId".into());
     }
     let serialized = json::stringify_pretty(&Value::Object(meta.clone()));
@@ -204,7 +204,7 @@ fn meta_names(dir: &Path) -> Vec<(String, String)> {
 }
 
 pub fn list_session_metas(data: &DataDir, project_id: &str) -> Result<Vec<Meta>, Unreadable> {
-    if !is_safe_id(project_id) {
+    if !is_safe_project_dir(project_id) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -267,7 +267,7 @@ impl MetaCache {
         options: &ListOptions,
         now: i64,
     ) -> Result<Vec<Meta>, Unreadable> {
-        if !is_safe_id(project_id) {
+        if !is_safe_project_dir(project_id) {
             return Ok(Vec::new());
         }
         let Some(dir) = data.sessions_dir(project_id) else {

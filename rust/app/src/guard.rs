@@ -113,6 +113,9 @@ pub struct Guard {
     child_cwd: PathBuf,
     /// The home folder, when this engine runs inside the MARVIN Rust app.
     app_home: Option<PathBuf>,
+    /// The engine stands where the normal MARVIN's did: nothing is anybody
+    /// else's, so nothing is refused and no folder is marked.
+    off: bool,
 }
 
 /// JavaScript's `trim` also drops the byte order mark.
@@ -132,6 +135,7 @@ impl Guard {
             own_list: data_dir.join("projects.json"),
             child_cwd,
             app_home: None,
+            off: false,
         }
     }
 
@@ -139,6 +143,13 @@ impl Guard {
     /// list of the original that cannot be read leaves the mark alone to do it.
     pub fn in_app(mut self, home: &Path) -> Self {
         self.app_home = Some(home.to_path_buf());
+        self
+    }
+
+    /// `MARVIN_RUST_REPLACES=1`: the data folder, its project list and every
+    /// project in it are this engine's.
+    pub fn off(mut self) -> Self {
+        self.off = true;
         self
     }
 
@@ -167,6 +178,9 @@ impl Guard {
 
     /// Why no work may happen in this folder, if it may not.
     pub fn refused(&self, folder: &Path) -> Option<&'static str> {
+        if self.off {
+            return None;
+        }
         let Ok(protected) = self.protected() else {
             return Some(UNREADABLE);
         };
@@ -192,7 +206,7 @@ impl Guard {
                 | "/api/skills/enable"
                 | "/api/skills/discover"
         );
-        if self.app_home.is_none() || !marks {
+        if self.off || self.app_home.is_none() || !marks {
             return;
         }
         let mut named = Named::default();
@@ -212,7 +226,7 @@ impl Guard {
     pub fn check_own_registry(&self) -> Result<(), String> {
         // The app starts whatever its projects became: each request and each
         // turn is judged on its own, so one folder does not take the rest down.
-        if self.app_home.is_some() {
+        if self.off || self.app_home.is_some() {
             return Ok(());
         }
         let protected = self.protected().map_err(|()| UNREADABLE.to_string())?;
@@ -246,6 +260,9 @@ impl Guard {
         content_type: &str,
         body: &bytes::Bytes,
     ) -> Result<(), Refusal> {
+        if self.off {
+            return Ok(());
+        }
         let mut named = Named::default();
         for (key, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
             named.add(&key, &value);

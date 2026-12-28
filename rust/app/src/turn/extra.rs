@@ -44,7 +44,7 @@ impl TurnService {
             auth::read_config(ctx).and_then(|c| c.api_key)
         });
         let Some(key) = key else { return };
-        let Ok(client) = reqwest::Client::builder()
+        let Ok(client) = crate::settings::outbound()
             // The request carries the key; a redirect must not carry it on.
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))

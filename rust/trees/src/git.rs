@@ -1,4 +1,4 @@
-//! Git with an argument list, a time limit, and at most four processes at
+//! Git with an argument list, a time limit, and at most two processes at
 //! once. Nothing here goes through a shell.
 
 use marvin_base::spawn::StartAsync as _;
@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-pub const MAX_GIT: usize = 4;
+pub const MAX_GIT: usize = 2;
 /// For what the original runs with no time limit of its own.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_BUFFER: usize = 16 * 1024 * 1024;

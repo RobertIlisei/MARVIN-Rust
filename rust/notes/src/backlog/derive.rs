@@ -7,7 +7,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use marvin_base::keyed_lock::with_keyed_lock;
-use marvin_base::paths::DataDir;
+use marvin_base::paths::{DataDir, is_safe_project_dir};
 use marvin_base::{fsx, git, js, json, proc, projects};
 use regex::Regex;
 use serde_json::Value;
@@ -324,7 +324,7 @@ fn safe_id(id: &str) -> bool {
 /// Is the holder's session still an open tab, by its meta file?
 fn session_is_open(data: &DataDir, work_dir: &str, session_id: &str) -> bool {
     let project = projects::slugify_work_dir(work_dir);
-    if !safe_id(&project) || !safe_id(session_id) {
+    if !is_safe_project_dir(&project) || !safe_id(session_id) {
         return false;
     }
     let Some(meta) = data

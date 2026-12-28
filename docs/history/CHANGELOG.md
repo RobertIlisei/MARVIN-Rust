@@ -10,18 +10,141 @@ in the [development log](./development-log.md). Current work is in the
 
 ## [Unreleased]
 
+## [1.5.0] - unreleased
+
+### Changed
+
+- MARVIN's engine is written in Rust instead of TypeScript. The window, the data
+  in `~/.marvin` and in each project, the settings and the port stay the same,
+  and 1.4.6 can read everything it writes. With a large data folder it uses
+  about a quarter of the memory and starts in a fraction of the time. How to
+  switch and how to go back: `rust/REPLACE.md`.
+
+## [1.4.6] - 2026-12-28
+
+### Changed
+
+- Skills and Plugins are redesigned and now share one layout. Three tabs keep
+  apart what used to be one long list: Installed (on in this project first, then
+  off, with anything that does not work above both), Updates, with the number
+  waiting and one "Update All", and Browse for plugins or Suggested for skills. A
+  row is a name, one line and its switch at the right edge; the "Update" button on
+  every row is gone. Choosing a row shows everything about it: the whole
+  description, what it loads by name, where it comes from, its dates and its
+  actions. In a wide window the details sit beside the list; in a narrow one they
+  take its place, with a way back.
+- Browse lists every plugin of your marketplaces. Before, it stopped at 15, or 50
+  while filtering. A filter also says how many matches are in the other tabs.
+- A skill or plugin whose update failed keeps the reason until the next try, and a
+  list that could not be read again says that it is from before. A switch that the
+  server refused now says so.
+
 ### Fixed
 
 - **The supervisor's searches no longer return secrets (ADR-0127).** It refused a
   secret file named in a call, but a `Grep` over a folder returned the lines of
-  `.env` files and keys. The program now leaves them out of every search and
-  read, and the list also covers `*.key`, certificates and credential files.
-  Both auditors have the same rules. No runtime-dispatched call expands an
-  `@path` in its prompt any more, which attached files with no tool call; a diff
-  that mentioned `@.env` sent that file with the commit-message request.
+  `.env` files and keys. The CLI now leaves them out of every search and read,
+  and the list also covers `*.key`, certificates and credential files. Both
+  auditors have the same rules. No runtime-dispatched call expands an `@path`
+  in its prompt any more, which attached files with no tool call; a diff that
+  mentioned `@.env` sent that file with the commit-message request.
+- Scouts and advisors can search files again (`Grep`, `Glob`). Since a Claude
+  Code update they could only read a file they already knew, or ask the graph.
+  They are now handed a fixed list of reading tools, which also takes web
+  search and starting other agents out of their reach.
+- A command with a very long run of blanks after `git push`, `curl` or a few
+  other words no longer stalls the engine for seconds or minutes while the
+  safety check reads it. The check answers as before.
+- A damaged list of worktrees or a damaged supervisor queue is no longer
+  written over. The old file is kept beside the new one under a name with the
+  time, and the log says so.
+- After a start, the Sessions pane could wait minutes for its first answer in a
+  project with many tabs or large checkouts, because every row waited for git.
+  It now answers within about a second; a tab's changes and branch facts appear
+  as git delivers them. Closing a tab still waits for git.
+- A supervisor queue or worktree registry that is there but cannot be read no
+  longer counts as empty. The sweep keeps every branch while the queue is
+  unreadable, and removes nothing while the registry is.
+- Skills and Plugins could change the wrong project. A list that arrived late
+  could replace the one of the project opened meanwhile, and the next switch then
+  saved the first project's choices into the second. An answer now counts only
+  for the open project, and a switch does not move before that project's list is
+  there. "Update all" stays with the project it was started in, and names it when
+  another one is open at the end.
+- Two switches flipped quickly under Skills or Plugins: the second one undid the
+  first. They are now saved one after another. A switch shows its new position at
+  once and goes back when the save is refused.
+- A turn could wait up to 11 seconds for the list of Claude models when the
+  network or the keychain did not answer. It now uses the last list, kept on
+  disk, while the list is fetched in the background; only the very first start
+  uses the built-in one. A turn on a model your sign-in does not have now fails
+  and names the model.
+- In a narrow window the Skills, Plugins, Source Control, Practice and Sessions
+  panes were cut off on both sides. They now fit, and tabs that do not fit
+  side by side become a menu.
+- Clicking a skill or plugin that was already selected did not give the list the
+  keyboard, so the arrow keys and Space did nothing.
+- A skill or plugin switched on or off with Space moved to the right group but
+  kept showing its old switch position, and two rows looked selected.
+- The sidebar's saved width was sometimes not restored at launch, and then not
+  saved either. It now always is; hidden and shown again, the sidebar keeps its
+  width. A sidebar that an earlier version left almost closed opens once at its
+  normal width.
+
+## [1.4.5] - 2026-12-27
+
+### Fixed
+
+- Many messages had no file rewind on a busy Mac or a large project: the
+  snapshot before a turn had 3 seconds. It now runs beside the turn with 15, and
+  only a step that changes files waits for it. A message without a snapshot says
+  why.
+- When git was too slow while MARVIN looked for a project's dependency folders
+  and env files, it saved "none" to `.marvin/worktree.json` for good. It now
+  saves nothing and looks again for the next tab, and an empty file it saved
+  earlier and you have not edited is looked at once more.
+- A new tab could start in the shared checkout when git was slow to answer. It
+  now gets its own worktree or is refused.
+- A git call that was killed could be read as "no commits", "no worktrees" or
+  "branch not there". A tab close could then discard without asking, and the
+  supervisor's merge could move a branch under the checkout that had it.
+- Removing or discarding a worktree reported success when git had refused, for
+  example for a locked tree. The record now stays, and the answer says that the
+  checkout is still there and why. "Reclaim spent" no longer counts a tree it
+  kept as reclaimed.
 - A home folder with `$` in its name was not protected after a `cd` into it:
   `cd ~ && rm -rf .` was not refused, because the name was taken for something
   only a shell could fill in.
+- The session auditor, the supervisor auditor and the model-drafted practice
+  message now name the tools they may have: the auditors can read files and ask
+  the code graph, the draft has none. Before, they only listed what was
+  forbidden, so tools such as sending messages to other sessions, workflows and
+  scheduled jobs were still offered to them.
+- Asking for an audit report by path could read any file MARVIN can read, by
+  stepping out of the audits folder with `..` or through a link. Only a plain
+  report file of that project is read now.
+- A practice ledger file that named another project inside it was written to
+  that project's folder. It now stays in the folder it was read from.
+- Approving, dismissing or clearing a practice finding while a run was reading
+  transcripts was undone when the run finished. The run now adds its readings
+  to the ledger as it is at the end.
+- The nightly practice run could run twice when MARVIN was restarted during its
+  hour, and its "once a day" counted days in UTC. The day is now your local
+  date and is remembered on disk.
+- A half-written or damaged practice file (rules, settings or a ledger) was
+  read as empty and then overwritten. It is now kept beside the new one, named
+  with `.damaged-`.
+- Files of a project that are sent to a model or written by MARVIN may no
+  longer lead out of the project through a link: `CLAUDE.md` in the drafted
+  practice message, `.marvin/memory.md` in skill discovery, the discovery cache
+  and audit reports. The practice weight fit also refuses project ids that are
+  not a folder name.
+- One transcript line that held `null` made the whole practice run fail. Lines
+  and blocks that are not records are skipped.
+- Skill discovery never showed what it cost.
+- The number on a waiting tab was black on brown in the light theme.
+- The welcome screen still said MARVIN runs on an API key only. It also runs on
+  your Claude Code login.
 - A target held in a variable that the same command line sets is now seen:
   `d=~; rm -rf "$d"`, `export d=$HOME/x/..`, one variable through another, and
   `$OLDPWD`. A value only a shell could tell is read as before.
@@ -29,12 +152,20 @@ in the [development log](./development-log.md). Current work is in the
   routes on ports 3030, 3130 and 3131 are closed beside the tab's own, and so
   are the supervisor folder and the engine lock in `~/.marvin` and
   `~/.marvin-rust`.
+- The session auditor and the supervisor auditor could never use the code
+  graph: every call was refused. They may now use the graph tools that only
+  read.
+- The graph's change-impact tool could read a file outside the project, when
+  given its path or a link leading to it.
 
 ### Changed
 
 - The test that runs what the gate calls read-only now runs a seeded sample on a
   developer's machine. The full set runs on CI and with `MARVIN_CANARY_FULL=1`,
   and on macOS for `main` and by hand.
+- No test can start the real Claude any more: a test run gets a stand-in, a dead
+  address and an invented key, and fails when something tries. One test had been
+  starting a small real call with the developer's login.
 
 ## [1.4.4] - 2026-12-27
 
@@ -1207,7 +1338,10 @@ _Tagged, no GitHub release._
 stray early experiments and are not releases of this line. Numbers 0.1.35 and
 0.1.36 were skipped.
 
-[Unreleased]: https://github.com/RobertIlisei/MARVIN/compare/v1.4.3...HEAD
+[Unreleased]: https://github.com/RobertIlisei/MARVIN/compare/v1.4.6...HEAD
+[1.4.6]: https://github.com/RobertIlisei/MARVIN/releases/tag/v1.4.6
+[1.4.5]: https://github.com/RobertIlisei/MARVIN/releases/tag/v1.4.5
+[1.4.4]: https://github.com/RobertIlisei/MARVIN/releases/tag/v1.4.4
 [1.4.3]: https://github.com/RobertIlisei/MARVIN/releases/tag/v1.4.3
 [1.4.2]: https://github.com/RobertIlisei/MARVIN/releases/tag/v1.4.2
 [1.4.1]: https://github.com/RobertIlisei/MARVIN/releases/tag/v1.4.1

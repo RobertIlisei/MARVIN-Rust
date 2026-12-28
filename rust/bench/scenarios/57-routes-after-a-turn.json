@@ -1,0 +1,180 @@
+{
+ "id": 57,
+ "group": "routes",
+ "title": "Routes that act on what a turn left: jobs, wakeups, changes, resume, sync, stop all, audit, worktrees",
+ "program": {
+  "scripts": [
+   {
+    "name": "other",
+    "match": "",
+    "steps": [
+     {
+      "say": "Done."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "make",
+    "match": "Leave things behind",
+    "steps": [
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/one.txt",
+       "content": "1\n"
+      }
+     },
+     {
+      "tool": "mcp__marvin-control__run_background_job",
+      "id": "j1",
+      "input": {
+       "command": "sleep 30",
+       "label": "long job",
+       "reason": "bench"
+      }
+     },
+     {
+      "tool": "mcp__marvin-control__schedule_wakeup",
+      "id": "s1",
+      "input": {
+       "delaySeconds": 600,
+       "reason": "bench",
+       "prompt": "look again"
+      }
+     },
+     {
+      "say": "Left."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Leave things behind",
+   "body": {
+    "tree": "worktree"
+   }
+  },
+  {
+   "wait_end": "s1"
+  },
+  {
+   "http": "GET /api/background-jobs",
+   "status": 200,
+   "contains": "sleep 30",
+   "as": "jobs"
+  },
+  {
+   "http": "DELETE /api/background-jobs?id=${jobs::jobs.0.id}",
+   "status": 200,
+   "contains": "\"ok\":true"
+  },
+  {
+   "http": "GET /api/wakeups?projectId=bench",
+   "status": 200,
+   "contains": "bench",
+   "as": "wakes"
+  },
+  {
+   "http": "DELETE /api/wakeups?id=${wakes::wakeups.0.id}&projectId=bench",
+   "status": 200,
+   "contains": "\"ok\":true"
+  },
+  {
+   "http": "GET /api/changes?cwd=${s1:turn.started:cwd}&projectId=bench&marvinSessionId=$T1",
+   "status": 200,
+   "contains": "one.txt",
+   "as": "changes"
+  },
+  {
+   "http": "GET /api/changes/diff?cwd=${s1:turn.started:cwd}&projectId=bench&marvinSessionId=$T1&path=${changes::files.0.path}",
+   "status": 200,
+   "contains": "one.txt"
+  },
+  {
+   "http": "POST /api/changes/resolve",
+   "status": 200,
+   "body": {
+    "cwd": "${s1:turn.started:cwd}",
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "accept",
+    "path": "${changes::files.0.path}"
+   },
+   "contains": "\"ok\":true"
+  },
+  {
+   "http": "POST /api/sessions/resume",
+   "status": 202,
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1"
+   },
+   "contains": "queued"
+  },
+  {
+   "sleep_ms": 4000
+  },
+  {
+   "http": "POST /api/sessions/sync",
+   "status": 202,
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1"
+   },
+   "contains": "queued"
+  },
+  {
+   "sleep_ms": 4000
+  },
+  {
+   "http": "POST /api/session/stop-all",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1"
+   }
+  },
+  {
+   "http": "POST /api/audit",
+   "status": 200,
+   "body": {
+    "workDir": "$PROJ",
+    "projectId": "bench",
+    "sessionId": "$T1"
+   }
+  },
+  {
+   "http": "POST /api/worktrees",
+   "status": 200,
+   "body": {
+    "cwd": "$PROJ",
+    "action": "preview"
+   }
+  },
+  {
+   "http": "POST /api/worktrees",
+   "status": 200,
+   "body": {
+    "cwd": "$PROJ",
+    "action": "sweep"
+   },
+   "contains": "swept"
+  }
+ ],
+ "expect": [
+  [
+   "stream s1",
+   "turn.completed"
+  ]
+ ]
+}

@@ -45,15 +45,7 @@ public enum RustApp {
     /// one. An installed one is never used: the engine speaks one version's
     /// protocol.
     public static func claudeProgram(resources: URL?, bytes: Int?, override: String?) -> String? {
-        let files = FileManager.default
-        if let override, !override.isEmpty {
-            return files.isExecutableFile(atPath: override) ? override : nil
-        }
-        guard let bytes, let path = resources?.appendingPathComponent("claude").path,
-              files.isExecutableFile(atPath: path),
-              let size = (try? files.attributesOfItem(atPath: path))?[.size] as? Int,
-              size == bytes else { return nil }
-        return path
+        RustEngine.claudeProgram(resources: resources, bytes: bytes, override: override)
     }
 
     /// What the app says when `claudeProgram` found none.
@@ -68,13 +60,7 @@ public enum RustApp {
     ) -> [String: String] {
         let kept: Set<String> = ["MARVIN_USE_HOST_CREDENTIALS"]
         var env = inherited.filter { !$0.key.hasPrefix("MARVIN_") || kept.contains($0.key) }
-        var path: [String] = []
-        let current = inherited["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        for p in ["/opt/homebrew/bin", "/usr/local/bin", home.path + "/.local/bin"]
-            + current.split(separator: ":").map(String.init) where !path.contains(p) {
-            path.append(p)
-        }
-        env["PATH"] = path.joined(separator: ":")
+        env["PATH"] = RustEngine.searchPath(inherited["PATH"], home: home)
         env["MARVIN_PORT"] = String(port(inherited))
         env["MARVIN_RUST_DATA_DIR"] = dataDir(inherited, home: home).path
         env["MARVIN_RUST_APP"] = "1"

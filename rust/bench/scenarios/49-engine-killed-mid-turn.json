@@ -50,6 +50,14 @@
    "contains": "Thinking."
   },
   {
+   "wait": "s1",
+   "event": "cli.event",
+   "contains": "marvin.context.baseline"
+  },
+  {
+   "sh": "i=0\nuntil git -C proj for-each-ref refs/marvin/rewind | grep -q -- -pre; do i=$((i+1)); test $i -lt 100; sleep 0.1; done"
+  },
+  {
    "stop_engine": "kill"
   },
   {

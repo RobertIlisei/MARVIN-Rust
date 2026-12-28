@@ -158,3 +158,13 @@ or the keychain call. Lists are kept per digest of the sign-in the engine can se
 own request always asks. The last live list is also kept in `<data folder>/model-list.json`, with
 nothing of the sign-in in it, and stands in (as not live) until this sign-in has its own. A model the
 account lacks fails the turn by name. The same as TypeScript (`fix/model-list-wait`, 7f22cd86).
+
+## RUST-015: A second mode that takes MARVIN's place (2026-12-28)
+
+The owner's decision: the Rust engine replaces the Node one. `MARVIN_RUST_REPLACES=1`, only with
+`MARVIN_RUST_APP=1` and `MARVIN_RUST_TURNS=rust`, lifts RUST-002 and RUST-013 for that build alone:
+port 3030, `MARVIN_DATA_DIR` or `~/.marvin`, no project mark, no list of somebody else's, skills and plugins managed again.
+Another variable naming another port or folder refuses the start. One engine per folder: something
+answering on the port (both address families) refuses the start before any write, then `engine.lock`.
+The app is built without `MARVIN_RUST`, so it is MARVIN but for the engine it starts. Details, the way
+back and what is not detected: `REPLACE.md`.

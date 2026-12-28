@@ -77,7 +77,8 @@ Find a page by what you want to do.
   [security audit, May 2026](./reviews/2026-05-17-full-security-audit.md),
   [supervision field notes](./reviews/2026-11-11-supervising-marvin-field-notes.md),
   [UX review](./reviews/2026-11-24-ux-review.md),
-  [supervisor lessons](./reviews/2026-12-26-supervisor-lessons.md)
+  [supervisor lessons](./reviews/2026-12-26-supervisor-lessons.md),
+  [accent chip contrast](./reviews/2026-12-27-accent-chip-contrast.md)
 
 ## Which source wins
 

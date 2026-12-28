@@ -75,6 +75,9 @@ pub struct EnvParts {
 
 pub fn turn_env(parts: EnvParts) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = parts.inherited.clone().into_iter().collect();
+    // A tab without a block must not see the one the engine inherited.
+    env.remove("MARVIN_PORT_BASE");
+    env.remove("MARVIN_PORT_COUNT");
     env.extend(parts.tree);
     for (name, value) in parts.auth {
         match value {

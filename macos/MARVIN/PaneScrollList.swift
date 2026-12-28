@@ -47,6 +47,9 @@ import SwiftUI
             .focusable()
             .focusEffectDisabled()
             .focused($focused)
+            // Also a click on the row that is selected already: the selection
+            // does not change then, and the keys went nowhere.
+            .simultaneousGesture(TapGesture().onEnded { focused = true })
             .environment(\.paneListHasFocus, focused)
             .onKeyPress(phases: [.down, .repeat]) { press in handle(press, proxy: proxy) }
             .onAppear { if let selection { proxy.scrollTo(selection) } }

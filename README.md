@@ -8,7 +8,7 @@ The engine behind [MARVIN](https://github.com/RobertIlisei/MARVIN), a macOS app 
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](./LICENSE)
 
 > [!IMPORTANT]
-> There is no release yet. The first real conversations work, but the final checks are not finished. For daily work, use the original MARVIN.
+> There is no release yet. All parts are written and tested with invented data; a trial with a large set of real data has not been done. For daily work, use the original MARVIN.
 
 <p align="center">
   <picture>
@@ -37,27 +37,28 @@ The engine behind [MARVIN](https://github.com/RobertIlisei/MARVIN), a macOS app 
 
 The original engine is a Node.js server bundled with the app. The Rust engine is one program with no runtime to ship, and it is meant to behave the same.
 
-Release builds of both engines on the same Mac. The original is MARVIN 1.4.4:
+Release builds of both engines on the same Mac, measured in turns. The original is MARVIN 1.4.6:
 
 | | Original | Rust |
 |---|---|---|
-| Time to start | 0.4 to 0.5 s | about 0.2 s |
-| Memory when idle | 174 to 179 MB | 9 MB |
-| Memory after about 740 requests | 210 to 212 MB | 13 MB |
-| Highest memory with seven busy tabs | 309 MB | 58 MB |
-| First event after a message, seven tabs | 81 ms | 12 ms |
+| Time to start | 0.45 s | 0.11 s |
+| Memory after the start | 144 MB | 19 MB |
+| Highest memory with seven busy tabs | 317 MB | 50 MB |
+| First event after a message, seven tabs | 116 ms | 3 ms |
+| Highest memory with a 2.7 GB data folder | 774 to 808 MB | 218 MB |
 
-The runs with tabs use a stand-in for Claude, so they show the engine's own work only. Claude itself does not get faster: most of a turn is spent waiting for the model. The figures will be measured again against 1.4.5.
+Times are medians, and the data is invented. The runs use a stand-in for Claude, so they show the engine's own work only. Claude itself does not get faster: most of a turn is spent waiting for the model. The last row was measured against 1.4.5.
 
 ## Status
 
 | Part | State |
 |---|---|
 | Engine: files, Git, sessions, settings, code graph, safety rules, turns, worktrees, practice, supervisor | Written and connected |
-| Comparison with MARVIN 1.4.5 | 56 scenarios of whole turns: 49 equal, 7 differ for a [known reason](./rust/bench/known.json) |
+| Comparison with MARVIN 1.4.6 | 59 scenarios of whole turns: 52 equal, 7 differ for a [known reason](./rust/bench/known.json) |
 | Large comparison of the safety rules | 3.35 million inputs, no unexplained difference |
 | Turns with the real Claude | Checked in 9 turns: answers, tools, rewind, permission cards, stop, quit, worktrees, two tabs, and read-only helpers that search files. The engine on its own refuses turns unless they are allowed |
 | "MARVIN Rust" as a separate Mac app | Builds and runs; not released |
+| MARVIN itself with this engine (version 1.5.0) | Builds; reads and writes the same data as 1.4.6, so going back is possible. See [`rust/REPLACE.md`](./rust/REPLACE.md) |
 | Releases | None |
 
 [`rust/MAP.md`](./rust/MAP.md) has the details: what each crate covers, how it was compared and what differs.
@@ -87,7 +88,7 @@ flowchart LR
 - **The app talks to the engine over HTTP,** with the same routes and answers as the original.
 - **The engine starts the `claude` program** and speaks its protocol directly, because Anthropic publishes no Agent SDK for Rust.
 - **Tool calls pass the gate,** which allows them, refuses them or asks you.
-- **It stays apart from the original.** It has its own port and data folder. It refuses to start on port 3030 or with `~/.marvin` as its data folder, and it refuses projects that the original has registered.
+- **"MARVIN Rust" stays apart from the original.** It has its own port and data folder. It refuses to start on port 3030 or with `~/.marvin` as its data folder, and it refuses projects that the original has registered. Only the build that replaces MARVIN uses that port and folder, and it refuses to start while another engine answers there.
 
 The reasons behind these choices are in [`rust/DECISIONS.md`](./rust/DECISIONS.md).
 
@@ -126,7 +127,7 @@ Stop it with `Ctrl+C`. Its data is in `~/.marvin-rust`.
 
 ### Build the Mac app
 
-`scripts/build-rust-app.sh` builds `macos/build-rust/MARVIN Rust.app` and installs nothing. It needs Xcode, `xcodegen` and the `claude` program of the Agent SDK version the engine speaks to; `MARVIN_CLAUDE_PACKAGE` names the folder of that package. The app runs beside the normal MARVIN, with its own port, data folder, settings and icon. It allows turns with Claude, and it does not open projects that belong to the normal MARVIN. See [`macos/BUILD.md`](./macos/BUILD.md).
+`scripts/build-rust-app.sh` builds `macos/build-rust/MARVIN Rust.app` and installs nothing. With `--replace` it builds MARVIN itself with this engine, in `macos/build-replace/`. It needs Xcode, `xcodegen` and the `claude` program of the Agent SDK version the engine speaks to; `MARVIN_CLAUDE_PACKAGE` names the folder of that package. The app runs beside the normal MARVIN, with its own port, data folder, settings and icon. It allows turns with Claude, and it does not open projects that belong to the normal MARVIN. See [`macos/BUILD.md`](./macos/BUILD.md).
 
 ## Configuration
 
@@ -193,6 +194,7 @@ The tests use stand-ins for Claude, so they need no login and cost nothing. The 
 | [`rust/MAP.md`](./rust/MAP.md) | State of every part, and the known differences |
 | [`rust/DECISIONS.md`](./rust/DECISIONS.md) | Design decisions of the Rust version |
 | [`rust/GLOSSARY.md`](./rust/GLOSSARY.md) | Terms used in the code |
+| [`rust/REPLACE.md`](./rust/REPLACE.md) | MARVIN with this engine: how to switch and how to go back |
 | [Claude protocol](./rust/research/claude-protocol.md) | How the engine talks to the `claude` program |
 | [Turn engine plan](./rust/research/turn-engine-plan.md) | How the turn engine was split and built |
 | [MARVIN's documentation](./docs/README.md) | What MARVIN does, for users. It describes the original engine |

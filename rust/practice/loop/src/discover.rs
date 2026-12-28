@@ -43,7 +43,7 @@ fn top_level(work_dir: &Path) -> Vec<String> {
 
 fn memory(work_dir: &Path) -> String {
     let path = work_dir.join(".marvin/memory.md");
-    let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024);
+    let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024);
     if !small || leaves_project(work_dir, &path) {
         return String::new();
     }
@@ -53,7 +53,8 @@ fn memory(work_dir: &Path) -> String {
 }
 
 async fn recent_commits(work_dir: &str) -> Vec<String> {
-    let args = ["-C", work_dir, "log", "-20", "--pretty=format:%s"];
+    // The folder is `cwd`, not `-C`, which `run_git` refuses.
+    let args = ["log", "-20", "--pretty=format:%s"];
     let options = RunGitOptions {
         timeout_ms: Some(5000.0),
         ..RunGitOptions::default()
@@ -233,4 +234,15 @@ and no executor model was supplied. Check the provider credentials in Settings."
     std::fs::create_dir_all(dir.join(".marvin")).map_err(|e| e.to_string())?;
     fsx::write_atomic(&cache, json::stringify_pretty(&payload))?;
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_memory_file_above_64_kib_is_still_read_to_its_cap() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::create_dir_all(dir.path().join(".marvin")).expect("dir");
+        std::fs::write(dir.path().join(".marvin/memory.md"), "m".repeat(100 * 1024)).expect("file");
+        assert_eq!(super::memory(dir.path()).len(), 32 * 1024);
+    }
 }

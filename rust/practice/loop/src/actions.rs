@@ -601,6 +601,9 @@ impl Store {
     /// Copy a rule proven elsewhere into this project; its clock starts now.
     pub fn adopt(&self, project_id: &str, rule_id: &str) -> Result<Value, Refused> {
         self.ledger_verb(project_id, |ledger| {
+            if !ledger["findings"].is_object() {
+                return Err(crate::broken().into());
+            }
             let now = js::now_iso();
             let rule = self.rules.update(|rules| {
                 let Some(source) = rules

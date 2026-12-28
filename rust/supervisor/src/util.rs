@@ -83,13 +83,17 @@ pub(crate) fn append_line(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 /// Whole or not at all, and never readable by others.
-pub(crate) fn write_private(path: &Path, value: &Value) -> Result<(), String> {
+pub(crate) fn write_private(
+    path: &Path,
+    value: &Value,
+    readable: fn(&Value) -> bool,
+) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     let text = format!("{}\n", json::stringify_pretty(value));
-    marvin_base::fsx::keep_unreadable(path, Value::is_object);
+    marvin_base::fsx::keep_unreadable(path, readable);
     OpenOptions::new()
         .write(true)
         .create_new(true)

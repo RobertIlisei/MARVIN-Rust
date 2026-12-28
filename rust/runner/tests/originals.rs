@@ -585,3 +585,18 @@ fn the_reminders_of_a_turn() {
     assert!(at.is_sorted(), "{sent}");
     assert_eq!(sent.matches("<system-reminder>").count(), 6);
 }
+
+/// An engine started from inside a tab inherits that tab's ports.
+#[test]
+fn an_inherited_port_block_does_not_reach_a_turn() {
+    let inherited = [("MARVIN_PORT_BASE", "20000"), ("MARVIN_PORT_COUNT", "10")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let env = options::turn_env(EnvParts {
+        inherited,
+        ..EnvParts::default()
+    });
+    assert!(!env.contains_key("MARVIN_PORT_BASE"));
+    assert!(!env.contains_key("MARVIN_PORT_COUNT"));
+}

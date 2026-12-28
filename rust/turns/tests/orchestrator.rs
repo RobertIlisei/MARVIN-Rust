@@ -181,7 +181,8 @@ async fn a_failed_supervisor_turn_is_charged_once() {
         [Some(0.4)],
         "the user's turn is not the supervisor's spend"
     );
-    let file = bench.engine.cost.read(&bench.engine.data).expect("cost");
+    let ledger = bench.engine.cost.read(&bench.engine.data).expect("cost");
+    let file = ledger.to_value();
     let total: f64 = file["entries"]
         .as_array()
         .expect("entries")

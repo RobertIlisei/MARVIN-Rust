@@ -529,7 +529,8 @@ pub struct App {
     /// Graph reads and the refresh gate.
     pub graph: Arc<marvin_graph::Graph>,
     /// The cost ledger, parsed once until it changes.
-    pub cost: marvin_sessions::cost::CostFile,
+    /// The engine's own when it runs here: one parse of the ledger, not two.
+    pub cost: Arc<marvin_sessions::cost::CostFile>,
     client: HttpClient,
     /// Indexes into `ROUTES` that are switched back to the original.
     off: Vec<bool>,
@@ -560,6 +561,10 @@ impl App {
                         || (config.allow_turns && r.switch == FILES_WRITE))
             })
             .collect();
+        let cost = match &behind {
+            Behind::Rust(service) => service.engine.cost.clone(),
+            Behind::Original(_) => Arc::default(),
+        };
         Self {
             graph: match &behind {
                 Behind::Rust(service) => service.graph.clone(),
@@ -571,7 +576,7 @@ impl App {
             git_confirms: Default::default(),
             fs_confirms: Default::default(),
             walks: Default::default(),
-            cost: Default::default(),
+            cost,
             client: proxy::client(),
             off,
             by_rust: ROUTES.iter().map(|_| AtomicU64::new(0)).collect(),
@@ -765,7 +770,10 @@ async fn handle(
         };
     }
 
-    if app.config.app && turns::is_shared_write(&parts.method, parts.uri.path()) {
+    if app.config.app
+        && !app.config.replaces
+        && turns::is_shared_write(&parts.method, parts.uri.path())
+    {
         app.refused.fetch_add(1, Ordering::Relaxed);
         return error(
             StatusCode::FORBIDDEN,
@@ -797,6 +805,16 @@ async fn handle(
         && let Some(handler) = turn::route(&parts.method, parts.uri.path())
     {
         return handler(service.clone(), parts, body).await;
+    }
+
+    // With no original to ask, a path that is here under another method is
+    // answered as the original answers it: 405 and nothing.
+    if matches!(app.behind, Behind::Rust(_))
+        && (ROUTES.iter().any(|r| r.takes(parts.uri.path())) || turn::serves(parts.uri.path()))
+    {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        return response;
     }
 
     app.forward(parts, body).await

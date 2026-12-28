@@ -53,7 +53,7 @@ fn shapes() -> Vec<String> {
     ]
 }
 
-const DATA: [&str; 17] = [
+const DATA: [&str; 18] = [
     "active-project.json",
     "cost-tracker.json",
     "background-jobs.json",
@@ -70,6 +70,7 @@ const DATA: [&str; 17] = [
     "sessions/p/.summaries.json",
     "sessions/p/s.meta.json",
     "sessions/p/s.plans.json",
+    "sessions/p/s.pending.json",
     "wakeups/p.json",
 ];
 const DATA_LINES: [&str; 4] = [
@@ -176,6 +177,13 @@ async fn no_file_however_damaged_makes_a_route_fail() {
                 continue;
             };
             let status = answer.map(|a| a.status().as_u16()).unwrap_or_default();
+            // As the original: a worktree row without a branch is refused, and
+            // the file stays as it was.
+            if number == 5 && route.starts_with("/api/worktrees") {
+                let held = std::fs::read_to_string(world.project.join(PROJECT[0])).unwrap();
+                assert_eq!((status, &held), (500, shape));
+                continue;
+            }
             if status == 0 || status >= 500 {
                 failed.push(format!("shape {number}: {route} answered {status}"));
             }

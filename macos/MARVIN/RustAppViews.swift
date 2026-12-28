@@ -12,7 +12,8 @@ struct SharedSettingsNote: View {
             .font(MarvinFont.label)
             .foregroundStyle(MarvinTheme.textMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(MarvinSpace.s)
+            .padding(.horizontal, PaneSpace.gutter)
+            .padding(.bottom, PaneSpace.standard)
     }
 }
 

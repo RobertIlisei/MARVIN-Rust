@@ -219,7 +219,7 @@ pub fn session_meta(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer
     serve(app, parts, body, "SESSION_META", |app, parts| {
         let ids = trimmed(parts, "projectId")
             .zip(trimmed(parts, "sessionId"))
-            .filter(|(p, s)| meta::matches_safe_id(p) && meta::matches_safe_id(s));
+            .filter(|(p, s)| is_safe_project_dir(p) && meta::is_safe_id(s));
         let Some((project, session)) = ids else {
             return Some(refusal(
                 StatusCode::BAD_REQUEST,

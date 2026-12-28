@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use marvin_base::{git, js, proc};
+use marvin_base::{git, proc};
 
 use super::{BacklogItem, extract_path_refs};
 
@@ -68,12 +68,18 @@ pub fn resolution_notice_text(
 fn branch_files(work_dir: &Path, branch: &str, base: &str) -> HashSet<String> {
     let mut command = marvin_base::spawn::command("git", None);
     command
-        .args(["diff", "--name-only", &format!("{base}..{branch}")])
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("{base}..{branch}"),
+        ])
         .current_dir(work_dir);
     git::reads_take_no_lock(&mut command);
     let out = proc::output(command, Duration::from_secs(5), 1024 * 1024).unwrap_or_default();
-    out.split('\n')
-        .map(|l| js::trim(l).to_string())
+    out.split('\0')
+        .map(str::to_string)
         .filter(|l| !l.is_empty())
         .collect()
 }

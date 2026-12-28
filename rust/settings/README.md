@@ -38,6 +38,9 @@ build of the original that has these fixes.
   is not rewritten.
 - Errors worded by V8 or Node (bad JSON) have the port's words.
 - Writes run one at a time.
+- A stored settings file that cannot be read is moved beside itself
+  (`.unreadable-<time>`) before it is written over; the original does so only
+  for some stores.
 
 `/api/honeycomb/config` can move now that the original reads the file on every
 turn and no longer writes its own environment; it has not been moved yet.
@@ -46,7 +49,7 @@ turn and no longer writes its own environment; it has not been moved yet.
 
     cargo build -p marvin-settings -p marvin-engine --example difftest
     python3 settings/difftest/units.py  <work folder> [kind|all] [count] [seed]
-    python3 settings/difftest/routes.py <work folder> config|install [count] [seed]
+    python3 settings/difftest/routes.py <work folder> config|install|scenarios [count] [seed]
 
 `DIFFTEST_SIDE` (units) and `MARVIN_ORIGINAL_SERVER` (routes) name the original
 compared with.

@@ -762,6 +762,27 @@ async fn deliver(
     }
 }
 
+/// As Node names it: the SIG name on macOS, the number for any other.
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "HUP",
+        2 => "INT",
+        3 => "QUIT",
+        4 => "ILL",
+        5 => "TRAP",
+        6 => "ABRT",
+        8 => "FPE",
+        9 => "KILL",
+        10 => "BUS",
+        11 => "SEGV",
+        13 => "PIPE",
+        14 => "ALRM",
+        15 => "TERM",
+        other => return other.to_string(),
+    };
+    format!("SIG{name}")
+}
+
 fn exit_failure(status: Option<ExitStatus>, stderr: &str) -> Option<Error> {
     use std::os::unix::process::ExitStatusExt;
     let status = status?;
@@ -770,7 +791,10 @@ fn exit_failure(status: Option<ExitStatus>, stderr: &str) -> Option<Error> {
     }
     let mut text = match (status.code(), status.signal()) {
         (Some(code), _) => format!("Claude Code process exited with code {code}"),
-        (None, Some(signal)) => format!("Claude Code process terminated by signal {signal}"),
+        (None, Some(signal)) => format!(
+            "Claude Code process terminated by signal {}",
+            signal_name(signal)
+        ),
         (None, None) => "Claude Code process ended".to_owned(),
     };
     let shown: Vec<&str> = stderr
@@ -1091,5 +1115,24 @@ async fn answer(shared: Arc<Shared>, request: Map<String, Value>) -> Result<Valu
             Ok(json!({"mcp_response": reply}))
         }
         other => Err(format!("Unsupported control request subtype: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn a_death_by_signal_is_named_as_node_names_it() {
+        for (signal, name) in [(9, "SIGKILL"), (15, "SIGTERM"), (11, "SIGSEGV"), (40, "40")] {
+            let status = std::process::ExitStatus::from_raw(signal);
+            let text = super::exit_failure(Some(status), "")
+                .expect("a failure")
+                .to_string();
+            assert_eq!(
+                text,
+                format!("Claude Code process terminated by signal {name}")
+            );
+        }
     }
 }

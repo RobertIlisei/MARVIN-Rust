@@ -277,6 +277,16 @@ impl Signalled {
 /// processes that carry the marker, what runs below them, and what was
 /// remembered.
 pub fn stop_leftovers(marker: &str, remembered: &Remembered) -> (Vec<Stopped>, Signalled) {
+    stop_leftovers_telling(marker, remembered, |_| {})
+}
+
+/// [`stop_leftovers`], which first tells `before` whose programs are about to
+/// be signalled.
+pub fn stop_leftovers_telling(
+    marker: &str,
+    remembered: &Remembered,
+    before: impl FnOnce(HashSet<String>),
+) -> (Vec<Stopped>, Signalled) {
     let rows = list();
     let mine = own_line(&rows);
     let uid = getuid().as_raw();
@@ -292,6 +302,7 @@ pub fn stop_leftovers(marker: &str, remembered: &Remembered) -> (Vec<Stopped>, S
     let mut roots: HashSet<i32> = marked.keys().copied().collect();
     roots.extend(rows.iter().filter(|r| remembered.holds(r)).map(|r| r.pid));
     let below: HashSet<i32> = descendants(&rows, &roots).iter().map(|r| r.pid).collect();
+    before(marked.values().flatten().cloned().collect());
 
     let mut stopped = Vec::new();
     let mut signalled = Vec::new();
@@ -337,9 +348,9 @@ pub fn stop_own(programs: &[&Path]) -> Signalled {
 /// name in their transcripts.
 const STOPPED_NOTE: &str = "stopped-programs.json";
 
-fn note_stopped(data: &DataDir, stopped: Vec<Stopped>) {
+fn note_stopped(data: &DataDir, stopped: HashSet<String>) {
     let mut sessions: HashSet<String> = take_stopped_note(data);
-    sessions.extend(stopped.into_iter().filter_map(|s| s.session));
+    sessions.extend(stopped);
     if !sessions.is_empty() {
         let _ = std::fs::write(data.0.join(STOPPED_NOTE), json!(sessions).to_string());
     }
@@ -363,7 +374,8 @@ pub fn watch(input: impl BufRead, data: &DataDir) {
         let Ok(line) = line else { break };
         remembered.read_line(&line);
     }
-    let (stopped, signalled) = stop_leftovers(&marker(data), &remembered);
-    note_stopped(data, stopped);
+    let (_, signalled) = stop_leftovers_telling(&marker(data), &remembered, |sessions| {
+        note_stopped(data, sessions);
+    });
     signalled.finish(TERM_WAIT);
 }

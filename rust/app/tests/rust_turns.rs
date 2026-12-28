@@ -187,6 +187,12 @@ async fn no_original_is_started_and_the_folder_has_one_engine() {
         .await
         .unwrap();
     assert_eq!(unported.status(), 501);
+    // A path that is here under another method: what the original answers.
+    for path in ["/api/sessions/attention", "/api/practice/findings"] {
+        let wrong = door.client.get(door.at(path)).send().await.unwrap();
+        assert_eq!(wrong.status(), 405, "{path}");
+        assert_eq!(wrong.text().await.unwrap(), "", "{path}");
+    }
     let refused = door.post("/api/chat", &message(&world, "s", "hello")).await;
     assert_eq!(refused.status(), 403);
 
@@ -871,7 +877,8 @@ impl Door {
             .send()
             .await
             .unwrap();
-        assert_eq!(answer.status(), 200, "{path}");
+        let status = answer.status();
+        assert_eq!(status, 200, "{path}");
         serde_json::from_str(&answer.text().await.unwrap()).unwrap()
     }
 }
@@ -1605,4 +1612,128 @@ async fn an_engine_started_without_the_app_stays() {
     // Longer than the app's engine takes to notice.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(under.runs());
+}
+
+/// A deeply nested project's id is longer than a session id may be.
+#[tokio::test]
+async fn a_long_project_id_is_taken_by_the_chat_and_meta_routes() {
+    let world = world();
+    let door = start(&world, &[("MARVIN_RUST_ALLOW_TURNS", "1")]).await;
+    let project = "p".repeat(200);
+    let mut body = message(&world, "s", "hello");
+    body["projectId"] = json!(project);
+    let answer = door.post("/api/chat", &body).await;
+    assert_eq!(answer.status(), 200);
+    let read = door
+        .client
+        .get(door.at(&format!(
+            "/api/sessions/meta?projectId={project}&sessionId=s"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200);
+    let read: Value = serde_json::from_str(&read.text().await.unwrap()).unwrap();
+    assert_eq!(read["meta"]["projectId"], json!(project), "{read}");
+    drop(answer);
+    assert_eq!(door.cancel("s").await["cancelled"], true);
+}
+
+fn found(folder: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with(name) {
+            return Some(path);
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Some(inner) = found(&path, name)
+        {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+fn plugin_commit(world: &World, says: &str) {
+    let manifest = world.project.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("plugin.json"),
+        r#"{"name":"big","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(world.project.join("says.txt"), says).unwrap();
+    git(world, &["add", "-A"]);
+    git(world, &["commit", "-q", "-m", says]);
+}
+
+/// The engine is killed while it copies a new version over an installed one;
+/// then the state between the two renames of the swap is laid down by hand,
+/// which no kill can be timed to hit. The next start lists and installs again.
+#[tokio::test]
+async fn a_plugin_install_cut_off_leaves_a_usable_state() {
+    let world = world();
+    git(&world, &["init", "-q", "-b", "main"]);
+    plugin_commit(&world, "one");
+    let body = json!({"url": world.project.display().to_string()});
+    let cache = world.home.join(".claude/plugins/cache");
+    let install = |door: &Door| {
+        let request = door
+            .client
+            .post(door.at("/api/plugins/install"))
+            .header("x-marvin-client", "1")
+            .json(&body);
+        async move {
+            let answer: Value = request.send().await.ok()?.json().await.ok()?;
+            Some(answer)
+        }
+    };
+
+    let list = format!("/api/plugins?workDir={}", world.project.display());
+    let mut door = start(&world, &[]).await;
+    let answer = install(&door).await.unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let dest = PathBuf::from(answer["installed"]["installPath"].as_str().unwrap());
+
+    let many = world.project.join("many");
+    std::fs::create_dir(&many).unwrap();
+    for n in 0..1500 {
+        std::fs::write(many.join(format!("f{n}")), vec![b'x'; 2048]).unwrap();
+    }
+    plugin_commit(&world, "two");
+
+    let sending = tokio::spawn(install(&door));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while found(&cache, ".installing-").is_none() {
+        assert!(Instant::now() < deadline, "the copy was never seen");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    door.child.kill().unwrap();
+    door.child.wait().unwrap();
+    assert!(
+        sending.await.unwrap().is_none(),
+        "the install finished first"
+    );
+    assert!(found(&cache, ".installing-").is_some());
+    let says = |folder: &Path| std::fs::read_to_string(folder.join("says.txt")).unwrap();
+    assert_eq!(says(&dest), "one");
+
+    let door = start(&world, &[]).await;
+    let listed = door.get(&list).await.to_string();
+    assert!(listed.contains("big"), "{listed}");
+    let answer = install(&door).await.unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(says(&dest), "two");
+    drop(door);
+
+    std::fs::rename(&dest, dest.with_file_name(".replaced-cut")).unwrap();
+    // The plugin is left out of the list, not shown broken, and installs again.
+    let door = start(&world, &[]).await;
+    let listed = door.get(&list).await.to_string();
+    assert!(!listed.contains("big"), "{listed}");
+    let answer = install(&door).await.unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(says(&dest), "two");
+    let listed = door.get(&list).await.to_string();
+    assert!(listed.contains("big"), "{listed}");
 }

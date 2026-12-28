@@ -1,21 +1,24 @@
-//! `cost-tracker.ts`. The file is kept as the JSON it is. Money is `f64`,
+//! `cost-tracker.ts`. The file stays the JSON the original writes. Money is `f64`,
 //! summed in the order of the entries, as the original sums it. An entry or a
 //! field no version of the original wrote is skipped, and said so.
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use marvin_base::paths::DataDir;
-use marvin_base::{file_lock, fsx, js, json};
-use serde_json::{Map, Value, json};
+use marvin_base::{file_lock, fsx, js};
+use serde_json::{Map, Value};
 
 use crate::transcript::Unreadable;
 
+mod ledger;
 mod record;
 mod summary;
 
+pub use ledger::{Entry, Ledger};
 pub use record::rate_limit_payload;
 pub use summary::{Filter, open_router_poll_due, visible_windows, window_label};
 
@@ -153,7 +156,7 @@ struct FileCache {
     path: PathBuf,
     mtime_ms: f64,
     size: u64,
-    data: Arc<Value>,
+    data: Arc<Ledger>,
 }
 
 /// The ledger of one data folder, its parse cached by `(mtime, size)`.
@@ -163,29 +166,8 @@ pub struct CostFile {
     parses: std::sync::atomic::AtomicU64,
 }
 
-fn empty_file() -> Value {
-    json!({"entries": []})
-}
-
 pub fn cost_path(data: &DataDir) -> PathBuf {
     data.0.join("cost-tracker.json")
-}
-
-fn entries(file: &Value) -> &[Value] {
-    file.get("entries")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-fn object_mut(value: &mut Value) -> &mut Map<String, Value> {
-    if !value.is_object() {
-        *value = Value::Object(json::spread(value));
-    }
-    match value {
-        Value::Object(map) => map,
-        // INFALLIBLE: made an object just above.
-        _ => unreachable!(),
-    }
 }
 
 fn thrown(error: &std::io::Error, syscall: &str, path: &Path) -> Unreadable {
@@ -203,12 +185,12 @@ impl CostFile {
     }
 
     /// A damaged file is moved aside, so the history survives the next write.
-    pub fn read(&self, data: &DataDir) -> Result<Arc<Value>, Unreadable> {
+    pub fn read(&self, data: &DataDir) -> Result<Arc<Ledger>, Unreadable> {
         let path = cost_path(data);
         let mut slot = self.slot();
         let Ok(stat) = fs::metadata(&path) else {
             *slot = None;
-            return Ok(Arc::new(empty_file()));
+            return Ok(Arc::default());
         };
         let (mtime_ms, size) = (fsx::mtime_ms(&stat), stat.len());
         if let Some(hit) = slot.as_ref()
@@ -219,47 +201,32 @@ impl CostFile {
             return Ok(hit.data.clone());
         }
         let Ok(raw) = fsx::read_text(&path) else {
-            return Ok(Arc::new(empty_file()));
+            return Ok(Arc::default());
         };
         self.parses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match json::parse(&raw) {
-            Some(mut parsed @ (Value::Object(_) | Value::Array(_))) => {
-                // Data where the ledger should be is kept beside it, as a damaged
-                // file is, and never written over.
-                if parsed.is_array()
-                    || parsed
-                        .get("entries")
-                        .is_some_and(|e| !e.is_null() && !e.is_array())
-                {
-                    set_aside(&path);
-                    *slot = None;
-                    return Ok(Arc::new(empty_file()));
-                }
-                if !parsed.get("entries").is_some_and(Value::is_array) {
-                    object_mut(&mut parsed).insert("entries".into(), json!([]));
-                }
-                let parsed = Arc::new(parsed);
-                *slot = Some(FileCache {
-                    path,
-                    mtime_ms,
-                    size,
-                    data: parsed.clone(),
-                });
-                Ok(parsed)
-            }
-            _ => {
-                *slot = None;
-                set_aside(&path);
-                Ok(Arc::new(empty_file()))
-            }
-        }
+        let Ok(parsed) = Ledger::parse(&raw) else {
+            *slot = None;
+            set_aside(&path);
+            return Ok(Arc::default());
+        };
+        let parsed = Arc::new(parsed);
+        *slot = Some(FileCache {
+            path,
+            mtime_ms,
+            size,
+            data: parsed.clone(),
+        });
+        Ok(parsed)
     }
 
     /// Temp file and rename, so a crash mid-write cannot truncate the ledger.
-    fn write(&self, data: &DataDir, file: Value) -> Result<(), Unreadable> {
+    fn write(
+        slot: &mut Option<FileCache>,
+        data: &DataDir,
+        file: Arc<Ledger>,
+    ) -> Result<(), Unreadable> {
         let path = cost_path(data);
-        let mut slot = self.slot();
         *slot = None;
         if !data.0.exists() {
             fs::create_dir_all(&data.0).map_err(|e| thrown(&e, "mkdir", &data.0))?;
@@ -268,34 +235,51 @@ impl CostFile {
         let mut tmp = path.clone().into_os_string();
         tmp.push(format!(".{}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, json::stringify_pretty(&file)).map_err(|e| thrown(&e, "open", &tmp))?;
+        fs::File::create(&tmp)
+            .and_then(|created| {
+                let mut out = BufWriter::with_capacity(1 << 16, created);
+                file.write_to(&mut out)?;
+                out.flush()
+            })
+            .map_err(|e| thrown(&e, "open", &tmp))?;
         fs::rename(&tmp, &path).map_err(|e| thrown(&e, "rename", &tmp))?;
         if let Ok(stat) = fs::metadata(&path) {
             *slot = Some(FileCache {
                 path,
                 mtime_ms: fsx::mtime_ms(&stat),
                 size: stat.len(),
-                data: Arc::new(file),
+                data: file,
             });
         }
         Ok(())
     }
-
     /// Read, change, write, one writer of this process at a time. `change`
     /// answers whether there is something to write. `cost-tracker.json.lock`,
     /// which the original takes too, keeps other processes out.
     fn change<T>(
         &self,
         data: &DataDir,
-        change: impl FnOnce(&mut Value) -> Result<(bool, T), Unreadable>,
+        change: impl FnOnce(&mut Ledger) -> Result<(bool, T), Unreadable>,
     ) -> Result<T, Unreadable> {
         let path = cost_path(data);
         marvin_base::keyed_lock::with_keyed_lock(&format!("cost:{}", path.display()), || {
             let _held = file_lock::hold(&path).map_err(|e| thrown(&e, "open", &path))?;
-            let mut file = Value::clone(&*self.read(data)?);
-            let (write, out) = change(&mut file)?;
+            let mut file = self.read(data)?;
+            // Changed where it lies, as the original does: the cache gives up
+            // its hold, and readers wait for the change and its write.
+            let mut slot = self.slot();
+            let kept = slot.take().filter(|hit| Arc::ptr_eq(&hit.data, &file));
+            let kept = kept.map(|hit| (hit.path, hit.mtime_ms, hit.size));
+            let (write, out) = change(Arc::make_mut(&mut file))?;
             if write {
-                self.write(data, file)?;
+                Self::write(&mut slot, data, file)?;
+            } else if let Some((path, mtime_ms, size)) = kept {
+                *slot = Some(FileCache {
+                    path,
+                    mtime_ms,
+                    size,
+                    data: file,
+                });
             }
             Ok(out)
         })

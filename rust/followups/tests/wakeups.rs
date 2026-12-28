@@ -249,3 +249,27 @@ async fn a_damaged_file_is_set_aside_before_it_is_written_over() {
     assert!(std::fs::read_to_string(aside).unwrap().contains("\"a\""));
     assert_eq!(b.wakeups.list(None, None).len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_row_that_is_not_a_record_stays_in_the_file() {
+    let b = Bench::new();
+    std::fs::create_dir_all(b.file().parent().unwrap()).unwrap();
+    std::fs::write(b.file(), "{\"wakeups\": [7]}").unwrap();
+    b.wakeups.schedule(&input(json!({}))).unwrap();
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(b.file()).unwrap()).unwrap();
+    assert_eq!(file["wakeups"][0], 7);
+    assert_eq!(file["wakeups"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_with_a_null_row_is_refused_and_left_alone() {
+    let b = Bench::new();
+    std::fs::create_dir_all(b.file().parent().unwrap()).unwrap();
+    std::fs::write(b.file(), "{\"wakeups\": [null]}").unwrap();
+    assert!(b.wakeups.schedule(&input(json!({}))).is_err());
+    assert_eq!(
+        std::fs::read_to_string(b.file()).unwrap(),
+        "{\"wakeups\": [null]}"
+    );
+}

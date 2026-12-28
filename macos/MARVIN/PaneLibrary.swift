@@ -180,10 +180,10 @@ struct PaneLibraryModel {
 
     @ViewBuilder private var wholePane: some View {
         VStack(spacing: 0) {
+            PaneHeader(title: words.title, symbol: words.symbol)
 #if MARVIN_RUST
             SharedSettingsNote()
 #endif
-            PaneHeader(title: words.title, symbol: words.symbol)
             switch model.phase {
             case .noProject:
                 PaneEmptyView(state: .noProject(words.many)).frame(maxHeight: .infinity)
@@ -216,7 +216,8 @@ struct PaneLibraryModel {
                     .accessibilityHidden(covered)
                 if covered, let item { narrowDetail(item) }
             }
-            .frame(width: listWidth ?? width)
+            // Leading: a header wider than a very narrow sidebar is cut on the right only.
+            .frame(width: listWidth ?? width, alignment: .leading)
             .background(MarvinTheme.background)
             if listWidth != nil {
                 MarvinDivider()
@@ -240,10 +241,10 @@ struct PaneLibraryModel {
         let visible = sections.filter { isOpen($0, filtering) }.flatMap(\.ids)
         let byId = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         return VStack(spacing: 0) {
+            header
 #if MARVIN_RUST
             SharedSettingsNote()
 #endif
-            header
             tabPicker
             PaneFilterField(text: $place.filter, prompt: "Filter \(words.many)", onDown: {
                 if place.selection == nil { place.selection = visible.first }
@@ -276,6 +277,9 @@ struct PaneLibraryModel {
                     ForEach(sections, id: \.key) { section in
                         sectionHeader(section, filtering: filtering)
                         if isOpen(section, filtering) {
+                            // No `.id` on the row itself: the lazy stack then kept the
+                            // old group's row for one that changed group, and never
+                            // updated it. `scrollTo` finds a row by this id.
                             ForEach(section.ids, id: \.self) { id in
                                 if let item = byId[id] {
                                     PaneLibraryRow(item: item, tab: place.tab, selected: place.selection == id,
@@ -343,12 +347,18 @@ struct PaneLibraryModel {
 
     private var tabPicker: some View {
         let waiting = LibraryPlan.waitingCount(entries)
-        return Picker("View", selection: Binding(get: { place.tab }, set: { place.go(to: $0) })) {
+        let picker = Picker("View", selection: Binding(get: { place.tab }, set: { place.go(to: $0) })) {
             ForEach(LibraryTab.allCases, id: \.self) { tab in
                 Text(LibraryPlan.tabTitle(tab, browse: words.browse, waiting: waiting)).tag(tab)
             }
         }
-        .pickerStyle(.segmented)
+        // A segmented control does not shrink: in a sidebar narrower than its
+        // labels it made the whole column wider than the pane, which then cut
+        // every row on both sides. There it is a menu instead.
+        return ViewThatFits(in: .horizontal) {
+            picker.pickerStyle(.segmented)
+            picker.pickerStyle(.menu)
+        }
         .labelsHidden()
         .controlSize(.small)
         .frame(maxWidth: .infinity)
@@ -742,7 +752,6 @@ struct PaneLibraryModel {
         .onHover { hovering = $0 }
         .onTapGesture(perform: onOpen)
         .contextMenu { PaneActionMenu(items: item.actions) }
-        .id(entry.id)
     }
 
     private var title: some View {

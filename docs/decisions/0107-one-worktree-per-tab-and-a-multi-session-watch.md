@@ -246,3 +246,19 @@ Ask and Plan read-only, local-only integration, sibling tree) is now decided fir
 The reasons that remain are asked on one card (`raisedBy` is the first of them), and
 an allowed call goes through the same bookkeeping as any other. The same applies to
 the supervisor-touched card (ADR-0127 §5): its reason leads the same single card.
+
+## Addendum (2026-12-27) — the watch route does not wait for git
+
+After a start nothing is cached, so the first answer cost the sum of every tab's
+git calls (13 trees, 1 s per git call: 70 s), and a later one waited whenever a
+tree had moved (3.1 s). The route now gives git 800 ms. What it has not said is
+left out and named in the row's `notKnownYet` (`worktree`, `diff`); an older
+diff is served if there is one, and `behind` is omitted. A failed git call is
+never shown as 0. A client keeps what it knew for a fact in `notKnownYet` and
+asks again shortly.
+
+`fresh=1` still waits for the requested tabs' worktrees, because the tab close
+may discard a tree it believes empty. The supervisor's own reads wait for
+everything: its facts and its "ready" contradictions are never read from a
+partial row.
+

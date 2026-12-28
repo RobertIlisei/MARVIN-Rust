@@ -1,0 +1,90 @@
+{
+ "id": 59,
+ "group": "restart",
+ "title": "The engine is killed after a turn's write: the line, the rewind point and the tab are all still there",
+ "program": {
+  "scripts": [
+   {
+    "name": "q",
+    "match": "Write then think",
+    "steps": [
+     {
+      "tool": "Write",
+      "id": "w1",
+      "input": {
+       "file_path": "$CWD/a.txt",
+       "content": "changed\n"
+      }
+     },
+     {
+      "say": "Written."
+     },
+     {
+      "mark": "written"
+     },
+     {
+      "hang": true
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "chat": "s1",
+   "message": "Write then think",
+   "body": {
+    "tree": "shared"
+   }
+  },
+  {
+   "wait_mark": "written"
+  },
+  {
+   "wait": "s1",
+   "event": "cli.event",
+   "contains": "Written."
+  },
+  {
+   "wait": "s1",
+   "event": "cli.event",
+   "contains": "marvin.context.baseline"
+  },
+  {
+   "stop_engine": "kill"
+  },
+  {
+   "start_engine": "same"
+  },
+  {
+   "wait_file": "data/sessions/bench/aaaaaaaa-0000-4000-8000-000000000001.jsonl",
+   "contains": "interrupted"
+  },
+  {
+   "sh": "grep -q 'Written\\.' data/sessions/bench/aaaaaaaa-0000-4000-8000-000000000001.jsonl\ngrep -q '\"tool_use_id\":\"w1\"' data/sessions/bench/aaaaaaaa-0000-4000-8000-000000000001.jsonl\ngit -C proj for-each-ref refs/marvin/rewind | grep -q -- -pre"
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "turnId": "${s1:turn.started:turnId}",
+    "action": "preview"
+   },
+   "contains": "a.txt",
+   "token_header": "data/supervisor/token",
+   "as": "p"
+  }
+ ],
+ "expect": [
+  [
+   "file data/sessions/bench/",
+   "\"interrupted\":true"
+  ],
+  [
+   "file data/sessions/bench/",
+   "Written."
+  ]
+ ]
+}

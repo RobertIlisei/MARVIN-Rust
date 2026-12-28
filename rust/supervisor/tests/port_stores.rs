@@ -322,3 +322,18 @@ async fn a_malformed_or_secret_notice_is_refused() {
         .collect();
     assert_eq!(decisions, vec![json!("refuse"); 4]);
 }
+
+#[tokio::test]
+async fn a_queue_file_with_entries_of_the_wrong_kind_is_kept_beside() {
+    let w = started();
+    let dir = w.supervisor.dir(PROJECT).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("queue.json"), r#"{"version":1,"entries":{"a":1}}"#).unwrap();
+    w.supervisor.set_user_cap(PROJECT, Some(&json!(2))).unwrap();
+    let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("queue.json.unreadable-")
+    });
+    assert!(kept);
+}

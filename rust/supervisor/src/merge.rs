@@ -286,7 +286,7 @@ impl Supervisor {
         let mut m = self.read_merge(project);
         let out = f(&mut m)?;
         let dir = self.ensure_dir(project)?;
-        write_private(&dir.join("merge.json"), &m)
+        write_private(&dir.join("merge.json"), &m, Value::is_object)
             .inspect_err(|why| warn(&format!("[supervisor] merge file not saved: {why}")))?;
         self.announce(
             "supervisor.merge",

@@ -27,6 +27,9 @@ pub struct Config {
     /// The separate app "MARVIN Rust" (`MARVIN_RUST_APP=1`): folders are
     /// judged by their mark and `~/.claude` is only read.
     pub app: bool,
+    /// `MARVIN_RUST_REPLACES=1`: this app is MARVIN itself, with its port and
+    /// data folder, and there is no other version to keep out of the way of.
+    pub replaces: bool,
     /// RUST-011: `MARVIN_RUST_TURNS=rust` runs the turn engine here and starts
     /// no original.
     pub rust_turns: bool,
@@ -84,6 +87,62 @@ pub fn check_data_dir(data_dir: &Path, home: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The one port of the engine that takes the normal MARVIN's place. A test of a
+/// debug build names a free one instead; a release build refuses to be told.
+fn replacing_port(test: Option<String>, release: bool, standins: bool) -> Result<u16, String> {
+    let port = match test {
+        Some(_) if release => {
+            return Err(
+                "MARVIN_RUST_TEST_PORT is for the tests of a debug build, and this \
+                        one refuses it."
+                    .into(),
+            );
+        }
+        Some(raw) => match raw.trim().parse::<u16>() {
+            Ok(port) if port != 0 && port != FORBIDDEN_PORT => port,
+            _ => return Err(format!("MARVIN_RUST_TEST_PORT is not a test port: {raw}")),
+        },
+        None if standins => {
+            return Err(
+                "Under MARVIN_TEST_STANDINS_ONLY the port 3030 is not used: set \
+                        MARVIN_RUST_TEST_PORT."
+                    .into(),
+            );
+        }
+        None => FORBIDDEN_PORT,
+    };
+    match env::var("MARVIN_PORT") {
+        Ok(raw) if !raw.trim().is_empty() && raw.trim().parse() != Ok(port) => Err(format!(
+            "MARVIN_PORT is {raw}, and with MARVIN_RUST_REPLACES=1 the port is {port}."
+        )),
+        _ => Ok(port),
+    }
+}
+
+/// The normal MARVIN's folder, as it finds it: `MARVIN_DATA_DIR`, else
+/// `~/.marvin`. `MARVIN_RUST_DATA_DIR` belongs to the separate app; one that
+/// names another folder is refused, not passed over.
+fn replacing_data_dir(home: &Path) -> Result<PathBuf, String> {
+    let named = env::var("MARVIN_DATA_DIR").unwrap_or_default();
+    let own = match named.trim() {
+        "" => home.join(".marvin"),
+        named if Path::new(named).is_absolute() => PathBuf::from(named),
+        named => return Err(format!("MARVIN_DATA_DIR is not a full path: {named}")),
+    };
+    let own = absolute(own)?;
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if let Some(other) = env::var_os("MARVIN_RUST_DATA_DIR").filter(|d| !d.is_empty())
+        && real(&absolute(PathBuf::from(&other))?) != real(&own)
+    {
+        return Err(format!(
+            "MARVIN_RUST_DATA_DIR is {}, and with MARVIN_RUST_REPLACES=1 the data folder is {}.",
+            Path::new(&other).display(),
+            own.display()
+        ));
+    }
+    Ok(own)
+}
+
 /// Homebrew, /usr/local and ~/.local/bin in front, as `SidecarManager.swift` does.
 fn merged_path(home: &Path) -> String {
     let current = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
@@ -111,19 +170,42 @@ impl Config {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
             .ok_or("HOME is not set")?;
-        let listen = port("MARVIN_PORT", 3130)?;
+        let switch = |name: &str| env::var(name).is_ok_and(|v| v == "1");
+        let app = switch("MARVIN_RUST_APP");
+        let rust_turns = rust_turns()?;
+        let replaces = switch("MARVIN_RUST_REPLACES");
+        if replaces && !(app && rust_turns) {
+            return Err(
+                "MARVIN_RUST_REPLACES=1 needs MARVIN_RUST_APP=1 and MARVIN_RUST_TURNS=rust.".into(),
+            );
+        }
+        let listen = if replaces {
+            replacing_port(
+                env::var("MARVIN_RUST_TEST_PORT")
+                    .ok()
+                    .filter(|p| !p.is_empty()),
+                !cfg!(debug_assertions),
+                switch("MARVIN_TEST_STANDINS_ONLY"),
+            )?
+        } else {
+            port("MARVIN_PORT", 3130)?
+        };
         let original_port = port("MARVIN_ORIGINAL_PORT", 3131)?;
         if listen == original_port {
             return Err("MARVIN_PORT and MARVIN_ORIGINAL_PORT must differ".into());
         }
 
-        let data_dir = env::var_os("MARVIN_RUST_DATA_DIR")
-            .filter(|d| !d.is_empty())
-            .map_or_else(|| home.join(".marvin-rust"), PathBuf::from);
-        let data_dir = absolute(data_dir)?;
-        check_data_dir(&data_dir, &home)?;
+        let data_dir = if replaces {
+            replacing_data_dir(&home)?
+        } else {
+            let named = env::var_os("MARVIN_RUST_DATA_DIR")
+                .filter(|d| !d.is_empty())
+                .map_or_else(|| home.join(".marvin-rust"), PathBuf::from);
+            let data_dir = absolute(named)?;
+            check_data_dir(&data_dir, &home)?;
+            data_dir
+        };
 
-        let rust_turns = rust_turns()?;
         let server_js = env::var_os("MARVIN_ORIGINAL_SERVER")
             .filter(|s| !s.is_empty())
             .map_or_else(
@@ -145,9 +227,12 @@ impl Config {
         }
         let child_cwd = server_js.parent().unwrap_or(Path::new("/")).to_path_buf();
 
-        let app = env::var("MARVIN_RUST_APP").is_ok_and(|v| v == "1");
         let guard = Guard::new(&home, &data_dir, child_cwd);
-        let guard = if app { guard.in_app(&home) } else { guard };
+        let guard = match (replaces, app) {
+            (true, _) => guard.off(),
+            (false, true) => guard.in_app(&home),
+            (false, false) => guard,
+        };
         guard.check_own_registry()?;
 
         let allow_turns = env::var("MARVIN_RUST_ALLOW_TURNS").is_ok_and(|v| v == "1");
@@ -159,7 +244,6 @@ impl Config {
             turns::check_data_dir(&data_dir)?;
         }
 
-        create_private_dir(&data_dir)?;
         Ok(Self {
             port: listen,
             original_port,
@@ -171,16 +255,35 @@ impl Config {
             guard,
             allow_turns,
             app,
+            replaces,
             rust_turns,
         })
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), String> {
+/// Made by `run`, once the port is this engine's: nothing is written before.
+pub fn create_private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .map_err(|e| format!("Cannot create the data folder {}: {e}", dir.display()))
+}
+
+#[cfg(test)]
+mod replacing {
+    use super::replacing_port;
+
+    #[test]
+    fn a_release_build_refuses_the_test_port() {
+        let refused = replacing_port(Some("4000".into()), true, false);
+        assert!(refused.is_err_and(|e| e.contains("refuses it")));
+    }
+
+    #[test]
+    fn the_test_port_is_never_3030() {
+        assert!(replacing_port(Some("3030".into()), false, false).is_err());
+        assert!(replacing_port(Some("0".into()), false, false).is_err());
+    }
 }

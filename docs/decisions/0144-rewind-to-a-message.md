@@ -35,11 +35,17 @@ keys, credential files), files over 5 MB, nested repositories, `.marvin/`,
 `graphify-out/`. A capture stops at 15 s, 5,000 changed files or 100 MB. The
 last 50 turns of a session are kept; closing the tab deletes them.
 
-**How long a turn waits.** The first snapshot, awaited inside `runAgent` just
-before the SDK query, has 3 s in all; past that the turn runs and that message
-has no file rewind. The closing snapshot is not awaited by the turn's end: the
-next turn in the same checkout waits for it within its own 3 s (or gives it
-up), and a rewind waits for it.
+**How long a turn waits** (amended 2026-12-27: with 3 s awaited before the SDK
+query, about one turn in five on a busy Mac had no file rewind). The turn starts
+at once and the first snapshot is taken beside it, with 15 s. Only a call that
+can change the checkout waits for it, after the gate allowed it: what the
+read-only rule would refuse, except an implementer and the creation of its tree.
+Every such call waits on the same snapshot. Past the limit it goes ahead and the
+snapshot is never recorded; a stopped turn ends the wait. The user's own hooks
+can write without any call the gate holds, so with one configured the turn waits
+at start, 3 s at most. The closing snapshot is not awaited by the turn's
+end: the next turn's first snapshot waits for it (or gives it up), and a rewind
+waits for it. A message with no snapshot says why.
 
 A checkout whose index stat data is stale made every snapshot re-read those
 files, because the private index was thrown away. The refreshed copy is now
@@ -100,8 +106,8 @@ tool, skill or supervisor verb reaches it.
   own. The file list is shown before anything is changed, and undo restores it.
 - A message steered into a running turn opens no turn and cannot be rewound to.
 - `git push --mirror` would push the hidden refs.
-- A checkout too large to snapshot in 3 s pays those 3 s every turn and has no
-  file rewind.
+- A checkout too large to snapshot in 15 s holds the first change of every turn
+  that long and has no file rewind.
 - Change detection is git's own: a file rewritten at the same size with its old
   modification time, within the same second, looks unchanged, as to `git status`.
 - Forking at a message from before an SDK compaction is untested.

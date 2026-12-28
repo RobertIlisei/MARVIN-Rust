@@ -173,6 +173,10 @@ impl Wakeups {
         else {
             return Vec::new();
         };
+        // The original throws on a null row and runs none of the file.
+        if all.iter().any(Value::is_null) {
+            return Vec::new();
+        }
         all.iter()
             .filter_map(Value::as_object)
             .map(|m| WakeupRecord(m.clone()))
@@ -187,21 +191,29 @@ impl Wakeups {
             std::fs::create_dir_all(dir).map_err(|e| fsx::node_error(&e, "mkdir", dir))?;
         }
         // A file that is there and cannot be understood is put aside, not
-        // written over.
-        if let Ok(text) = fsx::read_text(&path)
-            && json::parse(&text)
-                .and_then(|v| v.get("wakeups").and_then(Value::as_array).map(|_| ()))
-                .is_none()
-        {
-            let aside = path.with_extension("json.unreadable");
-            let _ = std::fs::rename(&path, &aside);
-            warn(&format!(
-                "[wakeup-scheduler] {} could not be read; kept as {}",
-                path.display(),
-                aside.display()
-            ));
+        // written over. A row that is not a record stays in it.
+        let mut all: Vec<Value> = Vec::new();
+        if let Ok(text) = fsx::read_text(&path) {
+            match json::parse(&text).and_then(|mut v| match v.get_mut("wakeups")?.take() {
+                Value::Array(rows) => Some(rows),
+                _ => None,
+            }) {
+                Some(rows) if rows.iter().any(Value::is_null) => {
+                    return Err("Cannot read properties of null (reading 'id')".into());
+                }
+                Some(rows) => all.extend(rows.into_iter().filter(|r| !r.is_object())),
+                None => {
+                    let aside = path.with_extension("json.unreadable");
+                    let _ = std::fs::rename(&path, &aside);
+                    warn(&format!(
+                        "[wakeup-scheduler] {} could not be read; kept as {}",
+                        path.display(),
+                        aside.display()
+                    ));
+                }
+            }
         }
-        let all: Vec<Value> = records.iter().map(|r| Value::Object(r.0.clone())).collect();
+        all.extend(records.iter().map(|r| Value::Object(r.0.clone())));
         fsx::write_atomic(&path, json::stringify_pretty(&json!({ "wakeups": all })))
     }
 

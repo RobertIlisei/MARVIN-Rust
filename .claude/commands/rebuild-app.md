@@ -19,6 +19,10 @@ chat. That subcommand:
    fails loudly if anything regressed.
 4. Copies the verified `.app` into `~/Applications/MARVIN.app`.
 
+If the installed app runs the Rust engine (built with
+`scripts/build-rust-app.sh --replace`), the command refuses: it would put the
+Node engine back. Say so and stop; see `rust/REPLACE.md`.
+
 After it lands, suggest `bin/marvin status` so the user can see the
 new build picked up. If `--launchd` is wanted (auto-start at login),
 the user can add the flag themselves; default is one-shot install.

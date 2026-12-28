@@ -236,7 +236,7 @@ fn audit_tail(cwd: &Path) -> Vec<Value> {
         if !js::trim(line).is_empty() {
             lines.push(json::parse(line));
         }
-        lines.len() < AUDIT_ENTRIES
+        lines.len() >= AUDIT_ENTRIES
     });
     lines.into_iter().rev().flatten().collect()
 }
@@ -547,17 +547,15 @@ pub fn list_reports(cwd: &str, session_id: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// A report under the project's `.marvin/audits/`, and nothing else.
+/// A plain `.md` file directly in the project's `.marvin/audits/`.
 pub fn read_report(cwd: &str, path: &str) -> Option<String> {
     let dir = audits_dir(cwd);
+    let name = Path::new(path).file_name()?;
+    if dir.join(name).as_os_str() != path || !path.ends_with(".md") {
+        return None;
+    }
     let path = Path::new(path);
-    let plain = path.components().all(|c| {
-        matches!(
-            c,
-            std::path::Component::Normal(_) | std::path::Component::RootDir
-        )
-    });
-    if !plain || !path.starts_with(&dir) || marvin_files::links::leaves_tree(&dir, path) {
+    if leaves_project(Path::new(cwd), path) || !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     fsx::read_text(path).ok()
@@ -641,4 +639,20 @@ pub(crate) fn report(body: String, path: Option<PathBuf>, said: &str, usd: Optio
         out["costUsd"] = cost;
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    #[test]
+    fn the_tool_log_tail_is_its_last_entries_oldest_first() {
+        let project = tempfile::tempdir().unwrap();
+        let folder = project.path().join(".marvin");
+        std::fs::create_dir(&folder).unwrap();
+        let log: String = (0..150).map(|n| format!("{{\"n\":{n}}}\n\n")).collect();
+        std::fs::write(folder.join("auto-audit.jsonl"), log).unwrap();
+        let tail = super::audit_tail(project.path());
+        assert_eq!(tail.len(), super::AUDIT_ENTRIES);
+        assert_eq!((&tail[0]["n"], &tail[119]["n"]), (&30.into(), &149.into()));
+    }
 }

@@ -518,3 +518,18 @@ fn a_chain_cap_refusal_outranks_a_question() {
     });
     assert_eq!(decide_attention(&f).unwrap().kind, "chain-cap");
 }
+
+/// A deeply nested project's id is longer than a session id may be.
+#[test]
+fn a_long_project_id_is_stored_and_listed() {
+    let e = env();
+    let project = "p".repeat(200);
+    let meta = e.meta(&project, "s-1", json!({}));
+    write_session_meta(&e.data(), &meta).unwrap();
+    assert!(
+        read_session_meta(&e.data(), &project, "s-1")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(list_session_metas(&e.data(), &project).unwrap().len(), 1);
+}

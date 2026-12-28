@@ -175,3 +175,24 @@ fn concurrent_messages_are_all_kept_and_each_is_drained_once() {
         assert_eq!(all, ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
     }
 }
+
+#[test]
+fn a_queue_with_a_null_row_is_not_drained() {
+    let (dir, pending) = queue();
+    let held = r#"{"messages": [null, {"id": "a", "text": "t", "queuedAt": 1}]}"#;
+    std::fs::create_dir_all(file(&dir).parent().expect("folder")).expect("folder");
+    std::fs::write(file(&dir), held).expect("written");
+    assert!(pending.drain("proj", "sess").is_err());
+    assert!(pending.remove("proj", "sess", "a").is_err());
+    assert_eq!(std::fs::read_to_string(file(&dir)).expect("read"), held);
+}
+
+#[test]
+fn a_queue_file_that_is_no_object_holds_nothing() {
+    for held in [r#"[1, null, "a", {}]"#, "7", "null", "{cut"] {
+        let (dir, pending) = queue();
+        std::fs::create_dir_all(file(&dir).parent().expect("folder")).expect("folder");
+        std::fs::write(file(&dir), held).expect("written");
+        assert!(pending.drain("proj", "sess").expect(held).is_empty());
+    }
+}

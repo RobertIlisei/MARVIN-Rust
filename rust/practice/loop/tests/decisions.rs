@@ -649,3 +649,96 @@ fn the_draft_packet_holds_aggregates_and_the_answer_is_two_lines() {
     let packet = draft::packet(&w.store, P, "ship.unreviewed").unwrap();
     assert!(!draft::render(&packet).contains("do not send"));
 }
+
+#[test]
+fn a_claude_md_over_a_mebibyte_is_not_sent() {
+    let w = World::new();
+    w.three_bad();
+    let file = w.work(P).join("CLAUDE.md");
+    for (bytes, sent) in [(1024 * 1024, true), (1024 * 1024 + 1, false)] {
+        fs::write(&file, "k".repeat(bytes)).unwrap();
+        let packet = draft::packet(&w.store, P, "ship.unreviewed").unwrap();
+        assert_eq!(draft::render(&packet).contains("kkkkkkkk"), sent, "{bytes}");
+    }
+}
+
+#[test]
+fn a_ledger_with_a_record_that_is_not_one_is_refused_and_left_alone() {
+    let w = World::new();
+    w.put("a", &bad("2026-01-01"), w.day(1));
+    let path = w.store.ledger_path(P).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let ledger = |field: &str, value: Option<Value>| {
+        let mut ledger = json!({
+            "version": 1, "projectId": P, "extractorVersion": texts::get().extractor_version,
+            "watermarks": {}, "findings": {}, "runs": [], "added": true,
+        });
+        match value {
+            Some(value) => ledger[field] = value,
+            None => {
+                ledger.as_object_mut().unwrap().remove(field);
+            }
+        }
+        format!("{ledger}")
+    };
+    let options = |force| RunOptions {
+        now_ms: w.day(2),
+        live_grace_ms: 0.0,
+        force,
+        ..RunOptions::default()
+    };
+    let broken = [
+        ("findings", Some(json!({ "x": { "kept": 1 } }))),
+        ("findings", Some(json!({ "x": null }))),
+        ("findings", Some(json!({ "x": 7 }))),
+        (
+            "findings",
+            Some(json!({ "x": { "sessions": { "s": null } } })),
+        ),
+        ("findings", Some(Value::Null)),
+        ("findings", None),
+        ("watermarks", Some(json!({ "gone": null }))),
+        ("watermarks", Some(Value::Null)),
+        ("runs", Some(json!({}))),
+        ("runs", None),
+    ];
+    for (field, value) in broken {
+        let written = ledger(field, value);
+        fs::write(&path, &written).unwrap();
+        assert!(w.store.run(P, &options(false)).is_err(), "{written}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+    }
+
+    // A forced run starts the watermarks over before it reads them.
+    fs::write(&path, ledger("watermarks", Some(json!({ "gone": null })))).unwrap();
+    assert!(w.store.run(P, &options(true)).is_ok());
+    // "Clear the findings" reads nothing of what was there.
+    fs::write(&path, ledger("findings", None)).unwrap();
+    w.store.reset_ledger(P).unwrap();
+    assert!(w.store.ledger(P)["findings"].is_object());
+}
+
+#[test]
+fn adopting_into_a_ledger_without_findings_leaves_it_alone() {
+    let w = World::new();
+    let spec = NewSkillRule {
+        skills: vec!["quill-check".into()],
+        ..NewSkillRule::default()
+    };
+    let mut source = w.store.create_skill_rule("p-other", &spec).unwrap();
+    // Only a rule with a finding behind it is one to adopt.
+    source["fingerprint"] = "ship.unreviewed".into();
+    w.store
+        .rules
+        .update(|rules| {
+            rules[0] = source.clone();
+            ((), true)
+        })
+        .unwrap();
+    let path = w.store.ledger_path(P).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let written = r#"{"version":1,"runs":[],"watermarks":{}}"#;
+    fs::write(&path, written).unwrap();
+    assert!(w.store.adopt(P, source["id"].as_str().unwrap()).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), written);
+}

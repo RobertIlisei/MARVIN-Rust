@@ -246,9 +246,9 @@ vendored Symbols theme.
 
 ### Buttons and chips
 - **Chip** (`InlineChipStyle`, `InlineActionChip.swift:46-121`): the one way an inline action reads as an action. Radius 5, 0.5 pt stroke, label medium 11, padding 8×4 (compact 7×3), `lineLimit(1)` and `fixedSize` so it clips rather than wraps.
-- **Roles**: `primary` (accent text, accent-tinted fill 0.15/0.24/0.32, at most one per group), `neutral` (inset fill, hairline stroke, primary text; hover → row-hover, pressed → row-selected), `tinted(Color)` (reserved for a decision pair whose colour is the cue, such as the confirm card's Deny / Allow; a row's Merge, Sync, Stop and Resume are `neutral`, and a row's one call to action is `primary`, 2026-10-30, critique U22). The primary of a group is the safe, common action: Merge all is primary, Prepare MR… (spends CI minutes) is neutral.
+- **Roles**: `filled` (a library detail's one main button), `primary` (accent text, accent-tinted fill 0.15/0.24/0.32, at most one per group), `neutral` (inset fill, hairline stroke, primary text; hover → row-hover, pressed → row-selected), `tinted(Color)` (reserved for a decision pair whose colour is the cue, such as the confirm card's Deny / Allow; a row's Merge, Sync, Stop and Resume are `neutral`, and a row's one call to action is `primary`, 2026-10-30, critique U22). The primary of a group is the safe, common action: Merge all is primary, Prepare MR… (spends CI minutes) is neutral.
 - **Icon button** (`paneIconButton`, `PaneControls.swift:19-48`): size + 10 square, never under 22 pt, muted glyph at medium weight, radius 5, hover → row-hover, pressed → row-selected, 0.94 scale.
-- **Enable toggle** (`PaneEnableToggle`, `:59-71`): a real `Toggle` with `.switch` style and `.mini` size, used for Skills and Plugins. Chosen over a tinted glyph because enabling a plugin loads MCP servers.
+- **Enable toggle** (`PaneEnableToggle`, `:59-71`): a real `Toggle` with `.switch` style and `.mini` size, used at the right edge of a Skills or Plugins row. Chosen over a tinted glyph because enabling a plugin loads MCP servers.
 - Native styles also appear throughout: `buttonStyle` `.plain` 74×, `.borderless` 36×, `.borderedProminent` 25×, `.bordered` 15×, `.link` 6×.
 
 ### Left-pane rows and headers
@@ -257,6 +257,17 @@ vendored Symbols theme.
 - **Row** (`paneRow`, `PaneRow.swift`): modifier, not a container: padding 3×10, radius 5, selected/hover fills; the caller owns hover state.
 - **Notice strip** (`PaneNoticeStrip.swift`): glyph + headline 11 (+ optional 11 mono detail), at most one verb chip ("Retry"/"Undo"), dismiss `xmark`; fill is the kind's tint at 0.08 (none for info); radius 6. Detail is deliberately not selectable (ADR-0062).
 - **Empty / loading** (`PaneStateViews.swift`): centered column capped at 260, symbol 28 light in `textDisabled`, headline + hint, optional neutral chip; loading is a 0.6-scaled small `ProgressView` with 11 muted text.
+
+### Library: installed things (`PaneLibrary.swift`)
+Skills and Plugins are one layout with two sets of data and words. A third
+screen for installed things uses it too; a difference that is not a word is
+added to the layout, not to the pane.
+- **Tabs answer one question each**: Installed (what do I have), Updates (what is newer; the number is in the tab and disappears at zero), Browse or Suggested (what could I add). State, work and catalogue never share a scroll.
+- **A row is quiet**: a mark only when something needs a person, name in mono 12, one line, the switch at the right edge. No button, except in Browse on the row under the pointer and the selected one (Install). Every verb is in the detail, in the "…" under the pointer, in the context menu and in VoiceOver's actions, from one list. A row without a description has one line, not a placeholder.
+- **One accent button per screen**: the detail's main verb, or Update All in Updates, where the detail beside it is then neutral. It is the `filled` chip: white on the accent, darkened until it reads at 4.5:1 whatever accent the person chose (`AccentFill`).
+- **The detail answers in order**: name, what it is, whose it is, what is wrong, on or off, actions, what it loads, where it comes from. With nothing selected the space beside the list is an overview of the tab, whose lines lead to the rows they count.
+- **Width** (`LibraryLayout`): from 640 pt the detail sits beside the list; the list is 40 % of the width between 280 and 400, the detail's content at most 600 (65 to 75 characters a line). Below 640 the detail takes the list's place, and Back or Esc returns to the same row.
+- **Marks** differ by shape and words, then colour: not loaded, update failed, loaded with a warning, update available (`LibraryMark`).
 
 ### Navigation
 - **Activity rail** (`LeftPane.swift:363-424`): 44 pt wide, 34 pt tall buttons, 15 pt medium SF Symbol; muted at rest, primary on hover/selected; selected shows `row-selected` fill and a 2 pt accent leading bar. A custom AppKit hit layer supplies the tooltip, because SwiftUI `.help` "never surfaced" there (comments on `ActivityBarButton` / `TooltipHitLayer` in `LeftPane.swift`; `HoverTooltip.swift`).
@@ -271,7 +282,7 @@ vendored Symbols theme.
 ### Chat pane chrome, composer and row actions (critique P2 pass, 2026-10-30)
 - **Two bars above the transcript, not three** (U8): the tab strip, then one header holding project, tree chip, the posture pill and history. When the pane is too narrow for all four, the pill drops to a second line of the same bar (`ViewThatFits`); there is no separate posture bar or divider.
 - **The composer's send row** (U11): mode, effort, advisor effort, paperclip, then the turn's state, then Stop and Send or Queue. State text yields first (`layoutPriority(-1)`); Stop All is an icon (it is the rarer, wider act); the attachments strip takes no height until something is attached. A borderless `Menu` draws an icon plus its FIRST `Text` only, so a menu label carries one `Text`.
-- **A row offers two actions and a "…"** (U13, U14): Backlog rows keep Promote to plan and Done, with Details, Export to issue and Dismiss in the menu, so Done and Dismiss are never adjacent; Plugin rows keep Update (when there is one) and a menu holding Set source…. What a plugin contributes is one line of words, not four capsules; the one cautionary part (hooks never load) keeps a glyph. Severity is a glyph, a colour and a word.
+- **A row offers two actions and a "…"** (U13, U14): Backlog rows keep Promote to plan and Done, with Details, Export to issue and Dismiss in the menu, so Done and Dismiss are never adjacent. Severity is a glyph, a colour and a word.
 
 ### Empty states, the plan strip and the file header (critique P2 pass, 2026-10-30)
 - **An empty state names its way out** (U18): "No project open" carries an "Open Project…" chip in every pane (`PaneEmptyState.offersOpenProject`, set by `noProject`; ⌘O is the same command). Other empty states stay chip-less unless the pane passes an action.
