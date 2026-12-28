@@ -13,7 +13,7 @@ use marvin_sessions::transcript::load_session_tail;
 use serde_json::{Value, json};
 
 use crate::audit::{self, GraphServer};
-use crate::model::Host;
+use crate::model::{Host, no_secret_reads};
 use crate::{Store, text, texts};
 
 const MAX_LINES: usize = 400;
@@ -492,6 +492,7 @@ pub async fn run(
     options.disallowed_tools = audit::disallowed_tools();
     options.strict_mcp_config = true;
     options.allowed_tools = audit::graph_reads();
+    options.settings = no_secret_reads();
     options.sdk_mcp_servers = vec![graph(request.cwd)];
     options.system_prompt =
         marvin_claude::SystemPrompt::Text(texts::get().supervisor_auditor_prompt.clone());

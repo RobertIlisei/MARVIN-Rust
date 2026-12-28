@@ -14,7 +14,9 @@
    "body": {
     "cwd": "$PROJ",
     "q": "orders"
-   }
+   },
+   "status": 200,
+   "contains": "ordersRepository"
   },
   {
    "http": "POST /api/graph/query",
@@ -22,23 +24,29 @@
     "cwd": "$PROJ",
     "scope": "knowledge",
     "limit": "2"
-   }
+   },
+   "status": 200,
+   "contains": "\"scope\":\"knowledge\""
   },
   {
    "http": "POST /api/graph/query",
    "body": {
     "q": "orders"
-   }
+   },
+   "status": 400,
+   "contains": "cwd is required"
   },
   {
    "http": "POST /api/graph/query",
-   "body": null
+   "body": null,
+   "status": 500
   },
   {
    "http": "POST /api/graph/query",
    "body": {
     "cwd": 7
-   }
+   },
+   "status": 500
   }
  ],
  "expect": [

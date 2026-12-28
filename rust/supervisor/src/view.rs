@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use marvin_base::{fsx, js, json};
-use marvin_policy::fs_constants::{has_deny_segment, is_secret_file_name};
+use marvin_policy::fs_constants::{has_deny_segment, is_secret_read_name};
 use serde_json::{Map, Value, json};
 
 use crate::Supervisor;
@@ -28,7 +28,7 @@ fn cap(text: &str) -> String {
 fn secret_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let name = path.file_name().map(|n| n.to_string_lossy());
-    name.is_some_and(|n| is_secret_file_name(&n)) || has_deny_segment(&text)
+    name.is_some_and(|n| is_secret_read_name(&n)) || has_deny_segment(&text)
 }
 
 /// A file under `root` by its spelling and by where it really is, that is not

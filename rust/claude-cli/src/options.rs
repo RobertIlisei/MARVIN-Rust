@@ -79,6 +79,9 @@ pub struct Options {
     pub hooks: Vec<(String, Vec<HookMatcher>)>,
     pub can_use_tool: Option<CanUseTool>,
     pub stderr: Option<StderrSink>,
+    /// The SDK's `verbatimPrompts`: the program sends the prompt as written, with
+    /// no `@path` expansion and no slash command.
+    pub verbatim_prompts: bool,
 }
 
 /// The process to start.

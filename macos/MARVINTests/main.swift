@@ -140,6 +140,16 @@ runner.suite("watch-feed-wait-clock") {
         runner.expect(l["w"]?.waitCause == nil, "no cause given")
     }
 
+    runner.test("a worktree git has not delivered yet keeps the one already known") {
+        var l = SessionLedger()
+        func apply(_ row: String) { l.apply(snapshot: SessionWatchRowWire.decodeSnapshot(Data(#"{"rows":[\#(row)]}"#.utf8))!, now: Date()) }
+        apply(#"{"marvinSessionId":"w","state":"idle","worktree":{"slug":"a","branch":"marvin/tab/a","state":"session","commits":2,"dirty":false}}"#)
+        apply(#"{"marvinSessionId":"w","state":"idle","worktree":null,"diff":null,"notKnownYet":["worktree","diff"]}"#)
+        runner.expect(l["w"]?.worktree?.commits, equals: 2, "not known is not gone")
+        apply(#"{"marvinSessionId":"w","state":"idle","worktree":null}"#)
+        runner.expect(l["w"]?.worktree == nil, "a known none clears it")
+    }
+
     runner.test("a wait re-queued by a restart says so in its label") {
         runner.expect(SessionWait.label(kind: "wakeup", label: "gated commit", cause: "restart"), equals: "gated commit (re-queued by a restart)", "structural cause, not the text")
         runner.expect(SessionWait.label(kind: "job", label: "gated commit", cause: nil), equals: "gated commit", "no cause")

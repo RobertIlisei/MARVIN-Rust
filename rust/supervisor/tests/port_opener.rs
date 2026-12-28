@@ -120,6 +120,19 @@ fn queue_file(w: &World) -> std::path::PathBuf {
     w.supervisor.dir(PROJECT).unwrap().join("queue.json")
 }
 
+/// The sweep finds the queue by the folder's own name for the project, as it is
+/// in the app. Closing a tab starts a sweep, so this comes before the close.
+fn queue_where_the_sweep_looks(w: &World) {
+    let slug = marvin_base::projects::slugify_work_dir(&w.repo().display().to_string());
+    let held = queue(w);
+    w.supervisor
+        .update_queue(&slug, "opened", |q| {
+            *q = held;
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_entry_nobody_approved_never_opens() {
     let w = world();
@@ -507,25 +520,12 @@ async fn after_waits_for_a_branch_git_reads_as_merged_and_the_sweep_keeps_it() {
     git(&tree, &["commit", "-qm", "a"]);
     let repo = w.repo();
     let work_dir = repo.display().to_string();
-    // The sweep finds the queue by the folder's own name for the project.
-    let slug = marvin_base::projects::slugify_work_dir(&work_dir);
-    let copy = |w: &World| {
-        let held = queue(w);
-        w.supervisor
-            .update_queue(&slug, "opened", |q| {
-                *q = held;
-                Ok(())
-            })
-            .unwrap();
-    };
     // The user merges in a terminal and closes the tab.
     git(
         &repo,
         &["merge", "-q", "--no-ff", "-m", "integrate", &branch],
     );
-    // Closing the tab starts a sweep of its own, so the copy is there first, as
-    // the queue itself is in the app.
-    copy(&w);
+    queue_where_the_sweep_looks(&w);
     close_tab(&w, &session).await;
     let later = w.supervisor.now_ms() + 48 * 3_600_000;
     let state = async |w: &World| {
@@ -547,7 +547,7 @@ async fn after_waits_for_a_branch_git_reads_as_merged_and_the_sweep_keeps_it() {
     );
     assert_eq!(state(&w).await, Some(json!("merged")));
     assert_eq!(open(&w).await, ["B"]);
-    copy(&w);
+    queue_where_the_sweep_looks(&w);
     w.followups.trees.sweep(&work_dir, later).await.unwrap();
     assert_eq!(git(&repo, &["branch", "--list", &branch]), "");
 }
@@ -603,6 +603,7 @@ async fn a_merge_in_a_terminal_is_noticed_on_the_next_event() {
     std::fs::write(tree.join("a.txt"), "a\n").unwrap();
     git(&tree, &["add", "a.txt"]);
     git(&tree, &["commit", "-qm", "a"]);
+    queue_where_the_sweep_looks(&w);
     close_tab(&w, &session).await;
     w.until("B still waits", || {
         entry(&w, "B")["blocked"]["code"] == "after"

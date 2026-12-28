@@ -17,7 +17,7 @@ PARTS = [
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 19, 21, 22, 23],
     [24, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 38, 39, 40, 41, 42, 43, 51, 52, 53],
 ]
-ALONE = [10, 18, 20, 25, 34, 37, 44, 45, 46, 47, 48, 49, 50, 54, 55]
+ALONE = [10, 18, 20, 25, 34, 37, 44, 45, 46, 47, 48, 49, 50, 54, 55, 56]
 PAUSE = 10
 
 
@@ -80,7 +80,10 @@ def main():
     assert sys.argv[1:2] == ["run"], __doc__
     only = {int(n) for n in sys.argv[2].split(",")} if sys.argv[2:] else None
     with open(f"{RUST}/bench/known.json") as f:
-        known = {int(k): v for k, v in json.load(f).items()}
+        known = json.load(f)
+    if known.pop("agents", None):
+        os.environ["MARVIN_BENCH_SEARCH_AGENTS"] = "1"
+    known = {int(k): v for k, v in known.items()}
     rows, started = {}, time.time()
     chosen = lambda ids: [n for n in ids if only is None or n in only]
     parts = [threading.Thread(target=scenarios, args=(r, chosen(ids), spec(r), rows))

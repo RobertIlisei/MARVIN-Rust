@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use marvin_policy::fs_constants::is_secret_file_name;
+use marvin_policy::fs_constants::is_secret_read_name;
 use serde_json::Value;
 
 use crate::mcp::SERVER_NAME;
@@ -55,8 +55,8 @@ fn deny(reason: impl Into<String>) -> ToolDecision {
 fn names_secret(value: &str) -> bool {
     value.split(['\\', '/']).any(|seg| {
         !seg.is_empty()
-            && (is_secret_file_name(seg)
-                || is_secret_file_name(&seg.replace(['*', '?', '[', ']', '{', '}'], "")))
+            && (is_secret_read_name(seg)
+                || is_secret_read_name(&seg.replace(['*', '?', '[', ']', '{', '}'], "")))
     })
 }
 

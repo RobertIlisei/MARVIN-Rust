@@ -367,6 +367,8 @@ final class SessionRegistry {
                 }
             }
             self.ledger.apply(snapshot: rows, now: Date())
+            // Git had not answered for some row: ask again soon, not on the slow clock.
+            if rows.contains(where: { $0.notKnownYet?.isEmpty == false }) { self.scheduleStateRefresh(after: 5) }
             // A session closed from another client no longer comes back in the
             // snapshot; without this its last known wait would stay on screen.
             // Only a session an earlier snapshot DID list can vanish: one the
@@ -465,10 +467,10 @@ final class SessionRegistry {
 
     /// Coalesce a burst of `ended` events (a merge train ends several tabs
     /// together) into one read, a moment after the last.
-    private func scheduleStateRefresh() {
+    private func scheduleStateRefresh(after seconds: UInt64 = 1) {
         stateRefreshTask?.cancel()
         stateRefreshTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             self?.refreshStates()
         }

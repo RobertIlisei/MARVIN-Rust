@@ -131,6 +131,7 @@ struct Run<'a> {
     streams: Vec<(String, Stream)>,
     answers: HashMap<String, Value>,
     http: Vec<String>,
+    records: Vec<(String, Vec<String>)>,
 }
 
 impl Run<'_> {
@@ -324,6 +325,7 @@ impl Run<'_> {
                 self.answers
                     .insert(name, serde_json::from_str(&body).unwrap_or(Value::Null));
             }
+            answer_holds(&step, status, &body).map_err(|why| format!("`{line}` {why}"))?;
         } else if let Some(name) = text("wait") {
             let stream = self.stream(&name)?;
             let event = text("event").unwrap_or_default();
@@ -361,6 +363,11 @@ impl Run<'_> {
             .await?;
         } else if let Some(ms) = step["sleep_ms"].as_u64() {
             tokio::time::sleep(Duration::from_millis(ms)).await;
+        } else if let Some(name) = text("record") {
+            let script = text("sh").ok_or("`record` needs `sh`")?;
+            let out = shell(self.fixture, &script)?;
+            self.records
+                .push((name, out.lines().map(str::to_owned).collect()));
         } else if let Some(script) = text("sh") {
             shell(self.fixture, &script)?;
         } else if let Some(how) = text("stop_engine") {
@@ -425,6 +432,9 @@ impl Run<'_> {
         if !self.http.is_empty() {
             observation.push("http", self.http.clone());
         }
+        for (name, lines) in &self.records {
+            observation.push(format!("record {name}"), lines.clone());
+        }
         let logs = self.fixture.run().join("log");
         let mut names: Vec<PathBuf> = std::fs::read_dir(logs)
             .map_err(|e| e.to_string())?
@@ -469,7 +479,42 @@ fn sizes(folder: &Path) -> String {
     out
 }
 
-fn shell(fixture: &Fixture, script: &str) -> Result<(), String> {
+/// What an `http` step says its own answer is: another step's answer cannot
+/// meet it, as it can an entry of `expect`.
+fn answer_holds(step: &Value, status: u16, body: &str) -> Result<(), String> {
+    let texts = |key: &str| match &step[key] {
+        Value::String(one) => vec![one.clone()],
+        Value::Array(many) => many
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let said = || {
+        format!(
+            "answered {status} {}",
+            body.chars().take(200).collect::<String>()
+        )
+    };
+    if step["status"]
+        .as_u64()
+        .is_some_and(|w| w != u64::from(status))
+    {
+        return Err(format!("was to answer {}, {}", step["status"], said()));
+    }
+    if let Some(text) = texts("contains")
+        .iter()
+        .find(|t| !body.contains(t.as_str()))
+    {
+        return Err(format!("was to hold `{text}`, {}", said()));
+    }
+    if let Some(text) = texts("lacks").iter().find(|t| body.contains(t.as_str())) {
+        return Err(format!("was not to hold `{text}`, {}", said()));
+    }
+    Ok(())
+}
+
+fn shell(fixture: &Fixture, script: &str) -> Result<String, String> {
     let out = Command::new("/bin/sh")
         .args(["-ec", script])
         .current_dir(fixture.run())
@@ -478,7 +523,7 @@ fn shell(fixture: &Fixture, script: &str) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(format!(
             "a setup command failed: {}",
@@ -561,6 +606,7 @@ pub async fn run(
         streams: Vec::new(),
         answers: HashMap::new(),
         http: Vec::new(),
+        records: Vec::new(),
     };
     state.start(engine)?;
     let steps = file["steps"].as_array().cloned().unwrap_or_default();

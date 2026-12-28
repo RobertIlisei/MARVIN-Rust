@@ -1,4 +1,5 @@
 {
+ "agents": "scouts and advisors are named Read, Grep, Glob, LSP, Skill, ToolSearch and the MARVIN servers, and their prompts say so (05c3073f); 1.4.5 does not. Their prompt and tools are set aside, nothing else of the definitions",
  "18": "a program that ignores SIGTERM is signalled once before SIGKILL, the original signals it twice",
  "27": "one hook does the work of the original's four after a tool, so a nested instruction file comes back on the first of those callbacks, not the third",
  "28": "accounts and claudeRateLimits are written into cost-tracker.json by two things that race, so which comes first is not fixed in either engine",

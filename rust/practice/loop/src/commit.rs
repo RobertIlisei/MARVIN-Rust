@@ -139,6 +139,8 @@ async fn run_cli(host: &Host<'_>, root: &str, prompt: &str, model: &str) -> Ran 
         .current_dir(root)
         .env_clear()
         .envs(&host.env)
+        // The prompt quotes the diff: an `@path` in it must attach no file.
+        .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

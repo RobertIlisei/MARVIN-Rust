@@ -54,6 +54,14 @@
   [
    "stream s1",
    "confirm.request"
+  ],
+  [
+   "program q-1",
+   "\"behavior\":\"deny\""
+  ],
+  [
+   "program q-1",
+   "Auto-denied"
   ]
  ],
  "absent": [

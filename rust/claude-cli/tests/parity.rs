@@ -103,6 +103,7 @@ fn options(spec: &Value, cwd: &Path, capture: &Path) -> Options {
         resume: text("resume"),
         resume_session_at: text("resumeSessionAt"),
         fork_session: spec["forkSession"] == true,
+        verbatim_prompts: spec["verbatimPrompts"] == true,
         session_id: text("sessionId"),
         persist_session: spec["persistSession"].as_bool(),
         enable_file_checkpointing: spec["enableFileCheckpointing"] == true,

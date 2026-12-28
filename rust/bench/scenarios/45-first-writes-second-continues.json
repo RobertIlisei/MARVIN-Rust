@@ -63,7 +63,9 @@
    "wait_end": "s2"
   },
   {
-   "http": "GET /api/sessions/watch?projectId=bench"
+   "http": "GET /api/sessions/watch?projectId=bench",
+   "status": 200,
+   "contains": "aaaaaaaa-0000-4000-8000-000000000001"
   }
  ],
  "expect": [

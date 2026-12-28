@@ -45,7 +45,11 @@
   ],
   [
    "program q-1",
-   "behavior"
+   "\"behavior\":\"deny\""
+  ],
+  [
+   "program q-1",
+   "Matches a hard-deny pattern"
   ]
  ],
  "absent": [

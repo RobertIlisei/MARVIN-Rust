@@ -95,3 +95,43 @@ pub fn is_secret_file_name(basename: &str) -> bool {
     ];
     patterns.iter().any(|r| r.is_match(basename))
 }
+
+/// What a reader the runtime dispatches (supervisor, auditors) never opens:
+/// the files above, plus other key, certificate and credential names. Globs,
+/// because the program itself has to keep them out of a search; only `*` is used.
+#[rustfmt::skip]
+pub const SECRET_READ_GLOBS: &[&str] = &[
+    ".env", ".env.*", "*.env",
+    "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.ppk", "*.jks", "*.keystore", "*.crt", "*.cer",
+    "id_rsa", "id_rsa.*", "id_dsa", "id_dsa.*", "id_ecdsa", "id_ecdsa.*", "id_ed25519", "id_ed25519.*",
+    ".netrc", ".npmrc", ".pypirc", ".pgpass", ".git-credentials", ".vault-token", ".htpasswd",
+    "credentials", "credentials.json", "credentials.y*ml", "credentials.toml", "secrets.json", "secrets.y*ml", "secrets.toml",
+];
+
+fn glob_matches(glob: &str, name: &str) -> bool {
+    let Some((head, rest)) = glob.split_once('*') else {
+        return glob == name;
+    };
+    name.strip_prefix(head).is_some_and(|tail| {
+        tail.char_indices()
+            .map(|(i, _)| i)
+            .chain([tail.len()])
+            .any(|i| glob_matches(rest, &tail[i..]))
+    })
+}
+
+/// [`SECRET_READ_GLOBS`] for one name. The Mac's volume opens `.ENV` and `.env`
+/// alike.
+pub fn is_secret_read_name(basename: &str) -> bool {
+    let name = basename.to_lowercase();
+    SECRET_READ_GLOBS.iter().any(|g| glob_matches(g, &name))
+}
+
+/// The program's permission rules that leave those files out of `Read`, `Grep`
+/// and `Glob`.
+pub fn secret_read_deny() -> Vec<String> {
+    SECRET_READ_GLOBS
+        .iter()
+        .map(|g| format!("Read(**/{g})"))
+        .collect()
+}

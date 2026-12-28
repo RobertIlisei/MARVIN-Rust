@@ -45,7 +45,9 @@
     "turnId": "${s1:turn.started:turnId}",
     "toolUseId": "${s1:confirm.request:toolUseId}",
     "decision": "allow"
-   }
+   },
+   "status": 200,
+   "contains": "\"decision\":\"allow\""
   },
   {
    "wait_end": "s1"

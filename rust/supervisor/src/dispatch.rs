@@ -14,6 +14,7 @@ use marvin_claude::{
     SystemPrompt, can_use_tool, hook,
 };
 use marvin_graph::Graph;
+use marvin_policy::fs_constants::secret_read_deny;
 use marvin_settings::Ctx;
 use marvin_settings::{models, roles};
 use serde_json::{Value, json};
@@ -293,6 +294,14 @@ fn options(
         cwd: Some(root.clone()),
         env: Some(env),
         setting_sources: Some(Vec::new()),
+        // ADR-0127: the guard sees what a call names, not what a folder search
+        // returns. With these the program leaves the files out, whatever glob,
+        // type or output mode the call asks for.
+        settings: serde_json::json!({ "permissions": { "deny": secret_read_deny() } })
+            .as_object()
+            .cloned(),
+        // The packet quotes tabs and files: an `@path` in it must attach nothing.
+        verbatim_prompts: true,
         model: role.model.clone(),
         effort: role.effort["resolved"].as_str().map(str::to_string),
         resume,

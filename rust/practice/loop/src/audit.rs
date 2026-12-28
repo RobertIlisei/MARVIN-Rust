@@ -14,7 +14,7 @@ use marvin_sessions::transcript::{existing_session_file, for_each_line, for_each
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::model::{Host, cost};
+use crate::model::{Host, cost, no_secret_reads};
 use crate::{Store, text, texts};
 
 const MESSAGES: usize = 60;
@@ -588,6 +588,7 @@ pub async fn run(
     options.disallowed_tools = disallowed_tools();
     options.strict_mcp_config = true;
     options.allowed_tools = graph_reads();
+    options.settings = no_secret_reads();
     options.sdk_mcp_servers = vec![graph(request.cwd)];
     options.system_prompt = marvin_claude::SystemPrompt::Text(texts::get().auditor_prompt.clone());
     options.max_turns = Some(MAX_TURNS);

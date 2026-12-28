@@ -46,7 +46,9 @@
     "toolUseId": "${s1:confirm.request:toolUseId}",
     "decision": "deny",
     "message": "Not now, thank you."
-   }
+   },
+   "status": 200,
+   "contains": "\"decision\":\"deny\""
   },
   {
    "wait_end": "s1"
@@ -60,6 +62,10 @@
   [
    "program q-1",
    "Not now, thank you."
+  ],
+  [
+   "program q-1",
+   "\"behavior\":\"deny\""
   ]
  ],
  "absent": [

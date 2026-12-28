@@ -343,6 +343,8 @@ public struct SessionWatchRowWire: Decodable, Equatable, Sendable {
     public let pending: [PendingConfirmInfo]?
     public let tree: Tree?
     public let diff: SessionDiffSummary?
+    /// Facts git had not delivered (`worktree`, `diff`): their nil says nothing about the tree.
+    public let notKnownYet: [String]?
     public let plan: SessionPlanProgress?
     /// ADR-0124 — nil from an older sidecar or a session that never read anything.
     public let graphUsage: SessionGraphUsage?

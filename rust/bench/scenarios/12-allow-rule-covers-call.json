@@ -46,6 +46,20 @@
   [
    "stream s1",
    "turn.completed"
+  ],
+  [
+   "stream s1",
+   "confirm.request"
+  ],
+  [
+   "program q-1",
+   "\"behavior\":\"deny\""
+  ]
+ ],
+ "absent": [
+  [
+   "file proj/new.txt",
+   ""
   ]
  ]
 }

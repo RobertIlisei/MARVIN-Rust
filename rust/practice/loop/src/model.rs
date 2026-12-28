@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use marvin_claude::{MessageKind, Options, Prompt, Query};
+use marvin_policy::fs_constants::secret_read_deny;
 use marvin_settings::{Ctx, roles};
 use serde_json::Value;
 
@@ -107,6 +108,9 @@ impl Host<'_> {
             env: Some(env),
             model,
             setting_sources: Some(Vec::new()),
+            // These prompts quote transcripts and project files: an `@path` in
+            // them must attach nothing.
+            verbatim_prompts: true,
             max_line_bytes: Some(MAX_LINE_BYTES),
             ..Options::default()
         }
@@ -115,4 +119,12 @@ impl Host<'_> {
 
 pub(crate) fn cost(x: Option<f64>) -> Option<Value> {
     x.map(crate::num)
+}
+
+/// For the two auditors: the report is stored, so no secret reaches it, by a
+/// search either.
+pub(crate) fn no_secret_reads() -> Option<serde_json::Map<String, Value>> {
+    serde_json::json!({ "permissions": { "deny": secret_read_deny() } })
+        .as_object()
+        .cloned()
 }

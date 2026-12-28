@@ -617,7 +617,7 @@ existing recordings (plain, perm, hookmcp, interrupt, resume, timeout, subfg, su
 | R6 | `AskUserQuestion` allowed with answers | card format |
 | R7 | `/compact`, then a second turn that resumes | reminders after compaction |
 | R8 | A message sent while a background agent lives, after the first result | `TurnEnd`, input channel |
-| R9 | An implementer in a worktree, start to notification | binding |
+| R9 | An implementer in a worktree, start to notification | binding (recorded: claude-protocol.md §4b) |
 | R10 | A hook that takes 70 s with no `timeout` set | the program's own limit, see §6.3 |
 
 Ten short calls. R1 to R6 and R10 belong to wave 1.

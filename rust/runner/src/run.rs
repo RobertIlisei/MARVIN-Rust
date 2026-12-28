@@ -292,6 +292,7 @@ fn set_up(
         &advisor,
         &request.advisor_effort_for(&advisor),
         extractor.as_deref(),
+        &mcp_servers,
     )
     .ok_or("the agent definitions cannot be read")?;
     Ok(Setup {

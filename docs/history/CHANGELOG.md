@@ -12,6 +12,13 @@ in the [development log](./development-log.md). Current work is in the
 
 ### Fixed
 
+- **The supervisor's searches no longer return secrets (ADR-0127).** It refused a
+  secret file named in a call, but a `Grep` over a folder returned the lines of
+  `.env` files and keys. The program now leaves them out of every search and
+  read, and the list also covers `*.key`, certificates and credential files.
+  Both auditors have the same rules. No runtime-dispatched call expands an
+  `@path` in its prompt any more, which attached files with no tool call; a diff
+  that mentioned `@.env` sent that file with the commit-message request.
 - A home folder with `$` in its name was not protected after a `cd` into it:
   `cd ~ && rm -rf .` was not refused, because the name was taken for something
   only a shell could fill in.
