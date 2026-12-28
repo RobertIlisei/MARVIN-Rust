@@ -111,12 +111,24 @@ pub fn turn_env(parts: EnvParts) -> BTreeMap<String, String> {
     env
 }
 
-/// The agents a turn offers, with the models of their roles.
+/// `mcp__<server>` as the program spells it, for the servers a turn adds.
+fn server_tool(name: &str) -> String {
+    let safe = |c: char| match c {
+        c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => c.to_string(),
+        // One `_` for each UTF-16 unit, as the original's pattern counts them.
+        c => "_".repeat(c.len_utf16()),
+    };
+    format!("mcp__{}", name.chars().map(safe).collect::<String>())
+}
+
+/// The agents a turn offers, with the models of their roles. The scout and the
+/// advisor are handed the turn's own `servers` beside MARVIN's.
 pub fn agents(
     scout_model: Option<&str>,
     advisor_model: &str,
     advisor_effort: &str,
     extractor_model: Option<&str>,
+    servers: &Map<String, Value>,
 ) -> Option<Map<String, Value>> {
     let mut agents: Map<String, Value> = serde_json::from_str(AGENTS).ok()?;
     let named = |m: Option<&str>| m.filter(|m| !m.is_empty()).unwrap_or("inherit").to_string();
@@ -124,6 +136,11 @@ pub fn agents(
     let advisor = agents.get_mut("advisor")?;
     advisor["model"] = advisor_model.into();
     advisor["effort"] = advisor_effort.into();
+    for name in ["scout", "advisor"] {
+        let tools = agents.get_mut(name)?["tools"].as_array_mut()?;
+        let added = servers.keys().filter(|s| *s != "marvin-control");
+        tools.extend(added.map(|s| Value::from(server_tool(s))));
+    }
     agents.get_mut("graph-extractor")?["model"] = named(extractor_model).into();
     Some(agents)
 }

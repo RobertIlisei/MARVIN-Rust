@@ -80,7 +80,8 @@ fn the_tool_path() {
 
 #[test]
 fn the_agents() {
-    let agents = options::agents(None, "claude-opus-4-8", "medium", None).unwrap();
+    let none = serde_json::Map::new();
+    let agents = options::agents(None, "claude-opus-4-8", "medium", None, &none).unwrap();
     let denied = |name: &str| agents[name]["disallowedTools"].as_array().unwrap().clone();
     for tool in ["Edit", "Write", "Bash", "NotebookEdit", "WebFetch"] {
         assert!(denied("advisor").contains(&tool.into()), "{tool}");
@@ -105,6 +106,33 @@ fn the_agents() {
     // The original's "no advisor model" case has no counterpart: the runner
     // always resolves one before it builds the agents.
     assert_eq!(agents["graph-extractor"]["model"], "inherit");
+}
+
+/// ADR-0098 addendum: they get `Grep` and `Glob` only when named.
+#[test]
+fn the_scout_and_the_advisor_can_search() {
+    let servers = json!({"marvin-control": {}, "plugin docs.v2": {}});
+    let servers = servers.as_object().unwrap();
+    let agents = options::agents(None, "claude-opus-4-8", "medium", None, servers).unwrap();
+    for name in ["scout", "advisor"] {
+        let tools = agents[name]["tools"].as_array().unwrap();
+        for tool in [
+            "Read",
+            "Grep",
+            "Glob",
+            "ToolSearch",
+            "mcp__marvin-graph",
+            "mcp__plugin_docs_v2",
+        ] {
+            assert!(tools.contains(&tool.into()), "{name} {tool}");
+        }
+        for tool in ["Bash", "Agent", "Write", "WebSearch", "mcp__marvin-control"] {
+            assert!(!tools.contains(&tool.into()), "{name} {tool}");
+        }
+        assert!(!agents[name]["prompt"].as_str().unwrap().contains("`rg`"));
+    }
+    let scout = agents["scout"]["prompt"].as_str().unwrap();
+    assert!(scout.contains("`Grep`") && scout.contains("`Glob`"));
 }
 
 #[test]

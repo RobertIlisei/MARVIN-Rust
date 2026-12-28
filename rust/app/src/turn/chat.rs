@@ -3,6 +3,7 @@
 use marvin_base::spawn::StartAsync as _;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Response, request};
@@ -93,7 +94,47 @@ async fn place(service: &TurnService, raw: Option<String>) -> Result<SessionCwd,
     }
 }
 
+/// A first event later than this is logged with what was waited for.
+const SLOW_START: Duration = Duration::from_secs(1);
+
+/// The time from a message to its `turn.started`, stage by stage.
+struct Waits {
+    began: Instant,
+    last: Instant,
+    stages: Vec<(&'static str, Duration)>,
+}
+
+impl Waits {
+    fn begin() -> Self {
+        let now = Instant::now();
+        Self {
+            began: now,
+            last: now,
+            stages: Vec::new(),
+        }
+    }
+
+    fn done(&mut self, stage: &'static str) {
+        let now = Instant::now();
+        self.stages.push((stage, now - self.last));
+        self.last = now;
+    }
+
+    fn slow(&self, turn: &str) -> Option<Value> {
+        let total = self.last - self.began;
+        (total >= SLOW_START).then(|| {
+            let waited: serde_json::Map<String, Value> = self
+                .stages
+                .iter()
+                .map(|(stage, took)| ((*stage).into(), json!(took.as_millis())))
+                .collect();
+            json!({"kind": "chat.slow_start", "turnId": turn, "ms": total.as_millis(), "waited": waited})
+        })
+    }
+}
+
 pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes) -> Response<Body> {
+    let mut waits = Waits::begin();
     if let Some(refusal) = csrf::require_marvin_client(&parts.headers) {
         return refusal;
     }
@@ -141,6 +182,7 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
         Ok(place) => place,
         Err(refusal) => return refusal,
     };
+    waits.done("request");
     // ADR-0041: both graphs of the open project, fire and forget.
     for graph in [
         Refresh::Code {
@@ -171,7 +213,8 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
     tokio::spawn(async move {
         let engine = service.engine.clone();
         let _one = engine.hold_session(&chat.session).await;
-        start(&service, chat).await
+        waits.done("session lock");
+        start(&service, chat, waits).await
     })
     .await
     .unwrap_or_else(|_| error(500, "the turn could not be started"))
@@ -424,7 +467,7 @@ async fn models(service: &TurnService, chat: &Chat, held: Option<&str>) -> Optio
     .await
 }
 
-async fn start(service: &TurnService, chat: Chat) -> Response<Body> {
+async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<Body> {
     let engine = service.engine.clone();
     if engine.stopping() {
         return stopping();
@@ -471,6 +514,7 @@ async fn start(service: &TurnService, chat: Chat) -> Response<Body> {
     let Some(chosen) = models(service, &chat, held_text("model")).await else {
         return error(500, "the model could not be resolved");
     };
+    waits.done("models");
     let model = match &chosen.advisor {
         Some(advisor) if mode == "plan" => advisor.clone(),
         _ => chosen.executor,
@@ -485,10 +529,12 @@ async fn start(service: &TurnService, chat: Chat) -> Response<Body> {
         )
         .await;
 
+    waits.done("system prompt");
     let placed = match tree(service, &chat, existing.as_ref()).await {
         Ok(placed) => placed,
         Err(refusal) => return refusal,
     };
+    waits.done("tree");
     let session_context = engine.session_context_of(
         &placed.tree,
         &chat.place.work_dir,
@@ -597,6 +643,10 @@ async fn start(service: &TurnService, chat: Chat) -> Response<Body> {
     // The caller's stream starts before the turn runs, so it misses nothing.
     let events = turn.subscribe();
     engine.turns.emit(&turn, "turn.started", started.clone());
+    waits.done("records");
+    if let Some(slow) = waits.slow(&turn_id) {
+        telemetry::log(slow);
+    }
     if engine
         .append(project, session, &started_record(&started))
         .is_err()
@@ -634,6 +684,17 @@ async fn start(service: &TurnService, chat: Chat) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_late_first_event_names_what_it_waited_for() {
+        let mut waits = super::Waits::begin();
+        waits.done("models");
+        assert!(waits.slow("t").is_none());
+        waits.began -= super::SLOW_START;
+        let said = waits.slow("t").expect("a slow start");
+        assert!(said["waited"]["models"].is_number());
+        assert!(said["ms"].as_u64() >= Some(1000));
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 

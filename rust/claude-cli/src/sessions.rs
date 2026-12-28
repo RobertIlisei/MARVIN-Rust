@@ -546,11 +546,18 @@ pub fn fork_session(session_id: &str, options: &ForkOptions) -> Result<String, S
     for (i, row) in written.iter().enumerate() {
         let uuid = text(row, "uuid").unwrap_or_default();
         let mut copy: Row = (**row).clone();
-        let origin = copy
-            .get("forkedFrom")
-            .and_then(|f| f["sessionId"].as_str())
-            .unwrap_or(session_id)
-            .to_owned();
+        // The SDK's `requestSessionId`: whose request an answer was.
+        let asked = (kind(row) == "assistant"
+            || (row
+                .get("attachment")
+                .is_some_and(|a| a["type"] == "session_cron_carry" && a["forCalls"] == true)))
+        .then(|| {
+            text(row, "requestSessionId")
+                .or_else(|| row.get("forkedFrom").and_then(|f| f["sessionId"].as_str()))
+                .or_else(|| text(row, "sessionId"))
+        })
+        .flatten()
+        .map(str::to_owned);
         for key in [
             "teamName",
             "agentName",
@@ -558,14 +565,36 @@ pub fn fork_session(session_id: &str, options: &ForkOptions) -> Result<String, S
             "sessionKind",
             "sourceToolAssistantUUID",
             "turnAttributionKey",
+            "entrypointInherited",
+            "nestedSession",
+            "summarizedTurnPromptUuids",
+            "droppedPromptUuids",
+            "sentAsUuid",
+            "askedToGoOn",
         ] {
             copy.shift_remove(key);
         }
-        let asked = copy.shift_remove("requestSessionId");
+        if kind(row) == "system" && row.get("subtype") == Some(&"model_refusal_fallback".into()) {
+            copy.insert("neutralizedByFork".into(), true.into());
+        }
+        // An object spread in the SDK: a key keeps its place, a new one goes
+        // to the end in this order.
+        copy.insert("isSidechain".into(), false.into());
+        copy.insert("sessionId".into(), new_session.clone().into());
+        match asked {
+            Some(asked) => {
+                copy.insert("requestSessionId".into(), asked.into());
+            }
+            None => {
+                copy.shift_remove("requestSessionId");
+            }
+        }
+        copy.insert(
+            "forkedFrom".into(),
+            json!({"sessionId": session_id, "messageUuid": uuid}),
+        );
         copy.insert("uuid".into(), new_id[uuid].clone().into());
         copy.insert("parentUuid".into(), parent_of(row));
-        copy.insert("sessionId".into(), new_session.clone().into());
-        copy.insert("isSidechain".into(), false.into());
         if i + 1 == written.len() {
             copy.insert("timestamp".into(), now.clone().into());
         }
@@ -597,16 +626,6 @@ pub fn fork_session(session_id: &str, options: &ForkOptions) -> Result<String, S
                     }
                 }
             }
-        }
-        copy.insert(
-            "forkedFrom".into(),
-            json!({"sessionId": session_id, "messageUuid": uuid}),
-        );
-        if kind(row) == "assistant" {
-            copy.insert(
-                "requestSessionId".into(),
-                asked.unwrap_or_else(|| origin.into()),
-            );
         }
         out.push(Value::Object(copy));
     }

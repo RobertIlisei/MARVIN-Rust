@@ -99,6 +99,8 @@ struct Shared {
     ready: watch::Sender<Option<Result<Value, Error>>>,
     /// Ask the supervisor to stop the child.
     shutdown: watch::Sender<bool>,
+    /// Set when the program is told to terminate.
+    terminated: AtomicBool,
     aborted: AtomicBool,
     closed: AtomicBool,
     sent: AtomicU64,
@@ -151,7 +153,13 @@ impl Shared {
         lock(&self.state).ceiling += 1;
         self.run_ended.send_replace(false);
         self.sent.fetch_add(1, Ordering::SeqCst);
-        self.write(message);
+        if self.options.verbatim_prompts {
+            let mut composed = message.clone();
+            composed["client_composed"] = true.into();
+            self.write(&composed);
+        } else {
+            self.write(message);
+        }
     }
 
     fn end_run(&self) {
@@ -417,6 +425,7 @@ impl Query {
             run_ended: watch::Sender::new(false),
             ready: watch::Sender::new(None),
             shutdown: watch::Sender::new(false),
+            terminated: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -592,6 +601,7 @@ async fn supervise(
                 s.ok()
             } else {
                 if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()).and_then(rustix::process::Pid::from_raw) {
+                    shared.terminated.store(true, Ordering::SeqCst);
                     let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
                 }
                 if let Ok(s) = timeout(KILL_GRACE, child.wait()).await {
@@ -728,6 +738,10 @@ async fn deliver(
     let Some(message) = on_line(shared, line) else {
         return;
     };
+    // What a stopped program says as it is terminated, the SDK never reads.
+    if shared.aborted.load(Ordering::SeqCst) && shared.terminated.load(Ordering::SeqCst) {
+        return;
+    }
     let size = message.line().len().max(MESSAGE_FLOOR);
     let held = shared.queued.fetch_add(size, Ordering::SeqCst) + size;
     if messages.send(Ok(message)).is_err() {

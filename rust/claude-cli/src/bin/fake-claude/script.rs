@@ -13,7 +13,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, exit};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -117,6 +117,9 @@ fn read(out: Out, incoming: Sender<Incoming>) {
                 };
                 out.send(&json!({"type": "control_response", "response": {
                     "subtype": "success", "request_id": message["request_id"], "response": response}}));
+                if subtype == "interrupt" {
+                    end_shell(&out);
+                }
                 if subtype == "initialize" && incoming.send(Incoming::Response(message)).is_err() {
                     break;
                 }
@@ -411,9 +414,9 @@ impl Program {
             block["is_error"] = true.into();
         }
         let message = json!({"role": "user", "content": [block]});
-        self.remember("user", message.clone(), None);
-        let mut line =
-            json!({"type": "user", "message": message, "parent_tool_use_id": step["parent"]});
+        let uuid = self.uuid();
+        self.remember("user", message.clone(), Some(uuid.clone()));
+        let mut line = json!({"type": "user", "message": message, "parent_tool_use_id": step["parent"], "uuid": uuid});
         if let Some(agent) = step["agent"]["id"].as_str() {
             line["agent_id"] = agent.into();
         }
@@ -429,6 +432,84 @@ impl Program {
     }
 
     /// Performs the call: `Ok(output)` or `Err(error text)`.
+    /// Runs the command in its own process group, as the real program does,
+    /// and reports one that takes long as a task.
+    fn shell(&mut self, command: &str, description: &str) -> Result<std::process::Output, String> {
+        let child = std::os::unix::process::CommandExt::process_group(
+            Command::new("/bin/sh")
+                .args(["-c", command])
+                .current_dir(&self.cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+            0,
+        )
+        .spawn()
+        .map_err(|e| e.to_string())?;
+        let group = i32::try_from(child.id()).map_err(|e| e.to_string())?;
+        *shell_running() = Some(Shell {
+            group,
+            stopped: None,
+        });
+        let (ended, waited) = channel();
+        std::thread::spawn(move || ended.send(child.wait_with_output()));
+        let done = match waited.recv_timeout(LONG_COMMAND) {
+            Ok(done) => done,
+            Err(_) => {
+                static TASKS: AtomicU32 = AtomicU32::new(1);
+                let id = format!("bash-{}", TASKS.fetch_add(1, Ordering::SeqCst));
+                let task = json!({"task_id": id, "tool_use_id": id, "run_id": id, "description": description});
+                let mut started = task.clone();
+                started["subtype"] = "task_started".into();
+                started["task_type"] = "local_bash".into();
+                started["is_backgrounded"] = false.into();
+                self.system(started);
+                let mut stopped = task;
+                stopped["type"] = "system".into();
+                stopped["subtype"] = "task_notification".into();
+                stopped["status"] = "stopped".into();
+                stopped["summary"] = description.into();
+                stopped["output_file"] = "".into();
+                stopped["duration_ms"] = 5.into();
+                stopped["session_id"] = self.session.clone().into();
+                stopped["uuid"] = self.uuid().into();
+                if let Some(shell) = shell_running().as_mut() {
+                    shell.stopped = Some(stopped);
+                }
+                waited.recv().map_err(|e| e.to_string())?
+            }
+        };
+        *shell_running() = None;
+        done.map_err(|e| e.to_string())
+    }
+
+    fn system(&mut self, mut body: Value) {
+        body["type"] = "system".into();
+        self.message(body);
+    }
+
+    /// A background helper: announced, its steps, then its end.
+    fn background(&mut self, step: &Value) -> Result<(), String> {
+        let agent = &step["background"];
+        let task = json!({"task_id": agent["id"], "task_type": "local_agent", "subagent_type": agent["type"],
+            "description": agent["description"].as_str().unwrap_or("bench"), "run_id": agent["id"]});
+        self.system(json!({"subtype": "background_tasks_changed", "tasks": [task]}));
+        let mut started = task.clone();
+        started["subtype"] = "task_started".into();
+        started["prompt"] = agent["prompt"].clone();
+        started["is_backgrounded"] = true.into();
+        started["spawn_depth"] = 1.into();
+        self.system(started);
+        self.steps(agent["steps"].as_array().map_or(&[], Vec::as_slice))?;
+        self.system(json!({"subtype": "task_updated", "task_id": agent["id"], "patch": {"status": "completed"}}));
+        self.system(
+            json!({"subtype": "task_notification", "task_id": agent["id"], "status": "completed",
+            "summary": "done", "output_file": ""}),
+        );
+        self.system(json!({"subtype": "background_tasks_changed", "tasks": []}));
+        Ok(())
+    }
+
     fn effect(&mut self, tool: &str, input: &Value) -> Result<Result<String, String>, String> {
         let text = |key: &str| input[key].as_str().unwrap_or_default().to_owned();
         self.out
@@ -461,15 +542,7 @@ impl Program {
             }
             "Bash" => {
                 // Its own process group, as the real program does it.
-                let done = std::os::unix::process::CommandExt::process_group(
-                    Command::new("/bin/sh")
-                        .args(["-c", &text("command")])
-                        .current_dir(&self.cwd)
-                        .stdin(std::process::Stdio::null()),
-                    0,
-                )
-                .output()
-                .map_err(|e| e.to_string());
+                let done = self.shell(&text("command"), &text("description"));
                 done.and_then(|o| {
                     let mut all = String::from_utf8_lossy(&o.stdout).into_owned();
                     all.push_str(&String::from_utf8_lossy(&o.stderr));
@@ -526,9 +599,9 @@ impl Program {
         let mut input = step.get("input").cloned().unwrap_or_else(|| json!({}));
         let message = json!({"role": "assistant", "model": "claude-test", "id": format!("msg-{id}"), "type": "message",
             "content": [{"type": "tool_use", "id": id, "name": tool, "input": input}]});
-        self.remember("assistant", message.clone(), None);
-        let mut line =
-            json!({"type": "assistant", "message": message, "parent_tool_use_id": step["parent"]});
+        let uuid = self.uuid();
+        self.remember("assistant", message.clone(), Some(uuid.clone()));
+        let mut line = json!({"type": "assistant", "message": message, "parent_tool_use_id": step["parent"], "uuid": uuid});
         if let Some(agent) = step["agent"]["id"].as_str() {
             line["agent_id"] = agent.into();
         }
@@ -731,9 +804,10 @@ impl Program {
         let id = self.uuid();
         let message = json!({"role": "assistant", "model": "claude-test", "id": format!("msg-{id}"), "type": "message",
             "content": [{"type": "text", "text": text}]});
-        self.remember("assistant", message.clone(), None);
+        let uuid = self.uuid();
+        self.remember("assistant", message.clone(), Some(uuid.clone()));
         self.message(
-            json!({"type": "assistant", "message": message, "parent_tool_use_id": step["parent"]}),
+            json!({"type": "assistant", "message": message, "parent_tool_use_id": step["parent"], "uuid": uuid}),
         );
         Ok(())
     }
@@ -749,6 +823,8 @@ impl Program {
                 self.say(&step)?;
             } else if step.get("result").is_some() {
                 self.finish(&step, &last_text)?;
+            } else if step.get("background").is_some() {
+                self.background(&step)?;
             } else if let Some(line) = step.get("emit") {
                 self.message(line.clone());
             } else if let Some(name) = step["mark"].as_str() {
@@ -803,6 +879,33 @@ impl Program {
 /// Set by the `ignore_term` step.
 static IGNORE_TERM: AtomicBool = AtomicBool::new(false);
 
+/// How long a shell command runs before the program calls it a task.
+const LONG_COMMAND: Duration = Duration::from_secs(3);
+
+struct Shell {
+    group: i32,
+    /// What is sent when the command is stopped, once it is a task.
+    stopped: Option<Value>,
+}
+
+fn shell_running() -> std::sync::MutexGuard<'static, Option<Shell>> {
+    static SHELL: Mutex<Option<Shell>> = Mutex::new(None);
+    SHELL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stop ends the command under way with its whole group.
+fn end_shell(out: &Out) {
+    let Some(shell) = shell_running().take() else {
+        return;
+    };
+    if let Some(group) = rustix::process::Pid::from_raw(shell.group) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    if let Some(line) = shell.stopped {
+        out.send(&line);
+    }
+}
+
 /// SIGTERM ends the real program with code 143. A script with `die_by_signal`
 /// leaves the signal to kill it, as a crash or a SIGKILL would be seen.
 fn catch_term(out: Out) -> Result<(), String> {
@@ -822,6 +925,7 @@ fn catch_term(out: Out) -> Result<(), String> {
             let _ = ready.send(());
             while term.recv().await.is_some() {
                 if !IGNORE_TERM.load(Ordering::SeqCst) {
+                    end_shell(&out);
                     exit(143);
                 }
                 out.log(json!({"ev": "note", "text": "SIGTERM ignored"}));
@@ -938,6 +1042,9 @@ fn play(script: &Value, out: &Out) -> Result<(), String> {
             .as_str()
             .map_or_else(|| format!("sdk-{key}-{n}"), str::to_owned)
     });
+    // A resumed session file must not hold one id twice.
+    program.next_uuid = std::fs::read_to_string(program.transcript())
+        .map_or(0, |t| 1000 * t.lines().count() as u64);
     program.remember(
         "user",
         first["message"].clone(),

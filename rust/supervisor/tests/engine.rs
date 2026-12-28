@@ -450,6 +450,16 @@ async fn its_turn_has_no_write_tool_no_shell_and_no_subagent() {
         ),
         "{argv}"
     );
+    // ADR-0127: a folder search names no file, so the program leaves the secret
+    // ones out, and an `@path` in the packet attaches nothing.
+    assert!(
+        argv.contains("Read(**/.env)") && argv.contains("Read(**/*.key)"),
+        "{argv}"
+    );
+    assert!(
+        log.contains("\\\"client_composed\\\":true") || log.contains("\"client_composed\":true"),
+        "{log}"
+    );
     assert!(log.contains("\"sdkMcpServers\":[\"marvin-supervise\",\"marvin-graph\"]"));
 }
 

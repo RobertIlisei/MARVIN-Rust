@@ -234,7 +234,7 @@ public struct SessionLedger: Equatable, Sendable {
                 e.tree = tree.wire
                 e.mode = tree.mode
             }
-            e.worktree = row.worktree
+            if row.notKnownYet?.contains("worktree") != true { e.worktree = row.worktree }
             if let sup = row.supervisor { e.supervisor = sup }
             if let diff = row.diff { e.diff = diff }
             if let plan = row.plan { e.plan = plan }

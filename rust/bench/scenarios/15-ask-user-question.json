@@ -97,7 +97,9 @@
     "answers": {
      "Which fruit?": "Pear"
     }
-   }
+   },
+   "status": 200,
+   "contains": "\"ok\":true"
   },
   {
    "wait": "s1",
@@ -148,7 +150,9 @@
       "Which fruit?": "Apple"
      }
     }
-   }
+   },
+   "status": 200,
+   "contains": "\"decision\":\"allow\""
   },
   {
    "wait_end": "s1"
@@ -162,6 +166,10 @@
   [
    "program q-1",
    "Your questions have been answered"
+  ],
+  [
+   "program q-1",
+   "Monday, Friday"
   ]
  ]
 }

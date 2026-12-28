@@ -172,6 +172,23 @@ fn harness(name: &str) -> bool {
         || ["TURBOPACK", "NODE_ENV", "HOSTNAME", "MARVIN_RUST_DATA_DIR"].contains(&name)
 }
 
+/// Sets aside what scouts and advisors were given to search with, which the
+/// release compared against does not have (`known.json`, `agents`).
+fn search_agents(line: &mut Value) {
+    for name in ["scout", "advisor"] {
+        // `get_mut`: indexing would add the keys to every other line.
+        if let Some(agent) = line
+            .get_mut("request")
+            .and_then(|r| r.get_mut("agents"))
+            .and_then(|a| a.get_mut(name))
+            .and_then(Value::as_object_mut)
+        {
+            agent.shift_remove("tools");
+            agent.insert("prompt".into(), "<prompt>".into());
+        }
+    }
+}
+
 /// One stand-in log: the conversation in order, and apart from it what the host
 /// sends whenever it likes (context use, account, and the like).
 pub fn program(text: &str) -> (Vec<String>, Vec<String>) {
@@ -197,7 +214,11 @@ pub fn program(text: &str) -> (Vec<String>, Vec<String>) {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
     {
-        let line = &entry["line"];
+        let mut line = entry["line"].clone();
+        if std::env::var_os("MARVIN_BENCH_SEARCH_AGENTS").is_some() {
+            search_agents(&mut line);
+        }
+        let line = &line;
         match entry["ev"].as_str().unwrap_or_default() {
             "start" => {
                 ordered.push(format!("argv {}", entry["argv"]));

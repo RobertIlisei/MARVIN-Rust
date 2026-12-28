@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 
 use marvin_policy::fs_constants::{
-    HARD_DENY_DIR_SEGMENTS, IGNORE_DIR_NAMES, SECRET_FILE_PATTERN_COUNT, is_marvin_scratch_dir,
+    HARD_DENY_DIR_SEGMENTS, IGNORE_DIR_NAMES, SECRET_FILE_PATTERN_COUNT, SECRET_READ_GLOBS,
+    is_marvin_scratch_dir, is_secret_file_name, is_secret_read_name, secret_read_deny,
 };
 use marvin_policy::gate::{
     HARMLESS_BUILTIN_TOOLS, MAIN_DISALLOWED_TOOLS, OUTWARD_BUILTIN_TOOLS, SHELL_BUILTIN_TOOLS,
@@ -180,4 +181,58 @@ fn no_legacy_alias_maps_onto_an_unknown_tool() {
     for target in targets {
         assert!(classified.contains(target), "{target}");
     }
+}
+
+#[test]
+fn a_runtime_dispatched_reader_never_opens_keys_or_env_files_in_any_case() {
+    for name in [
+        ".env",
+        ".ENV.local",
+        "prod.env",
+        "a.PEM",
+        "server.key",
+        "ca.crt",
+        "b.p12",
+        "app.keystore",
+        "id_rsa",
+        "id_ecdsa.pub",
+        ".npmrc",
+        "credentials",
+        "secrets.yml",
+        "secrets.yaml",
+    ] {
+        assert!(is_secret_read_name(name), "{name}");
+    }
+    for name in [
+        "env.ts",
+        "secrets.ts",
+        "credentials.md",
+        "monkey",
+        "key.json",
+        "envfile",
+        "a.pem.txt",
+    ] {
+        assert!(!is_secret_read_name(name), "{name}");
+    }
+}
+
+#[test]
+fn the_readers_list_covers_the_write_policys_and_is_one_rule_per_name() {
+    for name in [
+        ".env",
+        ".env.x",
+        "a.pem",
+        "id_rsa.pub",
+        "id_ed25519",
+        "a.p12",
+        "a.pfx",
+    ] {
+        assert!(
+            is_secret_file_name(name) && is_secret_read_name(name),
+            "{name}"
+        );
+    }
+    let deny = secret_read_deny();
+    assert_eq!(deny.len(), SECRET_READ_GLOBS.len());
+    assert!(deny.contains(&"Read(**/*.key)".to_string()));
 }

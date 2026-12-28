@@ -54,9 +54,9 @@ The runs with tabs use a stand-in for Claude, so they show the engine's own work
 | Part | State |
 |---|---|
 | Engine: files, Git, sessions, settings, code graph, safety rules, turns, worktrees, practice, supervisor | Written and connected |
-| Comparison with MARVIN 1.4.5 | 55 scenarios of whole turns: 47 equal, 8 differ for a [known reason](./rust/bench/known.json) |
-| Large comparison of the safety rules | Running |
-| Turns with the real Claude | The first ones completed; the final check is still open. The engine on its own refuses them unless they are allowed |
+| Comparison with MARVIN 1.4.5 | 56 scenarios of whole turns: 49 equal, 7 differ for a [known reason](./rust/bench/known.json) |
+| Large comparison of the safety rules | 3.35 million inputs, no unexplained difference |
+| Turns with the real Claude | Checked in 9 turns: answers, tools, rewind, permission cards, stop, quit, worktrees, two tabs, and read-only helpers that search files. The engine on its own refuses turns unless they are allowed |
 | "MARVIN Rust" as a separate Mac app | Builds and runs; not released |
 | Releases | None |
 

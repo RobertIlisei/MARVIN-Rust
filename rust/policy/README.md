@@ -167,6 +167,26 @@ port. `tests/originals.rs` still replays the 1.4.2 recordings. The calls of the
 1.4.3 tests (tools, git and the gate's runtime tests) were asked of both once;
 one port bug came out of it (`command -p` over 1,000 times).
 
+## The large runs, on the Rust engine branch
+
+With `rust/main` of 2026-12-28 merged in, eight parts a seed, `SCALE=0.25`,
+`POLICY_LIMIT_MS=600000`:
+
+| Seeds | Inputs | Differences | Stricter | Over the time limit |
+|---|---:|---:|---:|---:|
+| 42 | 670,014 | 0 | 0 | 0 |
+| 43 to 46 | 2,680,168 | 0 | 0 | 0 |
+
+With a 60 s limit, one part of seed 42 reported 5,587 differences: one call of
+the original passed the limit and was killed, which left its work budget open
+(see `diff.run.ts`). The time goes into the `\s+.*` tails of `policy.ts` on a
+long run of blanks, quadratic in the original and linear in the port.
+
+The canary, in one piece with the port's answers: 15,824 decisions, 9,439 of
+them auto, 11,146 runs, no difference from the original, test passed. Run it
+unsplit: with `MARVIN_CANARY_PART` the check that every option got past its
+tool is asked of one quarter and fails for four options.
+
 ## Remaining differences
 
 Where the decisions differ, the port refuses and the original answers; never the

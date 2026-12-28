@@ -52,7 +52,9 @@
    "http": "POST /api/chat/cancel",
    "body": {
     "marvinSessionId": "$T1"
-   }
+   },
+   "status": 200,
+   "contains": "\"cancelled\":true"
   },
   {
    "wait_end": "s1"

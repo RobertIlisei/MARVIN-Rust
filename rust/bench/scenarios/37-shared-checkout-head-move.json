@@ -64,7 +64,9 @@
     "toolUseId": "${s2:confirm.request:toolUseId}",
     "decision": "deny",
     "message": "leave HEAD alone"
-   }
+   },
+   "status": 200,
+   "contains": "\"decision\":\"deny\""
   },
   {
    "wait_end": "s2"
@@ -73,7 +75,9 @@
    "http": "POST /api/chat/cancel",
    "body": {
     "marvinSessionId": "$T1"
-   }
+   },
+   "status": 200,
+   "contains": "\"cancelled\":true"
   },
   {
    "wait_end": "s1"

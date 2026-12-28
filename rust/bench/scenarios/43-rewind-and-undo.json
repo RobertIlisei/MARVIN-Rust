@@ -9,6 +9,9 @@
     "match": "First change",
     "steps": [
      {
+      "sleep_ms": 500
+     },
+     {
       "tool": "Write",
       "id": "w1",
       "input": {
@@ -22,12 +25,16 @@
      {
       "result": {}
      }
-    ]
+    ],
+    "session": "0a0a0a0a-0000-4000-8000-000000000043"
    },
    {
     "name": "two",
     "match": "Second change",
     "steps": [
+     {
+      "sleep_ms": 500
+     },
      {
       "tool": "Write",
       "id": "w2",
@@ -38,6 +45,21 @@
      },
      {
       "say": "Two."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "three",
+    "match": "Third change",
+    "steps": [
+     {
+      "sleep_ms": 500
+     },
+     {
+      "say": "Three."
      },
      {
       "result": {}
@@ -70,41 +92,166 @@
   {
    "http": "POST /api/sessions/rewind",
    "token_header": "data/supervisor/token",
-   "as": "preview",
    "body": {
     "projectId": "bench",
     "marvinSessionId": "$T1",
     "action": "preview",
     "turnId": "${s2:turn.started:turnId}"
-   }
+   },
+   "as": "first",
+   "status": 200,
+   "contains": [
+    "\"conversation\":{\"available\":true",
+    "\"files\":{\"available\":true",
+    "{\"path\":\"two.txt\",\"action\":\"delete\"}",
+    "{\"path\":\"user.txt\",\"reason\":"
+   ]
+  },
+  {
+   "sh": "printf 'edited by hand\\n' >proj/two.txt"
   },
   {
    "http": "POST /api/sessions/rewind",
    "token_header": "data/supervisor/token",
-   "as": "apply",
    "body": {
     "projectId": "bench",
     "marvinSessionId": "$T1",
     "action": "apply",
     "turnId": "${s2:turn.started:turnId}",
-    "scope": "both"
-   }
+    "scope": "both",
+    "expect": "${first::files.token}"
+   },
+   "status": 409,
+   "contains": "\"code\":\"changed-since-preview\""
+  },
+  {
+   "record": "after the stale apply",
+   "sh": "git -C proj status --porcelain\nfor f in one.txt two.txt user.txt; do if test -e proj/$f; then echo \"$f: $(cat proj/$f)\"; else echo \"$f: absent\"; fi; done\ngit -C proj for-each-ref --format='%(refname)' refs/marvin | sed -E 's/[0-9a-f-]{36}/ID/g' | LC_ALL=C sort\ngit -C proj for-each-ref --format='%(refname)' 'refs/marvin/rewind/*/undo/*' | while read -r ref; do echo \"$(basename \"$ref\"): $(git -C proj ls-tree -r --name-only \"$ref\" | tr '\\n' ' ')\"; done\necho \"session files: $(ls home/.claude/projects/*/*.jsonl | wc -l | tr -d ' ')\""
+  },
+  {
+   "sh": "test \"$(cat proj/two.txt)\" = 'edited by hand'\nprintf '2\\n' >proj/two.txt"
   },
   {
    "http": "POST /api/sessions/rewind",
    "token_header": "data/supervisor/token",
-   "as": "undo",
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "preview",
+    "turnId": "${s2:turn.started:turnId}"
+   },
+   "as": "second",
+   "status": 200,
+   "contains": [
+    "\"conversation\":{\"available\":true",
+    "\"files\":{\"available\":true",
+    "{\"path\":\"two.txt\",\"action\":\"delete\"}",
+    "{\"path\":\"user.txt\",\"reason\":"
+   ]
+  },
+  {
+   "record": "before apply",
+   "sh": "git -C proj status --porcelain\nfor f in one.txt two.txt user.txt; do if test -e proj/$f; then echo \"$f: $(cat proj/$f)\"; else echo \"$f: absent\"; fi; done\ngit -C proj for-each-ref --format='%(refname)' refs/marvin | sed -E 's/[0-9a-f-]{36}/ID/g' | LC_ALL=C sort\ngit -C proj for-each-ref --format='%(refname)' 'refs/marvin/rewind/*/undo/*' | while read -r ref; do echo \"$(basename \"$ref\"): $(git -C proj ls-tree -r --name-only \"$ref\" | tr '\\n' ' ')\"; done\necho \"session files: $(ls home/.claude/projects/*/*.jsonl | wc -l | tr -d ' ')\""
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "token_header": "data/supervisor/token",
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "apply",
+    "turnId": "${s2:turn.started:turnId}",
+    "scope": "both",
+    "expect": "${second::files.token}"
+   },
+   "status": 200,
+   "contains": [
+    "\"ok\":true",
+    "\"conversation\":true",
+    "\"restored\":[\"two.txt\"]"
+   ]
+  },
+  {
+   "record": "after apply",
+   "sh": "git -C proj status --porcelain\nfor f in one.txt two.txt user.txt; do if test -e proj/$f; then echo \"$f: $(cat proj/$f)\"; else echo \"$f: absent\"; fi; done\ngit -C proj for-each-ref --format='%(refname)' refs/marvin | sed -E 's/[0-9a-f-]{36}/ID/g' | LC_ALL=C sort\ngit -C proj for-each-ref --format='%(refname)' 'refs/marvin/rewind/*/undo/*' | while read -r ref; do echo \"$(basename \"$ref\"): $(git -C proj ls-tree -r --name-only \"$ref\" | tr '\\n' ' ')\"; done\necho \"session files: $(ls home/.claude/projects/*/*.jsonl | wc -l | tr -d ' ')\""
+  },
+  {
+   "sh": "test ! -e proj/two.txt\ntest \"$(cat proj/one.txt)\" = 1\ntest \"$(cat proj/user.txt)\" = 'the user was here'"
+  },
+  {
+   "http": "GET /api/sessions/$T1?projectId=bench",
+   "status": 200,
+   "contains": [
+    "First change",
+    "\"turn.rewound\""
+   ],
+   "lacks": "Second change"
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "token_header": "data/supervisor/token",
    "body": {
     "projectId": "bench",
     "marvinSessionId": "$T1",
     "action": "undo"
-   }
+   },
+   "status": 200,
+   "contains": [
+    "\"ok\":true",
+    "\"restored\":[\"two.txt\"]"
+   ]
+  },
+  {
+   "record": "after undo",
+   "sh": "git -C proj status --porcelain\nfor f in one.txt two.txt user.txt; do if test -e proj/$f; then echo \"$f: $(cat proj/$f)\"; else echo \"$f: absent\"; fi; done\ngit -C proj for-each-ref --format='%(refname)' refs/marvin | sed -E 's/[0-9a-f-]{36}/ID/g' | LC_ALL=C sort\ngit -C proj for-each-ref --format='%(refname)' 'refs/marvin/rewind/*/undo/*' | while read -r ref; do echo \"$(basename \"$ref\"): $(git -C proj ls-tree -r --name-only \"$ref\" | tr '\\n' ' ')\"; done\necho \"session files: $(ls home/.claude/projects/*/*.jsonl | wc -l | tr -d ' ')\""
+  },
+  {
+   "sh": "test \"$(cat proj/two.txt)\" = 2\ntest \"$(cat proj/user.txt)\" = 'the user was here'"
+  },
+  {
+   "http": "GET /api/sessions/$T1?projectId=bench",
+   "status": 200,
+   "contains": [
+    "First change",
+    "Second change",
+    "\"turn.rewind-undone\""
+   ]
+  },
+  {
+   "http": "POST /api/sessions/rewind",
+   "token_header": "data/supervisor/token",
+   "body": {
+    "projectId": "bench",
+    "marvinSessionId": "$T1",
+    "action": "undo"
+   },
+   "status": 409,
+   "contains": "\"code\":\"nothing-to-undo\""
+  },
+  {
+   "chat": "s3",
+   "message": "Third change"
+  },
+  {
+   "wait_end": "s3"
   }
  ],
  "expect": [
   [
-   "http",
-   "rewind -> 200"
+   "record after apply",
+   "two.txt: absent"
+  ],
+  [
+   "record after apply",
+   "session files: 2"
+  ],
+  [
+   "record after undo",
+   "two.txt: 2"
+  ],
+  [
+   "program three-1",
+   "--resume=0a0a0a0a-0000-4000-8000-000000000043"
   ],
   [
    "file proj/user.txt",

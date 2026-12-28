@@ -10,19 +10,32 @@
  },
  "steps": [
   {
-   "http": "GET /api/graph/query?cwd=$PROJ"
+   "http": "GET /api/graph/query?cwd=$PROJ",
+   "status": 200,
+   "contains": "OrdersService"
   },
   {
-   "http": "GET /api/graph/query?cwd=$PROJ&q=orders&limit=1"
+   "http": "GET /api/graph/query?cwd=$PROJ&q=orders&limit=1",
+   "status": 200,
+   "contains": "OrdersService"
   },
   {
-   "http": "GET /api/graph/query?cwd=$PROJ&scope=knowledge"
+   "http": "GET /api/graph/query?cwd=$PROJ&scope=knowledge",
+   "status": 200,
+   "contains": [
+    "\"scope\":\"knowledge\"",
+    "Sending mail"
+   ]
   },
   {
-   "http": "GET /api/graph/query?cwd=$ROOT/nowhere&q=orders"
+   "http": "GET /api/graph/query?cwd=$ROOT/nowhere&q=orders",
+   "status": 200,
+   "contains": "\"ok\":false"
   },
   {
-   "http": "GET /api/graph/query"
+   "http": "GET /api/graph/query",
+   "status": 400,
+   "contains": "cwd is required"
   }
  ],
  "expect": [

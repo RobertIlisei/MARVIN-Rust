@@ -61,7 +61,9 @@ One JSON file in `scenarios/`:
 | `known_fail` | the original fails `expect`, and why (reported as KNOWN) |
 
 Steps: `chat` (name, `message`, `tab`, `body`), `listen` (name, `path`),
-`http` (`"METHOD /path"`, `body`, `as`, `token_header`), `wait` (stream,
+`http` (`"METHOD /path"`, `body`, `as`, `token_header`, and what this answer must be: `status`,
+`contains`, `lacks`), `record` (a name, with `sh`: its output is compared, and `expect` can name
+`record <name>`), `wait` (stream,
 `event`, `contains`, `count`), `wait_end`, `wait_mark`, `mark`, `wait_file`
 (`contains`), `sleep_ms`, `sh`, `stop_engine` (`term` | `kill`),
 `start_engine` (`same` | `other`). In a step, `$T1` to `$T3` are tab ids,
@@ -74,7 +76,9 @@ values seen earlier.
 is a part of the first message the program receives. Steps: `tool`
 (`id`, `input`, `covered`, `output`, `fail`, `agent`, `parent`, `inner`),
 `say`, `result` (`on_block`), `emit`, `mark`, `await`, `sleep_ms`,
-`wait_user`, `hang`, `ignore_term`, `exit` (`stderr`). `$ROOT`, `$CWD` and
+`wait_user`, `hang`, `ignore_term`, `exit` (`stderr`), `background` (`id`, `type`, `prompt`,
+`description`, `steps`: a helper announced and ended as the program does). A `Bash` command that runs
+more than 3 s is announced as a task; Stop ends it. `$ROOT`, `$CWD` and
 `$SESSION` are replaced. SIGTERM ends the stand-in with code 143, as the real
 program; `"die_by_signal": true` leaves the signal to kill it. `fail_at_start: {code, stderr}` instead of scripts
 makes the program refuse to start.
@@ -102,10 +106,17 @@ engine's own answers need no recording: build the new original, `prepare`,
 
 ## Load
 
-`python3 rust/bench/load.py [seconds] [tabs]` (default 120 s, 7 tabs) sends turn
-after turn from every tab, the original first, then the Rust engine: memory
-peak, time from a message to the first event, event order, and whether every
-message and result is in the transcript, and how many programs (the stand-in,
-and every `git`, from its own trace files) a turn starts. It needs `prepare`, a debug
-`marvin-engine` and `fake-claude`. It keeps the machine busy; run it when
-nothing else needs it.
+`MARVIN_BENCH_ORIGINAL=<built source> python3 rust/bench/load.py [seconds] [tabs]`
+(default 120 s a side, 7 tabs) builds the release `marvin-engine`, prepares the
+original if needed, takes start time and idle memory of both, then sends turn
+after turn from every tab, the sides taking 30 s in turns so that both meet the
+same background load: memory peak, time from a message to the first event
+(over 1 s the Rust engine logs `chat.slow_start`, what it waited for), event
+order, whether every message and result is in the transcript, and how many
+programs (the stand-in, and every `git`, from its own trace files) a turn
+starts. What it made stays under `MARVIN_BENCH_ROOT/load`. It keeps the machine
+busy; run it when nothing else needs it.
+
+`known.json` also has the entry `agents`: with it `all.py` sets `MARVIN_BENCH_SEARCH_AGENTS`, which sets
+aside the prompt and the tools of the scout and the advisor, and nothing else. Leave it out when the
+first engine has the same definitions.

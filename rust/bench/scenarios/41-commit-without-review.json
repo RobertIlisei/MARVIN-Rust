@@ -1,7 +1,7 @@
 {
  "id": 41,
  "group": "hooks",
- "title": "A commit with no review: refused twice per skill, then allowed and logged",
+ "title": "A commit with no review: a boundary path is refused every time, a large diff twice",
  "setup": [
   "printf 'echo hi\\n' >proj/run.sh && git -C proj add run.sh"
  ],
@@ -58,6 +58,42 @@
       "result": {}
      }
     ]
+   },
+   {
+    "name": "big",
+    "match": "Commit the notes",
+    "steps": [
+     {
+      "tool": "Bash",
+      "id": "n1",
+      "input": {
+       "command": "git commit -q -m n-one",
+       "description": "bench"
+      }
+     },
+     {
+      "tool": "Bash",
+      "id": "n2",
+      "input": {
+       "command": "git commit -q -m n-two",
+       "description": "bench"
+      }
+     },
+     {
+      "tool": "Bash",
+      "id": "n3",
+      "input": {
+       "command": "git commit -q -m n-three",
+       "description": "bench"
+      }
+     },
+     {
+      "say": "Committed."
+     },
+     {
+      "result": {}
+     }
+    ]
    }
   ]
  },
@@ -68,6 +104,28 @@
   },
   {
    "wait_end": "s1"
+  },
+  {
+   "record": "after the script file",
+   "sh": "git -C proj log --format=%s"
+  },
+  {
+   "sh": "test \"$(git -C proj log --format=%s)\" = first"
+  },
+  {
+   "sh": "git -C proj rm -q --cached run.sh && rm proj/run.sh\nseq 80 | sed 's/^/export const n/; s/$/ = 1;/' >proj/notes.ts && git -C proj add notes.ts"
+  },
+  {
+   "chat": "s2",
+   "message": "Commit the notes",
+   "tab": "$T2"
+  },
+  {
+   "wait_end": "s2"
+  },
+  {
+   "record": "after the large diff",
+   "sh": "git -C proj log --format=%s"
   }
  ],
  "expect": [
@@ -76,12 +134,34 @@
    "turn.completed"
   ],
   [
-   "program q-1",
-   "hook error"
+   "stream s2",
+   "turn.completed"
   ],
   [
-   "git refs",
-   "refs/heads/main"
+   "program q-1",
+   "hook error: ship-review gate"
+  ],
+  [
+   "program big-1",
+   "hook error: ship-review gate"
+  ],
+  [
+   "record after the large diff",
+   "n-three"
+  ]
+ ],
+ "absent": [
+  [
+   "record after the large diff",
+   "n-one"
+  ],
+  [
+   "record after the large diff",
+   "n-two"
+  ],
+  [
+   "record after the script file",
+   "one"
   ]
  ]
 }

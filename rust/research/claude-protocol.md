@@ -257,6 +257,39 @@ ungated.
 A shell command of the program inherits `MARVIN_ENGINE_CHILD` and
 `MARVIN_SESSION_ID` from the program's environment (`ts-env`).
 
+## 4b. Real turns on the Rust engine (2.1.354, haiku, 2026-12-28)
+
+Shapes only, no values. Every message the stand-in sends was also sent by the program. The program also
+sent these, which the stand-in never does:
+
+| Message | Fields read by the engine | Other fields seen |
+|---|---|---|
+| `system/task_started` | `task_id`, `subagent_type`, `prompt` | `task_type` (`local_agent`, `local_bash` for a long foreground command), `tool_use_id`, `is_backgrounded`, `spawn_depth`, `run_id`, `description`, `accepts_messages`, `wakes_on_message` |
+| `system/task_progress` | none | `task_id`, `tool_use_id`, `subagent_type`, `last_tool_name`, `description`, `usage`, `run_id` |
+| `system/task_updated` | none | `task_id`, `patch.status`, `patch.end_time`, `run_id` |
+| `system/task_notification` | `task_id` | `status` (`completed`, `stopped`), `summary`, `summary_is_report`, `output_file`, `report_message_uuids`, `usage`, `duration_ms`, `tool_use_id` |
+| `system/background_tasks_changed` | `tasks[].task_id`, `.task_type`, `.description` | `.subagent_type`, `.run_id`, `.start_time`, `.accepts_messages`, `.wakes_on_message` |
+| `system/session_state_changed` | `state`, `sdk_host_only` | |
+| `system/commands_changed` | `commands` | |
+| `system/thinking_tokens`, `system/notification`, `system/vcs_state_changed`, `rate_limit_event` | forwarded | |
+
+R9, an implementer in a worktree: `worktree_create`, `Agent` with the path in its prompt, `task_started`
+(with the fields the stand-in's scripted one has), the helper's calls with `agent_id` on `can_use_tool`
+and `agent_id` + `agent_type` on the hooks, `task_notification` `completed`, then `worktree.finished`
+with one commit. The engine bound the worktree and the gate pinned the helper's shell to it.
+
+Before 2026-12-28 a scout had no `Glob` or `Grep` in this program and no Bash (ADR-0098); its definition names them now. It was offered `Read`,
+`ToolSearch`, `Skill`, `Agent` and MARVIN's graph and control tools, more of them deferred, among them
+whatever MCP servers the user has set up for themselves. The control tools that change something are refused
+to a helper by the gate.
+
+Seen with the names in (one turn, a scout and an advisor, gated, no card): both had `Read`, `Grep`, `Glob`,
+`ToolSearch` and MARVIN's graph tools loaded, the advisor also `Skill` (the scout named none), `LSP` and
+the other MARVIN tools deferred, no `Bash` in either list. The scout's `Glob` and `Grep` and the advisor's
+`Grep` answered. Both dispatches said `run_in_background: false`; the scout ran in the background all the
+same (its definition says `background: true`), the advisor in the foreground. A `Grep` or `Glob` before the
+turn's first graph call is refused by the graph-first rule, in a helper too (seen with the stand-in).
+
 ## 5. Requests from the host
 
 | `subtype` | Fields | Answer | Mark |

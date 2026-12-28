@@ -82,6 +82,14 @@
   [
    "program plan-1",
    "--model=claude-fable-5-1"
+  ],
+  [
+   "program ask-1",
+   "Ask mode is read-only"
+  ],
+  [
+   "program plan-1",
+   "\"behavior\":\"deny\""
   ]
  ],
  "absent": [

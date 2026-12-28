@@ -272,11 +272,14 @@ final class SourceControlProjectModel {
             do {
                 let out = try await FilesService.shared.sweepWorktrees(cwd: root)
                 let swept = out.swept ?? []
+                // A "kept" row is not a reclaimed one.
+                let reclaimed = swept.filter { $0.removedCheckout || $0.deletedBranch }.count
                 notice = swept.isEmpty
                     ? PaneNotice(kind: .info, headline: "Nothing to reclaim.")
                     : PaneNotice(
-                        kind: .success,
-                        headline: "Reclaimed \(swept.count) checkout\(swept.count == 1 ? "" : "s").",
+                        kind: reclaimed == swept.count ? .success : .warning,
+                        headline: "Reclaimed \(reclaimed) checkout\(reclaimed == 1 ? "" : "s")"
+                            + (reclaimed == swept.count ? "." : ", kept \(swept.count - reclaimed)."),
                         detail: swept.map { "\($0.slug): \($0.reason)" }.joined(separator: "\n"))
             } catch {
                 notice = PaneNotice(kind: .error, text: "Removing spent checkouts failed: \(ErrorText.plain(error))")

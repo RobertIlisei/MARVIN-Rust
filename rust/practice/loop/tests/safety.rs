@@ -316,7 +316,7 @@ impl Commit {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\000' \"$a\"; done > '{}'\n{body}\n",
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\000' \"$a\"; done > '{0}'\nprintf '%s' \"$CLAUDE_CODE_DISABLE_FILE_MENTIONS\" > '{0}.env'\n{body}\n",
                 record.display()
             ),
         )
@@ -433,6 +433,11 @@ fn the_commit_message_is_drafted_with_no_tool_and_nothing_is_committed() {
             "--setting-sources",
             "user"
         ]
+    );
+    // The prompt quotes the diff: an `@path` in it attaches no file.
+    assert_eq!(
+        fs::read_to_string(c.w.root().join("argv.env")).unwrap(),
+        "1"
     );
     assert!(c.git(&["log", "--oneline"]).is_empty());
     assert_eq!(c.git(&["diff", "--cached", "--name-only"]), "kestrel.txt\n");

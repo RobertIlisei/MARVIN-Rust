@@ -343,6 +343,8 @@ fn an_audit_can_read_and_nothing_else_and_its_report_stays_in_the_project() {
     assert!(options.strict_mcp_config);
     assert_eq!(options.setting_sources.as_deref(), Some(&[][..]));
     assert_eq!(options.max_turns, Some(24));
+    assert!(options.verbatim_prompts);
+    assert!(no_secrets(options));
     assert_eq!(
         options.env.as_ref().unwrap()["CLAUDE_CODE_DISABLE_AUTO_MEMORY"],
         "1"
@@ -515,6 +517,7 @@ fn discovery_is_one_turn_with_no_tools_and_writes_one_cache_file() {
     assert_eq!(options.tools.as_deref(), Some(&[][..]));
     assert!(options.allowed_tools.is_empty());
     assert_eq!(options.max_turns, Some(1));
+    assert!(options.verbatim_prompts);
     assert!(options.mcp_servers.is_empty() && options.sdk_mcp_servers.is_empty());
     assert_eq!(options.model.as_deref(), Some("claude-x"));
     drop(asked);
@@ -576,6 +579,15 @@ fn the_draft_call_has_no_built_in_tool() {
     let asked = model.asked.lock().unwrap();
     let options = &asked[0].1;
     assert_eq!(options.tools.as_deref(), Some(&[][..]));
+    assert!(options.verbatim_prompts);
     assert!(options.strict_mcp_config && options.allowed_tools.is_empty());
     assert!(options.sdk_mcp_servers.is_empty() && options.mcp_servers.is_empty());
+}
+
+/// The permission rules that keep secret files out of a reader's searches.
+fn no_secrets(options: &marvin_claude::Options) -> bool {
+    let deny = serde_json::json!(options.settings)["permissions"]["deny"].to_string();
+    ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"]
+        .iter()
+        .all(|rule| deny.contains(rule))
 }

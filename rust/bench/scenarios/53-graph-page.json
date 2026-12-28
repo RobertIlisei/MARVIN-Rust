@@ -10,19 +10,27 @@
  },
  "steps": [
   {
-   "http": "GET /api/graph/html?cwd=$PROJ"
+   "http": "GET /api/graph/html?cwd=$PROJ",
+   "status": 404,
+   "contains": "graph-html-missing"
   },
   {
    "sh": "printf '<html><body>graph</body></html>' >proj/graphify-out/graph.html"
   },
   {
-   "http": "GET /api/graph/html?cwd=$PROJ"
+   "http": "GET /api/graph/html?cwd=$PROJ",
+   "status": 200,
+   "contains": "<body>graph</body>"
   },
   {
-   "http": "GET /api/graph/html?cwd=$ROOT"
+   "http": "GET /api/graph/html?cwd=$ROOT",
+   "status": 400,
+   "contains": "cwd-not-registered"
   },
   {
-   "http": "GET /api/graph/html"
+   "http": "GET /api/graph/html",
+   "status": 400,
+   "contains": "cwd required"
   }
  ],
  "expect": [

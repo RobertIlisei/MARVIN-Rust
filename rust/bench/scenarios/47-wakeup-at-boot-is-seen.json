@@ -61,7 +61,9 @@
    "http": "POST /api/chat/cancel",
    "body": {
     "marvinSessionId": "$T1"
-   }
+   },
+   "status": 200,
+   "contains": "\"cancelled\":true"
   },
   {
    "sleep_ms": 1500

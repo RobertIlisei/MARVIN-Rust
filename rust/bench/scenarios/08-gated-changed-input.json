@@ -49,7 +49,9 @@
      "file_path": "$PROJ/new.txt",
      "content": "changed by the user\n"
     }
-   }
+   },
+   "status": 200,
+   "contains": "\"decision\":\"allow\""
   },
   {
    "wait_end": "s1"

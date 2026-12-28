@@ -9,49 +9,39 @@
     "match": "build it",
     "steps": [
      {
-      "emit": {
-       "type": "system",
-       "subtype": "task_started",
-       "task_id": "task-1",
-       "subagent_type": "implementer",
+      "background": {
+       "id": "task-1",
+       "type": "implementer",
        "prompt": "Work in $CWD/.marvin/worktrees/impl",
-       "session_id": "$SESSION"
-      }
-     },
-     {
-      "sleep_ms": 1000
-     },
-     {
-      "tool": "Write",
-      "id": "w1",
-      "agent": {
-       "id": "task-1",
-       "type": "implementer"
-      },
-      "input": {
-       "file_path": "$CWD/.marvin/worktrees/impl/made.txt",
-       "content": "x\n"
-      }
-     },
-     {
-      "tool": "Write",
-      "id": "w2",
-      "agent": {
-       "id": "task-1",
-       "type": "implementer"
-      },
-      "input": {
-       "file_path": "$CWD/outside.txt",
-       "content": "x\n"
-      }
-     },
-     {
-      "emit": {
-       "type": "system",
-       "subtype": "task_notification",
-       "task_id": "task-1",
-       "status": "completed",
-       "session_id": "$SESSION"
+       "steps": [
+        {
+         "sleep_ms": 1000
+        },
+        {
+         "tool": "Write",
+         "id": "w1",
+         "agent": {
+          "id": "task-1",
+          "type": "implementer"
+         },
+         "input": {
+          "file_path": "$CWD/.marvin/worktrees/impl/made.txt",
+          "content": "x\n"
+         }
+        },
+        {
+         "tool": "Write",
+         "id": "w2",
+         "agent": {
+          "id": "task-1",
+          "type": "implementer"
+         },
+         "input": {
+          "file_path": "$CWD/outside.txt",
+          "content": "x\n"
+         }
+        }
+       ]
       }
      },
      {

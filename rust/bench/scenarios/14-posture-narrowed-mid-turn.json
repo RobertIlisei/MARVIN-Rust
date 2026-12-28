@@ -56,7 +56,8 @@
     "posture": {
      "permissionStrategy": "gated"
     }
-   }
+   },
+   "status": 200
   },
   {
    "mark": "narrowed"
@@ -73,7 +74,9 @@
     "toolUseId": "${s1:confirm.request:toolUseId}",
     "decision": "deny",
     "message": "narrowed"
-   }
+   },
+   "status": 200,
+   "contains": "\"decision\":\"deny\""
   },
   {
    "wait_end": "s1"
@@ -91,6 +94,10 @@
   [
    "stream s1",
    "confirm.request"
+  ],
+  [
+   "program q-1",
+   "\"behavior\":\"deny\",\"message\":\"narrowed\""
   ]
  ],
  "absent": [
