@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential run over HTTP: the original server and marvin-engine.
 
-    routes.py <work folder> config|install [count] [seed] [first]
+    routes.py <work folder> config|install|scenarios [count] [seed] [first]
 
 Each sequence is generated once, run on the original over a freshly seeded
 folder, then on the engine over the same folder seeded again. Every answer and
@@ -126,11 +126,12 @@ class Server:
 
 
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z")
+KEPT = re.compile(r"\.(unreadable|corrupt|damaged)-\d{10,}")
 TEMP = re.compile(r"(marvin-[a-z-]+-)[A-Za-z0-9]{6}\b")
 
 
 def mask(text):
-    return TEMP.sub(r"\1<R>", ISO.sub("<TS>", text))
+    return KEPT.sub(r".\1-<MS>", TEMP.sub(r"\1<R>", ISO.sub("<TS>", text)))
 
 
 def snapshot():
@@ -143,6 +144,10 @@ def snapshot():
             for name in sorted(dirs + files):
                 path = os.path.join(folder, name)
                 rel = mask(os.path.relpath(path, WORK))
+                # The engine keeps a file it cannot read beside itself before
+                # writing over it (MAP.md); the original only for some stores.
+                if ".unreadable-<MS>" in rel:
+                    continue
                 if "/Library" in path or rel.startswith("home/.npm") or rel.startswith("home/.cache"):
                     continue
                 st = os.lstat(path)
@@ -189,6 +194,8 @@ def remove_tree(path):
 def reset():
     for folder in (HOME, DATA, TMP, REPOS):
         os.makedirs(folder, exist_ok=True)
+        for at, _, _ in os.walk(folder):
+            os.chmod(at, 0o755)
         for name in os.listdir(folder):
             if folder == DATA and name in ("supervisor", "logs"):
                 continue
@@ -217,6 +224,10 @@ def apply(action):
         write(*action[1:])
     elif kind == "link":
         link(*action[1:])
+    elif kind == "chmod":
+        os.chmod(os.path.join(WORK, action[1]), action[2])
+    elif kind == "mkdir":
+        os.makedirs(os.path.join(WORK, action[1]), exist_ok=True)
     elif kind == "commit":
         commit(os.path.join(WORK, action[1]))
     elif kind == "rm":
@@ -530,6 +541,125 @@ def install_sequence(r):
     return install_seed(r), ops
 
 
+# ---- fixed scenarios ----------------------------------------------------------
+def post(path, body):
+    return ["http", "POST", path, {"x-marvin-client": "1", "content-type": "application/json"}, json.dumps(body).encode()]
+
+
+def scenarios():
+    """What random sequences do not reach: hostile and huge packages, an install
+    cut off half way, and a registry the Claude Code plugin UI wrote."""
+    p1 = os.path.join(HOME, "p1")
+    skills = os.path.join(REPOS, "skills")
+    plug = os.path.join(REPOS, "plug")
+    market = os.path.join(REPOS, "market")
+    base = [projects(), ["write", "home/p1/x", "x"], ["write", "home/secret", "s"]]
+
+    def skill(folder, name, body="b"):
+        return ["write", f"{folder}/SKILL.md", f"---\nname: {name}\ndescription: d\n---\n\n{body}\n"]
+
+    def plugin(version="1.0.0", name="plug", folder="repos/plug", body="b"):
+        return [["write", folder + "/.claude-plugin/plugin.json", json.dumps({"name": name, "version": version})], skill(folder + "/skills/ps", "ps", body)]
+
+    def market_repo(version="1.0.0", body="b"):
+        manifest = {"name": "mk", "owner": {"name": "t"}, "plugins": [{"name": "inner", "source": "./plugins/inner"}]}
+        return [["write", "repos/market/.claude-plugin/marketplace.json", json.dumps(manifest)], *plugin(version, "inner", "repos/market/plugins/inner", body), ["commit", "repos/market"]]
+
+    def add(url=skills, scope="user", **kw):
+        return post("/api/skills/add", {"url": url, "scope": scope, "workDir": p1, **kw})
+
+    def supdate(scope="user", **kw):
+        return post("/api/skills/update", {"scope": scope, "workDir": p1, **kw})
+
+    def install(**kw):
+        return post("/api/plugins/install", kw)
+
+    def pupdate(**kw):
+        return post("/api/plugins/update", kw)
+
+    listing = [["http", "GET", "/api/plugins" + query(workDir=p1), {}, None], ["http", "GET", "/api/skills" + query(workDir=p1), {}, None]]
+    skill_calls = [add(), add(scope="project-local"), supdate(all=True, checkOnly=True), supdate(all=True), *listing]
+    plugin_calls = [install(url=plug), pupdate(all=True, checkOnly=True), pupdate(all=True), *listing]
+    cases = {}
+
+    hostile = {
+        "link-absolute": "/etc/hosts",
+        "link-home": os.path.join(HOME, "secret"),
+        "link-up": "../../../home/secret",
+        "link-self": "bad",
+        "link-loop": ".",
+        "link-parent": "..",
+        "link-dangling-out": "../../nowhere",
+        "link-dangling-in": "nowhere",
+        "link-inside": "SKILL.md",
+        "link-git": "../.git",
+    }
+    for label, target in hostile.items():
+        repo = [skill("repos/skills/one", "one"), ["link", "repos/skills/one/bad", target], *plugin(), ["link", "repos/plug/skills/ps/bad", target]]
+        cases[label] = (repo + [["commit", "repos/skills"], ["commit", "repos/plug"]], skill_calls + plugin_calls)
+
+    cases["link-as-skill-folder"] = ([skill("repos/elsewhere/one", "one"), ["link", "repos/skills/skills/one", "../../elsewhere/one"], ["write", "repos/skills/r", "r"], ["commit", "repos/skills"]], skill_calls)
+
+    for label, name in {"newline": "a\nb", "dash": "-rf", "space": " x ", "dots": "...", "hidden": ".env", "nfd": "u\u0308.md", "long": "n" * 250, "backslash": "a\\b", "colon": "a:b", "nested-git": "sub/.GIT/config", "case": "Skill.MD"}.items():
+        repo = [skill("repos/skills/one", "one"), ["write", "repos/skills/one/" + name, "v"], *plugin(), ["write", "repos/plug/skills/ps/" + name, "v"]]
+        cases["file-" + label] = (repo + [["commit", "repos/skills"], ["commit", "repos/plug"]], skill_calls + plugin_calls)
+
+    for label, name in {"up": "../../x", "slash": "a/b", "dot": ".", "dotdot": "..", "hidden": ".h", "empty": "", "unicode": "\u00dc\U0001f600", "nul": "a\u0000b", "long": "n" * 300, "number": 7, "dash": "-", "proto": "__proto__", "constructor": "constructor"}.items():
+        repo = [["write", "repos/skills/one/SKILL.md", f"---\nname: {json.dumps(name)}\ndescription: d\n---\n"], *plugin(name=name), *plugin(version=name, name="v", folder="repos/plug2")]
+        cases["name-" + label] = (repo + [["commit", "repos/skills"], ["commit", "repos/plug"], ["commit", "repos/plug2"]], skill_calls + plugin_calls + [install(url=os.path.join(REPOS, "plug2")), pupdate(all=True)])
+
+    big = bytes(201 * 1024 * 1024)
+    cases["huge-file"] = ([skill("repos/skills/one", "one"), ["write", "repos/skills/one/big", big], *plugin(), ["write", "repos/plug/big", big], ["commit", "repos/skills"], ["commit", "repos/plug"]], [add(), install(url=plug), *listing])
+    many = [["write", f"repos/skills/one/m/{i}", ""] for i in range(20001)]
+    cases["many-files"] = ([skill("repos/skills/one", "one"), *many, ["commit", "repos/skills"]], [add(), *listing])
+
+    # Cut off: leftovers of a swap, a destination with no registry entry, and
+    # folders that refuse the write half way through.
+    repos = [skill("repos/skills/one", "one"), ["commit", "repos/skills"], *plugin(), ["commit", "repos/plug"]]
+    cache = "home/.claude/plugins/cache/repos-plug/plug"
+    left = [["write", "home/.claude/skills/.installing-000000000000/SKILL.md", "half"], ["write", "home/.claude/skills/.replaced-000000000000/SKILL.md", "old"], ["write", "home/.claude/skills/one/half", "h"], ["write", cache + "/.installing-000000000000/x", "h"], ["write", cache + "/1.0.0/half", "h"]]
+    cases["leftovers"] = (repos + left, skill_calls + plugin_calls)
+    for label, folder in {"plugins": "home/.claude/plugins", "cache": "home/.claude/plugins/cache", "skills": "home/.claude/skills", "data": "data"}.items():
+        ops = [add(), install(url=plug), ["chmod", folder, 0o555], ["write-repo"], supdate(all=True), pupdate(all=True), add(url=skills), install(url=plug), ["chmod", folder, 0o755], supdate(all=True), pupdate(all=True), *listing]
+        cases["readonly-after-" + label] = (repos, ops)
+        first = [["mkdir", folder], ["chmod", folder, 0o555]]
+        cases["readonly-before-" + label] = (repos + first, [add(), install(url=plug), *listing, ["chmod", folder, 0o755], add(), install(url=plug)])
+
+    # Updates and pruning.
+    cases["update-prune"] = (repos + market_repo(), [add(), add(scope="project-local"), install(url=plug), install(url=market, plugin="inner"), ["write-repo"], supdate(all=True, checkOnly=True), pupdate(all=True, checkOnly=True), *listing, supdate(name="one"), pupdate(key="inner@mk"), supdate(all=True), pupdate(all=True), ["write-repo2"], pupdate(all=True), supdate(all=True), *listing])
+
+    # A registry as the Claude Code plugin UI writes it: more fields, two
+    # entries for one plugin, a version that is not a folder of ours.
+    def ui(entries):
+        return ["write", "home/.claude/plugins/installed_plugins.json", json.dumps({"version": 2, "plugins": entries, "futureKey": [1]}, indent=4)]
+
+    at = os.path.join(HOME, ".claude/plugins/cache/mk/inner")
+    stamp = {"installedAt": "2025-01-01T00:00:00.000Z", "lastUpdated": "2025-01-01T00:00:00.000Z", "gitCommitSha": "0" * 40}
+    seeds = {
+        "ui-user": {"inner@mk": [{"scope": "user", "installPath": at + "/0.9.0", "version": "0.9.0", **stamp}]},
+        "ui-two": {"inner@mk": [{"scope": "project", "projectPath": p1, "installPath": at + "/0.9.0", "version": "0.9.0", **stamp}, {"scope": "user", "installPath": at + "/0.8.0", "version": "0.8.0", **stamp}], "other@x": [{"scope": "local", "installPath": "/nonexistent", "version": "unknown"}]},
+        "ui-odd": {"inner@mk": [], "plug@repos-plug": {"scope": "user"}, "b@mk": 5},
+        "ui-project-only": {"inner@mk": [{"scope": "project", "projectPath": p1, "installPath": at + "/1.0.0", "version": "1.0.0", **stamp}]},
+    }
+    for label, entries in seeds.items():
+        files = [["write", "home/.claude/plugins/cache/mk/inner/" + v + "/marker", v] for v in ("0.8.0", "0.9.0")]
+        known = ["write", "home/.claude/plugins/known_marketplaces.json", json.dumps({"mk": {"installLocation": market, "source": {"source": "github", "repo": "o/r"}, "autoUpdate": True}})]
+        cases[label] = (repos + market_repo() + files + [ui(entries), known], [pupdate(all=True), pupdate(key="inner@mk", url=market), install(marketplace="mk", plugin="inner"), ["write-repo2"], pupdate(all=True, checkOnly=True), pupdate(all=True), *listing])
+
+    out = {}
+    for label, (seed, ops) in cases.items():
+        expanded = []
+        for op in ops:
+            if op[0] == "write-repo":
+                expanded += [skill("repos/skills/one", "one", "second"), ["commit", "repos/skills"], *plugin("2.0.0", body="second"), ["commit", "repos/plug"], *market_repo("2.0.0", "second")]
+            elif op[0] == "write-repo2":
+                expanded += [*market_repo("3.0.0", "third"), *plugin("3.0.0", body="third"), ["commit", "repos/plug"]]
+            else:
+                expanded.append(op)
+        out[label] = (base + seed, expanded)
+    return out
+
+
 # ---- the run ----------------------------------------------------------------
 def run(server, seed_actions, ops):
     reset()
@@ -586,11 +716,16 @@ def main():
         differences = requests = 0
         statuses = {}
         started = time.monotonic()
-        for i in range(first, first + count):
+        global SEQUENCE
+        fixed = list(scenarios()) if kind == "scenarios" else []
+        for i in range(first, len(fixed) if fixed else first + count):
             r = random.Random(f"{kind}:{seed}:{i}")
-            global SEQUENCE
             SEQUENCE = f"-{seed}-{i}"
-            seed_actions, ops = (config_sequence if kind == "config" else install_sequence)(r)
+            if fixed:
+                seed_actions, ops = scenarios()[fixed[i]]
+                print(f"{i} {fixed[i]}", file=sys.stderr, flush=True)
+            else:
+                seed_actions, ops = (config_sequence if kind == "config" else install_sequence)(r)
             a = run(original, seed_actions, ops)
             b = run(engine, seed_actions, ops)
             requests += len(a[0])
@@ -600,7 +735,7 @@ def main():
             if a != b:
                 differences += 1
                 if differences <= 8:
-                    print(f"sequence {i}:\n{show(a, b)}", flush=True)
+                    print(f"sequence {i} {fixed[i] if fixed else ''}:\n{show(a, b)}", flush=True)
                 if differences >= 30:
                     break
         for key, n in sorted(statuses.items()):

@@ -90,7 +90,10 @@ impl Normaliser {
         }
         Ok(Self {
             paths,
-            id: regex(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")?,
+            // The second kind is a short one with its store's letter (`n-…`).
+            id: regex(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[a-z]{1,4}-[0-9a-f]{12}\b|\brule-[0-9a-z]{8}-[0-9a-z]{5}\b",
+            )?,
             time: regex(r"\d{4}-\d\d-\d\d[T ]\d\d[:-]\d\d[:-]\d\d([.-]\d+)?(Z|[+-]\d\d:\d\d)?")?,
             millis: regex(r"\b1[789]\d{11}\b")?,
             fields: regex(
@@ -134,6 +137,16 @@ impl Normaliser {
             .into_owned();
         s = self.time.replace_all(&s, "<time>").into_owned();
         s = self.pid.replace_all(&s, "pid <n>").into_owned();
+        // A digest over the proposal and the time it was made, and a turn id
+        // cut to eight digits in a resume note.
+        for (before, length) in [("merge-auth:", 16), ("previous turn (", 8)] {
+            if let Some(at) = s.find(before) {
+                let start = at + before.len();
+                if s.get(start..start + length).is_some() {
+                    s.replace_range(start..start + length, "<cut>");
+                }
+            }
+        }
         s = self.token.replace_all(&s, r#"$1"<token>""#).into_owned();
         s = self.millis.replace_all(&s, "<ms>").into_owned();
         self.fields.replace_all(&s, "${1}<n>").into_owned()

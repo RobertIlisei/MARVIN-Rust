@@ -590,6 +590,16 @@ readonly MACOS_APP_BUNDLE_DIR="$HOME/Applications/${MACOS_APP_NAME}.app"
 readonly MACOS_LEGACY_APP_BUNDLE_DIR="/Applications/${MACOS_APP_NAME}.app"
 
 cmd_install_macos_app() {
+  # A MARVIN built with scripts/build-rust-app.sh --replace runs the Rust
+  # engine. This would put the Node one back over it, which is only right on
+  # purpose (rust/REPLACE.md).
+  if [ -e "$MACOS_APP_BUNDLE_DIR/Contents/Resources/marvin-engine" ] &&
+     [ "${MARVIN_REPLACE_RUST_ENGINE:-0}" != "1" ]; then
+    fail "the installed MARVIN runs the Rust engine; this would put the Node engine back over it"
+    dim "  on purpose:  MARVIN_REPLACE_RUST_ENGINE=1 $0 install-macos-app   (rust/REPLACE.md)"
+    return 1
+  fi
+
   # ADR-0086 — a fresh machine gets the whole toolchain, not just the app.
   # Advisory: a missing graphify must not block installing MARVIN, but the
   # user should be told once rather than discovering it when a graph query

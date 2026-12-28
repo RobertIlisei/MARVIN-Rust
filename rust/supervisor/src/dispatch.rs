@@ -3,6 +3,7 @@
 //! or starts an agent.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -260,19 +261,30 @@ impl Guard {
                         v if v.is_object() || v.is_array() => v.clone(),
                         _ => json!({}),
                     };
-                    Ok(match guard.decide(name, &tool_input, None) {
-                        ToolDecision::Allow => json!({}),
-                        ToolDecision::Deny { reason, .. } => json!({"hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason,
-                        }}),
-                    })
+                    Ok(checked(|| guard.decide(name, &tool_input, None)))
                 }
             })],
             timeout: None,
         }
     }
+}
+
+/// The answer of the `PreToolUse` check. The program ignores a hook that
+/// fails, so a fault here refuses.
+fn checked(decide: impl FnOnce() -> ToolDecision) -> Value {
+    let reason = match catch_unwind(AssertUnwindSafe(decide)) {
+        Ok(ToolDecision::Allow) => return json!({}),
+        Ok(ToolDecision::Deny { reason, .. }) => reason,
+        Err(_) => "MARVIN's supervisor tool check failed (it panicked), so this call was not \
+            run. This is a fault in MARVIN, not a refusal of what you asked for: do not work \
+            around it, tell the user."
+            .to_string(),
+    };
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
 }
 
 /// The options of one wake.
@@ -566,5 +578,23 @@ impl Supervisor {
             session: ran.session,
             error: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_that_panics_refuses_the_call() {
+        let answer = checked(|| panic!("the gate broke"));
+        let output = &answer["hookSpecificOutput"];
+        assert_eq!(output["permissionDecision"], "deny");
+        assert!(
+            output["permissionDecisionReason"]
+                .as_str()
+                .is_some_and(|r| r.contains("it panicked"))
+        );
+        assert_eq!(checked(|| ToolDecision::Allow), json!({}));
     }
 }

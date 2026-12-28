@@ -572,3 +572,42 @@ fn turns_recorded_at_once_are_all_kept() {
     let file = json::parse(&env.raw()).unwrap();
     assert_eq!(file["entries"].as_array().unwrap().len(), 24);
 }
+
+/// A second copy of a 41 MB ledger per turn end is several hundred megabytes.
+#[test]
+fn a_write_keeps_the_entries_it_already_holds() {
+    let env = env();
+    env.record(sdk_turn("one", 1.0, "subscription"));
+    let first = || env.file.read(&env.data()).unwrap().entries()[0].clone();
+    let before = first();
+    env.record(sdk_turn("one", 2.0, "subscription"));
+    assert!(std::sync::Arc::ptr_eq(&before, &first()));
+    assert_eq!(env.file.parses(), 0);
+}
+
+/// The TypeScript engine reads the same file: what is written is what
+/// `JSON.stringify(file, null, 2)` gives, unknown fields and their order
+/// included.
+#[test]
+fn the_file_is_written_as_the_original_writes_it() {
+    let env = env();
+    let written = json!({
+        "zzTop": {"kept": [1, {"deep": null}]},
+        "entries": [
+            {"id": "a", "v": 2, "at": "2026-01-05T10:00:00.000Z", "costUsd": 0.1, "zz": [], "10": 1, "2": "two"},
+            "not an entry",
+            {"id": "b", "costUsd": 1e21, "text": "ă \u{1} \" /"},
+            {}
+        ],
+        "accounts": {}
+    });
+    fs::write(cost_path(&env.data()), written.to_string()).unwrap();
+    env.record(json!({"projectId": "p", "costUsd": 1.5}));
+    let read = json::parse(&env.raw()).unwrap();
+    assert_eq!(env.raw(), json::stringify_pretty(&read));
+    let mut kept = read.clone();
+    kept["entries"].as_array_mut().unwrap().pop();
+    assert_eq!(kept, written);
+    assert!(env.raw().starts_with("{\n  \"zzTop\""), "the order is kept");
+    assert_eq!(env.file.parses(), 1);
+}

@@ -72,7 +72,7 @@ fn index_key(key: &str) -> Option<u32> {
     key.parse::<u32>().ok().filter(|n| *n < u32::MAX)
 }
 
-fn ordered(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
+pub fn ordered(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut indexed: Vec<(u32, (&String, &Value))> = Vec::new();
     let mut rest = Vec::new();
     for entry in map {
@@ -168,6 +168,11 @@ pub fn stringify_pretty(value: &Value) -> String {
     let mut out = String::new();
     write(&mut out, value, 2, 0);
     out
+}
+
+/// `value` as it stands `depth` levels inside an indented document.
+pub fn stringify_pretty_at(out: &mut String, value: &Value, depth: usize) {
+    write(out, value, 2, depth);
 }
 
 /// JavaScript truthiness of a property that may be missing.

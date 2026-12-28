@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# Build "MARVIN Rust": the Swift app with the MARVIN_RUST build setting and the
-# Rust engine inside. It has no Node and no Next.js, and nothing is installed:
-# the bundle stays in macos/build-rust/.
+# Build one of the two apps with the Rust engine inside. Nothing is installed.
 #
-#   scripts/build-rust-app.sh
+#   scripts/build-rust-app.sh            "MARVIN Rust", beside MARVIN: its own
+#       name, id, icon, port and data folder. No Node. In macos/build-rust/.
+#   scripts/build-rust-app.sh --replace  MARVIN itself with the Rust engine where
+#       the Node one was: MARVIN's name, id, icon, port, data folder, logs and
+#       settings. It carries the same pinned node as the normal bundle, for code
+#       navigation, plugins and the programs of a turn. In macos/build-replace/.
 #
 # MARVIN_BUILD_LOCK=<file> runs the two compilers one at a time under `lockf`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MACOS="$REPO_ROOT/macos"
-DERIVED="$MACOS/build-rust"
-APP="$DERIVED/MARVIN Rust.app"
+case "${1:-}" in
+  "") replace=""; condition=MARVIN_RUST; DERIVED="$MACOS/build-rust"; APP="$DERIVED/MARVIN Rust.app" ;;
+  --replace) replace=1; condition=MARVIN_RUST_REPLACES; DERIVED="$MACOS/build-replace"; APP="$DERIVED/MARVIN.app" ;;
+  *) echo "usage: build-rust-app.sh [--replace]" >&2; exit 2 ;;
+esac
 export PATH="$HOME/.cargo/bin:$PATH"
 
 heavy() {
@@ -50,35 +56,49 @@ case "$says" in
   *) fail "the claude program says '$says', expected 2.1.${sdk##*.}" ;;
 esac
 
+if [ -n "$replace" ]; then
+  node_arch="$(uname -m)"; [ "$node_arch" = x86_64 ] && node_arch=x64
+  "$REPO_ROOT/scripts/fetch-node.sh" "$node_arch"
+  NODE="$REPO_ROOT/vendor/node/darwin-$node_arch/bin/node"
+  [ -x "$NODE" ] || fail "no node at $NODE"
+fi
+
 ( cd "$REPO_ROOT/rust" && heavy cargo build --release -j 2 -p marvin-engine )
 ENGINE="${CARGO_TARGET_DIR:-$REPO_ROOT/rust/target}/release/marvin-engine"
 
 ( cd "$MACOS" && xcodegen generate --quiet )
 ( cd "$MACOS" && heavy xcodebuild -project MARVIN.xcodeproj -scheme MARVIN \
     -configuration Release -derivedDataPath "$DERIVED" -jobs 2 -quiet \
-    SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) MARVIN_RUST' build )
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) $condition" build )
 
 rm -rf "$APP"
 cp -R "$DERIVED/Build/Products/Release/MARVIN.app" "$APP"
 PLIST="$APP/Contents/Info.plist"
-mv "$APP/Contents/MacOS/MARVIN" "$APP/Contents/MacOS/MARVIN Rust"
 
 version="$(plutil -extract CFBundleShortVersionString raw "$MACOS/MARVIN/Info.plist")+rust.$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
 set_key() { plutil -replace "$1" -string "$2" "$PLIST"; }
-set_key CFBundleName "MARVIN Rust"
-set_key CFBundleDisplayName "MARVIN Rust"
-set_key CFBundleExecutable "MARVIN Rust"
-set_key CFBundleIdentifier net.marvin.macos.rust
+if [ -z "$replace" ]; then
+  mv "$APP/Contents/MacOS/MARVIN" "$APP/Contents/MacOS/MARVIN Rust"
+  set_key CFBundleName "MARVIN Rust"
+  set_key CFBundleDisplayName "MARVIN Rust"
+  set_key CFBundleExecutable "MARVIN Rust"
+  set_key CFBundleIdentifier net.marvin.macos.rust
+fi
+executable="$(plutil -extract CFBundleExecutable raw "$PLIST")"
 set_key CFBundleShortVersionString "$version"
 set_key CFBundleVersion "$version"
 
 RESOURCES="$APP/Contents/Resources"
-icons="$(mktemp -d -t marvin-rust-icon)"
-trap 'rm -rf "$icons"' EXIT
-swift "$REPO_ROOT/scripts/rust-app-icon.swift" "$MACOS/MARVIN/Resources/AppIcon.icns" "$icons/AppIcon.iconset"
-iconutil -c icns -o "$RESOURCES/AppIcon.icns" "$icons/AppIcon.iconset"
-# The icon file, not a catalog entry of the same name, is what is shown.
-plutil -remove CFBundleIconName "$PLIST" 2>/dev/null || true
+if [ -z "$replace" ]; then
+  icons="$(mktemp -d -t marvin-rust-icon)"
+  trap 'rm -rf "$icons"' EXIT
+  swift "$REPO_ROOT/scripts/rust-app-icon.swift" "$MACOS/MARVIN/Resources/AppIcon.icns" "$icons/AppIcon.iconset"
+  iconutil -c icns -o "$RESOURCES/AppIcon.icns" "$icons/AppIcon.iconset"
+  # The icon file, not a catalog entry of the same name, is what is shown.
+  plutil -remove CFBundleIconName "$PLIST" 2>/dev/null || true
+else
+  cp "$NODE" "$RESOURCES/node"
+fi
 
 # The engine, and what it looks for beside it (bundle-sidecar.sh ships the same).
 cp "$ENGINE" "$RESOURCES/marvin-engine"
@@ -89,7 +109,7 @@ for skill in $skills; do
   cp -R "$REPO_ROOT/.claude/skills/$skill" "$RESOURCES/skills/$skill"
 done
 
-strip -S "$APP/Contents/MacOS/MARVIN Rust" "$RESOURCES/marvin-engine"
+strip -S "$APP/Contents/MacOS/$executable" "$RESOURCES/marvin-engine"
 # Signed on its own, and its size recorded: the app runs no other one.
 cp "$CLAUDE_PACKAGE/claude" "$RESOURCES/claude"
 codesign --force --sign - --preserve-metadata=entitlements "$RESOURCES/claude"

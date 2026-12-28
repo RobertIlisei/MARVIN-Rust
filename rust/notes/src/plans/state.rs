@@ -17,8 +17,7 @@ const BAD_ID: &str = "invalid projectId or sessionId";
 /// Nothing unless both ids are safe.
 pub fn plan_state_path(data: &DataDir, project_id: &str, session_id: &str) -> Option<PathBuf> {
     let dir = data.sessions_dir(project_id)?;
-    (is_safe_id(project_id) && is_safe_id(session_id))
-        .then(|| dir.join(format!("{session_id}.plans.json")))
+    is_safe_id(session_id).then(|| dir.join(format!("{session_id}.plans.json")))
 }
 
 /// The stored state, or null when there is none or it cannot be read: a

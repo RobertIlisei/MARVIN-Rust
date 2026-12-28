@@ -5,8 +5,10 @@
 // backed by an NSSplitView somewhere up the AppKit hierarchy of any
 // child view, so a zero-size NSViewRepresentable placed in a pane's
 // `.background` can walk `superview` until it finds it and configure
-// it directly. The walk is deferred one runloop tick because the
-// hierarchy isn't attached at makeNSView time.
+// it directly. The walk waits until the view is in a window: at
+// makeNSView time the hierarchy isn't attached, and one runloop tick
+// later it is not always attached either. A launch where that tick came
+// too early neither restored the divider nor saved it.
 //
 // ## What NOT to do here (2026-08-29)
 //
@@ -27,22 +29,37 @@ import SwiftUI
     /// Bump when the split's pane order or count changes — old
     /// frames don't apply to a new layout.
     let name: String
+    /// How wide the first pane opens when there is no saved divider to restore:
+    /// a first launch, or the pane shown again after it was hidden. SwiftUI does
+    /// not read `idealWidth` there; it opened at 100 pt, which is collapsed.
+    var leadingWidth: CGFloat? = nil
+    /// Set once a saved first pane of 100 to 126 pt was put right. Earlier
+    /// versions left it at those widths by themselves (100 at launch, 108 to
+    /// 126 when shown again): collapsed, though nobody had closed it. Only
+    /// once, because a user can drag it there too.
+    static let repairedKey = "marvin.sidebarWidthRepaired.v1"
 
-    /// One bit of state per instance: has the walk already found its split
-    /// view? Without it `updateNSView` queues a main-queue block on EVERY
-    /// SwiftUI update, and a live pane drag produces one update per frame —
-    /// hundreds of superview walks that can only ever reach the same answer.
+    /// The split view the walk found. Without it `updateNSView` queues a
+    /// main-queue block on EVERY SwiftUI update, and a live pane drag produces
+    /// one update per frame — hundreds of superview walks that can only ever
+    /// reach the same answer.
     final class Coordinator {
-        var attached = false
+        weak var split: NSSplitView?
+        /// From when the pane appeared, before its first layout.
+        let leadingWidth: CGFloat?
+        init(leadingWidth: CGFloat?) { self.leadingWidth = leadingWidth }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(leadingWidth: leadingWidth) }
 
     func makeNSView(context: Context) -> NSView {
-        let v = NSView()
+        let v = SplitAnchor()
         let coordinator = context.coordinator
-        DispatchQueue.main.async {
-            if attach(from: v, name: name) { coordinator.attached = true }
+        v.onWindow = { [weak v] in
+            // A tick later: the other panes are not in the split view yet.
+            DispatchQueue.main.async {
+                if let v { attach(from: v, coordinator) }
+            }
         }
         return v
     }
@@ -50,22 +67,41 @@ import SwiftUI
     func updateNSView(_ nsView: NSView, context: Context) {
         // Some SwiftUI redraws rebuild the host views, so the tag can drop off
         // and the walk has to be repeatable — but only until it succeeds.
-        guard !context.coordinator.attached else { return }
+        guard context.coordinator.split == nil else { return }
         let coordinator = context.coordinator
         DispatchQueue.main.async {
-            if attach(from: nsView, name: name) { coordinator.attached = true }
+            attach(from: nsView, coordinator)
         }
     }
 
-    /// Returns `true` once an enclosing `NSSplitView` was found and tagged.
-    @discardableResult
-    private func attach(from anchor: NSView, name: String) -> Bool {
+    private final class SplitAnchor: NSView {
+        var onWindow: (() -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { onWindow?() }
+        }
+    }
+
+    /// Finds the enclosing `NSSplitView` and tags it, once.
+    private func attach(from anchor: NSView, _ coordinator: Coordinator) {
+        guard anchor.window != nil else { return }
         var current: NSView? = anchor.superview
         while let view = current {
             if let split = view as? NSSplitView {
+                guard coordinator.split !== split else { return }
+                coordinator.split = split
                 let target = NSSplitView.AutosaveName(name)
+                var restored = false
                 if split.autosaveName != target {
+                    let saved = UserDefaults.standard.array(forKey: "NSSplitView Subview Frames \(name)")
+                    restored = saved?.count == split.arrangedSubviews.count
                     split.autosaveName = target
+                }
+                if let width = coordinator.leadingWidth {
+                    let first = split.arrangedSubviews.first?.frame.width ?? 0
+                    let damaged = !UserDefaults.standard.bool(forKey: Self.repairedKey) && (100...126).contains(first)
+                    if !restored || damaged { split.setPosition(width, ofDividerAt: 0) }
+                    UserDefaults.standard.set(true, forKey: Self.repairedKey)
                 }
                 // Do NOT touch `dividerStyle` here. SwiftUI's split view
                 // re-applies its own style on every layout pass; writing
@@ -78,11 +114,10 @@ import SwiftUI
                 // setNeedsUpdate), and which tips AppKit's
                 // update-constraints breaker on larger windows. The
                 // divider stays whatever SwiftUI draws.
-                return true
+                return
             }
             current = view.superview
         }
-        return false
     }
 }
 

@@ -23,12 +23,24 @@ use crate::routes::{Answer, App, Behind, NEXT_VARY, next_json};
 static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
 /// The original writes these files from one thread; so does the port.
 static WRITES: Mutex<()> = Mutex::new(());
+/// Where the engine's own requests to the internet start. As the original's
+/// `fetch`: the proxy variables count only with `NODE_USE_ENV_PROXY=1`, and
+/// `NODE_EXTRA_CA_CERTS` adds to the built-in roots.
+pub(crate) fn outbound() -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder();
+    if std::env::var("NODE_USE_ENV_PROXY").as_deref() != Ok("1") {
+        builder = builder.no_proxy();
+    }
+    let extra = std::env::var_os("NODE_EXTRA_CA_CERTS").and_then(|p| std::fs::read(p).ok());
+    let extra = extra.and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok());
+    for certificate in extra.into_iter().flatten() {
+        builder = builder.add_root_certificate(certificate);
+    }
+    builder
+}
+
 fn client(redirects: reqwest::redirect::Policy) -> Option<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(redirects)
-        .build()
-        .ok()
+    outbound().redirect(redirects).build().ok()
 }
 
 static CLIENT: LazyLock<Option<reqwest::Client>> =

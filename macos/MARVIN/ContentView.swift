@@ -227,9 +227,9 @@ import SwiftUI
                     // popover) gate their panes here — before
                     // 2026-07-03 the flags were written but never
                     // read (the stale-buttons audit finding).
-                    // Conditional removal resets the autosaved
-                    // divider on toggle; acceptable, and hiding the
-                    // brain actually stops its Metal render loop.
+                    // Conditional removal resets the divider on
+                    // toggle (`sidebarWidth` puts it back), and hiding
+                    // the brain actually stops its Metal render loop.
                     if bridge.panes.files {
                         LeftPane()
                             // minWidth is the RAIL's width, not the sidebar's:
@@ -242,10 +242,17 @@ import SwiftUI
                             // "v2": the split had three children until W-11; saved
                             // frames for three do not apply to two (see the note on
                             // `SplitViewAutosave.name`).
-                            .background(SplitViewAutosave(name: "marvin.main.v2"))
+                            .background(SplitViewAutosave(name: "marvin.main.v2", leadingWidth: sidebarWidth.value))
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sidebarWidth.value = $0 }
                     }
                     workArea
                         .frame(minWidth: 320)
+                        // The work area takes a window resize; the sidebar keeps
+                        // its width. Without this the split shares it out by ratio
+                        // (321 pt became 208 going from 1700 to 1100 wide). It also
+                        // opens the sidebar at 100 pt when no divider is saved, so
+                        // `SplitViewAutosave` sets the first width.
+                        .layoutPriority(1)
                 }
                 } // end else (project active)
             case .offline(let reason):
@@ -281,6 +288,11 @@ import SwiftUI
             }
         }
     }
+
+    /// The sidebar's width, to open it at again. A reference type: recording a
+    /// width during layout must not be a state write (see `LeftPane.updateCollapsed`).
+    private final class SidebarWidth { var value: CGFloat = 260 }
+    @State private var sidebarWidth = SidebarWidth()
 
     /// Draggable split between the brain pane and the chat.
     ///

@@ -161,6 +161,8 @@ struct Program {
     root: PathBuf,
     cwd: PathBuf,
     session: String,
+    /// The id a supervisor's wake names for the user's message.
+    message_id: String,
     next_id: u64,
     next_uuid: u64,
     ungated: bool,
@@ -228,7 +230,7 @@ fn matches(matcher: Option<&str>, tool: &str) -> bool {
     matcher.is_none_or(|m| m.split('|').any(|name| name == tool))
 }
 
-/// Replaces `$ROOT`, `$CWD` and `$SESSION` in every string of a script value.
+/// Replaces `$ROOT`, `$CWD`, `$SESSION` and `$MESSAGE` in every string of a script value.
 fn expand(value: &Value, vars: &[(&str, String)]) -> Value {
     match value {
         Value::String(s) => {
@@ -254,6 +256,7 @@ impl Program {
             ("$ROOT", self.root.display().to_string()),
             ("$CWD", self.cwd.display().to_string()),
             ("$SESSION", self.session.clone()),
+            ("$MESSAGE", self.message_id.clone()),
         ]
     }
 
@@ -647,6 +650,10 @@ impl Program {
             if let Some(agent) = step["agent"]["id"].as_str() {
                 question["agent_id"] = agent.into();
             }
+            // Where an MCP tool comes from, as the program says it.
+            if let Some(server) = step.get("mcp_server") {
+                question["mcp_server"] = server.clone();
+            }
             let request = self.request(question);
             let Some(r) = self.answer(&request)? else {
                 // Recorded (R4).
@@ -982,6 +989,7 @@ fn play(script: &Value, out: &Out) -> Result<(), String> {
         root,
         cwd: std::env::current_dir().map_err(|e| e.to_string())?,
         session: String::new(),
+        message_id: String::new(),
         next_id: 0,
         next_uuid: 0,
         ungated: std::env::var("FAKE_CLAUDE_FAULT").is_ok_and(|f| f == "ungated"),
@@ -1016,6 +1024,10 @@ fn play(script: &Value, out: &Out) -> Result<(), String> {
     }
     let first = program.users.pop_front().unwrap_or_default();
     let text = user_text(&first);
+    program.message_id = text
+        .split_once("(message id ")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map_or_else(String::new, |(id, _)| id.to_owned());
     let chosen: Vec<&Value> = script["scripts"]
         .as_array()
         .into_iter()

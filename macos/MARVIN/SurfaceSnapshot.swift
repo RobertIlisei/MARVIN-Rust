@@ -10,6 +10,7 @@
 //
 //     MARVIN_SNAPSHOT_VIEW=<surface-id | all | list>
 //     MARVIN_SNAPSHOT_OUT=<directory>
+//     MARVIN_SNAPSHOT_WIDTHS=<w,w,…>  (optional; replaces each surface's own widths)
 //     [MARVIN_SNAPSHOT_SETTLE_MS=<ms>]   run-loop settle before capture (default 600; populated surfaces use 1500)
 //
 //     MARVIN_PORT=39031 MARVIN_SNAPSHOT_VIEW=all MARVIN_SNAPSHOT_OUT=/tmp/surfaces .build/debug/MARVIN
@@ -586,6 +587,15 @@ enum SurfaceSnapshot {
             return true
         }
 
+        if which == "window-sidebar" {
+            guard let outPath = env["MARVIN_SNAPSHOT_OUT"], !outPath.isEmpty else {
+                fail("MARVIN_SNAPSHOT_OUT=<directory> is required")
+                return true
+            }
+            SidebarSnapshot.run(out: URL(fileURLWithPath: outPath, isDirectory: true))
+            return true
+        }
+
         if which == "window-editor" {
             guard let outPath = env["MARVIN_SNAPSHOT_OUT"], !outPath.isEmpty else {
                 fail("MARVIN_SNAPSHOT_OUT=<directory> is required")
@@ -704,10 +714,14 @@ enum SurfaceSnapshot {
         var files: [String] = []
         var failure: String?
         let settle = Double(settleMs) / 1000
+        // MARVIN_SNAPSHOT_WIDTHS=164,200 renders a surface at those widths instead of its own.
+        let asked = (ProcessInfo.processInfo.environment["MARVIN_SNAPSHOT_WIDTHS"] ?? "")
+            .split(separator: ",").compactMap { Double($0).map { CGFloat($0) } }
+        let widths = asked.isEmpty ? s.widths : asked
         for dark in [false, true] {
             NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             if s.prepareEachAppearance { s.prepare?() }
-            for width in s.widths where failure == nil {
+            for width in widths where failure == nil {
                 // The whole run is one main-actor call, so nothing drains
                 // between captures unless each has its own pool.
                 autoreleasepool {

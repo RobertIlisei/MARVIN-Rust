@@ -171,11 +171,25 @@ pub fn classify_turn_failure(error: &str, user_cancelled: bool) -> Failure {
     if user_cancelled {
         return failure(STOPPED_BY_USER_MESSAGE, false, true);
     }
-    let code_143 = error.match_indices("exited with code 143").any(|(at, m)| {
-        !error[at + m.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-    });
-    if error.contains("subprocess received SIGTERM") || code_143 {
+    // `needle` followed by no word character.
+    let whole = |needle: &str| {
+        error.match_indices(needle).any(|(at, m)| {
+            !error[at + m.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    // SIGSEGV, SIGABRT, SIGBUS and SIGILL are crashes: they stay failures.
+    let ended_from_outside = ["TERM", "KILL", "INT", "HUP"]
+        .iter()
+        .any(|s| whole(&format!("Claude Code process terminated by signal SIG{s}")));
+    if error.contains("subprocess received SIGTERM")
+        || whole("exited with code 143")
+        || ended_from_outside
+    {
         return failure(INTERRUPTED_BY_SHUTDOWN_MESSAGE, true, false);
+    }
+    // Exit 137 is that SIGKILL too; the text already says what it was.
+    if error.contains("subprocess received SIGKILL") || whole("exited with code 137") {
+        return failure(error, true, false);
     }
     failure(error, error == TURN_CUT_SHORT_MESSAGE, false)
 }

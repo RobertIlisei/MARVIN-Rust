@@ -363,14 +363,20 @@ const ROUTES: &[(Method, &str, Handler)] = &[
 pub fn route(method: &Method, path: &str) -> Option<Handler> {
     ROUTES
         .iter()
-        .find(|(m, p, _)| {
-            m == method
-                && p.strip_suffix("/*").map_or(*p == path, |base| {
-                    path.strip_prefix(base)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
-        })
+        .find(|(m, p, _)| m == method && takes(p, path))
         .map(|(_, _, handler)| *handler)
+}
+
+/// Whether the path is here under any method.
+pub fn serves(path: &str) -> bool {
+    ROUTES.iter().any(|(_, p, _)| takes(p, path))
+}
+
+fn takes(pattern: &str, path: &str) -> bool {
+    pattern.strip_suffix("/*").map_or(pattern == path, |base| {
+        path.strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 fn answer(status: u16, body: Value) -> Response<Body> {
@@ -495,7 +501,7 @@ impl TurnService {
                 after: Arc::new(after::Arms(followups.clone())),
             },
         ));
-        let mut parts = Parts::with_runner(match config.app {
+        let mut parts = Parts::with_runner(match config.app && !config.replaces {
             true => Arc::new(owned::Owned {
                 runner: runner.clone(),
                 guard: config.guard.clone(),
@@ -558,6 +564,10 @@ impl TurnService {
             program,
         });
         service.remember_descendants();
+        // The window's first watch needs the cost ledger: tens of megabytes
+        // are read before it asks.
+        let (cost, folder) = (service.engine.cost.clone(), data.clone());
+        tokio::task::spawn_blocking(move || drop(cost.read(&folder)));
         let data_dir = service.config.data_dir.clone();
         tokio::spawn(service.memory.clone().run(data_dir, telemetry::log));
         // RUST-009: nothing starts by itself while turns are not allowed.

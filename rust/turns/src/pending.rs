@@ -62,7 +62,8 @@ fn path(data: &DataDir, project: &str, session: &str) -> Option<PathBuf> {
 /// The stored records, as they are; nothing for a missing or damaged file.
 fn read(path: &Path) -> Vec<Value> {
     let parsed = fsx::read_text(path).ok().and_then(|t| json::parse(&t));
-    match parsed.map(|mut v| v["messages"].take()) {
+    // Not `v["messages"]`, which panics on a file that holds no object.
+    match parsed.and_then(|mut v| v.get_mut("messages").map(Value::take)) {
         Some(Value::Array(messages)) => messages,
         _ => Vec::new(),
     }
@@ -79,6 +80,14 @@ fn write(path: &Path, messages: Vec<Value>) -> Result<(), String> {
     let text = json::stringify_pretty(&json!({ "messages": messages }));
     fs::write(&tmp, text).map_err(|e| fsx::node_error(&e, "open", &tmp))?;
     fs::rename(&tmp, path).map_err(|e| fsx::node_error(&e, "rename", &tmp))
+}
+
+/// The original throws on a null row where it reads an id, and writes nothing.
+fn no_null(messages: &[Value]) -> Result<(), String> {
+    if messages.iter().any(Value::is_null) {
+        return Err("Cannot read properties of null (reading 'id')".into());
+    }
+    Ok(())
 }
 
 fn id_of(value: &Value) -> &str {
@@ -148,6 +157,7 @@ impl Pending {
         };
         let mut claimed = self.lock();
         let mut messages = read(&path);
+        no_null(&messages)?;
         let held = messages.len();
         messages.retain(|m| id_of(m) != id);
         if messages.len() != held {
@@ -189,7 +199,9 @@ impl Pending {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let (kept, taken): (Vec<_>, Vec<_>) = read(&path)
+        let messages = read(&path);
+        no_null(&messages)?;
+        let (kept, taken): (Vec<_>, Vec<_>) = messages
             .into_iter()
             .partition(|m| claimed.contains(id_of(m)));
         if taken.is_empty() {

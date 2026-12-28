@@ -126,11 +126,20 @@ impl Store {
     }
 
     /// The ledger of a project; a new one when there is none or it is no JSON.
+    /// What is in a file that is JSON stays, whatever its shape.
     pub fn ledger(&self, project_id: &str) -> Value {
         self.ledger_path(project_id)
             .and_then(|p| read_json(&p))
-            .filter(|l| l.get("findings").is_some_and(Value::is_object))
-            .unwrap_or_else(|| new_ledger(project_id))
+            .map_or_else(
+                || new_ledger(project_id),
+                |l| {
+                    if l.is_object() {
+                        l
+                    } else {
+                        serde_json::json!({ "projectId": project_id })
+                    }
+                },
+            )
     }
 
     /// Read, change and write a ledger with no other writer in between.
@@ -156,6 +165,11 @@ impl Store {
     pub fn rules(&self) -> Vec<Value> {
         self.rules.read()
     }
+}
+
+/// Where the original's pass throws on a ledger, and so leaves the file.
+pub(crate) fn broken() -> io::Error {
+    io::Error::other("Cannot convert undefined or null to object")
 }
 
 pub(crate) fn new_ledger(project_id: &str) -> Value {

@@ -91,3 +91,11 @@ fn stores_one_file_per_session_next_to_the_transcript() {
     let text = std::fs::read_to_string(path).expect("read");
     assert_eq!(marvin_base::json::parse(&text), Some(state()));
 }
+
+#[test]
+fn a_long_project_id_has_a_plan_state_but_a_long_session_id_does_not() {
+    let (_d, data) = data();
+    let long = "p".repeat(200);
+    assert!(plan_state_path(&data, &long, "sess-1").is_some());
+    assert!(plan_state_path(&data, "proj-a", &long).is_none());
+}

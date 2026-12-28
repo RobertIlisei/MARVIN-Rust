@@ -242,7 +242,7 @@ impl Supervisor {
         let mut q = self.read_queue(project);
         let out = f(&mut q)?;
         let dir = self.ensure_dir(project)?;
-        write_private(&dir.join("queue.json"), &q)
+        write_private(&dir.join("queue.json"), &q, |v| v["entries"].is_array())
             .inspect_err(|why| warn(&format!("[supervisor] queue not saved: {why}")))?;
         self.announce(
             "supervisor.queue",

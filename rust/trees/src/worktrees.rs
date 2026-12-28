@@ -80,6 +80,29 @@ pub(crate) fn registry_unreadable(work_dir: &str) -> bool {
         .is_some_and(|v| v["worktrees"].is_array())
 }
 
+fn rows(work_dir: &str) -> Vec<Value> {
+    let parsed =
+        paths::read_small(&registry_path(work_dir), MAX_REGISTRY).and_then(|raw| json::parse(&raw));
+    // Not `v["worktrees"]`, which panics on a file that holds no object.
+    match parsed.and_then(|mut v| v.get_mut("worktrees").map(Value::take)) {
+        Some(Value::Array(all)) => all,
+        _ => Vec::new(),
+    }
+}
+
+/// A row with no branch or no folder: the original throws where it derives the
+/// trees or makes one, and leaves the file.
+pub(crate) fn check_rows(work_dir: &str) -> Result<(), String> {
+    let whole = |w: &Value| w["branch"].is_string() && w["path"].is_string();
+    if rows(work_dir).iter().all(whole) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} holds a record without a branch or a folder",
+        registry_path(work_dir)
+    ))
+}
+
 /// A registry that is missing or damaged holds nothing.
 pub fn list_worktrees(work_dir: &str) -> Vec<Record> {
     let Some(raw) = paths::read_small(&registry_path(work_dir), MAX_REGISTRY) else {
@@ -101,7 +124,10 @@ pub fn list_worktrees(work_dir: &str) -> Vec<Record> {
 }
 
 pub fn registry_text(records: &[Record]) -> String {
-    let all: Vec<Value> = records.iter().cloned().map(Value::Object).collect();
+    text_of(records.iter().cloned().map(Value::Object).collect())
+}
+
+fn text_of(all: Vec<Value>) -> String {
     format!("{}\n", json::stringify_pretty(&json!({"worktrees": all})))
 }
 
@@ -109,7 +135,14 @@ pub(crate) fn save_worktrees(work_dir: &str, records: &[Record]) -> Result<(), S
     fs::create_dir_all(join(work_dir, ".marvin")).map_err(|e| e.to_string())?;
     let path = registry_path(work_dir);
     fsx::keep_unreadable(path.as_ref(), |v| v["worktrees"].is_array());
-    fsx::write_atomic(path.as_ref(), registry_text(records))
+    let held = rows(work_dir);
+    if held.iter().any(Value::is_null) {
+        return Err(format!("{} holds a null record", registry_path(work_dir)));
+    }
+    // A row that is not a record stays in the file.
+    let mut all: Vec<Value> = held.into_iter().filter(|w| !w.is_object()).collect();
+    all.extend(records.iter().cloned().map(Value::Object));
+    fsx::write_atomic(path.as_ref(), text_of(all))
 }
 
 fn stringify(record: &Record) -> String {
@@ -330,6 +363,18 @@ impl Trees {
     async fn exclude_worktrees_dir(&self, work_dir: &str) {
         self.exclude_from_status(work_dir, &[".marvin/worktrees/".into()])
             .await;
+    }
+
+    /// `MARVIN_GIT_PROBE_TIMEOUT_MS`, else `usual`.
+    pub(crate) fn probe_timeout(&self, usual: Duration) -> Duration {
+        let ms = self
+            .git()
+            .var("MARVIN_GIT_PROBE_TIMEOUT_MS")
+            .map(js::number);
+        match ms {
+            Some(ms) if ms >= 1.0 && ms.is_finite() => Duration::from_millis(ms as u64),
+            _ => usual,
+        }
     }
 
     /// `MARVIN_WORKTREE_MIN_FREE_GB`, then the project's number, then 10 GB.
@@ -691,6 +736,7 @@ impl Trees {
             .locks
             .hold(&format!("worktree:{}", canonical(work_dir)))
             .await;
+        check_rows(work_dir)?;
         let spec = Spec {
             name: worktree_slug(task),
             dir_prefix: "",
@@ -780,6 +826,7 @@ impl Trees {
             }
             return Ok(already);
         }
+        check_rows(work_dir)?;
         let session = input.session_id;
         let title = input.title.map(js::trim).filter(|t| !t.is_empty());
         let short = js::slice_to(session, 8);
@@ -1224,7 +1271,7 @@ impl Trees {
             "--untracked-files=all",
         ];
         let opts = Opts {
-            timeout: Some(Duration::from_secs(3)),
+            timeout: Some(self.probe_timeout(Duration::from_secs(3))),
             ..Opts::default()
         };
         let count = match self.git().raw(path, &status, opts).await {

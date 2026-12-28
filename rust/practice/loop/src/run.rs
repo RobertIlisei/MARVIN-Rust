@@ -15,7 +15,7 @@ use marvin_sessions::listing::list_sessions;
 use serde_json::{Map, Value, json};
 
 use crate::extract::{self, Occurrence};
-use crate::{Store, num, number, round, text, texts};
+use crate::{Store, broken, num, number, round, text, texts};
 
 /// A larger transcript is skipped and named.
 pub const MAX_TRANSCRIPT_BYTES: u64 = 512 * 1024 * 1024;
@@ -242,6 +242,23 @@ fn reset_for(ledger: &mut Value, force: bool) {
     }
 }
 
+/// Whether every record a pass walks over is one.
+fn records(ledger: &Value) -> bool {
+    let finding = |f: &Value| {
+        f.get("sessions")
+            .and_then(Value::as_object)
+            .is_some_and(|s| s.values().all(|e| !e.is_null()))
+    };
+    ledger["findings"].is_object()
+        && values_of(&ledger["findings"]).all(finding)
+        && ledger["watermarks"].is_object()
+        && ledger["runs"].is_array()
+}
+
+fn values_of(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_object().into_iter().flat_map(Map::values)
+}
+
 fn values_mut(value: &mut Value) -> impl Iterator<Item = &mut Value> {
     value
         .as_object_mut()
@@ -403,9 +420,16 @@ impl Store {
                 .map(|(id, f)| (id.clone(), text(f, "state").to_string()))
                 .collect();
             reset_for(ledger, options.force);
+            if !records(ledger) {
+                return (Err(broken()), false);
+            }
             let mut touched = HashSet::new();
             for s in &ingested {
                 apply(ledger, s, &mut touched);
+            }
+            // A watermark this run wrote again is one again.
+            if values_of(&ledger["watermarks"]).any(Value::is_null) {
+                return (Err(broken()), false);
             }
             let counts = self.finish(project_id, ledger, &config, started, &before, &touched);
             let trigger =
@@ -425,16 +449,13 @@ impl Store {
                 "regressed": counts.regressed,
                 "trigger": trigger,
             });
-            if !ledger["runs"].is_array() {
-                ledger["runs"] = json!([]);
-            }
             if let Some(runs) = ledger["runs"].as_array_mut() {
                 runs.push(record.clone());
                 let over = runs.len().saturating_sub(MAX_RUNS_KEPT);
                 runs.drain(..over);
             }
-            (record, true)
-        })?;
+            (Ok(record), true)
+        })??;
         Ok(Report { record, left_out })
     }
 

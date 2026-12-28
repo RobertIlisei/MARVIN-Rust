@@ -23,7 +23,7 @@ const CONNECT: Duration = Duration::from_secs(10);
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(SILENCE));
 
 fn client(silence: Duration) -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::settings::outbound()
         // The request carries the key; a redirect must not carry it on.
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT)

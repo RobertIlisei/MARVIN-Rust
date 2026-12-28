@@ -282,3 +282,14 @@ async fn a_shell_that_cannot_start_leaves_no_job() {
     );
     assert!(j.jobs.list(None).is_empty());
 }
+
+#[tokio::test]
+async fn a_ledger_with_a_null_row_is_left_alone_at_boot() {
+    let j = Jobbed::new();
+    lost(&j, "lost-3", 10 * 60_000);
+    let text = std::fs::read_to_string(j.ledger_file()).unwrap();
+    let text = text.replacen('[', "[null,", 1);
+    std::fs::write(j.ledger_file(), &text).unwrap();
+    assert_eq!(j.jobs.recover_interrupted(), (0, 0));
+    assert_eq!(std::fs::read_to_string(j.ledger_file()).unwrap(), text);
+}

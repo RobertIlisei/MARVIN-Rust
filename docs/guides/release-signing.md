@@ -27,7 +27,7 @@ A tampered tap that replaced the key would disagree with this repository.
 
 ```bash
 brew install minisign
-VERSION=1.4.3   # the version you are checking
+VERSION=1.4.5   # the version you are checking
 curl -fLO "https://github.com/RobertIlisei/MARVIN/releases/download/v${VERSION}/MARVIN-${VERSION}-arm64.zip"
 curl -fLO "https://github.com/RobertIlisei/MARVIN/releases/download/v${VERSION}/MARVIN-${VERSION}-arm64.zip.minisig"
 curl -fLO https://raw.githubusercontent.com/RobertIlisei/MARVIN/main/.minisign-pubkey

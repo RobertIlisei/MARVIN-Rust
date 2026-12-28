@@ -5,7 +5,7 @@ shipped is in the [changelog](./history/CHANGELOG.md). Why it was built that way
 is in the [decisions](./decisions/README.md). The older running notes are in the
 [roadmap archive](./history/roadmap-archive.md).
 
-Current release: **v1.4.3** (2026-12-27).
+Current release: **v1.4.5** (2026-12-27).
 
 ## In flight
 

@@ -176,5 +176,5 @@ Owned by area C if it must change again.
 ## Helpers that draw nothing
 
 PaneSlot, PaneWindowMemory, WindowMemoryView (pane bookkeeping);
-SplitViewAutosave, WindowAccessor (window and divider persistence);
+SplitViewAutosave, SplitAnchor, WindowAccessor (window and divider persistence);
 TooltipHitLayer, HitView (rail hover).

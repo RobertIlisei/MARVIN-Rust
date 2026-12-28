@@ -529,7 +529,7 @@ impl Trees {
             "--directory",
         ];
         let opts = Opts {
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(self.probe_timeout(Duration::from_secs(5))),
             ..Opts::default()
         };
         match self.git().raw(work_dir, &args, opts).await {

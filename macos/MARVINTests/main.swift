@@ -10493,6 +10493,117 @@ runner.suite("MARVIN Rust, the separate app") {
 }
 #endif
 
+#if MARVIN_RUST_REPLACES
+runner.suite("MARVIN with the Rust engine in place of Node") {
+    let home = URL(fileURLWithPath: "/h", isDirectory: true)
+
+    runner.test("the engine is given the normal port, settings and environment") {
+        let env = RustEngine.environment(
+            ["MARVIN_BACKGROUND_DRAIN_MAX_MS": "7", "MARVIN_TREE_MAX_DEPTH": "3",
+             "MARVIN_PORT_BASE": "5000", "MARVIN_PORT_COUNT": "10",
+             "MARVIN_KEEP_AWAKE": "0", "MARVIN_RUST_TEST_PORT": "4000", "MARVIN_RUST_DATA_DIR": "/x",
+             "MARVIN_CLAUDE_BIN": "/installed", "PATH": "/usr/bin:/usr/local/bin"],
+            port: 3030, version: "1", home: home, claude: "/bundled", node: "/r/node")
+        runner.expect(env["MARVIN_NODE"] ?? "", equals: "/r/node", "the bundle's node")
+        runner.expect(env["MARVIN_RUST_REPLACES"] ?? "", equals: "1", "the switch")
+        runner.expect(env["MARVIN_RUST_APP"] ?? "", equals: "1", "app mode")
+        runner.expect(env["MARVIN_RUST_TURNS"] ?? "", equals: "rust", "turns in Rust")
+        runner.expect(env["MARVIN_RUST_ALLOW_TURNS"] ?? "", equals: "1", "turns run")
+        runner.expect(env["MARVIN_PORT"] ?? "", equals: "3030", "the port")
+        runner.expect(env["MARVIN_KEEP_AWAKE"] ?? "", equals: "0", "the owner's settings stay")
+        runner.expect(env["MARVIN_RUST_DATA_DIR"] == nil, "no other data folder")
+        runner.expect(env["MARVIN_RUST_TEST_PORT"] == nil, "no test override")
+        runner.expect(env["MARVIN_BACKGROUND_DRAIN_MAX_MS"] ?? "", equals: "7", "a login item's setting")
+        runner.expect(env["MARVIN_TREE_MAX_DEPTH"] ?? "", equals: "3", "and the other")
+        runner.expect(env["MARVIN_PORT_BASE"] == nil && env["MARVIN_PORT_COUNT"] == nil, "no tab's ports")
+        runner.expect(env["MARVIN_CLAUDE_BIN"] ?? "", equals: "/installed", "the owner's pin passes")
+        runner.expect(env["MARVIN_RUST_CLAUDE"] ?? "", equals: "/bundled", "turns run the bundled claude")
+        runner.expect(env["MARVIN_DATA_DIR"] ?? "", equals: "/h/.marvin", "as the Node engine got it")
+        runner.expect(env["PATH"] ?? "", equals: "/opt/homebrew/bin:/usr/local/bin:/h/.local/bin:/usr/bin", "the path")
+        let none = RustEngine.environment(
+            ["MARVIN_NODE": "/own", "MARVIN_DATA_DIR": "/d"], port: 3030, version: nil,
+            home: home, claude: nil, node: "/r/node")
+        runner.expect(none["MARVIN_NODE"] ?? "", equals: "/own", "a node the owner named")
+        runner.expect(none["MARVIN_DATA_DIR"] ?? "", equals: "/d", "a data folder the owner named")
+        runner.expect(none["MARVIN_CLAUDE_BIN"] == nil && none["MARVIN_RUST_CLAUDE"] == nil, "nothing stands in")
+    }
+
+    runner.test("its record lies in the normal data folder") {
+        runner.expect(RustEngine.dataDir([:], home: home).path, equals: "/h/.marvin", "the default")
+        runner.expect(RustEngine.dataDir(["MARVIN_DATA_DIR": ""], home: home).path, equals: "/h/.marvin", "blank")
+        runner.expect(RustEngine.dataDir(["MARVIN_DATA_DIR": "/d"], home: home).path, equals: "/d",
+                      "as the normal app reads it; the engine refuses another one")
+    }
+
+    // The same bundle id keeps the UserDefaults domain; this keeps the keys.
+    // Without MARVIN_RUST this build compiles what the normal one does, except
+    // under MARVIN_RUST_REPLACES: no key may be read or written there.
+    runner.test("no preference key differs from the normal build's") {
+        let macos = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let words = ["UserDefaults", "AppStorage", "SceneStorage", "forKey", "autosave", "Key(", "Key ="]
+        var sites = 0
+        for folder in ["MARVIN", "MARVINLogic"] {
+            let root = macos.appendingPathComponent(folder)
+            let names = FileManager.default.enumerator(atPath: root.path)?.compactMap { $0 as? String } ?? []
+            for name in names where name.hasSuffix(".swift") {
+                let text = (try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)) ?? ""
+                // One entry per open `#if`: does it depend on this build?
+                var open: [Bool] = []
+                for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                    let code = line.trimmingCharacters(in: .whitespaces)
+                    if code.hasPrefix("#if ") {
+                        open.append(code.contains("MARVIN_RUST_REPLACES"))
+                        sites += open.last == true ? 1 : 0
+                    } else if code.hasPrefix("#endif") {
+                        _ = open.popLast()
+                    } else if open.contains(true), !code.hasPrefix("//") {
+                        runner.expect(!words.contains { code.contains($0) }, "\(name): \(code)")
+                    }
+                }
+            }
+        }
+        runner.expect(sites >= 8, "the sources were read: \(sites) sites")
+    }
+
+    runner.test("a listener on any address counts as a taken port") {
+        for address in ["127.0.0.1", "0.0.0.0", "::1", "::"] {
+            let v6 = address.contains(":")
+            let fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)
+            defer { close(fd) }
+            var port = 0
+            if v6 {
+                var at = sockaddr_in6()
+                at.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                at.sin6_family = sa_family_t(AF_INET6)
+                _ = inet_pton(AF_INET6, address, &at.sin6_addr)
+                var size = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                withUnsafeMutablePointer(to: &at) { p in
+                    p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = bind(fd, $0, size); _ = getsockname(fd, $0, &size)
+                    }
+                }
+                port = Int(UInt16(bigEndian: at.sin6_port))
+            } else {
+                var at = sockaddr_in()
+                at.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                at.sin_family = sa_family_t(AF_INET)
+                at.sin_addr.s_addr = inet_addr(address)
+                var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+                withUnsafeMutablePointer(to: &at) { p in
+                    p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = bind(fd, $0, size); _ = getsockname(fd, $0, &size)
+                    }
+                }
+                port = Int(UInt16(bigEndian: at.sin_port))
+            }
+            runner.expect(!RustEngine.somethingAnswers(port), "\(address): not listening yet")
+            _ = listen(fd, 1)
+            runner.expect(RustEngine.somethingAnswers(port), "\(address): listening")
+        }
+    }
+}
+#endif
+
 if runner.failures.isEmpty {
     print("MARVINTests · \(runner.passedAssertions) assertions passed across all suites")
     exit(0)

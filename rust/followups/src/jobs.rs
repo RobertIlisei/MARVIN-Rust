@@ -211,12 +211,22 @@ impl Jobs {
             .ok()
             .and_then(|t| json::parse(&t))
             .and_then(|v| v.get("jobs")?.as_array().cloned())
+            // The original throws on a null row and does nothing with the file.
+            .filter(|jobs| !jobs.iter().any(Value::is_null))
             .unwrap_or_default()
     }
 
     /// The ledger is a recovery aid: a job never fails on it.
     fn write_ledger(&self, jobs: Vec<Value>) {
         let path = self.ledger_file();
+        let held = fsx::read_text(&path).ok().and_then(|t| json::parse(&t));
+        if held.is_some_and(|v| {
+            v["jobs"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(Value::is_null))
+        }) {
+            return;
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

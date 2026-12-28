@@ -236,6 +236,37 @@ mod tests {
         supervisor_boundary_denial(&env(), name, &input).is_some()
     }
 
+    /// `MARVIN_RUST_REPLACES=1`: the engine's port is 3030 and its folder
+    /// `~/.marvin`, and both stay closed to a tab.
+    #[test]
+    fn in_the_normal_marvins_place_its_port_and_folder_are_closed() {
+        let env = PolicyEnv {
+            home: "/home/u".into(),
+            cwd: "/w".into(),
+            sidecar_port: "3030".into(),
+            data_dir: "/home/u/.marvin".into(),
+        };
+        let refused =
+            |name: &str, input: Value| supervisor_boundary_denial(&env, name, &input).is_some();
+        for route in ["chat", "confirm", "supervisor", "_rust/status"] {
+            for host in ["127.0.0.1", "localhost", "[::1]"] {
+                let command = format!("curl -X POST http://{host}:3030/api/{route}");
+                assert!(refused("Bash", json!({"command": command})), "{command}");
+            }
+        }
+        for path in [
+            "/home/u/.marvin/supervisor/token",
+            "~/.marvin/engine.lock",
+            "$MARVIN_DATA_DIR/supervisor/token",
+        ] {
+            assert!(refused("Read", json!({"file_path": path})), "{path}");
+            assert!(
+                refused("Bash", json!({"command": format!("rm {path}")})),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn every_marvin_port_is_a_side_door() {
         for port in ["4555", "3030", "3130", "3131"] {

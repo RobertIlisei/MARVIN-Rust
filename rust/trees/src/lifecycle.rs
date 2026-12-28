@@ -411,6 +411,7 @@ impl Trees {
         now: i64,
         keep: Option<Keep<'_>>,
     ) -> Result<Vec<Record>, String> {
+        crate::worktrees::check_rows(work_dir)?;
         let stored = list_worktrees(work_dir);
         let checkouts = self.checkout_paths(work_dir).await;
         let mut alive = Vec::new();

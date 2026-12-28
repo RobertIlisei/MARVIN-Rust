@@ -199,3 +199,35 @@ fn an_item_naming_no_path_reaches_every_tab_bounded() {
     assert_eq!(out.len(), MAX_NOTICES_PER_RESOLUTION);
     assert!(out.iter().all(|n| n.delivered == "queued"));
 }
+
+/// Git quotes a name outside ASCII unless asked for NUL, and lists only the new
+/// name of a renamed file unless told not to pair them.
+#[test]
+fn an_overlap_is_seen_for_an_accented_name_and_for_a_renamed_file() {
+    let p = repo();
+    p.write("src/a.rs", "one\ntwo\nthree\nfour\n");
+    git(&p, &["add", "src/a.rs"]);
+    git(&p, &["commit", "-qm", "a"]);
+    let base = git(&p, &["rev-parse", "HEAD"]);
+    git(&p, &["checkout", "-q", "-b", "marvin/tab/a"]);
+    p.write("docs/résumé.md", "x\n");
+    git(&p, &["mv", "src/a.rs", "src/b.rs"]);
+    git(&p, &["add", "docs"]);
+    git(&p, &["commit", "-qm", "touch"]);
+    git(&p, &["checkout", "-q", "main"]);
+    for named in ["docs/résumé.md", "src/a.rs"] {
+        let deps = Deps::new(
+            vec![session("idle", Some(("marvin/tab/a", base.as_str())))],
+            None,
+        );
+        let out = notify_tabs_of_resolution(
+            &deps,
+            "p",
+            p.dir(),
+            "sender",
+            None,
+            &item("x", "Fix it", &format!("see {named}")),
+        );
+        assert_eq!(out[0].delivered, "queued", "{named}");
+    }
+}

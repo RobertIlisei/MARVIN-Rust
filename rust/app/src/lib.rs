@@ -103,6 +103,23 @@ pub fn run_to_end<F: Future>(served: F) -> std::io::Result<F::Output> {
     Ok(out)
 }
 
+/// A listener on every address or on `::1` leaves 127.0.0.1 free to bind, so
+/// binding alone does not tell whether an engine is there.
+async fn nothing_answers(port: u16) -> Result<(), String> {
+    for host in ["127.0.0.1", "::1"] {
+        let connect = tokio::net::TcpStream::connect((host, port));
+        let answered = tokio::time::timeout(Duration::from_secs(2), connect).await;
+        if matches!(answered, Ok(Ok(_))) {
+            return Err(format!(
+                "Another MARVIN engine, or another program, answers on port {port}. Quit it (the \
+                 other MARVIN app, or `bin/marvin start`) and start this one again. Nothing was \
+                 written."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Start, serve until SIGTERM, SIGINT or SIGHUP, then stop.
 pub async fn run() -> Result<(), String> {
     let config = config::Config::from_env()?;
@@ -112,11 +129,17 @@ pub async fn run() -> Result<(), String> {
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
 
+    // In the normal MARVIN's place the folder is one another engine may be
+    // using, so the port says so before anything is written.
+    if config.replaces {
+        nothing_answers(config.port).await?;
+    }
     let listener = TcpListener::bind(("127.0.0.1", config.port))
         .await
         .map_err(|e| format!("Cannot listen on 127.0.0.1:{}: {e}", config.port))?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
 
+    config::create_private_dir(&config.data_dir)?;
     let _lock = lock_data_dir(&config.data_dir)?;
 
     let app = if config.rust_turns {

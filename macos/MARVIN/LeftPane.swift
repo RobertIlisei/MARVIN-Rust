@@ -293,7 +293,9 @@ private struct LeftPaneWidthKey: PreferenceKey {
             // resize" report (2026-08-29): the rail was still drawing, just
             // outside the pane. Letting the content absorb the compression and
             // clipping what doesn't fit keeps the rail pinned.
-            .frame(minWidth: 0, maxWidth: .infinity)
+            // Leading: a pane that is still too wide is cut on the right only, never
+            // centred and cut on both sides, which took the first letter of every name.
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .clipped()
             .background(MarvinTheme.background)
             // No animation on `tab`.

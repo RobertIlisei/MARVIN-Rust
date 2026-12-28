@@ -166,6 +166,13 @@ pub fn program_env(ctx: &Ctx<'_>, port: u16) -> HashMap<String, String> {
     inherited
 }
 
+/// Says what the user can do: the status line's text does not say that the key
+/// they can see in their shell is left alone on purpose.
+const CLI_CHOSEN_WITH_NO_LOGIN: &str = "Nothing was sent. 'Claude CLI' is chosen in Settings → \
+    Authentication, but no Claude login was found. Run `claude auth login` in a terminal, then send \
+    your message again. (ANTHROPIC_API_KEY is set, but MARVIN does not use it while 'Claude CLI' is \
+    chosen; to pay with a key instead, choose 'Anthropic API key' there and enter it.)";
+
 fn set_up(
     ctx: &Ctx<'_>,
     request: &Request,
@@ -182,9 +189,7 @@ fn set_up(
         .var("ANTHROPIC_API_KEY")
         .is_some_and(|k| !k.trim().is_empty());
     if chose_cli && status.mode == "none" && stray_key {
-        return Err(status
-            .error
-            .map_or_else(|| auth::HOST_LOGIN_BLOCKED_ERROR.into(), |e| e.to_string()));
+        return Err(CLI_CHOSEN_WITH_NO_LOGIN.into());
     }
     let inherited = program_env(ctx, request.port);
     // The project's own variables are for the turn's programs only. What MARVIN
@@ -1326,6 +1331,7 @@ mod tests {
         let Err(why) = attempt(&root, cli, &env, Vec::new()) else {
             panic!("a turn would have run");
         };
+        assert_eq!(why, CLI_CHOSEN_WITH_NO_LOGIN);
         assert!(why.contains("claude auth login"), "{why}");
 
         let claude = root.join("home/.claude");

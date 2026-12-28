@@ -18,8 +18,9 @@ import glob, http.client, json, os, re, shutil, signal, socket, statistics, subp
 
 RUST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURE = os.environ.get("MARVIN_BENCH_ROOT", "/private/tmp/marvin-bench")
-SECONDS = int(sys.argv[1]) if len(sys.argv) > 1 else 120
-TABS = int(sys.argv[2]) if len(sys.argv) > 2 else 7
+ARGS = sys.argv[1:] if __name__ == "__main__" else []
+SECONDS = int(ARGS[0]) if ARGS else 120
+TABS = int(ARGS[1]) if len(ARGS) > 1 else 7
 SANDBOX = ('(version 1)(allow default)(deny network-outbound (remote ip))'
            '(allow network-outbound (remote ip "localhost:*"))'
            '(allow process-exec (literal "/bin/ps") (with no-sandbox))')
@@ -109,6 +110,18 @@ def start(kind, root):
         cwd = root
         env.update(MARVIN_PORT=str(port), MARVIN_ORIGINAL_PORT=str(free_port()), MARVIN_RUST_TURNS="rust",
                    MARVIN_RUST_ALLOW_TURNS="1", MARVIN_RUST_CLAUDE=stand_in())
+    # MARVIN_BENCH_REPLACES=1: the engine in the normal MARVIN's place, which
+    # finds the data folder at ~/.marvin of the invented home. It takes a test
+    # port only from a debug build.
+    if kind != "original" and os.environ.get("MARVIN_BENCH_REPLACES") == "1":
+        command = [os.environ.get("MARVIN_BENCH_ENGINE", f"{RUST}/target/debug/marvin-engine")]
+        del env["MARVIN_DATA_DIR"], env["MARVIN_RUST_DATA_DIR"]
+        env.update(MARVIN_RUST_REPLACES="1", MARVIN_RUST_APP="1", MARVIN_RUST_TEST_PORT=str(port),
+                   MARVIN_TEST_STANDINS_ONLY="1",
+                   # Where that guard accepts a stand-in from.
+                   TMPDIR=os.path.realpath(FIXTURE))
+        if not os.path.lexists(f"{root}/home/.marvin"):
+            os.symlink(f"{root}/data", f"{root}/home/.marvin")
     log = open(f"{root}/engine.log", "ab")
     child = subprocess.Popen(["sandbox-exec", "-p", SANDBOX, *command], cwd=cwd, env=env, stdout=log,
                              stderr=log, start_new_session=True)
@@ -372,4 +385,5 @@ def main():
     print(f"kept: {base}")
 
 
-main()
+if __name__ == "__main__":
+    main()

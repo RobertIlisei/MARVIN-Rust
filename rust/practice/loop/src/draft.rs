@@ -19,11 +19,13 @@ pub fn disallowed_tools() -> Vec<String> {
 }
 
 const CLAUDE_MD_CAP: usize = 6 * 1024;
+const INSTRUCTIONS_MAX: u64 = 1024 * 1024;
 
 /// The head of a project file, unless a link leads out of the project.
 pub(crate) fn project_head(work_dir: &Path, path: &Path, units: usize) -> String {
     use std::io::Read as _;
-    if !path.is_file() || marvin_files::links::leaves_project(work_dir, path) {
+    let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= INSTRUCTIONS_MAX);
+    if !small || marvin_files::links::leaves_project(work_dir, path) {
         return String::new();
     }
     let mut bytes = Vec::new();

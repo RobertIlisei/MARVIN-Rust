@@ -893,7 +893,7 @@ import SwiftUI
     /// "no tab", and the row's one action.
     private func secondLine(_ row: Row, sentence: String, fact: String?, long: Bool, isTab: Bool,
                             factFixed: Bool = false, asks: Bool = false) -> some View {
-        HStack(spacing: 6) {
+        let line = HStack(spacing: 6) {
             if compact { stateText(sentence, state: row.state, long: long) }
             if let fact {
                 factText(fact, state: row.state, long: long)
@@ -912,6 +912,19 @@ import SwiftUI
                     .accessibilityLabel("not open as a tab")
             }
             action(for: row, isTab: isTab, asks: asks)
+        }
+        // A sidebar too narrow for the state and its button on one line puts the
+        // button under the state rather than past the edge.
+        return ViewThatFits(in: .horizontal) {
+            line
+            if compact, fact == nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    stateText(sentence, state: row.state, long: long)
+                    action(for: row, isTab: isTab, asks: asks)
+                }
+            } else {
+                line
+            }
         }
     }
 
@@ -1031,10 +1044,17 @@ import SwiftUI
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .help(excerpt)
-                    HStack(spacing: 6) {
-                        Spacer(minLength: 4)
-                        deny
-                        allow
+                    // Under 140 pt the two chips do not fit side by side.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Spacer(minLength: 4)
+                            deny
+                            allow
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            deny
+                            allow
+                        }
                     }
                 }
             }

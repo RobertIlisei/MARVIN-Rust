@@ -8,7 +8,7 @@ The engine's program is the stand-in (`fake-claude` with
 
 ```bash
 (cd sidecar && npx next build)          # once; delete sidecar/.next afterwards
-cd rust && cargo build -p marvin-claude --bin fake-claude -p marvin-bench
+cd rust && cargo build -p marvin-claude -p marvin-bench --bins
 ./target/debug/marvin-bench prepare     # copy of the build with the stand-in
 ./target/debug/marvin-bench run all     # or: 7 | 1-24 | gate | 3,9  [--part 2/3]
 ./target/debug/marvin-bench faults      # deliberate faults must be caught
@@ -116,6 +116,17 @@ order, whether every message and result is in the transcript, and how many
 programs (the stand-in, and every `git`, from its own trace files) a turn
 starts. What it made stays under `MARVIN_BENCH_ROOT/load`. It keeps the machine
 busy; run it when nothing else needs it.
+
+## Takeover
+
+`python3 rust/bench/takeover.py` has the original make an invented data folder
+(tabs, worktree tabs, a plan, wakeups, a running job, an open card, a cut turn,
+a queued message, a practice rule, a supervisor), then compares what both
+engines answer about it, names what each starts by itself, hands it to Rust and
+back, and plants unknown fields to see which survive a rewrite.
+`rust/bench/bigfolder.py [gigabytes] [turns]` times both engines over a folder
+of 2,800 transcripts, 4,000 metas and a 41 MB cost file, and deletes it. Both
+need the release `marvin-engine` and a prepared original (`marvin-bench prepare`).
 
 `known.json` also has the entry `agents`: with it `all.py` sets `MARVIN_BENCH_SEARCH_AGENTS`, which sets
 aside the prompt and the tools of the scout and the advisor, and nothing else. Leave it out when the

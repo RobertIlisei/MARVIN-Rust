@@ -1,0 +1,195 @@
+{
+ "id": 58,
+ "group": "routes",
+ "title": "Routes over stored things: notices, practice, follows, reveal, merge and its card, a message to the supervisor",
+ "setup": [
+  "mkdir -p data/practice/bench data/supervisor/bench\nchmod 700 data/supervisor data/supervisor/bench\nprintf '{\"version\":1,\"projectId\":\"bench\",\"extractorVersion\":1,\"watermarks\":{},\"runs\":[],\"findings\":{\"f1\":{\"id\":\"f1\",\"kind\":\"error.repeated\",\"polarity\":\"failure\",\"state\":\"proposed\",\"extractorVersion\":1,\"firstSeen\":\"2026-01-05T10:00:00.000Z\",\"lastSeen\":\"2026-01-05T10:00:00.000Z\",\"sessions\":{\"s\":{\"lastAt\":\"2026-01-05T10:00:00.000Z\",\"detail\":\"an invented detail\",\"count\":1,\"cost\":1}},\"distinctSessions\":3,\"costTotal\":3,\"rate\":null,\"value\":0.5}}}' >data/practice/bench/ledger.json\nprintf '{\"at\":\"2026-01-05T10:00:00.000Z\",\"follow\":{\"id\":\"follow-1\",\"revision\":1,\"createdAt\":\"2026-01-05T10:00:00.000Z\",\"sessionId\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"until\":\"scope-met\",\"requestId\":\"req-1\",\"state\":\"open\",\"endedAt\":null,\"endedBy\":null}}\\n' >data/supervisor/bench/follows.jsonl\nprintf '{\"id\":\"led-1\",\"at\":\"2026-01-05T10:00:00.000Z\",\"projectId\":\"bench\",\"kind\":\"verb\",\"verb\":\"answer\",\"tab\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"wakeId\":null,\"reason\":\"invented\",\"decision\":\"propose\",\"mode\":\"shadow\"}\\n' >data/supervisor/bench/ledger.jsonl\n"
+ ],
+ "program": {
+  "scripts": [
+   {
+    "name": "other",
+    "match": "",
+    "steps": [
+     {
+      "say": "Noted."
+     },
+     {
+      "result": {}
+     }
+    ]
+   },
+   {
+    "name": "draft",
+    "match": "Finding:",
+    "steps": [
+     {
+      "say": "Message: Run the check again.\nRationale: it failed three times."
+     },
+     {
+      "result": {}
+     }
+    ]
+   }
+  ]
+ },
+ "steps": [
+  {
+   "http": "GET /api/supervisor?projectId=bench"
+  },
+  {
+   "http": "POST /api/notices",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "text": "invented notice"
+   },
+   "contains": "invented notice",
+   "token_header": "data/supervisor/token",
+   "as": "n"
+  },
+  {
+   "http": "DELETE /api/notices?projectId=bench&id=${n::notice.id}",
+   "status": 200,
+   "contains": "\"ok\":true",
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "http": "POST /api/practice/draft",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "id": "f1"
+   },
+   "contains": "Run the check again"
+  },
+  {
+   "http": "POST /api/practice/rules",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "create": {
+     "skills": [
+      "x-review"
+     ],
+     "paths": [
+      "src/**"
+     ],
+     "tier": "nudge"
+    }
+   },
+   "contains": "\"ok\":true"
+  },
+  {
+   "http": "POST /api/practice/findings",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "id": "f1",
+    "action": "dismiss",
+    "reason": "no"
+   },
+   "contains": "\"ok\":true"
+  },
+  {
+   "http": "POST /api/practice/findings",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "action": "reset"
+   },
+   "contains": "\"ok\":true"
+  },
+  {
+   "http": "POST /api/supervisor/follows",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "id": "follow-1",
+    "action": "stop"
+   },
+   "contains": "follow",
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "http": "POST /api/supervisor/reveal",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "ledgerId": "led-1"
+   },
+   "contains": "\"ok\":true",
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "http": "POST /api/supervisor/merge",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "action": "propose",
+    "target": "main",
+    "gate": "true"
+   },
+   "contains": "itemId",
+   "token_header": "data/supervisor/token",
+   "as": "p"
+  },
+  {
+   "http": "POST /api/supervisor/inbox",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "id": "${p::itemId}",
+    "actionId": "approve"
+   },
+   "contains": "\"ok\":true",
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "http": "POST /api/supervisor/merge",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "action": "revoke"
+   },
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "http": "POST /api/supervisor",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "action": "start"
+   },
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "http": "POST /api/supervisor/message",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "text": "How are the tabs?"
+   },
+   "contains": "\"id\"",
+   "token_header": "data/supervisor/token"
+  },
+  {
+   "sleep_ms": 6000
+  },
+  {
+   "http": "POST /api/supervisor",
+   "status": 200,
+   "body": {
+    "projectId": "bench",
+    "action": "stop"
+   },
+   "token_header": "data/supervisor/token"
+  }
+ ],
+ "expect": [
+  [
+   "http",
+   "itemId"
+  ]
+ ]
+}

@@ -7,61 +7,22 @@ use marvin_base::paths::DataDir;
 use marvin_base::{js, json};
 use serde_json::{Map, Value, json};
 
-use super::{CostFile, entries, inherited, stamp};
+use super::CostFile;
+use super::ledger::{Row, SUMS, text};
 use crate::transcript::Unreadable;
 
-/// The counters of a period, in the order the original names them.
-const SUMS: [&str; 7] = [
-    "costUsd",
-    "inputTokens",
-    "outputTokens",
-    "cacheCreationTokens",
-    "cacheReadTokens",
-    "cacheWrite5mTokens",
-    "cacheWrite1hTokens",
-];
-
-/// One entry, its fields checked.
-struct Entry<'a> {
+/// One entry whose sums and date can be read.
+struct Read<'a> {
+    row: &'a Row,
     sums: [f64; 7],
     at: &'a str,
-    auth_mode: &'a str,
-    model: Option<&'a str>,
-    cost_kind: Option<&'a str>,
-    models: &'a [Value],
 }
 
-/// `null` is what the original wrote for a sum that was not a number, and what
-/// it then adds as zero.
-fn number(value: Option<&Value>) -> Option<f64> {
-    match value {
-        Some(Value::Null) => Some(0.0),
-        value => value.and_then(Value::as_f64),
-    }
-}
-
-/// A string, or nothing where the original reads `?? fallback`.
-fn text(value: Option<&Value>) -> Option<&str> {
-    value.and_then(Value::as_str).filter(|s| !inherited(s))
-}
-
-fn read_entry(e: &Value) -> Option<Entry<'_>> {
-    let mut sums = [0.0; 7];
-    for (i, key) in SUMS.iter().enumerate() {
-        sums[i] = match e.get(*key) {
-            None if i >= 5 => 0.0,
-            value => number(value)?,
-        };
-    }
-    let models = e.get("models").and_then(Value::as_array);
-    let models = models.map(Vec::as_slice).unwrap_or_default();
-    Some(Entry {
-        sums,
-        at: stamp(e.get("at"))?,
-        auth_mode: text(e.get("authMode")).unwrap_or("unknown"),
-        model: text(e.get("model")),
-        cost_kind: e.get("costKind").and_then(Value::as_str),
-        models,
+fn read_entry(row: &Row) -> Option<Read<'_>> {
+    Some(Read {
+        row,
+        sums: row.sums?,
+        at: &row.at.as_ref()?.0,
     })
 }
 
@@ -74,13 +35,13 @@ struct Aggregate {
 }
 
 impl Aggregate {
-    fn fold(&mut self, e: &Entry) {
+    fn fold(&mut self, e: &Read) {
         for (sum, value) in self.sums.iter_mut().zip(e.sums) {
             *sum += value;
         }
         self.turns += 1;
-        self.estimated += u64::from(e.cost_kind == Some("estimate"));
-        self.unpriced += u64::from(e.cost_kind == Some("unknown"));
+        self.estimated += u64::from(e.row.cost_kind.as_deref() == Some("estimate"));
+        self.unpriced += u64::from(e.row.cost_kind.as_deref() == Some("unknown"));
     }
 
     fn to_map(&self) -> Map<String, Value> {
@@ -103,13 +64,13 @@ struct Period {
 }
 
 impl Period {
-    fn fold(&mut self, e: &Entry) {
+    fn fold(&mut self, e: &Read) {
         self.all.fold(e);
-        let at = match self.by_mode.iter().position(|(k, _)| k == e.auth_mode) {
+        let mode = e.row.auth_mode.as_deref().unwrap_or("unknown");
+        let at = match self.by_mode.iter().position(|(k, _)| k == mode) {
             Some(at) => at,
             None => {
-                self.by_mode
-                    .push((e.auth_mode.to_string(), Aggregate::default()));
+                self.by_mode.push((mode.to_string(), Aggregate::default()));
                 self.by_mode.len() - 1
             }
         };
@@ -171,45 +132,32 @@ impl Rows {
 
     /// An OpenRouter turn's per-model cost is the SDK's rate card, not the
     /// bill: the turn's cost goes to its own model.
-    fn fold(&mut self, e: &Entry) {
-        let estimated = matches!(e.cost_kind, Some("estimate" | "unknown"));
-        if e.models.is_empty() {
+    fn fold(&mut self, e: &Read) {
+        let kind = e.row.cost_kind.as_deref();
+        let mode = e.row.auth_mode.as_deref().unwrap_or("unknown");
+        let own = e.row.model.as_deref();
+        let estimated = matches!(kind, Some("estimate" | "unknown"));
+        if !e.row.lists_models {
             let [cost, input, output, creation, read, ..] = e.sums;
             self.add(
-                e.auth_mode,
-                e.model.unwrap_or("unknown model"),
+                mode,
+                own.unwrap_or("unknown model"),
                 cost,
                 [input, output, read, creation],
                 estimated,
             );
             return;
         }
-        let sdk_priced = e.auth_mode != "openrouter" && e.cost_kind != Some("unknown");
-        for m in e.models {
-            let Some(model) = text(m.get("model")) else {
-                continue;
-            };
+        let sdk_priced = mode != "openrouter" && kind != Some("unknown");
+        for m in &e.row.models {
             let cost = if sdk_priced {
-                number(m.get("costUsd")).unwrap_or_default()
-            } else if Some(model) == e.model {
+                m.cost
+            } else if Some(&*m.model) == own {
                 e.sums[0]
             } else {
                 0.0
             };
-            let mut tokens = [0.0; 4];
-            for (i, key) in [
-                "inputTokens",
-                "outputTokens",
-                "cacheReadTokens",
-                "cacheCreationTokens",
-            ]
-            .iter()
-            .enumerate()
-            {
-                tokens[i] = number(m.get(*key)).unwrap_or_default();
-            }
-            let unknown = m.get("costBasis").and_then(Value::as_str) == Some("unknown");
-            self.add(e.auth_mode, model, cost, tokens, estimated || unknown);
+            self.add(mode, &m.model, cost, m.tokens, estimated || m.unknown_basis);
         }
     }
 
@@ -370,20 +318,22 @@ impl CostFile {
         let file = self.read(data)?;
         let mut out: Vec<(String, u64, f64)> = Vec::new();
         let mut index: HashMap<&str, usize> = HashMap::new();
-        for e in entries(&file) {
-            if e.get("projectId").and_then(Value::as_str) != Some(project_id) {
+        for row in file.entries().iter().filter_map(|e| e.row.as_ref()) {
+            if row.project.as_deref() != Some(project_id) {
                 continue;
             }
-            let Some(session) = text(e.get("marvinSessionId")).filter(|s| !s.is_empty()) else {
+            let Some(session) = row.session.as_deref() else {
                 continue;
             };
-            let cost = number(e.get("costUsd")).unwrap_or_default();
+            if !row.session_name || session.is_empty() {
+                continue;
+            }
             let at = *index.entry(session).or_insert_with(|| {
                 out.push((session.to_string(), 0, 0.0));
                 out.len() - 1
             });
             out[at].1 += 1;
-            out[at].2 += cost;
+            out[at].2 += row.cost.unwrap_or_default();
         }
         Ok(out)
     }
@@ -396,9 +346,9 @@ impl CostFile {
         now_ms: i64,
     ) -> Result<Value, Unreadable> {
         let file = self.read(data)?;
-        let wanted = |e: &Value, key: &str, want: Option<&str>| {
+        let wanted = |have: Option<&str>, want: Option<&str>| {
             want.filter(|w| !w.is_empty())
-                .is_none_or(|w| e.get(key).and_then(Value::as_str) == Some(w))
+                .is_none_or(|w| have == Some(w))
         };
         let today_key = js::iso(now_ms).chars().take(10).collect::<String>();
         let week_cutoff = now_ms - 7 * 24 * 60 * 60 * 1000;
@@ -411,32 +361,32 @@ impl CostFile {
         let mut days: Vec<(String, f64, u64)> = Vec::new();
         let mut day_index: HashMap<String, usize> = HashMap::new();
 
-        for e in entries(&file) {
-            if !e.is_object() {
+        for e in file.entries() {
+            let Some(row) = &e.row else {
                 skipped += 1;
                 continue;
-            }
-            if !(wanted(e, "projectId", filter.project_id)
-                && wanted(e, "marvinSessionId", filter.session_id))
+            };
+            if !(wanted(row.project.as_deref(), filter.project_id)
+                && wanted(row.session.as_deref(), filter.session_id))
             {
                 continue;
             }
-            if e.get("v").and_then(Value::as_f64) != Some(2.0) {
-                let (Some(cost), Some(at)) = (number(e.get("costUsd")), stamp(e.get("at"))) else {
+            if !row.v2 {
+                let (Some(cost), Some((at, _))) = (row.cost, &row.at) else {
                     skipped += 1;
                     continue;
                 };
                 legacy_cost += cost;
                 legacy_turns += 1;
-                if from.is_empty() || at < from.as_str() {
+                if from.is_empty() || **at < *from {
                     from = at.to_string();
                 }
-                if at > to.as_str() {
+                if **at > *to {
                     to = at.to_string();
                 }
                 continue;
             }
-            let Some(entry) = read_entry(e) else {
+            let Some(entry) = read_entry(row) else {
                 skipped += 1;
                 continue;
             };
@@ -446,7 +396,7 @@ impl CostFile {
                 today.fold(&entry);
                 models_today.fold(&entry);
             }
-            if js::date_parse(entry.at).is_some_and(|at| at >= week_cutoff) {
+            if row.at.as_ref().is_some_and(|(_, at)| *at >= week_cutoff) {
                 week.fold(&entry);
                 models_week.fold(&entry);
             }

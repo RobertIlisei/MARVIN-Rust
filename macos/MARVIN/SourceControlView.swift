@@ -479,7 +479,9 @@ struct SourceControlInitialState {
             content(target)
             banners
         }
-        .frame(minWidth: 200)
+        // No floor of its own: 200 pt here was wider than a narrow sidebar, so the
+        // tab switch, Generate and the header's menu were cut off.
+        .frame(minWidth: 0)
         .background(MarvinTheme.background)
         .preferredColorScheme(bridge.preferredColorScheme)
         .onAppear { syncFromBridge() }
@@ -657,7 +659,10 @@ struct SourceControlInitialState {
             let ready = project.readyCount
             ViewThatFits(in: .horizontal) {
                 scopeSegments(first: target?.segmentTitle ?? "Checkout", second: ready > 0 ? "Project · \(ready) ready" : "Project")
-                scopeSegments(first: target?.segmentTitle ?? "Checkout", second: "Project")
+                    .pickerStyle(.segmented)
+                scopeSegments(first: target?.segmentTitle ?? "Checkout", second: "Project").pickerStyle(.segmented)
+                // Too narrow for two segments: a menu, which shrinks.
+                scopeSegments(first: target?.segmentTitle ?? "Checkout", second: "Project").pickerStyle(.menu)
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 6)
@@ -669,7 +674,6 @@ struct SourceControlInitialState {
             Text(first).tag(SourceControlScope.tree)
             Text(second).tag(SourceControlScope.project)
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(.small)
         .frame(maxWidth: .infinity)

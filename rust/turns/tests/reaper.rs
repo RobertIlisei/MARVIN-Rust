@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use marvin_base::paths::DataDir;
 use marvin_turns::reaper::{
     ENGINE_CHILD_ENV, Remembered, Row, descendants, environment_words, list, marker, parse_rows,
-    stop_leftovers, take_stopped_note, watch,
+    stop_leftovers, stop_leftovers_telling, take_stopped_note, watch,
 };
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -177,6 +177,24 @@ fn the_marked_orphan_and_its_commands_stop_and_nothing_else() {
     for pid in [other_engine, theirs] {
         let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
     }
+}
+
+/// A start that follows at once reads the note as soon as it sees the program
+/// dying, so the note has to be there before the program is told to stop.
+#[test]
+fn the_sessions_are_told_while_their_programs_still_run() {
+    let ours = format!("test-told-{}", std::process::id());
+    let left = orphan(&ours);
+    let mut told = None;
+
+    let (_, signalled) = stop_leftovers_telling(&ours, &Remembered::default(), |sessions| {
+        std::thread::sleep(Duration::from_millis(200));
+        told = Some((sessions, alive(left)));
+    });
+    signalled.finish(Duration::from_secs(2));
+
+    assert_eq!(told, Some((HashSet::from(["tab-1".to_string()]), true)));
+    until(|| !alive(left));
 }
 
 #[test]

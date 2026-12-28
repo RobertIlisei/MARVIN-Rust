@@ -1,6 +1,6 @@
-// MARVIN Rust stops only an engine it recorded itself: the pid, when that
+// A build with the Rust engine stops only an engine it recorded itself: the pid, when that
 // process started and which file it runs. Never by name, never by port.
-#if MARVIN_RUST
+#if MARVIN_RUST || MARVIN_RUST_REPLACES
 import Darwin
 import Foundation
 

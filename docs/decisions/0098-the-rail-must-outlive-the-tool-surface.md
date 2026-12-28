@@ -115,3 +115,23 @@ again the moment upstream restores the tools.
 - [ ] Not in scope: restoring a first-class search tool (e.g. registering an
       MCP `grep`). `Bash` + `rg` works and the rail now covers it; a new tool
       is a bigger change than this repair.
+
+## Addendum — 2026-12-28: scouts and advisors had no search at all
+
+A scout or advisor was left with `Read`, the graph and `ToolSearch`: its
+definition refused `Bash`, the scout brief told it to search with `Bash`, and it
+had no `Grep` / `Glob`. Measured on the bundled 2.1.354, with a local scripted
+API in place of the model:
+
+- A subagent with no `tools` list inherits the main session's surface. With
+  `Bash` in it, that has no `Grep` / `Glob`.
+- A definition that **names** them in `tools` gets them, and the main session's
+  tools stay as they were. A query with no `Bash` of its own (the supervisor)
+  or with a `tools` list (the auditor) already has them.
+- The inherited surface also gave scouts and advisors `WebSearch`,
+  `SendMessage` and `Agent` through `ToolSearch`, stopped only by the gate.
+
+**Decision.** `scout` and `advisor` are given a list (`readerTools`): `Read`,
+`Grep`, `Glob`, `LSP`, `Skill`, `ToolSearch` and the turn's MCP servers except
+`marvin-control`. `Bash` stays refused. The gate is unchanged and still denies
+every mutation from a subagent; graphify-first counts their searches as before.

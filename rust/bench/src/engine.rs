@@ -219,7 +219,14 @@ pub fn environment(fixture: &Fixture) -> Vec<(String, String)> {
         .to_owned();
     [
         ("HOME", run.join("home").display().to_string()),
-        ("PATH", format!("{node}:/usr/bin:/bin:/usr/sbin:/sbin")),
+        // As the app's shell starts either engine (`SidecarManager.swift`).
+        (
+            "PATH",
+            format!(
+                "{node}:/usr/local/bin:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                run.join("home/.local/bin").display()
+            ),
+        ),
         ("TZ", "UTC".into()),
         ("LANG", "en_US.UTF-8".into()),
         ("GIT_CONFIG_NOSYSTEM", "1".into()),

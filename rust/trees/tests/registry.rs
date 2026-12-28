@@ -115,3 +115,52 @@ async fn many_writers_at_once_lose_nothing() {
     sessions.sort_unstable();
     assert_eq!(sessions, ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]);
 }
+
+fn plant(repo: &Repo, row: &str) -> String {
+    let path = registry_path(&repo.dir);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replacen('[', &format!("[{row},"), 1);
+    std::fs::write(&path, &text).unwrap();
+    text
+}
+
+#[tokio::test]
+async fn a_row_without_a_branch_stops_a_reconcile_and_a_new_tab() {
+    for row in ["{\"zzJunk\": 1}", "7", "null"] {
+        let repo = Repo::new();
+        repo.tab("s1", Some("one")).await;
+        let held = plant(&repo, row);
+        let now = marvin_base::js::now_ms();
+        assert!(repo.trees.reconcile(&repo.dir, now).await.is_err(), "{row}");
+        let input = marvin_trees::worktrees::SessionInput {
+            session_id: "s2",
+            ..Default::default()
+        };
+        let made = repo.trees.create_session_worktree(&repo.dir, input).await;
+        assert!(made.is_err(), "{row}");
+        let after = std::fs::read_to_string(registry_path(&repo.dir)).unwrap();
+        assert_eq!(after, held, "{row}");
+    }
+}
+
+#[tokio::test]
+async fn closing_a_tab_keeps_a_row_that_is_not_a_record_and_refuses_over_a_null() {
+    let repo = Repo::new();
+    repo.tab("s1", Some("one")).await;
+    plant(&repo, "7");
+    repo.close("s1");
+    let after = std::fs::read_to_string(registry_path(&repo.dir)).unwrap();
+    assert!(
+        after.contains("\n    7") && after.contains("finishedAt"),
+        "{after}"
+    );
+
+    let repo = Repo::new();
+    repo.tab("s1", Some("one")).await;
+    let held = plant(&repo, "null");
+    let _ = repo
+        .trees
+        .mark_session_closed(&repo.dir, "s1", marvin_base::js::now_ms());
+    let after = std::fs::read_to_string(registry_path(&repo.dir)).unwrap();
+    assert_eq!(after, held);
+}

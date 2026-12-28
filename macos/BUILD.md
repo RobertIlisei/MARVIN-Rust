@@ -172,6 +172,7 @@ macos/
 
 ```bash
 scripts/build-rust-app.sh      # -> macos/build-rust/MARVIN Rust.app
+scripts/build-rust-app.sh --replace  # -> macos/build-replace/MARVIN.app (rust/REPLACE.md)
 ```
 
 Needs Xcode, `xcodegen`, `cargo` and the pinned SDK's platform package
