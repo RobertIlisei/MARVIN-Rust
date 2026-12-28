@@ -30,6 +30,12 @@ in daily use before it counts as done:
   from git" rules, the tab notifications, the status-bar fleet summary, and
   opening a linked capture from `/tmp`.
 
+Planned next, not started:
+
+- **The supervisor acts for the user** ([plan](./plans/supervisor-mandate.md),
+  [ADR-0151](./decisions/0151-a-mandate-lets-the-supervisor-act-for-the-user.md),
+  proposed): after the Rust version has replaced the original engine.
+
 ## Next
 
 Open work with no date. None of it is promised.
