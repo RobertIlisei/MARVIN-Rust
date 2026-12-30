@@ -17,6 +17,8 @@ pub struct Binding {
 #[derive(Debug, PartialEq)]
 pub struct TaskStarted<'a> {
     pub task_id: &'a str,
+    /// The dispatch that started it.
+    pub tool_use_id: Option<&'a str>,
     pub subagent_type: Option<&'a str>,
     pub prompt: Option<&'a str>,
 }
@@ -29,6 +31,7 @@ pub fn task_started(event: &Value) -> Option<TaskStarted<'_>> {
     }
     Some(TaskStarted {
         task_id: text("task_id")?,
+        tool_use_id: text("tool_use_id"),
         subagent_type: text("subagent_type"),
         prompt: text("prompt"),
     })
@@ -38,9 +41,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A dispatch that gave its subagent a name.
+struct Named {
+    turn: String,
+    name: String,
+    call: String,
+    /// Nothing until the subagent started.
+    agent: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Subagents {
     bindings: Mutex<HashMap<String, Binding>>,
+    names: Mutex<Vec<Named>>,
 }
 
 impl Subagents {
@@ -71,8 +84,44 @@ impl Subagents {
         lock(&self.bindings).get(agent_id).cloned()
     }
 
+    /// The dispatch `call` was let through, and names its subagent.
+    pub fn named(&self, turn: &str, name: &str, call: &str) {
+        lock(&self.names).push(Named {
+            turn: turn.into(),
+            name: name.into(),
+            call: call.into(),
+            agent: None,
+        });
+    }
+
+    /// The dispatch `call` started `agent`.
+    pub fn started(&self, call: &str, agent: &str) {
+        for named in lock(&self.names).iter_mut().filter(|n| n.call == call) {
+            named.agent = Some(agent.into());
+        }
+    }
+
+    /// The subagent of this turn that `to` means, by its id or its name; the
+    /// last one of a name.
+    pub fn recipient(&self, turn: &str, to: &str) -> Option<String> {
+        // A background command is a task too, with no subagent type.
+        let own = |id: &str| {
+            self.lookup(id)
+                .is_some_and(|b| b.turn == turn && !b.subagent_type.is_empty())
+        };
+        if own(to) {
+            return Some(to.into());
+        }
+        let last = lock(&self.names)
+            .iter()
+            .rfind(|n| n.turn == turn && n.name == to)
+            .and_then(|n| n.agent.clone());
+        last.filter(|id| own(id))
+    }
+
     pub fn clear(&self, turn: &str) {
         lock(&self.bindings).retain(|_, b| b.turn != turn);
+        lock(&self.names).retain(|n| n.turn != turn);
     }
 }
 

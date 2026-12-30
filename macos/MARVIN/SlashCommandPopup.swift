@@ -16,6 +16,7 @@
 // untouched when it isn't.
 
 import SwiftUI
+import MARVINLogic
 
 struct SlashCommand: Decodable, Identifiable, Equatable {
     let name: String
@@ -124,7 +125,7 @@ final class SlashCommandModel {
         req.cachePolicy = .reloadIgnoringLocalCacheData
         struct Response: Decodable { let commands: [SlashCommand] }
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, _) = try await UserKey.send(req)
             let parsed = try JSONDecoder().decode(Response.self, from: data)
             // Class is @MainActor, so this resumes on the main actor and the
             // generation check is race-free.
@@ -240,7 +241,7 @@ final class SlashCommandModel {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("/\(cmd.name)")
                 .font(MarvinFont.code)
-                .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                .foregroundStyle(isSelected ? MarvinTheme.accentText : .primary)
                 .layoutPriority(1)
             if !cmd.argumentHint.isEmpty {
                 Text(cmd.argumentHint)

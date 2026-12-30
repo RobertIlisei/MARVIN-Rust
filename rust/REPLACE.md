@@ -43,21 +43,62 @@ key (open tabs per project, window layout, settings) is read or written there
    installed with `--launchd`, unload the agent first:
    `launchctl unload ~/Library/LaunchAgents/net.marvin.desktop.server.plist`
    and remove that file; it starts the Node engine at every login.
-3. Replace `~/Applications/MARVIN.app` with `macos/build-replace/MARVIN.app`.
-4. Open it.
+3. With MARVIN closed, copy the data folder. The copy shares its blocks with the
+   original, so it is made in moments and takes hardly any space at first:
+
+   ```sh
+   [ -e ~/.marvin-before-switch ] || /bin/cp -cRp ~/.marvin/ ~/.marvin-before-switch
+   ```
+
+   With `MARVIN_DATA_DIR` set, copy that folder.
+   The copy holds every conversation and, if one was saved, the API key: keep it
+   on this Mac.
+4. Replace `~/Applications/MARVIN.app` with `macos/build-replace/MARVIN.app`.
+5. Open it.
+
+Delete the copy when going back is no longer wanted. It grows as `~/.marvin`
+changes.
 
 ## Going back to the TypeScript MARVIN
 
-No data moves. Both engines read and write the same files in `~/.marvin` and in
-each project's `.marvin/`.
+Both engines read and write the same files in `~/.marvin` and in each project's
+`.marvin/`, so everything done since the switch is there after going back, and
+`~/.marvin-before-switch` is **not** put back. But 1.4.7 writes only the fields
+it knows. The next time it writes one of these files, this is gone from it:
+
+| File | What is lost |
+|---|---|
+| `supervisor/<project>/state.json` | a charter's text after 4,000 characters |
+| `supervisor/<project>/queue.json` | entries the supervisor approved under a mandate |
+| `supervisor/<project>/merge.json` | every standing merge after the first, and the groups, conflict scripts and other lines of the first |
+| a project's `.marvin/backlog/*.md` | `ready`, its reason, and what a pulled tab proposed |
+
+Conversations, plans, memory and costs lose nothing.
 
 1. Quit MARVIN, and check that nothing is left on the port:
    `lsof -nP -iTCP:3030 -sTCP:LISTEN` prints nothing.
-2. Swap the app: move the Rust one away and put the kept TypeScript app (1.4.6)
+2. Copy the data folder as it is now, to have the supervisor's three files when
+   you switch again: the command of step 3 above, with `~/.marvin-before-return`
+   as the name.
+3. Swap the app: move the Rust one away and put the kept TypeScript app (1.4.7)
    back as `~/Applications/MARVIN.app`. Without a kept copy, from a checkout of
    the TypeScript version: `MARVIN_REPLACE_RUST_ENGINE=1 bin/marvin
    install-macos-app` (without the variable it refuses to overwrite a Rust one).
-3. Open it.
+4. Open it.
+
+### When a copy is used
+
+Always with MARVIN closed.
+
+| Case | What to do |
+|---|---|
+| Going back, everything works | nothing; the copies are not needed |
+| One file is damaged or has lost something | put back that file alone from the newer copy that still has it |
+| Switching again after a return | from `~/.marvin-before-return`, take the supervisor's files of the table above, unless you changed them meanwhile. A backlog item is not in the copy: mark it ready again |
+| The whole folder is unusable | `mv ~/.marvin ~/.marvin-unusable`, then `/bin/cp -cRp ~/.marvin-before-switch/ ~/.marvin`. Every conversation, cost and setting since the switch is then only in `~/.marvin-unusable` |
+
+`supervisor/token` in a copy opens nothing: an engine makes a new one at every
+start.
 
 `~/.marvin/engine.lock` and `~/.marvin/app-engine.json` are the Rust side's own.
 Node does not read them; they may stay.

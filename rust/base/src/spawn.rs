@@ -14,8 +14,8 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
-use std::sync::OnceLock;
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Where `path`, a `PATH` value, finds `name`. An entry that is not a full path
 /// is passed over: what it holds depends on the folder one is in.
@@ -139,26 +139,47 @@ pub fn signal_name(signal: i32) -> &'static str {
     }
 }
 
+/// What every start goes through, after the caller has set the environment.
+fn ready(command: &mut Command) -> io::Result<()> {
+    full_path(command.get_program(), command.get_current_dir())?;
+    crate::repo_programs::keep_out(command)
+}
+
+/// Held for the moment of a start, so that programs start one at a time. macOS
+/// makes a pipe and keeps it from other programs in two steps. One started in
+/// between, with pipes of its own or without, is given this pipe too, and its
+/// reader then waits until that program ends. A start that panicked leaves
+/// nothing half done, so the next one goes on.
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub trait Start {
     fn start(&mut self) -> io::Result<std::process::Child>;
+    /// With nothing on its standard input; both its outputs are in the answer.
     fn start_output(&mut self) -> io::Result<Output>;
     fn start_status(&mut self) -> io::Result<ExitStatus>;
 }
 
 impl Start for Command {
     fn start(&mut self) -> io::Result<std::process::Child> {
-        full_path(self.get_program(), self.get_current_dir())?;
+        // Before the lock: it starts programs too, and waits for them.
+        ready(self)?;
+        let _alone = alone();
         self.spawn()
     }
 
     fn start_output(&mut self) -> io::Result<Output> {
-        full_path(self.get_program(), self.get_current_dir())?;
-        self.output()
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()?
+            .wait_with_output()
     }
 
     fn start_status(&mut self) -> io::Result<ExitStatus> {
-        full_path(self.get_program(), self.get_current_dir())?;
-        self.status()
+        self.start()?.wait()
     }
 }
 
@@ -171,19 +192,26 @@ pub trait StartAsync {
 
 impl StartAsync for tokio::process::Command {
     fn start(&mut self) -> io::Result<tokio::process::Child> {
-        full_path(self.as_std().get_program(), self.as_std().get_current_dir())?;
+        ready(self.as_std_mut())?;
+        let _alone = alone();
         self.spawn()
     }
 
     fn start_output(&mut self) -> impl Future<Output = io::Result<Output>> + Send {
-        let running = full_path(self.as_std().get_program(), self.as_std().get_current_dir())
-            .map(|()| self.output());
+        // The program starts in this call; only the wait for it is in the future.
+        let running = ready(self.as_std_mut()).map(|()| {
+            let _alone = alone();
+            self.output()
+        });
         async move { running?.await }
     }
 
     fn start_status(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-        let running = full_path(self.as_std().get_program(), self.as_std().get_current_dir())
-            .map(|()| self.status());
+        // The program starts in this call; only the wait for it is in the future.
+        let running = ready(self.as_std_mut()).map(|()| {
+            let _alone = alone();
+            self.status()
+        });
         async move { running?.await }
     }
 }
@@ -214,7 +242,17 @@ mod tests {
     }
 
     use super::*;
-    use std::process::Stdio;
+
+    #[test]
+    fn a_start_that_panicked_does_not_stop_the_next_one() {
+        let failed = std::thread::spawn(|| {
+            let _alone = alone();
+            panic!("a start that panics, on purpose");
+        });
+        assert!(failed.join().is_err());
+        let next = command("/usr/bin/true", None).start_status();
+        assert!(next.expect("a start").success());
+    }
 
     #[test]
     fn a_program_without_a_full_path_is_not_started() {
@@ -233,6 +271,78 @@ mod tests {
             .start_output()
             .expect("sh");
         assert_eq!(found.stdout, b"sh\n");
+    }
+
+    /// A repository that came from elsewhere may name any program there, also
+    /// in a submodule, and the caller may have cleared the environment.
+    #[test]
+    fn a_git_of_our_own_runs_no_program_of_the_repository() {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let (inner, top) = (root.path().join("inner"), root.path().join("top"));
+        let ran = root.path().join("ran");
+        let script = root.path().join("monitor.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho x >> '{}'\n", ran.display()),
+        )
+        .expect("a script");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&script, mode).expect("a mode");
+        let git = |dir: &Path, args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "protocol.file.allow=always", "-c", "user.name=t"])
+                .args([
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "core.fsmonitor=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git");
+            assert!(done.status.success(), "{args:?} {done:?}");
+        };
+        for dir in [&inner, &top] {
+            std::fs::create_dir(dir).expect("a folder");
+            git(dir, &["init", "-q"]);
+            std::fs::write(dir.join("a"), "a\n").expect("a file");
+            git(dir, &["add", "a"]);
+            git(dir, &["commit", "-qm", "one"]);
+        }
+        let from = inner.display().to_string();
+        git(&top, &["submodule", "--quiet", "add", &from, "sub"]);
+        let monitor = script.display().to_string();
+        for dir in [&top, &top.join("sub")] {
+            git(dir, &["config", "core.fsmonitor", &monitor]);
+        }
+        let path = std::env::var("PATH").expect("a PATH");
+        let status = || {
+            let mut command = command("git", None);
+            command
+                .env_clear()
+                .env("PATH", &path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["status", "--short"])
+                .current_dir(&top);
+            command
+        };
+        // Started past `Start`, it does run it: the test can tell.
+        assert!(status().output().expect("git").status.success());
+        assert!(ran.exists());
+        std::fs::remove_file(&ran).expect("removed");
+        assert!(status().start_output().expect("git").status.success());
+        assert!(!ran.exists());
+        let mut kept = status();
+        kept.envs([
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "status.short"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+        ]);
+        assert!(kept.start_output().expect("git").status.success());
+        assert!(!ran.exists());
     }
 
     #[test]
@@ -273,13 +383,40 @@ mod tests {
             if member == "bench" {
                 continue;
             }
-            let lib = std::fs::read_to_string(root.join(member).join("src/lib.rs")).expect(member);
-            assert!(
-                lib.contains("#![cfg_attr(not(test), deny(clippy::disallowed_methods))]"),
-                "{member}"
-            );
-            seen += 1;
+            let src = root.join(member).join("src");
+            for file in rust_files(&src) {
+                let text = std::fs::read_to_string(&file).expect(member);
+                let name = file.strip_prefix(&src).expect(member);
+                if name == Path::new("lib.rs") || name == Path::new("main.rs") {
+                    assert!(
+                        text.contains("#![cfg_attr(not(test), deny(clippy::disallowed_methods))]"),
+                        "{file:?}"
+                    );
+                    seen += 1;
+                }
+                // Only these two start a program themselves: a git started
+                // elsewhere would run what the repository names.
+                let own = member == "base"
+                    && ["spawn.rs", "repo_programs.rs"]
+                        .iter()
+                        .any(|n| name == Path::new(n));
+                let except = concat!("allow(clippy::", "disallowed_methods");
+                assert!(own || !text.contains(except), "{file:?}");
+            }
         }
         assert!(seen > 15, "{seen}");
+    }
+
+    fn rust_files(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("a folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+        found
     }
 }

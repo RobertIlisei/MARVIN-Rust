@@ -166,12 +166,6 @@ pub fn discard_directory(path: &str) {
 /// What a file of the user's repository may hold before it is not read.
 pub const MAX_PROJECT_FILE: u64 = 1024 * 1024;
 
-/// A regular file of at most `max` bytes; a pipe, a device or a huge file is
-/// not read at all.
 pub fn read_small(path: &str, max: u64) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max {
-        return None;
-    }
-    marvin_base::fsx::read_text(Path::new(path)).ok()
+    marvin_base::fsx::read_small(Path::new(path), max)
 }

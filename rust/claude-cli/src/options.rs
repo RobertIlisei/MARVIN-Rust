@@ -58,6 +58,9 @@ pub struct Options {
     /// before it loads anything.
     pub reads_initialize_at_boot: bool,
     pub resume_session_at: Option<String>,
+    /// Lets the current sign-in go on with a session another account or key
+    /// started. Its history is then sent on the current one.
+    pub allow_account_switch: bool,
     pub fork_session: bool,
     pub session_id: Option<String>,
     pub persist_session: Option<bool>,
@@ -170,6 +173,9 @@ impl Options {
         }
         for p in &self.plugins {
             a.push(format!("--plugin-dir={}", p.display()));
+        }
+        if self.allow_account_switch && self.resume.is_some() {
+            a.push("--allow-account-switch".into());
         }
         if self.fork_session {
             a.push("--fork-session".into());

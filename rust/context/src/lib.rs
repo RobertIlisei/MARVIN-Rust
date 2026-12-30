@@ -19,18 +19,19 @@ mod project;
 mod project_skills;
 mod prompt;
 mod route;
+mod rules_off;
 #[rustfmt::skip]
 mod texts;
 mod util;
 
 pub use code_nav::{NavInput, code_nav_plugin};
 pub use core_skills::{
-    CoreSkills, adopted_skills_dir, core_skills_plugin, core_skills_plugin_with,
+    CoreSkills, adopted_skills_dir, core_skills_of, core_skills_plugin, core_skills_plugin_with,
 };
 pub use obsidian::{
     VaultStatus, init_vault, obsidian_server, obsidian_server_with, render_index_note, vault_status,
 };
-pub use personality::{Personality, system_prompt};
+pub use personality::{Personality, system_prompt, system_prompt_without};
 pub use project::{ContextBlocks, ContextOptions, ContextSection, approx_tokens, project_context};
 pub use project_skills::project_skills_plugin;
 pub use prompt::{PromptInput, append_system_prompt};

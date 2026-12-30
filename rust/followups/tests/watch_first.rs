@@ -158,3 +158,19 @@ async fn a_git_call_that_fails_is_not_a_zero() {
     assert!(tree.get("behind").is_none(), "{tree}");
     assert_eq!(tree["dirty"], true);
 }
+
+/// ADR-0012: the feed looks at every tab, whatever its repository names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_made_without_the_programs_of_the_repository() {
+    let app = App::with_path(None);
+    let path = tab_with_commit(&app, "tab-a").await;
+    let ran = format!("{}/.git/ran", app.repo);
+    let filter = format!("touch '{ran}'; cat");
+    git(&app.repo, &["config", "filter.f.clean", &filter]);
+    write(format!("{}/.git/info/attributes", app.repo), "* filter=f\n");
+    write(format!("{path}/README.md"), "changed again\n");
+    let row = app.row("tab-a", true).await;
+    assert_eq!(row["diff"]["files"], 1, "{row}");
+    assert_eq!(row["worktree"]["dirty"], true, "{row}");
+    assert!(!std::path::Path::new(&ran).exists());
+}

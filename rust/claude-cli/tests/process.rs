@@ -140,6 +140,40 @@ async fn abort_stops_a_child_that_ignores_a_closed_stdin() {
     assert!(!alive(pid));
 }
 
+/// ADR-0151: an emergency stop does not wait the usual seven seconds.
+#[tokio::test]
+async fn an_emergency_stop_ends_a_stubborn_child_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let program = std::env::temp_dir().join(format!("stubborn-{}", std::process::id()));
+    std::fs::write(&program, "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 60\n").expect("write");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    for slow_first in [false, true] {
+        let o = Options {
+            executable: program.clone(),
+            ..options("", &[])
+        };
+        let mut query = Query::start(o, Prompt::Stream).expect("start");
+        let pid = query.pid();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let handle = query.handle();
+        if slow_first {
+            handle.abort();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let start = Instant::now();
+        handle.abort_now();
+        let (_, error) = drain(&mut query).await;
+        assert_eq!(error, Some(Error::Aborted));
+        assert!(
+            start.elapsed() < Duration::from_millis(3_500),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!alive(pid));
+    }
+    std::fs::remove_file(&program).expect("remove");
+}
+
 #[tokio::test]
 async fn dropping_the_run_stops_its_child() {
     let query = Query::start(options("hang", &[]), Prompt::Stream).expect("start");
@@ -214,4 +248,57 @@ async fn failing_callbacks_answer_with_errors() {
         by_id("q4")["error"],
         "Unsupported control request subtype: no_such_thing"
     );
+}
+
+fn guarded(mode: &str, capture: &std::path::Path) -> Options {
+    let mut o = options(
+        mode,
+        &[("FAKE_CLAUDE_CAPTURE", capture.to_str().expect("utf-8 path"))],
+    );
+    o.hooks = vec![(
+        "PreToolUse".into(),
+        vec![HookMatcher {
+            hooks: vec![hook(|_, _| async { Ok(json!({})) })],
+            block_on_failure: true,
+            ..HookMatcher::default()
+        }],
+    )];
+    o
+}
+
+fn sent(capture: &std::path::Path) -> Vec<Value> {
+    common::json_lines(capture)
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l["stdin"].as_str()?).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_hook_that_must_not_fail_open_says_so() {
+    let dir = common::TempDir::new("hooks");
+    let capture = dir.path().join("capture");
+    let mut query =
+        Query::start(guarded("", &capture), Prompt::Text("a".into())).expect("the program starts");
+    let (_, error) = drain(&mut query).await;
+    assert!(error.is_none(), "{error:?}");
+    let sent = sent(&capture);
+    let hooks = &sent[0]["request"]["hooks"]["PreToolUse"][0];
+    assert_eq!(hooks["onFailure"], "block");
+    assert_eq!(sent[1]["type"], "user");
+}
+
+/// A program that would let the call run gets no prompt.
+#[tokio::test]
+async fn a_program_that_ignores_a_failed_hook_gets_no_prompt() {
+    for mode in ["old-hooks", "no-hooks"] {
+        let dir = common::TempDir::new("hooks");
+        let capture = dir.path().join("capture");
+        let mut query = Query::start(guarded(mode, &capture), Prompt::Text("a".into()))
+            .expect("the program starts");
+        let (_, error) = drain(&mut query).await;
+        let error = error.expect("an error").to_string();
+        assert!(error.contains("hook"), "{mode}: {error}");
+        let sent = sent(&capture);
+        assert!(sent.iter().all(|m| m["type"] != "user"), "{mode}: {sent:?}");
+    }
 }

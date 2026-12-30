@@ -4,6 +4,7 @@
 // unavailable or the file isn't tracked, the service returns empty.
 
 import Foundation
+import MARVINLogic
 
 // MARK: - File history (git log)
 
@@ -27,13 +28,12 @@ struct GitHistoryService {
         let rel = relativePath(path, to: workDir)
         // format: sha|short|author|relDate|isoDate|subject
         let format = "%H|%h|%an|%cr|%ci|%s"
-        let proc = makeProc(workDir: workDir, args: [
+        guard let output = ProjectGit.output([
             "log", "--follow",
             "--pretty=format:\(format)",
             "--max-count=\(limit)",
             "--", rel,
-        ])
-        guard let output = runProc(proc), proc.terminationStatus == 0 else { return [] }
+        ], in: workDir) else { return [] }
         return output.split(separator: "\n").compactMap { line in
             let parts = line.split(separator: "|", maxSplits: 5, omittingEmptySubsequences: false)
             guard parts.count == 6 else { return nil }
@@ -51,24 +51,6 @@ struct GitHistoryService {
     private static func relativePath(_ path: String, to workDir: String) -> String {
         let base = workDir.hasSuffix("/") ? workDir : workDir + "/"
         return path.hasPrefix(base) ? String(path.dropFirst(base.count)) : path
-    }
-
-    private static func makeProc(workDir: String, args: [String]) -> Process {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["-C", workDir] + args
-        p.currentDirectoryURL = URL(fileURLWithPath: workDir)
-        p.standardError = Pipe()
-        return p
-    }
-
-    private static func runProc(_ proc: Process) -> String? {
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        do { try proc.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        return String(data: data, encoding: .utf8)
     }
 }
 
@@ -98,18 +80,7 @@ struct GitBlameService {
     // line range, and collapse consecutive same-commit lines into one entry.
     private static func run(path: String, workDir: String) -> [BlameEntry] {
         let rel = relativePath(path, to: workDir)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["-C", workDir, "blame", "--porcelain", "--", rel]
-        p.currentDirectoryURL = URL(fileURLWithPath: workDir)
-        p.standardError = Pipe()
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        do { try p.run() } catch { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0,
-              let output = String(data: data, encoding: .utf8) else { return [] }
+        guard let output = ProjectGit.output(["blame", "--porcelain", "--", rel], in: workDir) else { return [] }
         return parsePorcelain(output)
     }
 

@@ -8,12 +8,16 @@
 // The two-column layout (logo | actions) kicks in on wide windows;
 // narrow windows (< 560 pt) collapse to a single vertical column.
 
+import MARVINLogic
 import SwiftUI
 
 @MainActor struct WelcomeView: View {
     @Environment(MarvinBridge.self) private var bridge
 
     private var projects: [BridgeProject] { bridge.projects }
+    /// Given for a snapshot only.
+    var shownProblem: String?
+    private var problem: String? { shownProblem ?? ProjectsService.shared.problem }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -72,13 +76,18 @@ import SwiftUI
     private var actionsPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(projects.isEmpty ? "Get started" : "Recent projects")
+                Text(projects.isEmpty && problem == nil ? "Get started" : "Recent projects")
                     .font(MarvinFont.title.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                     .padding(.bottom, 4)
 
+                if let problem {
+                    PaneNoticeStrip(notice: PaneNotice(kind: .error, headline: "Your projects cannot be shown", detail: problem), detailLines: nil,
+                                    actionTitle: "Try Again", onAction: { Task { await ProjectsService.shared.reload() } })
+                        .padding(.horizontal, -10)
+                }
                 if projects.isEmpty {
-                    emptyPrompt
+                    if problem == nil { emptyPrompt }
                 } else {
                     recentProjectsList
                 }

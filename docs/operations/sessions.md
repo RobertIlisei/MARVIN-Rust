@@ -29,12 +29,13 @@ deleted on their own. To prune, delete old `.jsonl` files (and their
 | `turn.user` | A message arrived. `author` is `supervisor` when the supervisor sent it. |
 | `turn.started` | Model, posture and checkout the turn ran with |
 | `turn.supervisor-touched` | The supervisor acted inside this turn |
-| `cli.event` | An Agent SDK message, stored as received |
+| `cli.event` | A message of the `claude` program, stored as received |
 | `confirm.request` / `confirm.decision` | A permission card and its answer |
-| `turn.completed` / `turn.error` | How the turn ended |
+| `turn.completed` / `turn.error` / `turn.cancelled` | How the turn ended |
+| `turn.rewound` / `turn.rewind-undone` | The conversation was taken back to a message, or that was undone |
 | `worktree.finished` | The tab's worktree was merged, kept or discarded |
 
-`sessionId` inside `turn.completed` is the Agent SDK's session id. It is not the
+`sessionId` inside `turn.completed` is the `claude` program's own session id. It is not the
 MARVIN session id in the file name.
 
 Transcripts contain your prompts, file contents and command output. The data
@@ -44,21 +45,18 @@ directory is created with mode `0700`. Treat it as sensitive.
 
 `GET /api/sessions?projectId=…` returns one summary per transcript
 (`sessionId`, `updatedAt`, `bytes`, `firstUserMessage`, `turnCount`), newest
-first. It **must not** load the transcripts to do so: on a real project (347
-sessions, 2.6 GB) the old `loadSession`-per-file implementation took **23 s**,
-which the native client cancelled and restarted on every SwiftUI rebuild —
-the picker stayed empty forever and, because hydration waited on the list, the
-open chat rendered blank. Nothing on disk was lost; it only looked that way.
+first. It **must not** parse the transcripts to do so. They are append-only and
+can reach gigabytes, and a list that takes seconds leaves the app without its
+sessions.
 
-`listSessionSummaries` (`session.ts`) counts `"type":"turn.user"` markers with
-`Buffer.indexOf`, parses only the first user-turn line from a bounded head
-read, and caches the result in `sessions/<projectId>/.summaries.json` keyed on
-`(mtime, size)`. Sessions are append-only, so the hit rate is near-total. The
-native client now hydrates the saved session id **before** the list arrives.
+[`listing.rs`](../../rust/sessions/src/listing.rs) counts the `turn.user` markers
+in the bytes, parses only the first message from a bounded read of the file's
+head, and keeps the result in `sessions/<projectId>/.summaries.json`, keyed by
+the file's time and size.
 
 ## Turns outlive the window
 
-[`turn-registry.ts`](../../sidecar/packages/runtime/src/turn-registry.ts) holds
+[`registry.rs`](../../rust/turns/src/registry.rs) holds
 the live turns in memory, keyed by MARVIN session id. Closing the window only
 drops the listener. The turn keeps running until it ends or you stop it
 (`POST /api/chat/cancel`).
@@ -70,7 +68,7 @@ If not, it answers `204` and the client loads the transcript with
 
 ## When the engine restarts
 
-A turn cannot survive the sidecar stopping. At the next start, unfinished turns
+A turn cannot survive the engine stopping. At the next start, unfinished turns
 are marked interrupted and show up as such in the Sessions pane. Nothing resumes
 on its own.
 

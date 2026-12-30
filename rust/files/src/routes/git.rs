@@ -25,6 +25,8 @@ use crate::routes::{Query, body_of};
 
 const DEFAULT_REMOTE: &str = "origin";
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+/// A patch as git makes it, by no program that a repository names.
+const PATCH: [&str; 3] = ["diff", "--no-ext-diff", "--no-textconv"];
 
 pub type Git = Result<RunGitOk, RunGitErr>;
 
@@ -170,15 +172,17 @@ fn flag(body: &Value, key: &str) -> bool {
 /// The folder a git route works in.
 async fn root_of(ctx: &Arc<Ctx>, cwd: &str) -> Step<String> {
     let (ctx, cwd) = (ctx.clone(), cwd.to_string());
+    let named = cwd.clone();
     let checked = tokio::task::spawn_blocking(move || {
         fs_sandbox::check_fs_path(&ctx, &cwd, &cwd, true, true)
     })
     .await;
     match checked {
         Ok(Ok(Ok(check))) if check.is_directory => Ok(check.absolute_path),
-        Ok(Ok(Ok(_))) => stop(Reply::error(400, "cwd is not a directory")),
-        Ok(Ok(Err(e))) => stop(Reply::error(400, e.error.code())),
-        _ => stop(Reply::thrown()),
+        Ok(Ok(Ok(_))) => stop(Reply::error(400, marvin_base::projects::NOT_A_FOLDER)),
+        Ok(Ok(Err(e))) => stop(fs_sandbox::refused(400, e.error, &named)),
+        Ok(Err(why)) => Err(why.into()),
+        Err(_) => stop(Reply::thrown()),
     }
 }
 
@@ -258,7 +262,7 @@ async fn diff_step(ctx: Arc<Ctx>, query: Query) -> Step<Reply> {
         return stop(Reply::error(400, "cwd and path required"));
     };
     if !is_safe_pathspec(path) {
-        return stop(Reply::error(400, "invalid-pathspec"));
+        return stop(invalid_path(path));
     }
     let root = root_of(&ctx, cwd).await?;
     let which: &[&str] = match mode {
@@ -287,7 +291,7 @@ async fn diff_step(ctx: Arc<Ctx>, query: Query) -> Step<Reply> {
     if binary {
         return Ok(body("", true, false));
     }
-    let argv = [&["diff"], which, &["--no-color", "--", path]].concat();
+    let argv = [&PATCH, which, &["--no-color", "--", path]].concat();
     Ok(match git_literal(&ctx, &root, &argv, 10_000).await {
         Ok(out) if out.stdout.len() > MAX_DIFF_BYTES => body("", false, true),
         Ok(out) => body(&out.stdout, false, false),
@@ -334,8 +338,8 @@ async fn log_step(ctx: Arc<Ctx>, query: Query) -> Step<Reply> {
     };
     let limit = clamp_limit(query.get("limit"), 50, 500);
     let path = query.get("path");
-    if path.is_some_and(|p| !is_safe_pathspec(p)) {
-        return stop(Reply::error(400, "invalid-pathspec"));
+    if let Some(path) = path.filter(|p| !is_safe_pathspec(p)) {
+        return stop(invalid_path(path));
     }
     let root = root_of(&ctx, cwd).await?;
     if !inside_work_tree(&ctx, &root).await {
@@ -973,17 +977,11 @@ async fn commit_step(req: Request) -> Step<Reply> {
     let Some(cwd) = filled(&body, "cwd") else {
         return stop(Reply::error(400, "cwd required"));
     };
-    let invalid = |reason: &str| {
-        Reply::json(
-            400,
-            &json!({ "error": "invalid-message", "reason": reason }),
-        )
-    };
     if !amend && !is_safe_commit_message(&message) {
-        return stop(invalid("empty, NUL, or > 16 KB"));
+        return stop(bad_message());
     }
     if amend && !message.is_empty() && !is_safe_commit_message(&message) {
-        return stop(invalid("NUL or > 16 KB"));
+        return stop(bad_message());
     }
     let root = root_of(&req.ctx, cwd).await?;
     let has_pushed_head = pushed_head(&req.ctx, &root).await;
@@ -1031,12 +1029,35 @@ fn path_list(body: &Value) -> Option<Vec<String>> {
 
 fn guard_paths(paths: &[String]) -> Step<()> {
     match paths.iter().find(|p| !is_safe_pathspec(p)) {
-        Some(p) => stop(Reply::json(
-            400,
-            &json!({ "error": "invalid-pathspec", "path": p }),
-        )),
+        Some(p) => stop(invalid_path(p)),
         None => Ok(()),
     }
+}
+
+/// A code, and the sentence the panes show for it.
+fn because(status: u16, error: &str, reason: &str) -> Reply {
+    Reply::json(status, &json!({ "error": error, "reason": reason }))
+}
+
+fn invalid_path(path: &str) -> Reply {
+    let reason = format!("This path cannot be given to git: {path}");
+    Reply::json(
+        400,
+        &json!({ "error": "invalid-pathspec", "reason": reason, "path": path }),
+    )
+}
+
+fn no_branch(name: &str) -> Reply {
+    let reason = format!("There is no branch \"{name}\" (any more).");
+    Reply::json(
+        404,
+        &json!({ "error": "branch-not-found", "reason": reason, "name": name }),
+    )
+}
+
+fn bad_message() -> Reply {
+    let reason = "A commit message needs text, and at most 16 KB of it.";
+    because(400, "invalid-message", reason)
 }
 
 /// Run `argv` then the paths; the answer counts them.
@@ -1130,9 +1151,12 @@ async fn discard_step(req: Request) -> Step<Reply> {
 }
 
 fn invalid_ref(field: Option<&str>, value: &str) -> Reply {
+    let reason = format!("Git does not take \"{value}\" as a branch name.");
     let body = match field {
-        Some(field) => json!({ "error": "invalid-ref", "field": field, "value": value }),
-        None => json!({ "error": "invalid-ref", "value": value }),
+        Some(field) => {
+            json!({ "error": "invalid-ref", "reason": reason, "field": field, "value": value })
+        }
+        None => json!({ "error": "invalid-ref", "reason": reason, "value": value }),
     };
     Reply::json(400, &body)
 }
@@ -1168,7 +1192,11 @@ async fn branch_create_step(req: Request) -> Step<Reply> {
         match git(&req.ctx, &root, &["branch", name, from], 5000).await {
             Ok(_) => Reply::ok(&json!({ "ok": true, "name": name, "from": from })),
             Err(e) if stderr_of(&e).contains("already exists") => {
-                Reply::json(409, &json!({ "error": "branch-exists", "name": name }))
+                let reason = format!("A branch \"{name}\" is there already.");
+                Reply::json(
+                    409,
+                    &json!({ "error": "branch-exists", "reason": reason, "name": name }),
+                )
             }
             Err(e) => failed(&e),
         },
@@ -1189,7 +1217,11 @@ async fn branch_switch_step(req: Request) -> Step<Reply> {
     let root = root_of(&req.ctx, cwd).await?;
     let argv = ["status", "--porcelain", "--untracked-files=no"];
     let Ok(probe) = git(&req.ctx, &root, &argv, 3000).await else {
-        return stop(Reply::error(502, "status-probe-failed"));
+        return stop(because(
+            502,
+            "status-probe-failed",
+            "Git could not say whether there are uncommitted changes, so nothing was done.",
+        ));
     };
     let op = GitOp::BranchSwitch {
         name: name.into(),
@@ -1207,8 +1239,8 @@ async fn branch_switch_step(req: Request) -> Step<Reply> {
         Err(e) => {
             let stderr = stderr_of(&e);
             let lower = stderr.to_ascii_lowercase();
-            if stderr.contains("did not match any file") {
-                Reply::json(404, &json!({ "error": "branch-not-found", "name": name }))
+            if stderr.contains("did not match any file") || stderr.contains("invalid reference") {
+                no_branch(name)
             } else if lower.contains("would be overwritten")
                 || lower.contains("commit your changes or stash them")
             {
@@ -1287,15 +1319,17 @@ async fn branch_delete_step(req: Request) -> Step<Reply> {
             "merged": merged,
             "forced": forced,
         })),
-        Err(e) if stderr_of(&e).contains("not found") => {
-            Reply::json(404, &json!({ "error": "branch-not-found", "name": name }))
-        }
+        Err(e) if stderr_of(&e).contains("not found") => no_branch(name),
         Err(e) => failed(&e),
     })
 }
 
 fn invalid_remote(remote: &str) -> Reply {
-    Reply::json(400, &json!({ "error": "invalid-remote", "value": remote }))
+    let reason = format!("Git does not take \"{remote}\" as the name of a remote.");
+    Reply::json(
+        400,
+        &json!({ "error": "invalid-remote", "reason": reason, "value": remote }),
+    )
 }
 
 /// `res.stderr ?? res.detail`.
@@ -1352,6 +1386,7 @@ async fn push_step(req: Request) -> Step<Reply> {
                     409,
                     &json!({
                         "error": "detached-head",
+                        "reason": "No branch is checked out. Check out a branch before pushing.",
                         "remedy": "check out a branch before pushing",
                     }),
                 ));
@@ -1413,13 +1448,18 @@ async fn pull_step(req: Request) -> Step<Reply> {
     };
     let root = root_of(&req.ctx, cwd).await?;
     let Ok(probe) = git(&req.ctx, &root, &["status", "--porcelain"], 3000).await else {
-        return stop(Reply::error(502, "status-probe-failed"));
+        return stop(because(
+            502,
+            "status-probe-failed",
+            "Git could not say whether there are uncommitted changes, so nothing was done.",
+        ));
     };
     if !js::trim(&probe.stdout).is_empty() {
         return stop(Reply::json(
             409,
             &json!({
                 "error": "dirty-working-tree",
+                "reason": "There are uncommitted changes. Commit or discard them before pulling.",
                 "remedy": "commit or discard changes before pulling",
             }),
         ));
@@ -1493,7 +1533,7 @@ async fn stash_step(req: Request) -> Step<Reply> {
     };
     let message = string(&body, "message").and_then(|m| text(m));
     if message.is_some_and(|m| !is_safe_commit_message(m)) {
-        return stop(Reply::error(400, "invalid-message"));
+        return stop(bad_message());
     }
     let index = body
         .get("index")
@@ -1532,7 +1572,7 @@ async fn stash_step(req: Request) -> Step<Reply> {
             "note": text(&out.stdout).or_else(|| text(&out.stderr)),
         })),
         Err(e) if stderr_of(&e).contains("No local changes") => {
-            Reply::error(409, "nothing-to-stash")
+            because(409, "nothing-to-stash", "There is nothing to stash.")
         }
         Err(e) => failed(&e),
     })

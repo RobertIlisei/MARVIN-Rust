@@ -157,12 +157,12 @@ import SwiftUI
         .onKeyPress(.space) {
             if let g = focusedGroup { toggle(g); return .handled }
             guard let item = focusedEscalation else { return .ignored }
-            toggleCard(item.id)
+            toggleCard(item.shownKey)
             return .handled
         }
         .onKeyPress(.escape) {
-            guard let item = focusedEscalation, supervisor.expandedCards.contains(item.id) else { return .ignored }
-            toggleCard(item.id)
+            guard let item = focusedEscalation, supervisor.expandedCards.contains(item.shownKey) else { return .ignored }
+            toggleCard(item.shownKey)
             return .handled
         }
         .accessibilityRotor("Escalations") {
@@ -360,7 +360,8 @@ import SwiftUI
     /// workspace's inspector (§13.7).
     @ViewBuilder
     private var supervisorFooter: some View {
-        if bridge.activeProjectId != nil, !supervisor.isEnabled, supervisor.tokenError == nil {
+        // While everything is stopped the pane line says so instead.
+        if bridge.activeProjectId != nil, !supervisor.isEnabled, supervisor.tokenError == nil, supervisor.status?.stop == nil {
             SupervisorOffLine(model: supervisor)
         }
     }
@@ -371,9 +372,9 @@ import SwiftUI
         return supervisorLayout.byTab[id]?.shown.first
     }
 
-    private func toggleCard(_ id: String) {
-        if supervisor.expandedCards.contains(id) { supervisor.expandedCards.remove(id) }
-        else { supervisor.expandedCards.insert(id); supervisor.fullActShown.insert(id) }
+    private func toggleCard(_ key: String) {
+        if supervisor.expandedCards.contains(key) { supervisor.expandedCards.remove(key) }
+        else { supervisor.expandedCards.insert(key); supervisor.fullActShown.insert(key) }
     }
 
     /// The tab's escalations under its row: the oldest as a card, the rest
@@ -633,6 +634,12 @@ import SwiftUI
                         .font(MarvinFont.detail)
                         .foregroundStyle(preview?.isConflict == true ? MarvinTheme.warning : MarvinTheme.textMuted)
                         .lineLimit(2)
+                    if let note = preview?.mergeNote ?? w?.mergeNote {
+                        Text(note)
+                            .font(MarvinFont.detail)
+                            .foregroundStyle(MarvinTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: MarvinSpace.xs)
             }
@@ -840,6 +847,7 @@ import SwiftUI
                     }
                 }
             }
+            if compact { contextMark(e).padding(.leading, 18) }
             if let c = inline { inlineConfirm(c, sessionId: row.id) }
             if supervisor.isEnabled, let c = head, !covered.contains(c.toolUseId), let p = c.supervisorProposal {
                 SupervisorProposalLine(model: supervisor, proposal: p, revealedOnServer: c.proposalRevealed ?? false)
@@ -902,6 +910,7 @@ import SwiftUI
                     .fixedSize(horizontal: factFixed, vertical: false)
             }
             Spacer(minLength: 0)
+            if !compact { contextMark(row.entry) }
             if !isTab && !compact {
                 // Short on the row; the hover card says it in full.
                 Text("no tab")
@@ -932,6 +941,24 @@ import SwiftUI
         Text(fact)
             .font(MarvinFont.detail)
             .foregroundStyle(factTint(state, long: long))
+    }
+
+    /// ADR-0022 — a context that is getting full, as the status bar says it for
+    /// the tab on screen. Nothing before that.
+    @ViewBuilder
+    private func contextMark(_ e: SessionEntry) -> some View {
+        if let load = e.context, let text = load.text {
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text(text).monospacedDigit()
+            }
+            .font(MarvinFont.detail)
+            .foregroundStyle(load.band == .critical ? MarvinTheme.danger : MarvinTheme.warning)
+            .lineLimit(1)
+            .fixedSize()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(load.spoken)
+        }
     }
 
     /// The state sentence: never cut, never the first thing to give way.
@@ -1003,47 +1030,56 @@ import SwiftUI
     /// The pending tool, its one-line excerpt, and Allow / Deny — the same
     /// decision the tray card offers, from here.
     private func inlineConfirm(_ c: PendingConfirmInfo, sessionId: String) -> some View {
-        let excerpt = c.excerpt ?? "wants to run"
-        let toolBadge = Text(ToolLabel.plain(c.toolName))
+        // Without a line of its own the name of the tool says what is asked.
+        let excerpt = c.excerpt.flatMap { $0.isEmpty ? nil : ActText.visible($0) }
+        let toolBadge = Text(c.toolLabel)
             .font(MarvinFont.detail.weight(.medium))
             .foregroundStyle(MarvinTheme.textMuted)
             .help(c.toolName)
-        let deny = Button("Deny") { Task { await registry.answer(c, in: sessionId, allow: false) } }
+        let deny = ConsentButton("Deny", for: c.toolUseId) { Task { await registry.answer(c, in: sessionId, allow: false) } }
             .rowChip(.tinted(GitDecorationColor.deleted))
             .help("Refuse this tool call. The tab is told no and carries on.")
-            .accessibilityLabel("Deny \(ToolLabel.plain(c.toolName))")
-        let allow = Button("Allow") { Task { await registry.answer(c, in: sessionId, allow: true) } }
-            .rowChip(.tinted(GitDecorationColor.added))
-            .help("Let this tool call run, without switching to that tab.")
-            .accessibilityLabel("Allow \(ToolLabel.plain(c.toolName))")
+            .accessibilityLabel("Deny \(c.toolLabel)")
+        // This row has one line of the call. Where that is not all of it, the
+        // tab has the whole card, and only there can it be allowed.
+        // One line at a time is drawn in this place, so each button belongs to its own request.
+        let allow = ConsentButton(c.showsAll ? "Allow" : "Read All of It…", for: "\(c.toolUseId) \(c.showsAll)") {
+            if c.showsAll { Task { await registry.answer(c, in: sessionId, allow: true) } } else { supervisor.showTab(sessionId) }
+        }
+            .rowChip(c.showsAll ? .tinted(GitDecorationColor.added) : .neutral)
+            .help(c.showsAll ? "Let this tool call run, without switching to that tab." : "Open the tab, where the card shows all of it and can be allowed.")
+            .accessibilityLabel(c.showsAll ? "Allow \(c.toolLabel)" : "Read all of \(c.toolLabel) in its tab")
         return VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(c.why.enumerated()), id: \.offset) { _, line in SupervisorNote(line) }
+            if let note = c.excerpt.flatMap({ ActText($0).note(isCode: true) }) { ExactNote(note) }
             // What is being approved, in full where it fits (L7). This was one
             // line, middle-truncated, with the whole text only in a tooltip — a
             // decision made on the part of a command that survived the
             // ellipsis. A short command keeps the compact one-line row; one
-            // that does not fit gets its own lines (four, cut at the end,
-            // selectable) with the buttons below, so it never squeezes them.
+            // that does not fit gets its own lines (selectable) with the
+            // buttons below, so it never squeezes them.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
                     toolBadge
-                    Text(excerpt)
-                        .font(MarvinFont.codeSmall)
-                        .foregroundStyle(MarvinTheme.textPrimary)
-                        .fixedSize()
+                    if let excerpt {
+                        Text(excerpt)
+                            .font(MarvinFont.codeSmall)
+                            .foregroundStyle(MarvinTheme.textPrimary)
+                            .fixedSize()
+                    }
                     Spacer(minLength: 4)
                     deny
                     allow
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     toolBadge
-                    Text(excerpt)
-                        .font(MarvinFont.codeSmall)
-                        .foregroundStyle(MarvinTheme.textPrimary)
-                        .lineLimit(4)
-                        .truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .help(excerpt)
+                    if let excerpt {
+                        Text(excerpt)
+                            .font(MarvinFont.codeSmall)
+                            .foregroundStyle(MarvinTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                     // Under 140 pt the two chips do not fit side by side.
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
@@ -1057,9 +1093,6 @@ import SwiftUI
                         }
                     }
                 }
-            }
-            if let r = c.reason, !r.isEmpty {
-                Text(r).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted).lineLimit(2)
             }
         }
         .padding(.leading, 16)
@@ -1125,7 +1158,7 @@ import SwiftUI
         case .needsYou, .interrupted: return MarvinTheme.warning
         case .failed: return GitDecorationColor.deleted
         case .waiting: return long ? MarvinTheme.warning : MarvinTheme.textPrimary.opacity(0.8)
-        case .finished: return Color.accentColor
+        case .finished: return MarvinTheme.accentText
         case .working: return MarvinTheme.textPrimary.opacity(0.8)
         case .done, .idle, .draft: return MarvinTheme.textMuted
         }

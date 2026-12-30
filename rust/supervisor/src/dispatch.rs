@@ -23,12 +23,21 @@ use tokio::sync::watch;
 
 use crate::Supervisor;
 use crate::gate::{self, ToolDecision};
+use crate::util::{str_of, triggers};
 use crate::verbs::Verbs;
-use crate::{mcp, wake};
+use crate::{facts, mcp, wake};
 
 pub const PROVENANCE_REFUSALS_BEFORE_PAUSE: u32 = 3;
 pub const ROTATE_AT_WINDOW_FRACTION: f64 = 0.225;
+/// The most a session holds before a fresh one takes over, in tokens. A fixed
+/// number, decided in the owner's name: every wake pays for all
+/// of its session, so a window five times as large must not make a session
+/// five times as dear. A small window still counts by its fraction.
+pub const ROTATE_AT_TOKENS: u64 = 100_000;
 pub const ROTATED_CONVERSATION_MESSAGES: usize = 20;
+const OPEN_CARDS_SHOWN: usize = 20;
+/// Characters a token stands for, counted low.
+const CHARS_PER_TOKEN: u64 = 3;
 const MAX_IMAGES_PER_WAKE: usize = 4;
 /// What the SDK says when its program is stopped.
 const ABORTED: &str = "Claude Code process aborted by user";
@@ -66,6 +75,11 @@ impl Abort {
         *self.0.borrow()
     }
 
+    /// For what waits on it outside this crate.
+    pub fn listen(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+
     pub async fn wait(&self) {
         let mut seen = self.0.subscribe();
         // The sender lives as long as `self`.
@@ -80,13 +94,13 @@ pub struct WakeResult {
     pub error: Option<String>,
 }
 
-struct Role {
-    model: Option<String>,
-    effort: Value,
+pub(crate) struct Role {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Value,
     window: f64,
 }
 
-fn role(host: &dyn Host) -> Role {
+pub(crate) fn role(host: &dyn Host) -> Role {
     let mut out = Role {
         model: None,
         effort: Value::Null,
@@ -265,13 +279,14 @@ impl Guard {
                 }
             })],
             timeout: None,
+            block_on_failure: true,
         }
     }
 }
 
 /// The answer of the `PreToolUse` check. The program ignores a hook that
 /// fails, so a fault here refuses.
-fn checked(decide: impl FnOnce() -> ToolDecision) -> Value {
+pub(crate) fn checked(decide: impl FnOnce() -> ToolDecision) -> Value {
     let reason = match catch_unwind(AssertUnwindSafe(decide)) {
         Ok(ToolDecision::Allow) => return json!({}),
         Ok(ToolDecision::Deny { reason, .. }) => reason,
@@ -301,17 +316,20 @@ fn options(
     let mut env = launch.env;
     env.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
     let root = Path::new(work_dir).to_path_buf();
+    // ADR-0127: the guard sees what a call names, not what a folder search
+    // returns. With these the program leaves the files out, whatever glob,
+    // type or output mode the call asks for.
+    let mut settings = marvin_claude::isolation();
+    settings.insert(
+        "permissions".into(),
+        serde_json::json!({ "deny": secret_read_deny() }),
+    );
     Options {
         executable: launch.executable,
         cwd: Some(root.clone()),
         env: Some(env),
         setting_sources: Some(Vec::new()),
-        // ADR-0127: the guard sees what a call names, not what a folder search
-        // returns. With these the program leaves the files out, whatever glob,
-        // type or output mode the call asks for.
-        settings: serde_json::json!({ "permissions": { "deny": secret_read_deny() } })
-            .as_object()
-            .cloned(),
+        settings: Some(settings),
         // The packet quotes tabs and files: an `@path` in it must attach nothing.
         verbatim_prompts: true,
         model: role.model.clone(),
@@ -335,21 +353,37 @@ fn options(
     }
 }
 
-struct Ran {
+pub(crate) struct Ran {
     session: Option<String>,
-    cost_usd: f64,
+    pub(crate) cost_usd: f64,
     input_tokens: u64,
-    error: Option<String>,
+    /// What the first call read: the packet, with nothing of the wake's own.
+    first_tokens: u64,
+    /// The last words of a turn that ended well.
+    pub(crate) text: String,
+    pub(crate) error: Option<String>,
 }
 
-async fn run(options: Options, prompt: String, blocks: Vec<Value>, abort: &Abort) -> Ran {
+/// An emergency stop does not leave the program the usual time to end.
+const HURRIED_END: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `abort` ends this wake; `halt` is the project's emergency stop.
+pub(crate) async fn run(
+    options: Options,
+    prompt: String,
+    blocks: Vec<Value>,
+    abort: &Abort,
+    halt: &Abort,
+) -> Ran {
     let mut ran = Ran {
         session: None,
         cost_usd: 0.0,
         input_tokens: 0,
+        first_tokens: 0,
+        text: String::new(),
         error: None,
     };
-    if abort.aborted() {
+    if abort.aborted() || halt.aborted() {
         ran.error = Some(ABORTED.into());
         return ran;
     }
@@ -382,8 +416,24 @@ async fn run(options: Options, prompt: String, blocks: Vec<Value>, abort: &Abort
     let mut last_call = 0;
     loop {
         let next = tokio::select! {
+            biased;
+            () = halt.wait() => {
+                handle.abort_now();
+                let gone = async { while query.next().await.is_some() {} };
+                let _ = tokio::time::timeout(HURRIED_END, gone).await;
+                ran.error = Some(ABORTED.into());
+                break;
+            }
             () = abort.wait() => {
                 handle.abort();
+                // A stop may still come while the program takes its time.
+                let (halt, handle) = (halt.clone(), handle.clone());
+                tokio::spawn(async move {
+                    let usual = std::time::Duration::from_secs(10);
+                    if tokio::time::timeout(usual, halt.wait()).await.is_ok() {
+                        handle.abort_now();
+                    }
+                });
                 ran.error = Some(ABORTED.into());
                 break;
             }
@@ -404,6 +454,9 @@ async fn run(options: Options, prompt: String, blocks: Vec<Value>, abort: &Abort
             let now = context_of(&message["message"]["usage"]);
             if now > 0 {
                 last_call = now;
+                if ran.first_tokens == 0 {
+                    ran.first_tokens = now;
+                }
             }
         }
         if message["type"] == "result" {
@@ -423,6 +476,7 @@ async fn run(options: Options, prompt: String, blocks: Vec<Value>, abort: &Abort
                 ran.error = Some(format!("supervisor turn ended: {subtype}"));
                 break;
             }
+            ran.text = str_of(&message, "result").to_string();
         }
     }
     handle.close();
@@ -448,12 +502,16 @@ impl Supervisor {
         let rotate_at = (role.window * ROTATE_AT_WINDOW_FRACTION + 0.5)
             .floor()
             .max(0.0) as u64;
+        let rotate_at = rotate_at.min(ROTATE_AT_TOKENS);
+        // A session whose first packet was large already is replaced only when
+        // it has grown since, or it would be at every wake.
+        let limit = rotate_at.max(self.session_base(&project) + rotate_at / 2);
         let last = state["lastInputTokens"].as_u64().unwrap_or(0);
         let had = state["sdkSessionId"].as_str().filter(|s| !s.is_empty());
         let day = state["sdkSessionStartedAt"]
             .as_str()
             .map(|at| js::slice_to(at, 10));
-        let stale = had.is_some() && (last > rotate_at || day.as_deref() != Some(today.as_str()));
+        let stale = had.is_some() && (last > limit || day.as_deref() != Some(today.as_str()));
         let fresh = had.is_none() || stale;
         let mode = state["mode"].clone();
         let ledger = &self.followups.ledger;
@@ -462,8 +520,8 @@ impl Supervisor {
                 &project,
                 &json!({"kind": "rotation", "verb": "rotate", "tab": null, "wakeId": wake_id,
                 "mode": mode,
-                "reason": if last > rotate_at {
-                    format!("context {last} tokens > {rotate_at}")
+                "reason": if last > limit {
+                    format!("context {last} tokens > {limit}")
                 } else {
                     "a new day".into()
                 }}),
@@ -486,6 +544,7 @@ impl Supervisor {
             role.model.as_ref().map(|m| format!(" · {m}")).unwrap_or_default(),
             effort_note(&role.effort)
         )});
+        start["triggers"] = triggers(items.iter().filter_map(|i| i["trigger"].as_str())).into();
         if let Some(model) = &role.model {
             start["model"] = model.as_str().into();
         }
@@ -503,10 +562,45 @@ impl Supervisor {
             packet["conversation"] =
                 Value::from(self.list_messages(&project, Some(ROTATED_CONVERSATION_MESSAGES)));
         }
+        // The items about a message list them all.
+        if fresh && !conversation {
+            let mut open = self.open_inbox(&project);
+            open.sort_by(|a, b| str_of(b, "createdAt").cmp(str_of(a, "createdAt")));
+            let now = self.now_ms();
+            let lines: Vec<String> = open
+                .iter()
+                .take(OPEN_CARDS_SHOWN)
+                .flat_map(|card| {
+                    let act = js::slice_to(str_of(&card["rawAct"], "summary"), 200);
+                    let line = facts::waiting_for_user_lines(std::slice::from_ref(card), now);
+                    line.into_iter().map(move |line| format!("{line} — {act}"))
+                })
+                .collect();
+            packet["openCards"] = json!({
+                "older": open.len().saturating_sub(OPEN_CARDS_SHOWN), "lines": lines});
+        }
+        let notes = self.notes_view(&project);
+        if notes["notes"].as_array().is_some_and(|n| !n.is_empty()) || !notes["error"].is_null() {
+            packet["notes"] = notes;
+        }
+        let templates = self.template_names(&project);
+        if !templates.is_empty() {
+            packet["templates"] = templates.into();
+        }
+        if let Some(mandates) = self.mandate_packet(&project) {
+            packet["mandates"] = mandates;
+        }
+        if let Some(commands) = self.command_packet(&project) {
+            packet["commands"] = commands;
+        }
+        if let Some(web) = self.web_packet(&project) {
+            packet["web"] = web;
+        }
         if !images.notes.is_empty() {
             packet["imageNotes"] = Value::Object(images.notes);
         }
-        let prompt = wake::render(&packet);
+        let room = usize::try_from(rotate_at / 2 * CHARS_PER_TOKEN).unwrap_or(usize::MAX);
+        let prompt = wake::render(&wake::fit(packet, room));
         let guard = Arc::new(Guard {
             supervisor: self.clone(),
             project: project.clone(),
@@ -521,12 +615,14 @@ impl Supervisor {
             Ok(launch) => {
                 let resume = (!fresh).then(|| had.map(str::to_string)).flatten();
                 let options = options(launch, &work_dir, &state, &role, resume, verbs, &guard);
-                run(options, prompt, images.blocks, abort).await
+                run(options, prompt, images.blocks, abort, &self.halt(&project)).await
             }
             Err(why) => Ran {
                 session: None,
                 cost_usd: 0.0,
                 input_tokens: 0,
+                first_tokens: 0,
+                text: String::new(),
                 error: Some(why),
             },
         };
@@ -560,6 +656,9 @@ impl Supervisor {
         let same = self.state(&project)["personality"] == state["personality"];
         if let Some(session) = ran.session.as_ref().filter(|_| same) {
             patch["sdkSessionId"] = session.as_str().into();
+            if fresh {
+                self.keep_session_base(&project, ran.first_tokens);
+            }
         }
         if fresh {
             patch["sdkSessionStartedAt"] = self.now_iso().into();

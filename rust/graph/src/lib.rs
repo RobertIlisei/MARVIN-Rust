@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod areas;
+pub mod callers;
 pub mod calls;
 pub mod cross;
 pub mod doc;
@@ -14,13 +15,16 @@ pub mod gate;
 pub mod graphify;
 pub mod impact;
 pub mod mcp;
+pub mod names;
 pub mod path;
 pub mod read;
 pub mod refresh;
 pub mod routes;
+pub mod search;
 pub mod slice;
 pub mod stale;
 pub mod terse;
+pub mod text;
 mod v8_json;
 
 use std::collections::{HashMap, HashSet};
@@ -59,7 +63,7 @@ impl std::fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
-pub const PREORIENT_HITS: f64 = 8.0;
+pub const PREORIENT_HITS: usize = 8;
 const PREORIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Graph {
@@ -78,6 +82,7 @@ pub struct Graph {
     pub(crate) slices: Semaphore,
     bin: Arc<Mutex<Option<String>>>,
     pub(crate) watched: Mutex<HashMap<String, refresh::Watched>>,
+    pub(crate) seeding: tokio::sync::Mutex<()>,
     stale_notes: Mutex<HashMap<String, &'static str>>,
     warned: Mutex<HashSet<String>>,
     /// Versions read for the lookup and cycles gates, per binary.
@@ -110,6 +115,7 @@ impl Graph {
             slices: Semaphore::new(slice::SLICE_MAX),
             bin: Arc::default(),
             watched: Mutex::default(),
+            seeding: tokio::sync::Mutex::default(),
             stale_notes: Mutex::default(),
             warned: Mutex::default(),
             versions: Mutex::default(),
@@ -162,23 +168,30 @@ impl Graph {
         lock(&self.stale_notes).remove(work_dir);
     }
 
-    /// The best label matches for the first message of a turn. The graph is
-    /// parsed aside, in time, and not kept.
-    pub async fn preorient(&self, root: &str, query: &str) -> Result<Vec<SearchHit>, GraphError> {
-        let path = read::graph_path(root, Scope::Code);
+    /// The nodes the first message of a turn is about, from the graph of the
+    /// checkout the session runs in. The graph is parsed aside, in time, and
+    /// not kept.
+    pub async fn preorient(
+        &self,
+        work_dir: &str,
+        cwd: &str,
+        message: &str,
+    ) -> Result<Vec<SearchHit>, GraphError> {
+        let root = refresh::resolve_graph_root(work_dir, Some(cwd)).root;
+        let path = read::graph_path(&root, Scope::Code);
         if let Some(mb) = read::too_large_mb(&self.env, &path) {
             println!(
                 "[marvin.telemetry] {{\"kind\":\"graph.preorient.skipped\",\"reason\":\"graph-too-large\",\"mb\":{mb}}}"
             );
             return Ok(Vec::new());
         }
-        let query = query.to_string();
+        let message = message.to_string();
         let work = tokio::task::spawn_blocking(move || {
             if !std::path::Path::new(&path).exists() {
                 return Ok(Vec::new());
             }
             let doc = read::parse_file(&path)?;
-            read::rank(&doc, &query, PREORIENT_HITS)
+            search::search(&doc, &message, PREORIENT_HITS)
         });
         match tokio::time::timeout(PREORIENT_TIMEOUT, work).await {
             Ok(Ok(found)) => found.map_err(GraphError),

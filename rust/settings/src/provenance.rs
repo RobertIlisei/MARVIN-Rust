@@ -26,17 +26,23 @@ pub struct Record {
     pub installed_at: String,
     pub last_updated: String,
     pub content_hash: String,
+    /// The commit the content was fetched at.
+    pub commit: Option<String>,
 }
 
 impl Record {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "version": 1,
             "source": self.source,
             "installedAt": self.installed_at,
             "lastUpdated": self.last_updated,
             "contentHash": self.content_hash,
-        })
+        });
+        if let Some(commit) = &self.commit {
+            out["commit"] = commit.as_str().into();
+        }
+        out
     }
 }
 
@@ -54,9 +60,14 @@ const HASH_BYTES: u64 = 2 << 30;
 /// sha256 over relative paths and contents, links followed. `Err` past the
 /// limits above.
 pub fn hash_tree(root: &Path) -> Result<String, String> {
+    hash_tree_without(root, &|_| false)
+}
+
+/// The same without the entries whose name `skip` takes.
+pub fn hash_tree_without(root: &Path, skip: &dyn Fn(&str) -> bool) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut left = (HASH_ENTRIES, HASH_BYTES);
-    walk(root, "", &mut hash, &mut left)?;
+    walk(root, "", &mut hash, &mut left, skip)?;
     let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     Ok(format!("sha256:{hex}"))
 }
@@ -66,6 +77,7 @@ fn walk(
     prefix: &str,
     hash: &mut Sha256,
     left: &mut (usize, u64),
+    skip: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let too_large = || "the tree is too large to compare".to_string();
     let Ok(mut names) = marvin_base::fsx::read_dir_names(dir) else {
@@ -73,7 +85,7 @@ fn walk(
     };
     names.sort_by(|a, b| marvin_base::js::cmp_utf16(a, b));
     for name in names {
-        if name == ".git" || name == SKILL_SOURCE_FILE {
+        if name == ".git" || name == SKILL_SOURCE_FILE || skip(&name) {
             continue;
         }
         left.0 = left.0.checked_sub(1).ok_or_else(too_large)?;
@@ -87,7 +99,7 @@ fn walk(
             continue;
         };
         if meta.is_dir() {
-            walk(&abs, &rel, hash, left)?;
+            walk(&abs, &rel, hash, left, skip)?;
             continue;
         }
         if !meta.is_file() {
@@ -121,10 +133,11 @@ pub fn build_record(
         installed_at: previous.map_or_else(|| now.to_string(), |p| p.installed_at.clone()),
         last_updated: now.to_string(),
         content_hash,
+        commit: None,
     }
 }
 
-fn coerce(raw: &Value) -> Option<Record> {
+pub fn coerce(raw: &Value) -> Option<Record> {
     let source = raw
         .get("source")
         .filter(|s| s.is_object() || s.is_array())?;
@@ -145,6 +158,7 @@ fn coerce(raw: &Value) -> Option<Record> {
         installed_at: text("installedAt"),
         last_updated: text("lastUpdated"),
         content_hash: text("contentHash"),
+        commit: Some(text("commit")).filter(|c| crate::git::is_commit(c)),
     })
 }
 

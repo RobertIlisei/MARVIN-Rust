@@ -1,11 +1,13 @@
-//! The in-process server `marvin-supervise`. The listing is the original's,
-//! byte for byte; the handlers are the verbs.
+//! The in-process server `marvin-supervise`. The listing is the original's but
+//! for the length of a text and what a mandate needs (ADR-0151): `approve_plan`,
+//! and `grounds` on `propose_queue`. After it come the verbs only this engine
+//! has.
 
 use std::sync::Arc;
 
 use marvin_base::{js, json};
 use marvin_claude::{McpServer, Tool, ToolResult};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::verbs::Verbs;
 
@@ -13,6 +15,38 @@ pub const SERVER_NAME: &str = "marvin-supervise";
 
 /// `SUPERVISE_TOOL_NAMES` with each tool's description and input schema.
 const LISTING: &str = include_str!("supervise_tools.json");
+
+fn template() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 40,
+        "description": "A template the user approved, by its name. Your text takes the place of its task."})
+}
+
+/// The original's verbs and those it does not have (RUST-016).
+fn listing() -> Vec<Value> {
+    let mut all = match json::parse(LISTING) {
+        Some(Value::Array(all)) => all,
+        _ => Vec::new(),
+    };
+    for tool in &mut all {
+        if tool["name"] == "propose_queue" {
+            tool["inputSchema"]["properties"]["entries"]["items"]["properties"]["kind"] = json!({
+                "type": "string", "minLength": 1, "maxLength": 40,
+                "description": "The kind of work, only one the user has named a limit for."});
+            tool["inputSchema"]["properties"]["entries"]["items"]["properties"]["template"] =
+                template();
+        }
+        if tool["name"] == "new_session" {
+            tool["inputSchema"]["properties"]["template"] = template();
+        }
+    }
+    all.push(crate::verbs::notes::tool());
+    all.extend(crate::verbs::pull::tools());
+    all.push(crate::verbs::ask::tool());
+    all.push(crate::verbs::command::tool());
+    all.push(crate::verbs::investigate::tool());
+    all.push(crate::verbs::look_up::tool());
+    all
+}
 
 /// What the input schema asks, for the keywords the listing uses.
 pub fn invalid(schema: &Value, value: &Value, at: &str) -> Option<String> {
@@ -44,8 +78,10 @@ pub fn invalid(schema: &Value, value: &Value, at: &str) -> Option<String> {
             if count("minLength").is_some_and(|n| units < n) {
                 return fail("is too short");
             }
-            if count("maxLength").is_some_and(|n| units > n) {
-                return fail("is too long");
+            if let Some(most) = count("maxLength").filter(|n| units > *n) {
+                return fail(&format!(
+                    "is too long: {units} characters, and the limit is {most}"
+                ));
             }
         }
         Some("boolean") => {
@@ -128,10 +164,8 @@ fn stripped(schema: &Value, value: &Value) -> Value {
 
 /// What the verbs get of a call's arguments, or why they do not fit the tool.
 pub fn arguments(name: &str, args: &Value) -> Result<Value, String> {
-    let listed = json::parse(LISTING).unwrap_or_default();
-    let found = listed
-        .as_array()
-        .and_then(|all| all.iter().find(|entry| entry["name"] == name));
+    let listed = listing();
+    let found = listed.iter().find(|entry| entry["name"] == name);
     let Some(schema) = found.map(|entry| &entry["inputSchema"]) else {
         return Ok(args.clone());
     };
@@ -145,11 +179,8 @@ pub fn arguments(name: &str, args: &Value) -> Result<Value, String> {
 
 /// The verbs as the CLI calls them.
 pub fn server(verbs: Arc<Verbs>) -> McpServer {
-    let listed = json::parse(LISTING).unwrap_or_default();
-    let tools = listed
-        .as_array()
+    let tools = listing()
         .into_iter()
-        .flatten()
         .filter_map(|entry| {
             let name = entry["name"].as_str()?.to_string();
             let description = entry["description"].as_str()?.to_string();

@@ -10,13 +10,18 @@ use axum::http::{Response, request};
 use bytes::Bytes;
 use marvin_base::paths::{DataDir, is_safe_project_dir};
 use marvin_base::{js, projects};
+use marvin_files::reply::WENT_WRONG;
 use marvin_files::session_cwd::{SessionCwd, validate_session_cwd};
 use marvin_graph::Refresh;
 use marvin_sessions::meta::{self, Meta, Seed};
-use marvin_sessions::posture::{ack_revision, api_posture_hold};
-use marvin_settings::{models, slash};
+use marvin_sessions::posture::{
+    self, Actor, Patch, ack_revision, api_posture_hold, classify_posture_change, lookup_in,
+};
+use marvin_settings::{Ctx, models, slash};
+use marvin_turns::answer::Hand;
 use marvin_turns::engine::Engine;
 use marvin_turns::orch::{TurnParams, started_record, user_record};
+use marvin_turns::pending;
 use marvin_turns::registry::{Kind, LiveTurn, NewTurn};
 use marvin_turns::telemetry;
 use serde_json::{Map, Value, json};
@@ -24,6 +29,7 @@ use uuid::Uuid;
 
 use super::{TurnService, answer, around, sse, supervisor};
 use crate::csrf;
+use crate::user_key::hand;
 
 fn error(status: u16, message: impl Into<String>) -> Response<Body> {
     answer(status, json!({"error": message.into()}))
@@ -35,6 +41,8 @@ struct Chat {
     place: SessionCwd,
     session: String,
     project: String,
+    /// From a program that is not the app, when the engine can tell.
+    external: bool,
 }
 
 impl Chat {
@@ -57,10 +65,7 @@ async fn place(service: &TurnService, raw: Option<String>) -> Result<SessionCwd,
     let refuse =
         |status: u16, error: String| answer(status, json!({"error": error, "code": "invalid-cwd"}));
     let Some(raw) = raw.filter(|r| !r.is_empty()) else {
-        return Err(refuse(
-            400,
-            "cwd is required — pick a project before chatting".into(),
-        ));
+        return Err(refuse(400, "Open a project before you write.".into()));
     };
     if !raw.starts_with('/') {
         return Err(refuse(400, "cwd must be an absolute path".into()));
@@ -77,7 +82,7 @@ async fn place(service: &TurnService, raw: Option<String>) -> Result<SessionCwd,
             if own.as_os_str() == place.work_dir.as_str() || own.as_os_str() == place.cwd.as_str() {
                 Err(refuse(
                     400,
-                    "cwd cannot be MARVIN's own install root".into(),
+                    "This folder holds MARVIN itself. Open another folder as the project.".into(),
                 ))
             } else {
                 Ok(place)
@@ -87,10 +92,14 @@ async fn place(service: &TurnService, raw: Option<String>) -> Result<SessionCwd,
             if std::path::Path::new(&raw).exists() {
                 Err(refuse(if status == 409 { 409 } else { 400 }, why.into()))
             } else {
-                Err(refuse(400, format!("cwd does not exist: {raw}")))
+                Err(refuse(
+                    400,
+                    format!("This folder is not there any more: {raw}"),
+                ))
             }
         }
-        _ => Err(error(500, "the project list could not be read")),
+        Ok(Err(why)) => Err(error(500, why.0)),
+        Err(_) => Err(error(500, WENT_WRONG)),
     }
 }
 
@@ -174,6 +183,16 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
         }
         _ => return error(400, "author must be \"user\" or \"supervisor\""),
     }
+    // A tab can be left out as it opens. Raising it is not for a message to ask.
+    if body
+        .get("delegation")
+        .is_some_and(|d| !d.is_null() && d != "off")
+    {
+        return error(
+            400,
+            "delegation may only be \"off\" here; it is raised through /api/supervisor",
+        );
+    }
     let Some(message) = trimmed(&body, "message") else {
         return error(400, "message is required");
     };
@@ -201,7 +220,14 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
     if !is_safe_project_dir(&project) || data.session_file(&project, &session).is_none() {
         return error(400, "invalid projectId or marvinSessionId");
     }
+    // The session's history would go to another account: only the user says so.
+    if body.get("allowAccountSwitch") == Some(&true.into())
+        && let Err(why) = hand(&parts).own_if_keyed()
+    {
+        return error(403, why);
+    }
     let chat = Chat {
+        external: hand(&parts) == Hand::External,
         body,
         message,
         place,
@@ -236,15 +262,36 @@ fn join_running(
     queued: &mut Option<String>,
 ) -> Option<Response<Body>> {
     let message = &chat.message;
-    if running.kind == Kind::Human && running.inject(message) {
-        let turn = running.turn.clone();
-        if engine
-            .append(&chat.project, &chat.session, &user_record(message))
-            .is_err()
-        {
-            telemetry::log(json!({"kind": "turn.inject.unrecorded", "turnId": turn}));
+    let external = chat.external;
+    // Written first, so that the model has nothing that the record lacks.
+    let record = || {
+        let record = user_record(message, external);
+        engine.append(&chat.project, &chat.session, &record)?;
+        // Before the turn has it: it may end at once and hand it back.
+        if external {
+            running.note_external(message);
         }
-        let data = json!({"message": message, "turnId": turn});
+        Ok::<(), String>(())
+    };
+    let taken = match running.kind {
+        Kind::Human => running.inject_after(message, record),
+        Kind::Machine => Ok(false),
+    };
+    let turn = running.turn.clone();
+    if let Err(why) = &taken {
+        telemetry::log(json!({"kind": "turn.inject.unrecorded", "turnId": turn}));
+        return Some(error(
+            500,
+            format!(
+                "the message could not be written to the record of the session, so it was not sent: {why}"
+            ),
+        ));
+    }
+    if taken == Ok(true) {
+        let mut data = json!({"message": message, "turnId": turn});
+        if external {
+            data["author"] = pending::EXTERNAL.into();
+        }
         engine.turns.emit(running, "turn.user", Arc::new(data));
         return Some(answer(
             202,
@@ -253,12 +300,13 @@ fn join_running(
     }
     // Kept first, so that the message survives whatever follows.
     let preempting = running.is_preemptible();
-    let kept = engine.pending.enqueue(
+    let kept = engine.pending.enqueue_from(
         &chat.project,
         &chat.session,
         message,
         js::now_ms(),
         preempting,
+        external,
     );
     if preempting && engine.turns.preempt(running) {
         running.preempted();
@@ -310,9 +358,36 @@ struct Tree {
     tree: Value,
     cwd: String,
     setup: Option<Value>,
+    /// A closed tab goes on without the branch it had.
+    fresh: bool,
 }
 
+/// What the model is told in the first turn of a closed tab that goes on in a
+/// new worktree. Its conversation is about files that may not be there.
+const FRESH_TREE: &str = "This tab was closed, and its branch is merged or gone. It goes on in a new worktree on a new branch, cut from the project's current state: what the tab changed before is here only where it was merged. Say so in the first line of your answer, and read a file again before you rely on what you know of it.";
+
 fn worktree_failed(session: &str, reason: &str) -> Response<Body> {
+    let hint = "Free some disk space and send again, or open a shared-checkout chat instead.";
+    refused_tree(
+        session,
+        format!("worktree could not be created: {reason}"),
+        reason,
+        hint,
+    )
+}
+
+/// A closed tab that could not be opened. Its record and branch are as they were.
+fn not_reopened(session: &str, reason: &str) -> Response<Body> {
+    let hint = "The tab stays closed and keeps its branch. Remove the cause and send again.";
+    refused_tree(
+        session,
+        format!("the tab could not be reopened: {reason}"),
+        reason,
+        hint,
+    )
+}
+
+fn refused_tree(session: &str, error: String, reason: &str, hint: &str) -> Response<Body> {
     telemetry::log(
         json!({"kind": "worktree.session.refused", "marvinSessionId": session,
                           "reason": js::slice_to(reason, 500)}),
@@ -320,10 +395,10 @@ fn worktree_failed(session: &str, reason: &str) -> Response<Body> {
     answer(
         409,
         json!({
-            "error": format!("worktree could not be created: {reason}"),
+            "error": error,
             "code": "worktree-failed",
             "reason": reason,
-            "hint": "Free some disk space and send again, or open a shared-checkout chat instead.",
+            "hint": hint,
         }),
     )
 }
@@ -349,6 +424,7 @@ async fn tree(
         tree: Value::Null,
         cwd: chat.place.cwd.clone(),
         setup: None,
+        fresh: false,
     };
     if let Some(record) = &chat.place.worktree {
         let mut tree = json!({"mode": "worktree", "slug": record["slug"], "path": record["path"],
@@ -388,13 +464,14 @@ async fn tree(
                     .await
                 {
                     Ok(Some(new)) => {
+                        out.fresh = new.fresh;
                         (out.tree, out.cwd, out.setup) = (new.tree, new.cwd, new.setup);
                     }
                     Ok(None) if present => {}
                     Ok(None) => {
-                        return Err(worktree_failed(&chat.session, "its checkout is gone"));
+                        return Err(not_reopened(&chat.session, "its checkout is gone"));
                     }
-                    Err(why) => return Err(worktree_failed(&chat.session, &why)),
+                    Err(why) => return Err(not_reopened(&chat.session, &why)),
                 }
             }
             let data = &service.engine.data;
@@ -437,6 +514,19 @@ struct Models {
     advisor: Option<String>,
 }
 
+/// The model of a tab that chose none: the default, or the newest of the tier
+/// that the advisor mode asks for.
+pub fn default_model(ctx: &Ctx, list: &models::ModelList, tier: &str) -> String {
+    let fallback = models::resolve_default_model(ctx);
+    if tier == "opus" {
+        return fallback;
+    }
+    let newest = models::latest_for_tier(ctx, list, tier).unwrap_or_else(|| fallback.clone());
+    let provider = models::active_provider(ctx);
+    let newest = models::ensure_provider_model_id(&newest, &list.models, provider);
+    if newest.is_empty() { fallback } else { newest }
+}
+
 /// `resolveRuntimeMode`, under what the body names.
 async fn models(service: &TurnService, chat: &Chat, held: Option<&str>) -> Option<Models> {
     let advisor_mode = chat.text("runtimeMode") == Some("advisor");
@@ -447,11 +537,7 @@ async fn models(service: &TurnService, chat: &Chat, held: Option<&str>) -> Optio
         let list = models::list_models_cached(ctx);
         let provider = models::active_provider(ctx);
         let in_provider = |id: &str| models::ensure_provider_model_id(id, &list.models, provider);
-        let fallback = models::resolve_default_model(ctx);
         let tier = if advisor_mode { "sonnet" } else { "opus" };
-        let resolved =
-            models::latest_for_tier(ctx, &list, tier).unwrap_or_else(|| fallback.clone());
-        let resolved = in_provider(&resolved);
         let resolved_advisor = advisor_mode
             .then(|| models::latest_for_tier(ctx, &list, "opus"))
             .flatten()
@@ -459,12 +545,140 @@ async fn models(service: &TurnService, chat: &Chat, held: Option<&str>) -> Optio
         Models {
             executor: held
                 .or(named)
-                .or_else(|| Some(resolved).filter(|r| !r.is_empty()))
-                .unwrap_or(fallback),
+                .unwrap_or_else(|| default_model(ctx, &list, tier)),
             advisor: advisor.or(resolved_advisor),
         }
     })
     .await
+}
+
+/// What a message makes its turn run with.
+struct Posture {
+    /// Set through the API and not yet seen by the client.
+    held: Option<Value>,
+    /// What the turn runs with: in Plan the advisor's, when there is one.
+    model: String,
+    /// The tab's own, which `model` is outside Plan.
+    executor: String,
+    advisor: Option<String>,
+    personality: String,
+    permission_strategy: String,
+    playwright: bool,
+    mode: String,
+    thinking_mode: String,
+    advisor_thinking: Option<String>,
+}
+
+/// `runtimeMode` names both models.
+fn names_model(chat: &Chat, key: &str) -> bool {
+    chat.body.contains_key(key) || chat.text("runtimeMode").is_some()
+}
+
+/// A field the message leaves out stays as the tab has it, and only a new
+/// session takes the default. A model or the advisor's effort sent empty or as
+/// null is unset: the default model, no advisor, the assistant's effort.
+async fn posture_of(
+    service: &TurnService,
+    chat: &Chat,
+    existing: Option<&Meta>,
+) -> Option<Posture> {
+    let revision = chat.body.get("postureRevision").and_then(Value::as_f64);
+    let held = api_posture_hold(existing, revision);
+    let stored = existing.and_then(|m| m.get("posture"));
+    let held_text = |key: &str| {
+        held.as_ref()
+            .and_then(|h| h.get(key))
+            .and_then(Value::as_str)
+    };
+    let stored_text = |key: &str| {
+        let text = stored.and_then(|p| p.get(key)).and_then(Value::as_str);
+        text.filter(|t| !t.is_empty())
+    };
+    let kept = |key: &str| stored_text(key).filter(|_| !chat.body.contains_key(key));
+    let pick = |key: &str, default: &str| {
+        held_text(key)
+            .or_else(|| chat.text(key))
+            .or_else(|| stored_text(key))
+            .unwrap_or(default)
+            .to_string()
+    };
+    let mode = pick("mode", "agent");
+    let own = stored.and_then(posture::own_model);
+    let held_model = held_text("model").or_else(|| own.filter(|_| !names_model(chat, "model")));
+    let chosen = models(service, chat, held_model).await?;
+    let advisor = chosen.advisor.or_else(|| {
+        let stored = stored_text("advisorModel").filter(|_| !names_model(chat, "advisorModel"));
+        stored.map(Into::into)
+    });
+    Some(Posture {
+        model: match &advisor {
+            Some(advisor) if mode == "plan" => advisor.clone(),
+            _ => chosen.executor.clone(),
+        },
+        executor: chosen.executor,
+        advisor,
+        personality: pick("personality", "ultron"),
+        permission_strategy: pick("permissionStrategy", "auto"),
+        playwright: chat
+            .body
+            .get("playwrightEnabled")
+            .and_then(Value::as_bool)
+            .or_else(|| stored?.get("playwrightEnabled")?.as_bool())
+            .unwrap_or(false),
+        thinking_mode: pick("thinkingMode", "high"),
+        advisor_thinking: chat
+            .trimmed("advisorThinkingMode")
+            .or_else(|| kept("advisorThinkingMode").map(Into::into)),
+        mode,
+        held,
+    })
+}
+
+/// The answer to another program whose message would start a turn with a wider
+/// posture than the tab has: the posture route's rule (ADR-0108).
+async fn refuse_widening(service: &TurnService, chat: &Chat) -> Option<Response<Body>> {
+    let data = &service.engine.data;
+    let existing = match meta::session_meta_to_start(data, &chat.project, &chat.session) {
+        Ok(existing) => existing,
+        Err(why) => return Some(error(500, why.to_string())),
+    };
+    let existing = existing?;
+    let stored = existing.get("posture").filter(|p| p.is_object())?;
+    let Some(next) = posture_of(service, chat, Some(&existing)).await else {
+        return Some(error(500, "the model could not be resolved"));
+    };
+    let changed = |key: &str, to: &str| {
+        let same = stored.get(key).and_then(Value::as_str) == Some(to);
+        (!same).then(|| to.to_string())
+    };
+    let playwright = stored["playwrightEnabled"] == true;
+    let effort = next.advisor_thinking.as_deref();
+    let same_effort = stored.get("advisorThinkingMode").and_then(Value::as_str) == effort;
+    let other_model = match posture::own_model(stored) {
+        Some(own) => own != next.executor,
+        // Nobody knows it, so only one that is named is a change.
+        None => names_model(chat, "model"),
+    };
+    let patch = Patch {
+        model: other_model.then(|| next.executor.clone()),
+        turn_model: next.advisor.clone().filter(|_| next.mode == "plan"),
+        advisor_model: changed("advisorModel", next.advisor.as_deref().unwrap_or_default()),
+        // One no longer set follows the assistant's.
+        advisor_thinking_mode: (!same_effort)
+            .then(|| effort.unwrap_or(&next.thinking_mode).to_string()),
+        playwright_enabled: Some(next.playwright).filter(|on| *on != playwright),
+        thinking_mode: changed("thinkingMode", &next.thinking_mode),
+        permission_strategy: changed("permissionStrategy", &next.permission_strategy),
+        mode: changed("mode", &next.mode),
+    };
+    let costs = service.engine.parts.around.model_costs().await;
+    let lookup = lookup_in(costs.into_iter().collect());
+    let changes = classify_posture_change(stored, &patch, &lookup);
+    let what = posture::widening(&changes, Actor::External)?;
+    Some(answer(
+        403,
+        json!({"error": posture::external_refusal(&what), "code": "posture-widening"}),
+    ))
 }
 
 async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<Body> {
@@ -476,49 +690,44 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
     let turn_id = Uuid::new_v4().to_string();
     // A human message is never refused (ADR-0069).
     let mut queued_id = None;
-    if let Some(running) = engine.turns.get(session).filter(|t| !t.ended())
+    let running = engine.turns.get(session).filter(|t| !t.ended());
+    // Before a turn makes way. A turn that does not takes the message or makes
+    // it wait, and either way its posture counts for nothing.
+    if chat.external
+        && running.as_ref().is_none_or(|t| t.is_preemptible())
+        && let Some(refusal) = refuse_widening(service, &chat).await
+    {
+        return refusal;
+    }
+    if let Some(running) = running
         && let Some(response) = join_running(&engine, &chat, &running, &mut queued_id)
     {
         return response;
     }
 
     let revision = chat.body.get("postureRevision").and_then(Value::as_f64);
-    let existing = match meta::read_session_meta(&engine.data, project, session) {
+    let existing = match meta::session_meta_to_start(&engine.data, project, session) {
         Ok(existing) => existing,
-        Err(_) => return error(500, "the session's record cannot be read"),
+        Err(why) => return error(500, why.to_string()),
     };
-    let held = api_posture_hold(existing.as_ref(), revision);
     let posture_ack = ack_revision(existing.as_ref(), revision);
-    let held_text = |key: &str| {
-        held.as_ref()
-            .and_then(|h| h.get(key))
-            .and_then(Value::as_str)
-    };
-    let pick = |key: &str, default: &str| {
-        held_text(key)
-            .or_else(|| chat.text(key))
-            .unwrap_or(default)
-            .to_string()
-    };
-    let personality = chat.text("personality").unwrap_or("ultron").to_string();
     let runtime_mode = chat.text("runtimeMode").unwrap_or("opus").to_string();
-    let permission_strategy = pick("permissionStrategy", "auto");
-    let playwright = chat
-        .body
-        .get("playwrightEnabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mode = pick("mode", "agent");
-    let thinking_mode = pick("thinkingMode", "high");
-    let advisor_thinking = chat.trimmed("advisorThinkingMode");
-    let Some(chosen) = models(service, &chat, held_text("model")).await else {
+    let Some(Posture {
+        held,
+        model,
+        executor,
+        advisor,
+        personality,
+        permission_strategy,
+        playwright,
+        mode,
+        thinking_mode,
+        advisor_thinking,
+    }) = posture_of(service, &chat, existing.as_ref()).await
+    else {
         return error(500, "the model could not be resolved");
     };
     waits.done("models");
-    let model = match &chosen.advisor {
-        Some(advisor) if mode == "plan" => advisor.clone(),
-        _ => chosen.executor,
-    };
     let system_prompt = engine
         .parts
         .prompts
@@ -535,7 +744,7 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
         Err(refusal) => return refusal,
     };
     waits.done("tree");
-    let session_context = engine.session_context_of(
+    let mut session_context = engine.session_context_of(
         &placed.tree,
         &chat.place.work_dir,
         placed
@@ -543,6 +752,10 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
             .as_ref()
             .or_else(|| existing.as_ref().and_then(|m| m.get("setup"))),
     );
+    if placed.fresh {
+        let where_it_is = session_context.unwrap_or_default();
+        session_context = Some(format!("{FRESH_TREE} {where_it_is}"));
+    }
     // The making of a tree takes long enough for a stop to arrive.
     if engine.stopping() {
         return stopping();
@@ -550,7 +763,8 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
 
     let mut posture = json!({
         "model": model,
-        "advisorModel": chosen.advisor,
+        "executorModel": executor,
+        "advisorModel": advisor,
         "personality": personality,
         "permissionStrategy": permission_strategy,
         "playwrightEnabled": playwright,
@@ -583,10 +797,20 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
         tree: placed.tree.clone(),
         posture,
     };
-    if meta::upsert_session_meta(&engine.data, project, session, seed, &patch, js::now_ms())
-        .is_err()
+    // The default for new tabs is there before the tab is. One with a transcript
+    // and no record is older than the records, not new.
+    let old = || {
+        let file = engine.data.session_file(project, session);
+        file.is_some_and(|f| f.exists())
+    };
+    if existing.is_none() && !old() {
+        let left_out = chat.text("delegation") == Some("off");
+        service.supervisor.note_new_tab(project, session, left_out);
+    }
+    if let Err(why) =
+        meta::upsert_session_meta(&engine.data, project, session, seed, &patch, js::now_ms())
     {
-        return error(500, "the session's record could not be written");
+        return error(500, why.to_string());
     }
     if existing.is_none() {
         engine.turns.announce(marvin_turns::registry::Event {
@@ -605,22 +829,34 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
             .flatten()
     });
 
-    if let Err(why) = engine.append(project, session, &user_record(&chat.message)) {
+    if let Err(why) = engine.append(project, session, &user_record(&chat.message, chat.external)) {
         return error(500, format!("the message could not be recorded: {why}"));
     }
+    // Only the user's own message ends the supervisor's touch.
+    let touched = chat
+        .external
+        .then(|| engine.last_touch(project, session))
+        .flatten();
     let turn = engine.turns.register(NewTurn {
         turn: turn_id.clone(),
         session: session.to_string(),
         project: project.to_string(),
         kind: Kind::Human,
         by_supervisor: false,
+        external: chat.external,
     });
+    if let Some(by) = touched {
+        engine.mark_turn_touched(project, session, &turn_id, by);
+    }
+    if chat.body.get("allowAccountSwitch") == Some(&true.into()) {
+        turn.allow_account_switch();
+    }
 
     let mut started = json!({
         "marvinSessionId": session,
         "projectId": project,
         "model": model,
-        "advisorModel": chosen.advisor,
+        "advisorModel": advisor,
         "runtimeMode": runtime_mode,
         "personality": personality,
         "permissionStrategy": permission_strategy,
@@ -665,7 +901,7 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
         session_context,
         session_tree: Some(placed.tree),
         model,
-        advisor_model: chosen.advisor,
+        advisor_model: advisor,
         permission_strategy,
         playwright_enabled: Some(playwright),
         mode: Some(mode),

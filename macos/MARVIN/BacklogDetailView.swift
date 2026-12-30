@@ -163,6 +163,7 @@ import SwiftUI
             if editing {
                 TextEditor(text: $bodyText)
                     .font(MarvinFont.label)
+                    .hidesIdleScroller()
                     .frame(minHeight: 180)
                     .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip)
                         .stroke(MarvinTheme.border, lineWidth: 1))
@@ -171,7 +172,7 @@ import SwiftUI
             } else if parts.text.isEmpty {
                 Text("No description.").font(MarvinFont.label).foregroundStyle(MarvinTheme.textMuted)
             } else {
-                Text(rendered(parts.text))
+                LinkedText(parts.text)
                     .font(MarvinFont.label)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -206,6 +207,8 @@ import SwiftUI
                     Link(destination: url) {
                         Label(link.label, systemImage: "arrow.up.right.square").font(MarvinFont.label)
                     }
+                    .opensLinksInMarvin()
+                    .help(LinkTarget.hint(url))
                 } else if link.target.contains("/") || link.target.contains(".") {
                     Button {
                         MarvinBridge.shared.openFileFromChat(path: workDir + "/" + link.target, line: nil)
@@ -213,7 +216,7 @@ import SwiftUI
                         Label(link.label, systemImage: "doc.text").font(MarvinFont.label)
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(MarvinTheme.accentText)
                     .help(link.target)
                 } else {
                     Label(link.label, systemImage: "link")
@@ -283,11 +286,6 @@ import SwiftUI
                 Text(PaneBadge.text(count)).font(MarvinFont.detail.monospacedDigit()).foregroundStyle(MarvinTheme.textMuted)
             }
         }
-    }
-
-    private func rendered(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s)
     }
 
     // MARK: Actions

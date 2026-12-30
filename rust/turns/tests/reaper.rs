@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use marvin_base::paths::DataDir;
 use marvin_turns::reaper::{
-    ENGINE_CHILD_ENV, Remembered, Row, descendants, environment_words, list, marker, parse_rows,
-    stop_leftovers, stop_leftovers_telling, take_stopped_note, watch,
+    ENGINE_CHILD_ENV, Remembered, Row, Tab, descendants, environment_words, list, marker,
+    parse_rows, stop_leftovers, stop_leftovers_telling, tab_programs, take_stopped_note, watch,
 };
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -213,4 +213,70 @@ fn the_watchdog_leaves_the_next_start_the_sessions_it_stopped_once() {
     );
     assert!(take_stopped_note(&data).is_empty());
     let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A program of a tab is one below the tab's `claude`, or a job this process
+/// started for it. Nothing else can be ended here, whatever its name.
+#[test]
+fn only_what_a_tab_started_is_a_program_of_it() {
+    let tab = |session: &str| Tab {
+        project: "p".into(),
+        session: session.into(),
+    };
+    // Stands for `claude`: a shell with a program that has one of its own.
+    let start = |text: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", text])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("sh")
+    };
+    let mut claude = start("/bin/sh -c 'sleep 60 & sleep 61; true'; true");
+    let mut job = start("sleep 62; true");
+    let mut other = start("sleep 63; true");
+    let pid = |c: &std::process::Child| i32::try_from(c.id()).expect("pid");
+    let _own = marvin_turns::reaper::own(claude.id(), tab("tab-1"));
+    let of = |pid: i32| -> Vec<i32> {
+        let rows = list();
+        descendants(&rows, &HashSet::from([pid]))
+            .iter()
+            .map(|r| r.pid)
+            .collect()
+    };
+    until(|| of(pid(&claude)).len() == 3 && of(pid(&job)).len() == 1);
+    until(|| of(pid(&other)).len() == 1);
+    // A pid that is not a child of this process is nobody's job.
+    let stranger = std::os::unix::process::parent_id();
+    let jobs = [
+        (pid(&job), tab("tab-2")),
+        (i32::try_from(stranger).expect("pid"), tab("tab-3")),
+    ];
+    let found = tab_programs(&jobs).expect("sizes");
+    let told: Vec<(i32, &str)> = found
+        .iter()
+        .map(|p| (p.pid(), p.tab.session.as_str()))
+        .collect();
+    let below = of(pid(&claude));
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.contains(&(pid(&job), "tab-2")));
+    let one = found.iter().find(|p| p.tab.session == "tab-1").expect("it");
+    assert!(below.contains(&one.pid()) && one.pid() != pid(&claude));
+    // A shell and two sleeps, together.
+    assert!(one.bytes > 1024 * 1024, "{}", one.bytes);
+
+    assert!(one.stop(Duration::from_secs(5)));
+    until(|| below.iter().all(|p| !list().iter().any(|r| r.pid == *p)));
+    assert!(alive(pid(&other)) && alive(pid(&job)));
+    assert!(
+        claude.wait().expect("claude").success(),
+        "it was not touched"
+    );
+    // Once more, on what is gone.
+    assert!(!one.stop(Duration::from_secs(1)));
+    for child in [&mut job, &mut other] {
+        for p in of(pid(child)) {
+            let _ = kill(Pid::from_raw(p), Signal::SIGTERM);
+        }
+        let _ = child.wait();
+    }
 }

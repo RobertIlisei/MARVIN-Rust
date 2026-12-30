@@ -260,6 +260,7 @@ struct LineCommentComposer: View {
             }
             TextEditor(text: $text)
                 .font(MarvinFont.label)
+                .hidesIdleScroller()
                 .focused($focused)
                 .scrollContentBackground(.hidden)
                 .padding(4)

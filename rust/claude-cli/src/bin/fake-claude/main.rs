@@ -184,7 +184,9 @@ fn main() {
             "control_request" => {
                 let response = if m["request"]["subtype"] == "initialize" {
                     json!({"commands": [{"name": "compact"}], "account": {"subscriptionType": "test"},
-                           "models": [], "mcp_servers_applied": true, "settings_applied": true})
+                           "models": [], "mcp_servers_applied": true, "settings_applied": true,
+                           "hooks_applied": mode != "no-hooks",
+                           "hook_on_failure_supported": mode != "old-hooks"})
                 } else {
                     json!({})
                 };

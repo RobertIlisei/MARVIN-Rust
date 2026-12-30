@@ -2,7 +2,7 @@
 // Swift native chat island and the Node sidecar at sidecar.
 //
 // Phase 2a foundation. The wire contract is documented in
-// docs/decisions/0017-phase-2-chat-native.md §1 — this file is the
+// docs/decisions/0017-native-chat.md §1 — this file is the
 // Swift-side mirror of the shapes sidecar/src/app/api/chat/route.ts
 // emits.
 //
@@ -112,6 +112,8 @@ struct ConfirmRequest: Codable {
     let title: String?
     let description: String?
     let displayName: String?
+    /// On an MCP tool: `false` only when MARVIN runs its server.
+    var foreignServer: Bool? = nil
 }
 
 /// Terminal event for a successful turn.
@@ -129,6 +131,12 @@ struct TokenUsage: Codable {
     let outputTokens: Int?
     let cacheCreationTokens: Int?
     let cacheReadTokens: Int?
+
+    /// The engine passes on what the model's answer says, under its names.
+    private enum CodingKeys: String, CodingKey {
+        case inputTokens = "input_tokens", outputTokens = "output_tokens"
+        case cacheCreationTokens = "cache_creation_input_tokens", cacheReadTokens = "cache_read_input_tokens"
+    }
 }
 
 /// Terminal event for a failed turn. `error` is the human-readable
@@ -143,6 +151,12 @@ struct TurnError: Codable {
     /// `interrupted` it is not offered for resume. The banner stays quiet
     /// either way: nothing went wrong, so there is nothing to report.
     let cancelled: Bool?
+    /// What the app offers a way out of: `account-changed`.
+    let code: String?
+    /// Whose message the turn ran, when it was not the user's.
+    let author: String?
+
+    var failure: TurnFailure { TurnFailure(error: error, code: code, author: author) }
 
     /// True when the turn ended for a reason that is not a failure.
     var endedWithoutFailing: Bool { interrupted == true || cancelled == true }
@@ -150,9 +164,11 @@ struct TurnError: Codable {
 
 // MARK: - Request bodies
 
-/// /api/chat POST body. Fields marked optional are server-defaultable
-/// — the sidecar fills them from project context / user prefs when
-/// the client doesn't send them. Phase 2b will start by sending only
+/// /api/chat POST body. Fields marked optional are server-defaultable.
+/// For a posture field that is left out the engine keeps what the tab has, and
+/// takes its default only for a new session (ADR-0108); `model`,
+/// `advisorModel` and `advisorThinkingMode` sent empty are unset.
+/// Phase 2b will start by sending only
 /// `message` + `cwd` + `marvinSessionId`; later sub-phases add the
 /// rest as the corresponding native settings surfaces light up.
 struct ChatRequest: Codable {
@@ -203,6 +219,9 @@ struct ChatRequest: Codable {
     /// the session. Until it is echoed, the sidecar keeps the API-set fields
     /// over the posture posted here; once it is, the posted posture wins.
     let postureRevision: Int?
+    /// ADR-0118 — this one turn may go on with a conversation that another
+    /// account or key started. Only ever sent by the user's click (`AccountSwitch`).
+    let allowAccountSwitch: Bool?
 
     init(
         message: String,
@@ -224,7 +243,8 @@ struct ChatRequest: Codable {
         tree: String? = nil,
         lane: [String]? = nil,
         sessionTitle: String? = nil,
-        postureRevision: Int? = nil
+        postureRevision: Int? = nil,
+        allowAccountSwitch: Bool? = nil
     ) {
         self.message = message
         self.cwd = cwd
@@ -246,6 +266,7 @@ struct ChatRequest: Codable {
         self.lane = lane
         self.sessionTitle = sessionTitle
         self.postureRevision = postureRevision
+        self.allowAccountSwitch = allowAccountSwitch
     }
 }
 
@@ -268,6 +289,17 @@ struct SessionSummary: Codable, Equatable, Identifiable {
     let turnCount: Int
 
     var id: String { sessionId }
+}
+
+extension SessionSummary {
+    /// A session whose first line or count is damaged is still a session of the list.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(sessionId: try c.decode(String.self, forKey: .sessionId), updatedAt: (try? c.decode(String.self, forKey: .updatedAt)) ?? "",
+                  bytes: (try? c.decode(Int.self, forKey: .bytes)) ?? 0,
+                  firstUserMessage: try? c.decodeIfPresent(String.self, forKey: .firstUserMessage),
+                  turnCount: (try? c.decode(Int.self, forKey: .turnCount)) ?? 0)
+    }
 }
 
 /// Wrapper around the `{ projectId, sessions }` response shape.
@@ -303,8 +335,22 @@ struct SessionRecord: Codable {
     let toolCounts: ToolCountsWire?
     struct ToolCountsWire: Codable {
         let graphCalls: Int
-        let graphSummaryCalls: Int
         let fileReadCalls: Int
+    }
+    /// Lines that no version of the app can read. They are not in `turns`.
+    let unreadable: Int
+
+    private enum CodingKeys: String, CodingKey { case sessionId, projectId, turns, truncated, totalTurns, toolCounts }
+}
+
+extension SessionRecord {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let lines = try c.decode(ReadableList<SessionTurn>.self, forKey: .turns)
+        self.init(sessionId: try c.decode(String.self, forKey: .sessionId), projectId: try c.decode(String.self, forKey: .projectId),
+                  turns: lines.items, truncated: try? c.decodeIfPresent(Bool.self, forKey: .truncated),
+                  totalTurns: try? c.decodeIfPresent(Int.self, forKey: .totalTurns),
+                  toolCounts: try? c.decodeIfPresent(ToolCountsWire.self, forKey: .toolCounts), unreadable: lines.left)
     }
 }
 
@@ -315,8 +361,8 @@ struct SessionRecord: Codable {
 /// (e.g. token usage on `turn.completed` could drive a footer but
 /// hydrate doesn't currently need it).
 enum SessionTurn: Codable {
-    /// `author` / `supervisor`: ADR-0127 — a line the supervisor wrote.
-    case turnUser(at: String, message: String, supervisor: SupervisorMessageMark? = nil)
+    /// `supervisor`: ADR-0127 — a line the supervisor wrote. `author`: who else wrote it, when it was not the user.
+    case turnUser(at: String, message: String, supervisor: SupervisorMessageMark? = nil, author: String? = nil)
     /// ADR-0127 §5 — the turn became supervisor-touched here.
     case supervisorTouched(at: String, turnId: String, by: String)
     case turnStarted(at: String, marvinSessionId: String, turnId: String)
@@ -330,7 +376,7 @@ enum SessionTurn: Codable {
     case confirmDecision(at: String, turnId: String, toolUseId: String, decision: String,
                          answeredBy: String? = nil, grounds: [SupervisorGround] = [])
     case turnCompleted(at: String, durationMs: Int?, costUsd: Double?, sessionId: String?)
-    case turnError(at: String, error: String, interrupted: Bool)
+    case turnError(at: String, failure: TurnFailure, interrupted: Bool)
     /// ADR-0144 — a rewind, and its undo.
     case rewound(at: String, scope: String, restored: Int, skipped: Int)
     case rewindUndone(at: String, restored: Int)
@@ -339,7 +385,7 @@ enum SessionTurn: Codable {
     private enum CodingKeys: String, CodingKey {
         case type, at, message, marvinSessionId, turnId, event, payload,
              toolUseId, decision, durationMs, costUsd, sessionId, error, interrupted,
-             cancelled, author, supervisor, answeredBy, grounds, by, scope, files, restored, skipped
+             cancelled, author, supervisor, answeredBy, grounds, by, scope, files, restored, skipped, code
     }
 
     private struct RewoundFiles: Decodable {
@@ -365,7 +411,7 @@ enum SessionTurn: Codable {
             let mark = author == "supervisor"
                 ? SupervisorMessageMark(kind: sup?.kind ?? "instruction", grounds: sup?.grounds ?? [], editedByUser: sup?.editedByUser ?? false)
                 : nil
-            self = .turnUser(at: at ?? "", message: msg, supervisor: mark)
+            self = .turnUser(at: at ?? "", message: msg, supervisor: mark, author: mark == nil ? author : nil)
         case "turn.supervisor-touched":
             let tid = try c.decode(String.self, forKey: .turnId)
             let by = try c.decodeIfPresent(String.self, forKey: .by) ?? "message"
@@ -396,7 +442,8 @@ enum SessionTurn: Codable {
             let err = try c.decode(String.self, forKey: .error)
             let interrupted = try c.decodeIfPresent(Bool.self, forKey: .interrupted) ?? false
             let cancelled = try c.decodeIfPresent(Bool.self, forKey: .cancelled) ?? false
-            self = .turnError(at: at ?? "", error: err, interrupted: interrupted || cancelled)
+            let failure = TurnFailure(error: err, code: try? c.decodeIfPresent(String.self, forKey: .code), author: try? c.decodeIfPresent(String.self, forKey: .author))
+            self = .turnError(at: at ?? "", failure: failure, interrupted: interrupted || cancelled)
         case "turn.rewound":
             let scope = try c.decode(String.self, forKey: .scope)
             let files = try c.decodeIfPresent(RewoundFiles.self, forKey: .files)
@@ -415,11 +462,11 @@ enum SessionTurn: Codable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .turnUser(at, message, supervisor):
+        case let .turnUser(at, message, supervisor, author):
             try c.encode("turn.user", forKey: .type)
             try c.encode(at, forKey: .at)
             try c.encode(message, forKey: .message)
-            if supervisor != nil { try c.encode("supervisor", forKey: .author) }
+            try c.encodeIfPresent(supervisor != nil ? "supervisor" : author, forKey: .author)
         case let .supervisorTouched(at, turnId, by):
             try c.encode("turn.supervisor-touched", forKey: .type)
             try c.encode(at, forKey: .at)
@@ -451,10 +498,12 @@ enum SessionTurn: Codable {
             try c.encodeIfPresent(ms, forKey: .durationMs)
             try c.encodeIfPresent(cost, forKey: .costUsd)
             try c.encodeIfPresent(sid, forKey: .sessionId)
-        case let .turnError(at, err, cut):
+        case let .turnError(at, failure, cut):
             try c.encode("turn.error", forKey: .type)
             try c.encode(at, forKey: .at)
-            try c.encode(err, forKey: .error)
+            try c.encode(failure.error, forKey: .error)
+            try c.encodeIfPresent(failure.code, forKey: .code)
+            try c.encodeIfPresent(failure.author, forKey: .author)
             if cut { try c.encode(true, forKey: .interrupted) }
         case let .rewound(at, scope, _, skipped):
             try c.encode("turn.rewound", forKey: .type)

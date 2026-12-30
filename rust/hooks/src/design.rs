@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use marvin_base::{js, projects::slugify_work_dir};
 use marvin_files::nodefs::basename;
 use marvin_policy::policy::is_subagent_dispatch;
-use marvin_practice::{BuiltinGate, PRACTICE_RULE_MAX_DENIES, RuleCtx};
+use marvin_practice::{BuiltinGate, RuleCtx};
 use marvin_settings::profiles::{self, At, Item, State};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -19,12 +19,17 @@ use crate::bash_search::{
     self, Access, BACKGROUND_JOB_TOOL, Kind, NARROW_READ_MAX_LINES, is_inside_cwd, is_source_file,
     truncate,
 };
+use crate::brake::{
+    NO_ADVISOR, NO_SKILLS, NO_TASK_LIST, every_time, let_go, lifts, no_graph, not_installed,
+    silent_without_graph,
+};
 use crate::commit::{
     Reads, Review, ShipDiff, Stop, classify_ship_diff, collect_commit_diff, commit_dir, is_doc_only,
 };
 use crate::commit_command::{CommitCommand, parse_commit_command};
 use crate::facts::skills_first_facts;
 use crate::numbered::{Numbered, collect_elsewhere, find_collisions, sequence_token};
+use crate::reviewed::{Before, foreign_review, review_of};
 use crate::search_stdin::searches_without_path;
 use crate::state::{DesignCtx, Effect, Marks, Mode, SessionFacts, Snapshot, Tree, turn_key};
 use crate::util::{clock, fancy, fill, plural, re};
@@ -55,7 +60,7 @@ fn bypassed(effects: &mut Vec<Effect>, id: &str) {
     });
 }
 
-fn string<'a>(input: &'a Value, key: &str) -> &'a str {
+pub(crate) fn string<'a>(input: &'a Value, key: &str) -> &'a str {
     input.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
@@ -65,7 +70,7 @@ fn pick_path<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find(|v| !v.is_empty())
 }
 
-fn is_edit(tool: &str) -> bool {
+pub(crate) fn is_edit(tool: &str) -> bool {
     matches!(tool, "Edit" | "Write" | "NotebookEdit")
 }
 
@@ -101,25 +106,13 @@ fn skill_run_of(tool: &str, input: &Value) -> Option<String> {
     Some(marvin_settings::brief::normalise_skill_name(name)).filter(|n| !n.is_empty())
 }
 
-fn review_skill_of(tool: &str, input: &Value) -> Option<Review> {
-    if tool != "Skill" {
-        return None;
-    }
-    let raw = js::trim(string(input, "skill"));
-    match raw.rsplit(':').next().unwrap_or(raw) {
-        "pr-review" => Some(Review::PrReview),
-        "security-audit" => Some(Review::SecurityAudit),
-        _ => None,
-    }
-}
-
 fn is_advisor(input: &Value) -> bool {
     let lower = |key| js::trim(string(input, key)).to_lowercase();
     lower("subagent_type") == ADVISOR_SUBAGENT_TYPE || lower("description").starts_with("advisor:")
 }
 
 /// A review counts for the turn it ran in, and until the next commit.
-fn review_satisfied(tree: &Tree, skill: Review, turn_id: &str) -> bool {
+pub(crate) fn review_satisfied(tree: &Tree, skill: Review, turn_id: &str) -> bool {
     let mark = match skill {
         Review::PrReview => tree.pr_review,
         Review::SecurityAudit => tree.security_audit,
@@ -130,11 +123,12 @@ fn review_satisfied(tree: &Tree, skill: Review, turn_id: &str) -> bool {
 }
 
 pub(crate) fn has_skill_run(tree: &Tree, turn_id: &str, skill: &str) -> bool {
-    match marvin_settings::brief::normalise_skill_name(skill).as_str() {
-        "pr-review" => review_satisfied(tree, Review::PrReview, turn_id),
-        "security-audit" => review_satisfied(tree, Review::SecurityAudit, turn_id),
-        name => tree.ran.contains_key(name),
+    if let Some(review) = review_of(skill) {
+        return review_satisfied(tree, review, turn_id);
     }
+    let name = foreign_review(skill)
+        .unwrap_or_else(|| marvin_settings::brief::normalise_skill_name(skill));
+    tree.ran.contains_key(&name)
 }
 
 /// What was read about the commit a call makes, once for the whole call.
@@ -231,14 +225,6 @@ fn record(
             effects.push(Effect::SkillRan(name));
         }
     }
-    if let Some(skill) = review_skill_of(tool, input) {
-        let mark = Some(marks.mark(&ctx.turn_id));
-        match skill {
-            Review::PrReview => tree.pr_review = mark,
-            Review::SecurityAudit => tree.security_audit = mark,
-        }
-        return;
-    }
     if tool == "TodoWrite"
         && let Some(session) = &ctx.spine_session
     {
@@ -248,6 +234,21 @@ fn record(
     if tool == "Bash"
         && let Some(commit) = commit
     {
+        // ADR-0158: a commit that got this far without the review it needed is
+        // on record, for whoever would take this branch for reviewed. The rule
+        // can be off, only advise, give way after two refusals, or be measured.
+        let missed: Vec<String> = match &commit.diff {
+            Some(diff) => classify_ship_diff(diff)
+                .iter()
+                .filter(|n| !review_satisfied(tree, n.skill, &ctx.turn_id))
+                .map(|n| n.skill.name().to_string())
+                .collect(),
+            // What could not be read was not looked at either.
+            None => vec![Review::PrReview.name().to_string()],
+        };
+        if !missed.is_empty() {
+            effects.push(Effect::Unreviewed(missed));
+        }
         tree.last_commit = Some(marks.mark(&ctx.turn_id));
         if let Some(session) = &ctx.spine_session {
             static KEPT: LazyLock<regex::Regex> = LazyLock::new(|| re(r"^(\.marvin|docs)/"));
@@ -266,9 +267,9 @@ fn record(
             });
         }
     }
-    if tool.starts_with("mcp__marvin-graph__") {
+    if marvin_practice::asks_the_graph(tool) {
         ctx.graph_call_count += 1;
-        if tool.ends_with("__graph_change_impact") {
+        if marvin_practice::asks_for_the_impact(tool) {
             ctx.change_impact_call_count += 1;
         }
         ctx.novel_files_since_graph = 0;
@@ -328,7 +329,6 @@ fn record(
 
 fn record_edit(ctx: &mut DesignCtx, tool: &str, input: &Value, effects: &mut Vec<Effect>) {
     static MARVIN_DIR: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(^|[\\/])\.marvin[\\/]"));
-    ctx.mutation_count += 1;
     let Some(target) = pick_path(input, &["file_path", "notebook_path", "path"]) else {
         return;
     };
@@ -519,7 +519,7 @@ fn check_graph_pointer(ctx: &DesignCtx, tool: &str, input: &Value) -> Option<Str
             texts::GP_MSG,
             &[&shown, &more, &(NARROW_READ_MAX_LINES as u32).to_string()]
         ),
-        fill(texts::GP_TAIL, &[&BUILTIN_GATE_MAX_DENIES.to_string()])
+        texts::GP_TAIL
     ))
 }
 
@@ -539,9 +539,14 @@ fn check_graph_drift(ctx: &mut DesignCtx, tool: &str, input: &Value) -> Option<S
     ))
 }
 
-fn check_graph_drift_deny(ctx: &mut DesignCtx, tool: &str, input: &Value) -> Option<String> {
-    if !ctx.has_graph
-        || ctx.graph_drift_deny_fired
+fn check_graph_drift_deny(
+    ctx: &mut DesignCtx,
+    tool: &str,
+    input: &Value,
+    always: bool,
+) -> Option<String> {
+    if silent_without_graph(ctx, always)
+        || (ctx.graph_drift_deny_fired && !always)
         || ctx.novel_files_since_graph < GRAPH_DRIFT_DENY_THRESHOLD
         || !is_structural_search(ctx, tool, input)
     {
@@ -557,8 +562,13 @@ fn check_graph_drift_deny(ctx: &mut DesignCtx, tool: &str, input: &Value) -> Opt
     ))
 }
 
-fn check_graphify_first(ctx: &DesignCtx, tool: &str, input: &Value) -> Option<String> {
-    if !ctx.has_graph
+fn check_graphify_first(
+    ctx: &DesignCtx,
+    tool: &str,
+    input: &Value,
+    always: bool,
+) -> Option<String> {
+    if silent_without_graph(ctx, always)
         || ctx.graph_call_count > 0
         || ctx.oriented_earlier
         || ctx.source_files_read > 0
@@ -566,6 +576,7 @@ fn check_graphify_first(ctx: &DesignCtx, tool: &str, input: &Value) -> Option<St
         return None;
     }
     let inside = |p: &str| is_inside_cwd(&ctx.cwd, p);
+    let mut words = string(input, "pattern").to_string();
     let (kind, target): (&str, String) = match tool {
         "Read" => {
             let t = pick_path(input, &["file_path", "path"])
@@ -604,14 +615,23 @@ fn check_graphify_first(ctx: &DesignCtx, tool: &str, input: &Value) -> Option<St
         }
         _ => return None,
     };
-    let name = basename(&target);
-    let stem = match name.rfind('.') {
-        Some(i) if i + 1 < name.len() => name.get(..i).unwrap_or(name),
-        _ => name,
-    };
+    // The name of the checkout is a place, and nothing to look for.
+    if words.is_empty() && ![&ctx.cwd, &ctx.session_cwd].contains(&&target) {
+        let name = basename(&target);
+        words = match name.rfind('.') {
+            Some(i) if i + 1 < name.len() => name.get(..i).unwrap_or(name).into(),
+            _ => name.into(),
+        };
+    }
+    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| re(r"[\w-]{3,}"));
+    let query = WORD
+        .find_iter(&words)
+        .map(|m| m.as_str())
+        .max_by_key(|w| w.len())
+        .unwrap_or("<what you are looking for>");
     Some(fill(
         texts::GRAPH_FIRST,
-        &[kind, &truncate(&target, 80), &truncate(stem, 40)],
+        &[kind, &truncate(&target, 80), &truncate(query, 40)],
     ))
 }
 
@@ -664,15 +684,42 @@ fn seals(diff: &ShipDiff) -> [String; 3] {
 fn check_ship_review(
     ctx: &mut DesignCtx,
     tree: &Tree,
-    tool: &str,
+    facts: &SessionFacts,
     commit: Option<&Committing>,
+    gate: &BuiltinGate,
     effects: &mut Vec<Effect>,
 ) -> Option<String> {
-    let diff = commit.filter(|_| tool == "Bash")?.diff.as_ref()?;
-    let unmet: Vec<_> = classify_ship_diff(diff)
+    let tool = "Bash";
+    let diff = commit?.diff.as_ref()?;
+    // A subagent's commit has no brake set: only a boundary path holds it.
+    let holds = |boundary: bool| match gate.brake.as_deref() {
+        Some("always") => true,
+        Some("twice") => false,
+        _ => boundary,
+    };
+    let mut unmet: Vec<_> = classify_ship_diff(diff)
         .into_iter()
         .filter(|n| !review_satisfied(tree, n.skill, &ctx.turn_id))
         .collect();
+    if gate.stops() && !unmet.is_empty() {
+        let project = ctx.spine_session.as_ref().map(|(p, _)| p.clone());
+        let project = project.unwrap_or_else(|| slugify_work_dir(&ctx.cwd));
+        let owed: Vec<String> = unmet.iter().map(|n| n.skill.name().into()).collect();
+        let (gone, why) = if ctx.loaded.skills {
+            let cwd = Path::new(&ctx.cwd);
+            let gone =
+                marvin_settings::brief::reviews_unavailable(facts.settings, &project, cwd, &owed);
+            let why = not_installed(&gone);
+            (gone, why)
+        } else {
+            (owed, NO_SKILLS.into())
+        };
+        if !gone.is_empty() {
+            let why = format!("{why} The commit is on record as not reviewed.");
+            let_go(ctx, "builtin:ship-review", &why, effects);
+        }
+        unmet.retain(|n| !gone.iter().any(|g| g == n.skill.name()));
+    }
     if unmet.is_empty() {
         return None;
     }
@@ -682,7 +729,7 @@ fn check_ship_review(
     };
     let deniable: Vec<_> = unmet
         .iter()
-        .filter(|n| n.boundary || denies(ctx, n.skill) < BUILTIN_GATE_MAX_DENIES)
+        .filter(|n| holds(n.boundary) || denies(ctx, n.skill) < BUILTIN_GATE_MAX_DENIES)
         .collect();
     let past_cap = deniable
         .iter()
@@ -723,44 +770,48 @@ fn check_ship_review(
             &calls.join("\n\n"),
         ],
     );
-    message.push_str(&if !deniable.iter().any(|n| n.boundary) {
-        fill(texts::SHIP_CAP, &[&BUILTIN_GATE_MAX_DENIES.to_string()])
+    // What holds a commit only through the rule's brake says nothing more here:
+    // the words of the brake are added to every rule.
+    message.push_str(if !deniable.iter().any(|n| n.boundary && holds(true)) {
+        ""
     } else if past_cap {
-        texts::SHIP_PAST_CAP.to_string()
+        texts::SHIP_PAST_CAP
     } else {
-        texts::SHIP_BOUNDARY.to_string()
+        texts::SHIP_BOUNDARY
     });
-    Some(message)
+    Some(message.trim_end().to_string())
 }
 
 fn check_ship_impact(
     ctx: &mut DesignCtx,
     tool: &str,
     commit: Option<&Committing>,
+    always: bool,
     effects: &mut Vec<Effect>,
 ) -> Option<String> {
-    if !ctx.has_graph || tool != "Bash" || ctx.change_impact_call_count > 0 {
+    if silent_without_graph(ctx, always) || tool != "Bash" || ctx.change_impact_call_count > 0 {
         return None;
     }
     let diff = commit?.diff.as_ref()?;
     if classify_ship_diff(diff).is_empty() {
         return None;
     }
-    if ctx.ship_impact_denies >= BUILTIN_GATE_MAX_DENIES {
+    if always && let Some(why) = no_graph(ctx) {
+        let_go(ctx, "builtin:ship-impact", why, effects);
+        return None;
+    }
+    if !always && ctx.ship_impact_denies >= BUILTIN_GATE_MAX_DENIES {
         telemetry(
             effects,
             json!({"kind": "ship.impact.bypass", "turnId": ctx.turn_id, "tool": tool,
                 "files": diff.files.len(), "changedLines": diff.changed_lines}),
         );
-        bypassed(effects, "builtin:ship-review");
+        bypassed(effects, "builtin:ship-impact");
         return None;
     }
     ctx.ship_impact_denies += 1;
     let [files, s, lines] = seals(diff);
-    Some(fill(
-        texts::IMPACT_DENY,
-        &[&files, &s, &lines, &BUILTIN_GATE_MAX_DENIES.to_string()],
-    ))
+    Some(fill(texts::IMPACT_DENY, &[&files, &s, &lines]))
 }
 
 fn check_numbered(
@@ -826,9 +877,14 @@ fn check_plan_spine(
             plural(open.len()),
             &shown,
             if open.len() > 3 { "; …" } else { "" },
-            &BUILTIN_GATE_MAX_DENIES.to_string(),
         ],
     ))
+}
+
+struct First {
+    deny: Option<FirstDeny>,
+    /// Skills it asks for that are not installed.
+    gone: Vec<String>,
 }
 
 struct FirstDeny {
@@ -894,7 +950,7 @@ fn check_skills_first(
     tool: &str,
     input: &Value,
     commit: Option<&Committing>,
-) -> Option<FirstDeny> {
+) -> Option<First> {
     let (pid, sid) = ctx.spine_session.as_ref()?;
     let mut rel = None;
     let what = if is_edit(tool) || tool == "MultiEdit" {
@@ -921,8 +977,17 @@ fn check_skills_first(
         (None, Some(files)) if !files.is_empty() => check(At::Commit(files)),
         _ => None,
     };
+    let mut gone: Vec<String> = Vec::new();
+    let owed_first = first.iter().flat_map(|f| &f.gone);
+    for n in owed_first.chain(profile.iter().flat_map(|p| &p.gone)) {
+        if !gone.contains(n) {
+            gone.push(n.clone());
+        }
+    }
+    let first = first.filter(|f| !f.missing.is_empty());
+    let profile = profile.filter(|p| !p.items.is_empty());
     if first.is_none() && profile.is_none() {
-        return None;
+        return Some(First { deny: None, gone });
     }
     let strict =
         first.as_ref().is_some_and(|f| f.strict) || profile.as_ref().is_some_and(|p| p.strict);
@@ -953,13 +1018,9 @@ fn check_skills_first(
             unique.push(n);
         }
     }
-    let tail = if strict {
-        texts::FIRST_STRICT.to_string()
-    } else {
-        fill(texts::FIRST_BRAKE, &[&BUILTIN_GATE_MAX_DENIES.to_string()])
-    };
-    Some(FirstDeny {
-        message: format!("{} {tail}", parts.join("\n\n")),
+    let tail = if strict { texts::FIRST_STRICT } else { "" };
+    let deny = Some(FirstDeny {
+        message: format!("{} {tail}", parts.join("\n\n")).trim_end().into(),
         names: unique,
         blocks: f64::max(
             first.as_ref().map_or(0.0, |f| f.blocks),
@@ -967,7 +1028,8 @@ fn check_skills_first(
         ),
         strict,
         profile: profile.is_some(),
-    })
+    });
+    Some(First { deny, gone })
 }
 
 /// The accepted rules. Returns the refusal and the rule that made it.
@@ -981,7 +1043,7 @@ fn check_practice(
     input: &Value,
     commit: Option<&Committing>,
     effects: &mut Vec<Effect>,
-) -> Option<(String, String)> {
+) -> Option<marvin_practice::Said> {
     let project_id = slugify_work_dir(&ctx.cwd);
     let turn_id = ctx.turn_id.clone();
     let has_run = |skill: &str| has_skill_run(tree, &turn_id, skill);
@@ -1059,7 +1121,7 @@ fn check_practice(
             .collect();
         ctx.pending_practice_nudge = Some(nudges.join("\n\n"));
     }
-    result.deny.map(|d| (d.rule_id, d.message))
+    result.deny
 }
 
 /// A built-in gate's refusal at the tier its row sets: `prompt` is silent,
@@ -1081,11 +1143,17 @@ fn apply_gate(
         return (true, None);
     }
     let message = gate.message.clone().filter(|m| !m.is_empty());
+    if gate.always() {
+        let message = message.unwrap_or(deny);
+        return (true, Some(format!("{message}{}", every_time(lifts(id)))));
+    }
     (true, Some(message.unwrap_or(deny)))
 }
 
 fn cap(gate: &BuiltinGate) -> u32 {
-    if gate.tier == "deny" {
+    if gate.always() {
+        u32::MAX
+    } else if gate.tier == "deny" {
         BUILTIN_GATE_MAX_DENIES
     } else {
         1
@@ -1141,17 +1209,17 @@ async fn run_design_hooks(
         }
     }
 
-    let graphify_gate = ctx.rules.builtin("builtin:graphify-first");
-    let drift_gate = ctx.rules.builtin("builtin:graph-drift-deny");
+    let graphify_gate = ctx.gate_for("builtin:graphify-first", agent);
+    let drift_gate = ctx.gate_for("builtin:graph-drift-deny", agent);
     let graphify_deny = if graphify_gate.off {
         None
     } else {
-        check_graphify_first(ctx, tool, input)
+        check_graphify_first(ctx, tool, input, graphify_gate.always())
     };
     let drift_deny = if drift_gate.off {
         None
     } else {
-        check_graph_drift_deny(ctx, tool, input)
+        check_graph_drift_deny(ctx, tool, input, drift_gate.always())
     };
 
     if let Some(deny) = drift_deny {
@@ -1162,6 +1230,10 @@ async fn run_design_hooks(
                     "novelFilesSinceGraph": ctx.novel_files_since_graph,
                     "graphCallCount": ctx.graph_call_count}),
             );
+        } else if drift_gate.always()
+            && let Some(why) = no_graph(ctx)
+        {
+            let_go(ctx, "builtin:graph-drift-deny", why, effects);
         } else if let (_, Some(out)) =
             apply_gate(ctx, "builtin:graph-drift-deny", &drift_gate, deny, effects)
         {
@@ -1173,7 +1245,11 @@ async fn run_design_hooks(
     if let Some(deny) = graphify_deny
         && !measure
     {
-        if ctx.graphify_denies >= cap(&graphify_gate) {
+        if graphify_gate.always()
+            && let Some(why) = no_graph(ctx)
+        {
+            let_go(ctx, "builtin:graphify-first", why, effects);
+        } else if ctx.graphify_denies >= cap(&graphify_gate) {
             if graphify_gate.tier == "deny" {
                 telemetry(
                     effects,
@@ -1195,7 +1271,7 @@ async fn run_design_hooks(
         }
     }
 
-    let pointer_gate = ctx.rules.builtin("builtin:graph-pointer");
+    let pointer_gate = ctx.gate("builtin:graph-pointer");
     let pointer_deny = if pointer_gate.off || graphify_denied {
         None
     } else {
@@ -1240,7 +1316,9 @@ async fn run_design_hooks(
         }
     }
 
-    if let Some(deny) = check_advisor_reconsult(ctx, tool, input) {
+    let verdict_gate = ctx.gate("builtin:advisor-verdict");
+    let heard = |deny: Option<String>| deny.filter(|_| !verdict_gate.off);
+    if let Some(deny) = heard(check_advisor_reconsult(ctx, tool, input)) {
         if measure {
             telemetry(
                 effects,
@@ -1248,11 +1326,14 @@ async fn run_design_hooks(
             );
         } else {
             ctx.advisor_reconsult_deny_fired = true;
-            return Some(deny);
+            let (_, out) = apply_gate(ctx, "builtin:advisor-verdict", &verdict_gate, deny, effects);
+            if out.is_some() {
+                return out;
+            }
         }
     }
 
-    if let Some(deny) = check_advisor_reject(ctx, tool, input) {
+    if let Some(deny) = heard(check_advisor_reject(ctx, tool, input)) {
         if measure {
             telemetry(
                 effects,
@@ -1260,11 +1341,14 @@ async fn run_design_hooks(
             );
         } else {
             ctx.advisor_reject_deny_fired = true;
-            return Some(deny);
+            let (_, out) = apply_gate(ctx, "builtin:advisor-verdict", &verdict_gate, deny, effects);
+            if out.is_some() {
+                return out;
+            }
         }
     }
 
-    let advisor_gate = ctx.rules.builtin("builtin:advisor-on-adr");
+    let advisor_gate = ctx.gate_for("builtin:advisor-on-adr", agent);
     let advisor_deny = if advisor_gate.off {
         None
     } else {
@@ -1273,7 +1357,9 @@ async fn run_design_hooks(
     if let Some(deny) = advisor_deny
         && !measure
     {
-        if ctx.advisor_adr_denies >= cap(&advisor_gate) {
+        if advisor_gate.always() && !ctx.loaded.advisor {
+            let_go(ctx, "builtin:advisor-on-adr", NO_ADVISOR, effects);
+        } else if ctx.advisor_adr_denies >= cap(&advisor_gate) {
             if advisor_gate.tier == "deny" {
                 telemetry(
                     effects,
@@ -1297,26 +1383,50 @@ async fn run_design_hooks(
         }
     }
 
-    let ship_gate = ctx.rules.builtin("builtin:ship-review");
-    if !ship_gate.off {
-        // Both are asked, so both count their refusal.
-        let review = check_ship_review(ctx, tree, tool, commit, effects);
-        let impact = check_ship_impact(ctx, tool, commit, effects);
-        let deny = match (review, impact) {
-            (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-            (a, b) => a.or(b),
-        };
-        if let Some(deny) = deny {
-            if measure {
-                telemetry(
-                    effects,
-                    json!({"kind": "ship.review.deny.measured", "turnId": turn_id, "tool": tool}),
-                );
-            } else if let (_, Some(out)) =
-                apply_gate(ctx, "builtin:ship-review", &ship_gate, deny, effects)
-            {
-                return Some(out);
+    let ship_gate = ctx.gate_for("builtin:ship-review", agent);
+    let impact_gate = ctx.gate_for("builtin:ship-impact", agent);
+    // Both are asked, so both count their refusal.
+    let review = if ship_gate.off || tool != "Bash" {
+        None
+    } else {
+        check_ship_review(ctx, tree, facts, commit, &ship_gate, effects)
+    };
+    let impact = if impact_gate.off {
+        None
+    } else {
+        check_ship_impact(ctx, tool, commit, impact_gate.always(), effects)
+    };
+    if measure && (review.is_some() || impact.is_some()) {
+        telemetry(
+            effects,
+            json!({"kind": "ship.review.deny.measured", "turnId": turn_id, "tool": tool}),
+        );
+    } else {
+        let alike = (&ship_gate.tier, &ship_gate.message, ship_gate.off)
+            == (&impact_gate.tier, &impact_gate.message, impact_gate.off);
+        let both = review.is_some() && impact.is_some();
+        let refusals = match (review, impact) {
+            // Where both work alike they speak as one.
+            (Some(a), Some(b)) if alike => {
+                vec![("builtin:ship-review", &ship_gate, format!("{a}\n\n{b}"))]
             }
+            (a, b) => {
+                let a = a.map(|a| ("builtin:ship-review", &ship_gate, a));
+                let b = b.map(|b| ("builtin:ship-impact", &impact_gate, b));
+                a.into_iter().chain(b).collect()
+            }
+        };
+        let one = refusals.len() == 1;
+        let mut said = Vec::new();
+        for (id, gate, deny) in refusals {
+            let (did, out) = apply_gate(ctx, id, gate, deny, effects);
+            if did && one && both {
+                fired(effects, "builtin:ship-impact");
+            }
+            said.extend(out);
+        }
+        if !said.is_empty() {
+            return Some(said.join("\n\n"));
         }
     }
 
@@ -1324,7 +1434,7 @@ async fn run_design_hooks(
         return Some(deny);
     }
 
-    let spine_gate = ctx.rules.builtin("builtin:plan-spine");
+    let spine_gate = ctx.gate_for("builtin:plan-spine", agent);
     let spine_deny = if spine_gate.off {
         None
     } else {
@@ -1337,7 +1447,9 @@ async fn run_design_hooks(
                 effects,
                 json!({"kind": "plan.spine.deny.measured", "turnId": turn_id, "tool": tool}),
             );
-        } else if strict && ctx.plan_spine_denies >= BUILTIN_GATE_MAX_DENIES {
+        } else if spine_gate.always() && !ctx.loaded.task_list {
+            let_go(ctx, "builtin:plan-spine", NO_TASK_LIST, effects);
+        } else if strict && ctx.plan_spine_denies >= cap(&spine_gate) {
             telemetry(
                 effects,
                 json!({"kind": "plan.spine.bypass", "turnId": turn_id,
@@ -1359,12 +1471,25 @@ async fn run_design_hooks(
         }
     }
 
-    let first_gate = ctx.rules.builtin("builtin:skills-first");
+    let first_gate = ctx.gate("builtin:skills-first");
     let first = if first_gate.off || first_gate.tier == "prompt" || agent {
         None
     } else {
         check_skills_first(ctx, facts, tool, input, commit)
     };
+    if let Some(first) = &first
+        && !first.gone.is_empty()
+        && first_gate.stops()
+        && !measure
+    {
+        let why = not_installed(&first.gone);
+        let_go(ctx, "builtin:skills-first", &why, effects);
+    }
+    let mut first = first.and_then(|f| f.deny);
+    if first.is_some() && !ctx.loaded.skills && first_gate.stops() && !measure {
+        let_go(ctx, "builtin:skills-first", NO_SKILLS, effects);
+        first = None;
+    }
     if let Some(first) = first {
         let names = first.names.join(",");
         let strict = first_gate.tier == "deny";
@@ -1409,18 +1534,29 @@ async fn run_design_hooks(
         }
     }
 
-    let (rule_id, message) = check_practice(ctx, marks, tree, facts, tool, input, commit, effects)?;
+    let said = check_practice(ctx, marks, tree, facts, tool, input, commit, effects)?;
     if measure {
         telemetry(
             effects,
             json!({"kind": "practice.rule.deny.measured", "turnId": turn_id, "tool": tool,
-                "ruleId": rule_id}),
+                "ruleId": said.rule_id}),
         );
         return None;
     }
+    let from = if said.written {
+        texts::PRACTICE_OWN
+    } else {
+        texts::PRACTICE_FOUND
+    };
+    let lifts = if said.skills.is_empty() {
+        texts::PRACTICE_ASK.to_string()
+    } else {
+        let skills: Vec<String> = said.skills.iter().map(|s| format!("`{s}`")).collect();
+        fill(texts::PRACTICE_SKILLS, &[&skills.join(" or ")])
+    };
     Some(fill(
         texts::PRACTICE_DENY,
-        &[&message, &rule_id, &PRACTICE_RULE_MAX_DENIES.to_string()],
+        &[&said.message, &said.rule_id, from, &lifts],
     ))
 }
 
@@ -1613,27 +1749,32 @@ async fn decide(
                 "sourceFilesRead": ctx.source_files_read,
                 "advisorCallCount": ctx.advisor_call_count, "rule": rule}),
         );
-        let retry = check_command_retry(ctx, &tool, &input);
-        note_bash_failure(ctx, &tool, &input);
+        let retry = if ctx.gate("builtin:command-retry").off {
+            None
+        } else {
+            check_command_retry(ctx, &tool, &input)
+        };
         return deny_output(&match retry {
             Some(retry) => format!("{retry}\n\n{deny}"),
             None => deny,
         });
     }
     let enforce = ctx.mode == Mode::Enforce;
-    let drift = if enforce {
+    let drift = if enforce && !ctx.gate("builtin:graph-drift-deny").off {
         check_graph_drift(ctx, &tool, &input)
     } else {
         None
     };
-    let retry = if enforce {
+    let retry = if enforce && !ctx.gate("builtin:command-retry").off {
         check_command_retry(ctx, &tool, &input)
     } else {
         None
     };
     record(ctx, marks, tree, &tool, &input, commit, effects);
-    if let Some(advice) = ctx.pending_practice_nudge.take().filter(|a| !a.is_empty()) {
-        return specific(&[("additionalContext", advice.into())]);
+    let mut advice = std::mem::take(&mut ctx.notes);
+    advice.extend(ctx.pending_practice_nudge.take().filter(|a| !a.is_empty()));
+    if !advice.is_empty() {
+        return specific(&[("additionalContext", advice.join("\n\n").into())]);
     }
     if let Some(advice) = retry {
         telemetry(
@@ -1688,6 +1829,9 @@ pub(crate) async fn pre(
     };
     let lock = marks.tree(&ctx.session_cwd);
     let mut tree = lock.lock().await;
+    let before = (tool == "Bash")
+        .then(|| Before::of(ctx, &tree, &Snapshot(&facts.meta)))
+        .flatten();
     let mut out = decide(
         ctx,
         marks,
@@ -1700,6 +1844,10 @@ pub(crate) async fn pre(
     )
     .await;
     drop(tree);
+    if let Some(before) = before {
+        ctx.shell_calls
+            .insert(string(event, "tool_use_id").to_string(), before);
+    }
     let grep = if ctx.mode == Mode::Off {
         None
     } else {
@@ -1775,7 +1923,7 @@ pub(crate) fn failed(ctx: &mut DesignCtx, event: &Value) {
 
 /// The files a graph answer names, kept for the pointer rule.
 pub(crate) fn note_graph_result(ctx: &mut DesignCtx, tool: &str, response: &Value) {
-    if tool != "LSP" && !tool.starts_with("mcp__marvin-graph__") {
+    if tool != "LSP" && !marvin_practice::asks_the_graph(tool) {
         return;
     }
     fn walk<'a>(v: &'a Value, depth: u32, texts: &mut Vec<&'a str>) {

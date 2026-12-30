@@ -6,17 +6,20 @@ use std::sync::Arc;
 use marvin_base::{js, json};
 use marvin_sessions::posture::{Actor, ModelCost, Patch};
 use marvin_sessions::{meta, transcript};
+use marvin_turns::answer::{AnsweredBy, Hand};
 use marvin_turns::host::BoxFuture;
+use marvin_turns::pending::{EXTERNAL, RUNTIME};
 use serde_json::{Map, Value, json};
 
 use super::{Answered, Confirmed, Deps, Outgoing, Pending, WakeFollow};
 use crate::Supervisor;
+use crate::perform::{Act, Hands, Perform, Performed, Under};
+use crate::policy::Said;
 use crate::send::Message;
-use crate::util::{ellipsis, str_of, warn};
+use crate::util::{str_of, warn};
 
 const TRANSCRIPT_TAIL_UNITS: usize = 8_000;
 const BRIEF_BYTES: u64 = 512 * 1024;
-const PLAN_UNITS: usize = 4_000;
 
 pub struct Live {
     pub supervisor: Arc<Supervisor>,
@@ -43,11 +46,58 @@ impl Live {
             .filter(|m| !json::truthy(m.get("closedAt")))
             .collect()
     }
+}
 
-    async fn git(&self, args: &[&str]) -> Option<String> {
-        let trees = &self.supervisor.followups.trees;
-        let out = trees.git().read_or(&self.work_dir, args, "").await;
-        Some(js::trim(&out).to_string()).filter(|o| !o.is_empty())
+fn said(record: &Value, text: &str) -> Said {
+    Said {
+        at: str_of(record, "at").into(),
+        text: str_of(record, text).into(),
+        external: record["author"] == EXTERNAL,
+    }
+}
+
+impl Supervisor {
+    /// The lines of a tab's messages at the start of its transcript. One that
+    /// is too long to be read whole is cut.
+    fn first_messages(&self, project: &str, session: &str) -> Option<Vec<String>> {
+        use std::io::Read;
+        let path = self
+            .data
+            .sessions_dir(project)?
+            .join(format!("{session}.jsonl"));
+        if !marvin_base::paths::is_safe_id(session) {
+            return None;
+        }
+        let mut head = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(BRIEF_BYTES)
+            .read_to_end(&mut head)
+            .ok()?;
+        let head = String::from_utf8_lossy(&head);
+        let lines = head.split('\n').filter(|l| l.contains("\"turn.user\""));
+        Some(lines.map(str::to_string).collect())
+    }
+
+    /// The first message of a tab that the supervisor did not write.
+    pub(crate) fn brief(&self, project: &str, session: &str) -> Option<Said> {
+        self.first_messages(project, session)?
+            .iter()
+            .filter_map(|l| json::parse(l))
+            .find(|t| {
+                t["type"] == "turn.user" && t["author"] != "supervisor" && t["message"].is_string()
+            })
+            .map(|t| said(&t, "message"))
+    }
+
+    /// Whether the user began this tab. What cannot be read is not the user's:
+    /// another program chooses how long its message is.
+    pub(crate) fn begun_by_user(&self, project: &str, session: &str) -> bool {
+        let lines = self.first_messages(project, session).unwrap_or_default();
+        let first = lines.first().and_then(|l| json::parse(l));
+        first.is_some_and(|t| {
+            t["type"] == "turn.user" && t["author"].is_null() && t["message"].is_string()
+        })
     }
 }
 
@@ -58,6 +108,10 @@ fn render_tail(turns: &[Value]) -> String {
         if t["type"] == "turn.user" {
             let who = if t["author"] == "supervisor" {
                 "supervisor (you, earlier — not the user)"
+            } else if t["author"] == EXTERNAL {
+                "another program (not the user)"
+            } else if t["author"] == RUNTIME {
+                "MARVIN (scheduled by the tab or started again, not the user)"
             } else {
                 "user"
             };
@@ -127,6 +181,16 @@ impl Deps for Live {
             rule,
             input: engine.confirms.original_input(turn, tool_use)?,
             user_only: engine.is_user_only_confirm(turn, tool_use),
+            foreign: engine.confirms.from_foreign_server(turn, tool_use),
+        })
+    }
+
+    fn reviewed(&self, mut row: Value) -> BoxFuture<'_, Value> {
+        Box::pin(async move {
+            let s = &self.supervisor;
+            s.note_reviews(&self.project, &self.work_dir, &mut row)
+                .await;
+            row
         })
     }
 
@@ -145,43 +209,20 @@ impl Deps for Live {
             .unwrap_or_default()
     }
 
-    /// The tab's first message that was not the supervisor's.
-    fn brief(&self, session: &str) -> Option<String> {
-        use std::io::Read;
-        let path = self
-            .supervisor
-            .data
-            .sessions_dir(&self.project)?
-            .join(format!("{session}.jsonl"));
-        if !marvin_base::paths::is_safe_id(session) {
-            return None;
-        }
-        let mut head = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(BRIEF_BYTES)
-            .read_to_end(&mut head)
-            .ok()?;
-        String::from_utf8_lossy(&head)
-            .split('\n')
-            .filter(|l| l.contains("\"turn.user\""))
-            .filter_map(json::parse)
-            .find(|t| {
-                t["type"] == "turn.user" && t["author"] != "supervisor" && t["message"].is_string()
-            })
-            .and_then(|t| t["message"].as_str().map(str::to_string))
+    fn brief(&self, session: &str) -> Option<Said> {
+        self.supervisor.brief(&self.project, session)
     }
 
     fn tab_started_at(&self, session: &str) -> Option<i64> {
         js::date_parse(&self.meta_text(session, "createdAt")?)
     }
 
+    fn last_message(&self, session: &str) -> String {
+        self.supervisor.last_message(&self.project, session)
+    }
+
     fn plan_text(&self, session: &str) -> String {
-        marvin_notes::plans::state::read_plan_state(&self.supervisor.data, &self.project, session)
-            .ok()
-            .filter(|state| json::truthy(Some(state)))
-            .map(|state| ellipsis(&json::stringify_indent(&state, 1), PLAN_UNITS))
-            .unwrap_or_default()
+        self.supervisor.whole_plan(&self.project, session)
     }
 
     fn model_costs(&self) -> BoxFuture<'_, HashMap<String, ModelCost>> {
@@ -230,13 +271,7 @@ impl Deps for Live {
     }
 
     fn model_label(&self, model: &str) -> BoxFuture<'_, String> {
-        // The app's catalogue names the model; without it the id stands.
-        let shown = (self.supervisor.model_info)();
-        let label = if shown["resolved"] == model {
-            shown["label"].as_str().unwrap_or(model).to_string()
-        } else {
-            model.to_string()
-        };
+        let label = self.supervisor.model_label(model);
         Box::pin(async move { label })
     }
 
@@ -264,55 +299,22 @@ impl Deps for Live {
 
     fn preview(&self, slugs: Option<Vec<String>>) -> BoxFuture<'_, Value> {
         Box::pin(async move {
-            let trees = &self.supervisor.followups.trees;
-            let Ok(p) = trees
-                .preview_integration(&self.work_dir, slugs.as_deref(), false)
+            self.supervisor
+                .integration_preview(&self.work_dir, slugs.as_deref())
                 .await
-            else {
-                return Value::Null;
-            };
-            let rows = p["rows"].as_array().cloned().unwrap_or_default();
-            if p["previewAvailable"] != true || rows.is_empty() {
-                return Value::Null;
-            }
-            let any = |v: &str| rows.iter().any(|r| r["verdict"] == v);
-            let number = |r: &Value, key: &str| r[key].as_i64().unwrap_or(0);
-            let behind = rows
-                .iter()
-                .map(|r| number(r, "behind"))
-                .max()
-                .unwrap_or(0)
-                .max(0);
-            let verdict = if any("conflict") {
-                "conflict"
-            } else if any("unknown") {
-                "unknown"
-            } else if behind > 0 {
-                "behind"
-            } else {
-                "clean"
-            };
-            let mut files: Vec<&Value> = Vec::new();
-            for f in rows
-                .iter()
-                .flat_map(|r| r["conflicts"].as_array().into_iter().flatten())
-            {
-                if !files.contains(&f) {
-                    files.push(f);
+        })
+    }
+
+    fn seen(&self, act: Value) -> BoxFuture<'_, Value> {
+        Box::pin(async move {
+            match self.supervisor.seen_for(&self.work_dir, &act).await {
+                Ok(seen) => seen.map_or(Value::Null, |s| s.value()),
+                // The click finds nothing to compare and asks again.
+                Err(why) => {
+                    crate::util::warn(&format!("[supervisor] commits not read for a card: {why}"));
+                    Value::Null
                 }
             }
-            let mut out = json!({"kind": "merge-tree", "verdict": verdict});
-            if behind > 0 {
-                out["behind"] = behind.into();
-            }
-            out["added"] = rows.iter().map(|r| number(r, "added")).sum::<i64>().into();
-            out["removed"] = rows
-                .iter()
-                .map(|r| number(r, "removed"))
-                .sum::<i64>()
-                .into();
-            out["conflictFiles"] = files.into_iter().cloned().collect();
-            out
         })
     }
 
@@ -332,9 +334,9 @@ impl Deps for Live {
         })
     }
 
-    fn user_request(&self, id: &str) -> Option<(String, String)> {
+    fn message(&self, id: &str) -> Option<Said> {
         let m = self.supervisor.get_user_message(&self.project, id)?;
-        Some((str_of(&m, "at").into(), str_of(&m, "text").into()))
+        Some(said(&m, "text"))
     }
 
     fn new_tab_base(&self) -> BoxFuture<'_, Option<Value>> {
@@ -358,9 +360,9 @@ impl Deps for Live {
             };
             recent.sort_by(|a, b| js::locale_compare(&updated(b), &updated(a)));
             let posture = recent.first()?.get("posture")?.clone();
-            Some(json!({"posture": posture,
-                "baseRef": self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await,
-                "baseSha": self.git(&["rev-parse", "HEAD"]).await}))
+            let mut base = self.supervisor.tree_base(&self.work_dir).await;
+            base["posture"] = posture;
+            Some(base)
         })
     }
 
@@ -406,9 +408,10 @@ impl Deps for Live {
                 &a.tool_use,
                 &a.answers,
                 &a.other,
-                true,
+                AnsweredBy::Supervisor,
                 Some(a.grounds.into()),
                 Some(&a.ledger_id),
+                None,
             )
             .map(|_| ())
             .map_err(|r| r.error)
@@ -465,10 +468,25 @@ impl Deps for Live {
                 &c.tool_use,
                 c.allow,
                 c.message.as_deref(),
-                true,
+                AnsweredBy::Supervisor,
                 Some(c.grounds.into()),
                 Some(&c.ledger_id),
+                None,
             )
             .map_err(|f| f.error)
+    }
+
+    fn perform(&self, act: Act, under: Under) -> BoxFuture<'_, Performed> {
+        Box::pin(async move {
+            let hands = Hands {
+                supervisor: self.supervisor.clone(),
+                project: self.project.clone(),
+                work_dir: self.work_dir.clone(),
+                token: self.supervisor.followups.supervisor.current_token(),
+                hand: Hand::Unkeyed,
+                under: Some(under),
+            };
+            hands.perform(act).await
+        })
     }
 }

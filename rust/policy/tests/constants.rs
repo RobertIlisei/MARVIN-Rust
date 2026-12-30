@@ -10,7 +10,7 @@ use marvin_policy::fs_constants::{
 use marvin_policy::gate::{
     HARMLESS_BUILTIN_TOOLS, MAIN_DISALLOWED_TOOLS, OUTWARD_BUILTIN_TOOLS, SHELL_BUILTIN_TOOLS,
 };
-use marvin_policy::policy::KNOWN_TOOL_NAMES;
+use marvin_policy::policy::{KNOWN_TOOL_NAMES, marvin_tool_refusal};
 
 #[test]
 fn ignore_dir_names_includes_core_build_and_cache_dirs() {
@@ -235,4 +235,60 @@ fn the_readers_list_covers_the_write_policys_and_is_one_rule_per_name() {
     let deny = secret_read_deny();
     assert_eq!(deny.len(), SECRET_READ_GLOBS.len());
     assert!(deny.contains(&"Read(**/*.key)".to_string()));
+}
+
+/// Tools the program can offer that its SDK's list leaves out.
+#[test]
+fn a_builtin_outside_the_list_is_never_allowed_by_default() {
+    use marvin_policy::PolicyEnv;
+    use marvin_policy::containment::Decision;
+    use marvin_policy::gate::{ClassifyOptions, classify_tool_call};
+    let env = PolicyEnv::from_process();
+    let input = serde_json::json!({});
+    let ask =
+        |name: &str, options: &ClassifyOptions| classify_tool_call(&env, name, &input, options);
+    let main = ClassifyOptions::default();
+    for name in ["CodeHost", "McpEvents"] {
+        assert_eq!(ask(name, &main).decision, Decision::Confirm, "{name}");
+    }
+    let unknown = ask("REPL", &main);
+    assert_eq!(unknown.decision, Decision::Confirm);
+    assert_eq!(unknown.telemetry[0]["kind"], "gate.unknown_tool");
+    assert_eq!(unknown.telemetry[0]["tool"], "REPL");
+    let sub = ClassifyOptions {
+        agent_id: Some("a-1"),
+        ..ClassifyOptions::default()
+    };
+    assert_eq!(ask("REPL", &sub).decision, Decision::Deny);
+    let read_only = ClassifyOptions {
+        read_only: true,
+        ..ClassifyOptions::default()
+    };
+    assert_eq!(ask("REPL", &read_only).decision, Decision::Deny);
+    for name in HARMLESS_BUILTIN_TOOLS {
+        assert_eq!(ask(name, &main).decision, Decision::Allow, "{name}");
+        assert!(ask(name, &main).telemetry.is_empty(), "{name}");
+    }
+    for name in MAIN_DISALLOWED_TOOLS {
+        for (options, agent) in [(&main, false), (&read_only, false), (&sub, true)] {
+            let refused = ask(name, options);
+            assert_eq!(refused.decision, Decision::Deny, "{name}");
+            assert!(refused.telemetry.is_empty(), "{name}: told as unknown");
+            let reason = refused.reason;
+            assert!(reason.contains("not offered in MARVIN, so it was not run. "));
+            // What it names instead is something this caller may use.
+            for own in ["schedule_wakeup", "run_background_job", "worktree_create"] {
+                let own = format!("mcp__marvin-control__{own}");
+                let usable = marvin_tool_refusal(&own, options.agent_id, options.read_only);
+                assert!(
+                    !reason.contains(&own) || usable.is_none(),
+                    "{name}: {reason}"
+                );
+            }
+            if ["Yield", "ScheduleWakeup"].contains(name) {
+                assert_eq!(reason.contains("schedule_wakeup"), !agent, "{reason}");
+                assert_eq!(reason.contains("your report"), agent, "{reason}");
+            }
+        }
+    }
 }

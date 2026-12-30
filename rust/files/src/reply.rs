@@ -3,6 +3,8 @@
 use marvin_base::json;
 use serde_json::{Value, json};
 
+pub const WENT_WRONG: &str = "Something went wrong inside MARVIN, so there is no answer. Try again. If it stays, restart MARVIN.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub status: u16,
@@ -34,9 +36,9 @@ impl Reply {
         Reply::json(status, &json!({ "error": error }))
     }
 
-    /// What a throw in the original comes out as.
+    /// A fault nobody expected: what went wrong is unknown, that it did is said.
     pub fn thrown() -> Self {
-        Reply::new(500, Vec::new())
+        Reply::error(500, WENT_WRONG)
     }
 
     pub fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {

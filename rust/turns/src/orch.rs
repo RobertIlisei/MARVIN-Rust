@@ -13,10 +13,11 @@ use marvin_sessions::transcript::append_session_turn;
 use marvin_sessions::wait_stretch;
 use serde_json::{Map, Value, json};
 
+use crate::confirms::CardSummary;
 use crate::engine::{Engine, lock};
 use crate::host::{BoxFuture, RunInput, RunResult, StartTurn, TurnDone, TurnHost, WakeupRecord};
 use crate::registry::{Event, Kind, LiveTurn, NewTurn, SUPERVISOR_CANCEL_MESSAGE, Terminal};
-use crate::supervisor::TouchBy;
+use crate::supervisor::{Marks, TouchBy};
 use crate::turn_input::TurnInput;
 use crate::{effort, pending, telemetry, transient};
 
@@ -234,10 +235,23 @@ impl TurnHost for Host {
             &event,
             js::now_ms(),
         );
+        let context =
+            lock(&self.engine.contexts).note_event(&self.turn.session, &self.turn.turn, &event);
         self.engine
             .turns
             .emit(&self.turn, "cli.event", Arc::new(event));
         self.activity(change);
+        if let Some(context) = context {
+            self.engine.turns.announce(Event {
+                name: "session.context",
+                data: Arc::new(json!({
+                    "marvinSessionId": self.turn.session,
+                    "projectId": self.turn.project,
+                    "turnId": self.turn.turn,
+                    "context": context,
+                })),
+            });
+        }
     }
 
     fn confirm_request(&self, payload: Value) {
@@ -263,15 +277,19 @@ impl TurnHost for Host {
                     .confirms
                     .attach_payload(&turn.turn, &tool_use, payload);
             });
+        // The card as the sessions feed shows it, so that a reader needs no
+        // second request before it can offer an answer.
+        let open = self.engine.confirms.open(&turn.turn);
+        let row = open.iter().find(|c| c.tool_use == tool_use);
+        let mut data = row.map_or_else(
+            || json!({"turnId": turn.turn, "toolUseId": tool_use, "toolName": tool_name, "whole": false}),
+            CardSummary::to_json,
+        );
+        data["marvinSessionId"] = turn.session.as_str().into();
+        data["projectId"] = turn.project.as_str().into();
         self.engine.turns.announce(Event {
             name: "confirm.pending",
-            data: Arc::new(json!({
-                "marvinSessionId": turn.session,
-                "projectId": turn.project,
-                "turnId": turn.turn,
-                "toolUseId": tool_use,
-                "toolName": tool_name,
-            })),
+            data: Arc::new(data),
         });
     }
 
@@ -294,8 +312,13 @@ pub fn started_record(payload: &Value) -> Value {
     Value::Object(record)
 }
 
-pub fn user_record(message: &str) -> Value {
-    json!({"type": "turn.user", "at": js::now_iso(), "message": message})
+/// `external`: the words are another program's, not the user's.
+pub fn user_record(message: &str, external: bool) -> Value {
+    let mut record = json!({"type": "turn.user", "at": js::now_iso(), "message": message});
+    if external {
+        record["author"] = pending::EXTERNAL.into();
+    }
+    record
 }
 
 fn meta_text<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -519,6 +542,10 @@ impl Engine {
         if let Some(effort) = &params.advisor_thinking_mode {
             request["advisorThinkingMode"] = effort.clone().into();
         }
+        let marks = self.marks(&turn.project, &turn.session, &turn.turn);
+        for (key, value) in marks.record() {
+            request[key] = value;
+        }
         match self.parts.followups.schedule(request) {
             Ok(()) => note("scheduled", format!("{} in {delay}s", verdict.reason)),
             Err(why) => note("schedule-failed", why),
@@ -537,12 +564,18 @@ impl Engine {
 
     async fn run_turn(self: Arc<Self>, turn: Arc<LiveTurn>, params: TurnParams) {
         let input = Arc::new(TurnInput::default());
-        let into = input.clone();
-        turn.set_inject(Some(Box::new(move |text| into.push(text))));
+        turn.set_input(Some(input.clone()));
 
         let change =
             lock(&self.activities).set(&turn.session, &turn.turn, "thinking", None, js::now_ms());
         self.announce_activity(&turn, change);
+        let kept = self.meta(&turn.project, &turn.session);
+        lock(&self.contexts).start(
+            &turn.session,
+            &turn.turn,
+            &params.model,
+            kept.as_ref().and_then(|m| m.get("context")),
+        );
         let refused = self
             .parts
             .runner
@@ -558,6 +591,9 @@ impl Engine {
                 .refresh_tab_graph(work_dir, &params.cwd, "turn-start");
         }
         self.note_start(&turn);
+        if turn.external {
+            self.note_external_turn(&turn);
+        }
         let context = self.turn_context(&turn, &params);
 
         let host = Arc::new(Host {
@@ -625,25 +661,34 @@ impl Engine {
                 .around
                 .refresh_tab_graph(work_dir, &params.cwd, "turn-end");
         }
-        turn.set_inject(None);
+        turn.set_input(None);
         input.close();
         lock(&self.activities).clear(&turn.session);
         for text in input.drain_unconsumed() {
-            if let Err(why) =
-                self.pending
-                    .enqueue(&turn.project, &turn.session, &text, js::now_ms(), false)
-            {
+            let external = turn.is_external(&text);
+            let kept = self.pending.enqueue_from(
+                &turn.project,
+                &turn.session,
+                &text,
+                js::now_ms(),
+                false,
+                external,
+            );
+            if let Err(why) = kept {
                 telemetry::warn(&format!(
                     "[turn] a message could not be queued again: {why}"
                 ));
             }
         }
 
+        self.keep_marks(&turn);
+
         if result.ok {
             self.completed(&turn, &params, result).await;
         } else {
             self.failed(&turn, &params, result, stopped).await;
         }
+        lock(&self.contexts).finish(&turn.session, &turn.turn);
         if !self.turns.get(&turn.session).is_some_and(|t| !t.ended()) {
             self.parts.trees.turn_over(&turn.project, &turn.session);
         }
@@ -671,6 +716,13 @@ impl Engine {
             payload["cancelledBy"] = "supervisor".into();
         }
         let mut record = json!({"type": "turn.error", "at": js::now_iso(), "error": error});
+        if let Some(author) = turn.author() {
+            record["author"] = author.into();
+        }
+        if let Some(code) = result.code {
+            payload["code"] = code.into();
+            record["code"] = code.into();
+        }
         if failure.interrupted {
             for target in [&mut payload, &mut record] {
                 target["interrupted"] = true.into();
@@ -702,15 +754,17 @@ impl Engine {
             last["stoppedBy"] = "supervisor".into();
         }
         last["error"] = js::slice_to(&error, 200).into();
+        let context = lock(&self.contexts).kept(session, &turn.turn);
         meta::with_meta_lock(project, session, || {
             let held = self
                 .meta(project, session)
                 .and_then(|m| m.get("failedTurnsInARow").and_then(Value::as_u64));
             let failed = meta::next_failed_turns_in_a_row(held, outcome);
-            let patch = [
+            let mut patch = vec![
                 ("lastTurn", Some(last)),
                 ("failedTurnsInARow", failed.map(Into::into)),
             ];
+            patch.extend(context.map(|c| ("context", Some(c))));
             let _ = meta::update_held(&self.data, project, session, &patch, js::now_ms());
         });
         if turn.by_supervisor {
@@ -757,6 +811,8 @@ impl Engine {
         });
         let now = js::now_ms();
         let mut patch = vec![("lastTurn", Some(last)), ("failedTurnsInARow", None)];
+        let context = lock(&self.contexts).kept(session, &turn.turn);
+        patch.extend(context.map(|c| ("context", Some(c))));
         if let Some(at) = meta::scope_met_at_end(result.scope_met, now) {
             patch.push(("scopeMetAt", Some(at.into())));
         }
@@ -767,7 +823,7 @@ impl Engine {
             scope_met: result.scope_met,
             waiting_on_own: self.parts.followups.waiting(session),
             chain_cap: result.chain_cap.clone(),
-            prose_question_off: self.parts.around.prose_question_off(),
+            prose_question_off: self.parts.around.prose_question_off(project),
         });
         patch.extend(meta::attention_at_end(raised.as_ref(), now).unwrap_or_default());
         self.patch_meta(project, session, &patch);
@@ -827,6 +883,15 @@ impl Engine {
         }));
     }
 
+    /// A tab without a model of its own runs on the default one.
+    async fn or_default(&self, model: &str) -> String {
+        if model.is_empty() {
+            self.parts.around.default_model().await
+        } else {
+            model.to_string()
+        }
+    }
+
     fn drain_queued(self: &Arc<Self>, turn: Arc<LiveTurn>, params: TurnParams) {
         if self.stopping() || self.pending.list(&turn.project, &turn.session).is_empty() {
             return;
@@ -857,8 +922,9 @@ impl Engine {
             let over = api_posture_hold(tab.as_ref(), acked);
             let costs = self.parts.around.model_costs().await;
             let lookup = lookup_in(costs.into_iter().collect());
+            let armed = self.or_default(&prev.model).await;
             let posture = scheduled_turn_posture(
-                &prev.model,
+                &armed,
                 &prev.permission_strategy,
                 &prev.thinking_mode,
                 prev.mode.as_deref(),
@@ -877,6 +943,11 @@ impl Engine {
             let Some(message) = pending::render_prompt(&messages, js::now_ms()) else {
                 return;
             };
+            // One message of several is enough: they become one text.
+            let external = messages.iter().any(|m| m.external);
+            let touched = external
+                .then(|| self.last_touch(&project, &session))
+                .flatten();
             telemetry::log(json!({"kind": "turn.queue.drain", "projectId": project}));
             let turn = self.turns.register(NewTurn {
                 turn: uuid::Uuid::new_v4().to_string(),
@@ -884,8 +955,12 @@ impl Engine {
                 project: project.clone(),
                 kind: Kind::Human,
                 by_supervisor: false,
+                external,
             });
-            if let Err(why) = self.append(&project, &session, &user_record(&message)) {
+            if let Some(by) = touched {
+                self.mark_turn_touched(&project, &session, &turn.turn, by);
+            }
+            if let Err(why) = self.append(&project, &session, &user_record(&message, external)) {
                 telemetry::warn(&format!(
                     "[turn] a queued message could not be recorded: {why}"
                 ));
@@ -1036,6 +1111,9 @@ impl Engine {
             .await;
         let resume = self.sdk_session(&project, &session);
         let costs = self.parts.around.model_costs().await;
+        let armed_model = self
+            .or_default(record.text("model").unwrap_or_default())
+            .await;
 
         let held = self.hold_session(&session).await;
         if self.stopping()
@@ -1046,7 +1124,17 @@ impl Engine {
         {
             return None;
         }
-        let mut user = user_record(&message);
+        // The supervisor's own message is its own, whatever came before.
+        let marks = if by_supervisor {
+            Marks {
+                touched: Some(TouchBy::Message),
+                external: false,
+            }
+        } else {
+            self.marks_of(&project, &session, &record)
+        };
+        let mut user = user_record(&message, false);
+        user["author"] = pending::RUNTIME.into();
         if by_supervisor {
             user["author"] = "supervisor".into();
             if let Some(mark) = record
@@ -1069,20 +1157,14 @@ impl Engine {
             project: project.clone(),
             kind: Kind::Machine,
             by_supervisor,
+            external: marks.external,
         });
         let (engine, armed, started_at) = (self.clone(), record.clone(), turn.started_at);
         turn.set_on_preempted(Box::new(move || {
             engine.parts.followups.rearm_preempted(&armed, started_at);
         }));
         self.parts.followups.note_machine_turn(&session);
-        let inherited = record.text("supervisorTouched");
-        if by_supervisor || inherited.is_some_and(|by| !by.is_empty()) {
-            let by = match inherited {
-                _ if by_supervisor => TouchBy::Message,
-                Some("answer") => TouchBy::Answer,
-                Some("confirm") => TouchBy::Confirm,
-                _ => TouchBy::Message,
-            };
+        if let Some(by) = marks.touched {
             self.mark_turn_touched(&project, &session, &turn.turn, by);
         }
         let tab = self.meta(&project, &session);
@@ -1093,7 +1175,7 @@ impl Engine {
         let over = api_posture_hold(tab.as_ref(), acked);
         let lookup = lookup_in(costs.into_iter().collect());
         let posture = scheduled_turn_posture(
-            record.text("model").unwrap_or_default(),
+            &armed_model,
             record.text("permissionStrategy").unwrap_or_default(),
             record.text("thinkingMode").unwrap_or_default(),
             record.text("mode"),

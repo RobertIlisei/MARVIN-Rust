@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
+use crate::stop::{self, Group};
+
 pub const MAX_GIT: usize = 2;
 /// For what the original runs with no time limit of its own.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -105,10 +107,24 @@ impl Git {
         opts: Opts<'_>,
         slot: bool,
     ) -> Result<Output, GitFail> {
-        let _slot = if slot {
-            self.slots.clone().acquire_owned().await.ok()
-        } else {
-            None
+        // Set while someone may stop this program (ADR-0151).
+        let mut scope = stop::current();
+        let ended = || GitFail {
+            message: format!("stopped: {label}"),
+            signal: Some(nix::sys::signal::Signal::SIGTERM as i32),
+            ..GitFail::default()
+        };
+        let slots = async {
+            if slot {
+                self.slots.clone().acquire_owned().await.ok()
+            } else {
+                None
+            }
+        };
+        let _slot = tokio::select! {
+            biased;
+            () = over(&mut scope) => return Err(ended()),
+            held = slots => held,
         };
         for name in opts.env_remove {
             command.env_remove(name);
@@ -123,6 +139,9 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if scope.is_some() {
+            command.process_group(0);
+        }
         let fail = |stdout: String, stderr: String, timed_out: bool| GitFail {
             // As `execFileSync` words it.
             message: if stderr.is_empty() {
@@ -140,6 +159,7 @@ impl Git {
             message: format!("spawn {label}: {e}"),
             ..GitFail::default()
         })?;
+        let mut group = Group::led_by(child.id().filter(|_| scope.is_some()));
         let stdin = child.stdin.take();
         let out = tokio::spawn(read_capped(child.stdout.take()));
         let err = tokio::spawn(read_capped(child.stderr.take()));
@@ -153,19 +173,42 @@ impl Git {
         });
         let limit = opts.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let abort = (out.abort_handle(), err.abort_handle(), feed.abort_handle());
-        let done = tokio::time::timeout(limit, async {
-            let status = child.wait().await;
-            (status, out.await, err.await)
-        })
-        .await;
-        let Ok((status, out, err)) = done else {
-            let _ = child.start_kill();
-            // What the program left running keeps the pipes: do not wait.
-            abort.0.abort();
-            abort.1.abort();
-            abort.2.abort();
-            let _ = child.wait().await;
-            return Err(fail(String::new(), String::new(), true));
+        let done = {
+            let finish = async {
+                let status = child.wait().await;
+                (status, out.await, err.await)
+            };
+            tokio::select! {
+                biased;
+                done = finish => Ok(done),
+                () = over(&mut scope) => Err(true),
+                () = tokio::time::sleep(limit) => Err(false),
+            }
+        };
+        let (status, out, err) = match done {
+            Ok(done) => {
+                group.done();
+                done
+            }
+            Err(stopped) => {
+                if stopped {
+                    group.end().await;
+                } else {
+                    group.kill();
+                }
+                let _ = child.start_kill();
+                // What the program left running keeps the pipes: do not wait.
+                abort.0.abort();
+                abort.1.abort();
+                abort.2.abort();
+                let _ = child.wait().await;
+                group.done();
+                return Err(if stopped {
+                    ended()
+                } else {
+                    fail(String::new(), String::new(), true)
+                });
+            }
         };
         let (stdout, stdout_over) = out.unwrap_or_default();
         let (stderr, stderr_over) = err.unwrap_or_default();
@@ -264,6 +307,13 @@ pub(crate) fn nul_fields(out: &[u8]) -> Vec<String> {
 /// move under both names.
 pub fn status_path(field: &str) -> &str {
     field.get(3..).unwrap_or("")
+}
+
+async fn over(scope: &mut Option<stop::Scope>) {
+    match scope {
+        Some(scope) => scope.over().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {

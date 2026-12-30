@@ -1,54 +1,40 @@
-# ADR-0089 — Trust the vault server, keep consent on the one tool that writes to the user's repo
+# ADR-0089 — Setting up the vault needs consent although the server is trusted
 
-- **Status:** Accepted
-- **Date:** 2026-08-30
-- **Related:** [ADR-0065](./0065-obsidian-vault-project-as-vault.md) (the vault integration), [ADR-0053](./0053-plugins-as-local-plugin-loader.md) (the MCP trust inversion)
+**Status:** Accepted · **Date:** 2026-08-30
 
 ## Context
 
-Found while regression-testing [ADR-0088](./0088-rename-canary-for-the-dispatch-tool.md):
-`mcp__marvin-obsidian__` is registered as an in-process server in
-`sdk-runner.ts` but was **absent from `TRUSTED_INPROCESS_MCP_PREFIXES`**. The
-list's own comment says "keep in lockstep with the `mcpServers` MARVIN
-registers in `sdk-runner.ts`", so this is a lockstep failure: every vault call
-was confirm-gated as though it came from an untrusted third-party plugin.
+Tools of MARVIN's own servers run without a question, because they only touch what is MARVIN's. The vault server is one of them, and reading the state of the vault is harmless. Setting the vault up is different: it writes `.obsidian/` and `MARVIN.md` into the user's repository.
 
-Adding the prefix is not the whole answer. The list is documented as trusted
-**read-only** servers, and while `marvin-memory` and `marvin-backlog` do write,
-they write only under `.marvin/` — a directory MARVIN owns. `obsidian_init`
-writes `.obsidian/` into the **user's repository**, and ADR-0065 is explicit:
-
-> Writing config into someone's repository as a side effect of a turn is not
-> ours to do, and `personality.ts` says so as a MUST NOT.
-
-A blanket trust entry would silently convert that documented opt-in into an
-auto-allow — fixing a papercut by deleting a consent gate.
+Taking the whole server out of the trusted set would ask about the harmless tool as well. Trusting it as a whole would let the other one write without a question.
 
 ## Decision
 
-Add `mcp__marvin-obsidian__` to the trusted prefixes, **and** introduce
-`TRUSTED_MCP_CONFIRM_EXCEPTIONS` holding exactly one entry:
-`mcp__marvin-obsidian__obsidian_init`.
+1. **`marvin-obsidian` is one of the trusted servers**, with `marvin-graph`, `marvin-memory`, `marvin-backlog` and `marvin-control`. `obsidian_status` runs without a question.
+2. **`obsidian_init` is an exception: the gate says `confirm`.** Exceptions are a list next to the list of trusted servers. A tool of MARVIN's own that writes outside MARVIN's files belongs on it.
+3. **What `confirm` means in each mode:**
 
-- `obsidian_status` — read-only inspection — takes the fast path, as the other
-  trusted read tools do.
-- `obsidian_init` — writes `.obsidian/`, `MARVIN.md` and the note families —
-  still resolves to `confirm`, preserving ADR-0065's opt-in.
+| Mode or caller | `obsidian_init` |
+|---|---|
+| `gated` | a card asks the user |
+| `auto` and `full` | runs, and the bypass is written into the log |
+| Ask and Plan | denied |
+| subagent | denied; the advisor and the scout do not get the server at all |
 
-The exception set exists because "trusted server" and "every tool on it is
-safe to auto-run" are different claims, and the code previously had no way to
-say the first without implying the second.
+4. **Trust goes by where the server comes from, not by its name.** A foreign server that calls itself `marvin-obsidian` gets a `confirm` for every tool ([ADR-0117](./0117-mcp-trust-by-provenance.md)).
 
 ## Consequences
 
-- Vault status checks stop prompting; the one destructive-ish call still does.
-- A future in-process server with a mixed tool set has somewhere to express it.
-- The list's lockstep comment is now load-bearing rather than aspirational —
-  worth a test if a fifth server lands.
+- In `auto`, the default, no card appears. What keeps the vault from being set up unasked is then the instruction in the prompt ([ADR-0065](./0065-obsidian-vault-project-as-vault.md)).
+- The text on the card is the general one for foreign servers. It speaks of browser state and the network and not of files in the repository.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `mcp__marvin-obsidian__` trusted; `obsidian_init` excepted to `confirm`
-- [x] The other four servers and all external servers unchanged, test-pinned
-- [ ] Not in scope: a lockstep test between `sdk-runner`'s `mcpServers` and the
-      prefix list; reading the user's own notes (ADR-0065 forbids it)
+- `rust/policy/src/policy.rs`: `TRUSTED_INPROCESS_MCP_PREFIXES`, `TRUSTED_MCP_CONFIRM_EXCEPTIONS`, `mcp_tool_policy`; `rust/policy/src/gate.rs`: `classify`.
+- `rust/runner/src/gate.rs`: `ladder`, what each mode does with a `confirm`; `rust/runner/src/agents.json`: the servers that the subagents do not get.
+- Tests: `rust/policy/tests/originals.rs` and `rust/policy/tests/marvin_tools.rs`.
+
+## Alternatives not taken
+
+- Leave the server out of the trusted set: every look at the vault would ask.
+- Let the tool ask by itself: consent belongs to the gate, which the user sees and which every caller passes.

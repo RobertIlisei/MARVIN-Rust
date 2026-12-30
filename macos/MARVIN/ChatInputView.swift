@@ -90,6 +90,8 @@ import UniformTypeIdentifiers
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = ChatNSTextView.scrollableTextView()
         let textView = scrollView.documentView as! ChatNSTextView
+        // With "Show scroll bars: Always", or a mouse, an empty box had a grey track.
+        scrollView.autohidesScrollers = true
         if transparent {
             scrollView.drawsBackground = false
             textView.drawsBackground = false
@@ -163,7 +165,7 @@ import UniformTypeIdentifiers
         let range = NSRange(location: 0, length: token.count + 1)
         lm.addTemporaryAttributes(
             [
-                .foregroundColor: NSColor.controlAccentColor,
+                .foregroundColor: MarvinTheme.accentTextNSColor,
                 .font: NSFont.monospacedSystemFont(
                     ofSize: NSFont.systemFontSize,
                     weight: .semibold
@@ -504,6 +506,7 @@ final class ChatNSTextView: NSTextView {
     /// closed the composer behaves exactly as it did before.
     @Environment(MarvinBridge.self) private var bridge
     @State private var slash = SlashCommandModel()
+    @State private var isNarrow = false
     /// Distance from the top of the window to the top of the input bar —
     /// measured live, so the popup shrinks as the window does instead of
     /// spilling over the transcript.
@@ -684,74 +687,89 @@ final class ChatNSTextView: NSTextView {
                 handleDroppedProviders(providers)
             }
 
-            HStack(spacing: 8) {
+            // Below this width Stop and Queue do not fit beside the pickers, and
+            // the row pushed Send out of the pane. One width for idle and
+            // working, so nothing jumps when a turn starts.
+            let row = isNarrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 8))
+            row {
                 // Cursor-style per-turn controls on the bottom-left of the
                 // input — autonomy mode (Ask · Agent · Plan) + reasoning
                 // effort — in the same row as Send, the way Cursor lays out
                 // `∞ Agent ⌄  Auto ⌄` beneath the textarea.
+                // It has a stretching gap inside, so it comes after the texts below.
                 ChatModeToolbar()
-                IconBarButton(icon: "paperclip", help: "Attach file (or type @ in the message)") {
-                    atPickerOpen = true
-                }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
-                .disabled(bridge.projectWorkDir == nil)
-                // What the turn is doing and what is queued yield to the
-                // controls: negative priority, so a narrow pane shortens or
-                // drops them before it clips Stop and Queue (U11).
-                if isSending {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(activityLabel ?? "Working…")
-                        .font(MarvinFont.label)
-                        .foregroundStyle(MarvinTheme.textMuted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(-1)
-                }
-                if queuedCount > 0 {
-                    Text(isSending ? "· \(queuedCount) queued" : "\(queuedCount) queued")
-                        .font(MarvinFont.label)
-                        .foregroundStyle(MarvinTheme.textMuted)
-                        .lineLimit(1)
-                        .layoutPriority(-1)
-                }
-                Spacer(minLength: 0)
-                if isSending, let onStop {
-                    Button(role: .destructive) {
-                        onStop()
-                    } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                            .labelStyle(.titleAndIcon)
+                    .layoutPriority(-2)
+                HStack(spacing: 8) {
+                    IconBarButton(icon: "paperclip", help: "Attach file (or type @ in the message)") {
+                        atPickerOpen = true
                     }
-                    .keyboardShortcut(".", modifiers: [.command])
-                    .help("Stop this turn (⌘.)")
-                }
-                // Stop All is the rarer, wider act (the turn plus its
-                // background jobs and wakeups), so it is an icon: it used to
-                // be a bordered button that outweighed Send while idle and
-                // clipped "Sto…" / "Qu…" beside Stop at 520 pt (U11).
-                if let onStopAll {
-                    Button(role: .destructive) {
-                        onStopAll()
-                    } label: {
-                        Image(systemName: "stop.circle")
-                            .frame(width: MarvinIcon.hitMinimum, height: MarvinIcon.hitMinimum)
-                            .contentShape(Rectangle())
+                    .keyboardShortcut("a", modifiers: [.command, .shift])
+                    .disabled(bridge.projectWorkDir == nil)
+                    // What the turn is doing and what is queued yield to the
+                    // controls: negative priority, so a narrow pane drops them
+                    // before it clips Stop and Queue (U11).
+                    if isSending {
+                        ProgressView()
+                            .controlSize(.small)
                     }
-                    .buttonStyle(.borderless)
-                    .keyboardShortcut(".", modifiers: [.command, .shift])
-                    .help("Stop All — this session's turn, its background jobs and its scheduled wakeups. ⇧⌘.")
-                    .accessibilityLabel("Stop All")
+                    // Whole or not at all: "S…" says nothing.
+                    ViewThatFits(in: .horizontal) {
+                        turnState(queued: queuedCount > 0)
+                        turnState(queued: false)
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                    .layoutPriority(-1)
+                    if isNarrow { Spacer(minLength: 0).layoutPriority(-3) }
+                    if isSending, let onStop {
+                        Button(role: .destructive) {
+                            onStop()
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .keyboardShortcut(".", modifiers: [.command])
+                        .help("Stop this turn (⌘.)")
+                    }
+                    // Stop All is the rarer, wider act (the turn plus its
+                    // background jobs and wakeups), so it is an icon: it used to
+                    // be a bordered button that outweighed Send while idle and
+                    // clipped "Sto…" / "Qu…" beside Stop at 520 pt (U11).
+                    if let onStopAll {
+                        Button(role: .destructive) {
+                            onStopAll()
+                        } label: {
+                            Image(systemName: "stop.circle")
+                                .frame(width: MarvinIcon.hitMinimum, height: MarvinIcon.hitMinimum)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .keyboardShortcut(".", modifiers: [.command, .shift])
+                        .help("Stop All — this session's turn, its background jobs and its scheduled wakeups. ⇧⌘.")
+                        .accessibilityLabel("Stop All")
+                    }
+                    Button(isSending ? "Queue" : "Send") {
+                        onSubmit()
+                    }
+                    .keyboardShortcut(.return, modifiers: [])
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              && attachments.isEmpty)
+                    .buttonStyle(.borderedProminent)
                 }
-                Button(isSending ? "Queue" : "Send") {
-                    onSubmit()
-                }
-                .keyboardShortcut(.return, modifiers: [])
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                          && attachments.isEmpty)
-                .buttonStyle(.borderedProminent)
             }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .onGeometryChange(for: Bool.self) { $0.size.width < 480 } action: { isNarrow = $0 }
         }
+    }
+
+    private func turnState(queued: Bool) -> some View {
+        HStack(spacing: 8) {
+            if isSending { Text(activityLabel ?? "Working…") }
+            if queued { Text(isSending ? "· \(queuedCount) queued" : "\(queuedCount) queued") }
+        }
+        .font(MarvinFont.label)
+        .foregroundStyle(MarvinTheme.textMuted)
+        .lineLimit(1)
+        .fixedSize()
     }
 
     private var resizeHandle: some View {

@@ -25,7 +25,7 @@ public enum SupervisorModelPicker {
     }
 
     /// The Models dialog's order, so the two lists read alike.
-    public static let tierOrder = ["opus", "sonnet", "haiku", "other"]
+    public static let tierOrder = ModelFacts.tiers + ["other"]
 
     public static func groups(_ entries: [Entry]) -> [Group] {
         tierOrder.compactMap { tier in

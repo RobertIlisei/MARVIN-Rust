@@ -65,6 +65,8 @@ pub struct Normaliser {
     request: Regex,
     /// The rewind preview's token: a hash over ids and times.
     token: Regex,
+    /// The free disk space a refusal names.
+    free: Regex,
     /// A process id inside a tool's answer ("Background job started (…, pid 1)").
     pid: Regex,
     ids: HashMap<String, usize>,
@@ -101,6 +103,7 @@ impl Normaliser {
             )?,
             request: regex(r#""request_id":"([^"]+)""#)?,
             token: regex(r#"("token":)"[0-9a-f]{40}""#)?,
+            free: regex(r"\b[0-9.]+ GB free")?,
             pid: regex(r"\bpid \d+")?,
             ids: HashMap::new(),
             requests: HashMap::new(),
@@ -136,6 +139,7 @@ impl Normaliser {
             })
             .into_owned();
         s = self.time.replace_all(&s, "<time>").into_owned();
+        s = self.free.replace_all(&s, "<n> GB free").into_owned();
         s = self.pid.replace_all(&s, "pid <n>").into_owned();
         // A digest over the proposal and the time it was made, and a turn id
         // cut to eight digits in a resume note.
@@ -177,29 +181,11 @@ impl Normaliser {
 
 /// Variables that belong to how the bench starts an engine, not to the engine.
 fn harness(name: &str) -> bool {
-    // PWD and SHLVL come from the shell that starts a `--against` engine.
+    // PWD and SHLVL come from a shell that starts an engine.
     ["PWD", "SHLVL"].contains(&name)
-        || name.starts_with("NEXT_")
         || name.starts_with("__")
         || name.starts_with("FAKE_CLAUDE_")
-        || ["TURBOPACK", "NODE_ENV", "HOSTNAME", "MARVIN_RUST_DATA_DIR"].contains(&name)
-}
-
-/// Sets aside what scouts and advisors were given to search with, which the
-/// release compared against does not have (`known.json`, `agents`).
-fn search_agents(line: &mut Value) {
-    for name in ["scout", "advisor"] {
-        // `get_mut`: indexing would add the keys to every other line.
-        if let Some(agent) = line
-            .get_mut("request")
-            .and_then(|r| r.get_mut("agents"))
-            .and_then(|a| a.get_mut(name))
-            .and_then(Value::as_object_mut)
-        {
-            agent.shift_remove("tools");
-            agent.insert("prompt".into(), "<prompt>".into());
-        }
-    }
+        || name == "MARVIN_RUST_DATA_DIR"
 }
 
 /// One stand-in log: the conversation in order, and apart from it what the host
@@ -227,11 +213,7 @@ pub fn program(text: &str) -> (Vec<String>, Vec<String>) {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
     {
-        let mut line = entry["line"].clone();
-        if std::env::var_os("MARVIN_BENCH_SEARCH_AGENTS").is_some() {
-            search_agents(&mut line);
-        }
-        let line = &line;
+        let line = &entry["line"];
         match entry["ev"].as_str().unwrap_or_default() {
             "start" => {
                 ordered.push(format!("argv {}", entry["argv"]));

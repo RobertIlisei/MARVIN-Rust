@@ -1,182 +1,51 @@
-# ADR-0067 — Gate on scope boundaries, not turn boundaries
+# ADR-0067 — Stop at the end of the scope, not at the end of a step
 
-- **Status:** Accepted
-- **Date:** 2026-08-17
-- **Related:** Golden Rule 8 (Definition of Done / match-not-improve),
-  [ADR-0031](./0031-self-scheduled-wakeups.md) (self-scheduled wakeups),
-  [ADR-0036](./0036-ask-agent-plan-modes.md) (autonomy modes),
-  [ADR-0046](./0046-plan-as-durable-spine.md) / [ADR-0051](./0051-plan-in-context-injection.md) /
-  [ADR-0052](./0052-durable-plan-spine-and-plan-file-ownership.md) (the plan as durable spine)
+**Status:** Accepted · **Date:** 2026-08-17
 
 ## Context
 
-A user reported that a plan had been in flight for three days that should not
-have taken three days, and that the work kept stalling on questions they were
-not present to answer. Rather than design around the complaint, the session
-transcript was measured
-(`~/.marvin/sessions/<projectId>/530c70c6…jsonl`,
-10,237 records, 104 turns).
+A rule that makes MARVIN stop and hand over keeps it from doing more than was asked. Applied to every step of an approved plan, the same rule makes the user press "continue" all day: MARVIN finishes a step, reports, and waits for a permission that the plan already gave.
 
-**49.0 h elapsed. MARVIN worked 15.9 h (32.4 %). The user was the critical path
-for 33.1 h (67.5 %).**
-
-The composition of that 33.1 h is the finding:
-
-| Cause | Time | Occurrences |
-|---|---|---|
-| Ended a turn mid-plan having asked **nothing** | **17.8 h (53.8 %)** | 65 |
-| Asked permission for work the approved plan already covered | 6.7 h (20.3 %) | 20 |
-| Died on a transport error and stayed dead | 5.1 h (15.5 %) | 4 |
-| Waiting on a background job — *working as designed* | 3.4 h (10.3 %) | 13 |
-
-**Only ~10 % of the waiting was legitimate.** The two largest single stalls:
-
-- **8.3 h** — MARVIN ended with a status report. No question, mid-plan, at
-  23:53. It simply stopped until morning.
-- **4.7 h** — *"Want me to go ahead and fix all of these now, or handle a subset
-  first?"* The reply was *"Fix all issues and continue with the
-  implementation."* No information was transferred; the work was already in the
-  plan.
-
-The user typed *"Resume the ACTIVE plan below — and ONLY this plan. Do NOT start
-a new audit…"* **8 times**. That macro is a user-built workaround for a product
-defect, and it encodes *both* failure modes at once: MARVIN stopped when it
-should have continued, **and** wandered into new audits when it should have
-stayed.
-
-### The cause is our own rule, working exactly as written
-
-Golden Rule 8 mandates ending real-work turns with `**Scope met:** … Anything
-else, or should I stop?`. Phase 7 adds "one gap, one gate". Together they make
-**every milestone a blocking handoff**. Across 104 turns that is ~65 designed
-full stops, most of them inside an already-approved plan.
-
-The rule was written to prevent the "helpful spiral" — six commits past the ask.
-That danger is real and is not in dispute. But the rule gates on the wrong
-axis: it fires at **turn boundaries** when the thing worth protecting is the
-**scope boundary**.
-
-### Why this matters more than it looks
-
-An autonomous/overnight mode was under discussion when this was measured. Built
-on the current loop it would have **autonomously stopped 65 times**. Fixing the
-gating is therefore a prerequisite for autonomy being worth anything, not an
-alternative to it.
+The boundary that matters is the scope that the user approved. Inside it MARVIN goes on; at its edge it stops.
 
 ## Decision
 
-### 1. An approved plan is standing authorization
+1. **An approved plan covers all its steps.** MARVIN goes on in the same turn while the plan has steps left, the last step passed its checks, and the next one is inside the plan.
+2. **When MARVIN stops:** the last step is done; the next thing would leave the plan; a point of the Definition of Done is not met and it needs a judgement; three attempts to repair a failure did not help; or only the user can decide.
+3. **The handoff is for the end of the scope.** The closing line `**Scope met:** …` and the marker `<!-- marvin:scope-met -->` never stand between two steps.
+4. **A question must be able to change something.** If the only likely answer is "yes, continue", MARVIN decides, says so in one line and goes on. It does not ask for a permission that the plan or the user's instruction already gave.
+5. **MARVIN reads the plan instead of asking.** When it is not sure which step is next, it reads the plan that comes with the message ([ADR-0051](./0051-plan-in-context-injection.md)).
+6. **A backlog item is closed when its step is done,** not at the handoff, because the handoff may be many steps away.
+7. **A go-ahead from the supervisor continues the plan, and only the plan.** It cannot add a step, change the Definition of Done or approve a plan ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md), [ADR-0132](./0132-the-supervisor-may-say-go-ahead-inside-the-seeded-spine.md)). After 2 such messages without progress at the same step the user is asked.
 
-At the end of a milestone MARVIN classifies the boundary it is at.
+Rules 1 to 6 are instructions in the prompt. The next two are code.
 
-**CONTINUE in the same turn** when all of: a plan is active, steps remain, the
-milestone met its DoD, and the next step is inside that plan.
+8. **The engine sends a turn back once when it stops too early.** It does so when the turn wants to end, at most once per turn, in one of these cases:
+   - the turn edited files and there is no scope-met marker: MARVIN is asked for the handoff, or to say what remains;
+   - the marker is there, but the turn made at least 3 edits, the stored plan has open steps and there was no `TodoWrite`: MARVIN is asked to bring the list up to date;
+   - the turn edited nothing and just stops while its last `TodoWrite` has open rows: MARVIN is told to continue.
 
-**STOP and hand off** when any of: the plan's last step is done; the next action
-would leave the approved plan (new audit, new subsystem, adjacent improvement —
-the helpful spiral, and precisely what Golden Rule 8 is for); a DoD bullet is
-unmet for a *judgement* reason; Phase 6's bounded self-remediation hit its cap
-or no-progress stop; or a real trade-off needs the user.
-
-The `<!-- marvin:scope-met -->` sentinel is now explicitly an **end-of-scope**
-marker, not an end-of-step marker.
-
-**This does not weaken Golden Rule 8 — it aims it.** The rule exists to stop
-MARVIN wandering *out* of scope, never to stop it finishing what was approved.
-
-### 2. A "would any answer change what I do next?" test on questions
-
-If the only plausible reply is "yes, continue", it is a stall rather than a
-question. `personality.ts` now carries the enumerated anti-triggers observed in
-the transcript ("Want me to fix all of these now?", "Shall I continue with the
-next step?", "Approve to proceed to the next phase?" mid-plan) alongside the
-restatement that **finding facts is MARVIN's job; only decisions are the
-user's** — the user is frequently away, so an avoidable question costs hours.
-
-### 3. Self-anchoring
-
-MARVIN re-reads the active plan (`.marvin/plans/`, plus ADR-0051/0052 plan
-context) instead of requiring the user to paste a resume macro. Needing that
-macro is defined as a violation of this ADR.
-
-### 4. Transport failures auto-continue (the 5.1 h)
-
-A dropped socket is not a verdict about the work. `transient-errors.ts`
-classifies a failed turn and `runDetachedTurn` re-enters the session **through
-the existing wakeup scheduler**, so ADR-0031's rails (pending cap, re-schedule
-depth, chain depth, unchanged permission posture) apply without a bespoke retry
-loop.
-
-The classifier is a deliberately **narrow allowlist** — anything unrecognised is
-terminal. Two categories that look transient and are explicitly excluded:
-
-- **Context overflow** (`prompt is too long`) — retrying resends the same
-  oversized prompt; it cannot succeed and it bills for the attempt.
-- **Aborts** — the user or the watchdog stopped this on purpose; restarting it
-  inverts their intent.
-
-Auth, permission and billing failures are likewise terminal. Terminal patterns
-are checked **first**, so an abort that also mentions a timeout does not retry.
-Bounded at `MAX_AUTO_CONTINUES = 3` with 60 s / 180 s / 420 s backoff, and the
-resume prompt tells the model to *pick up where it left off, checking what
-already landed* — never to restart, which is how a retry duplicates work.
-
-## Scope of Done
-
-- [x] `personality.ts` Phase 7 gates on scope boundaries; CONTINUE/STOP
-      conditions enumerated; sentinel scoped to end-of-scope.
-- [x] Permission anti-triggers + the "would any answer change what I do next?"
-      test added to the question-asking rules.
-- [x] Self-anchoring to the active plan replaces the user's resume macro.
-- [x] Transport errors auto-continue via the wakeup scheduler, bounded at 3.
-- [x] 21 tests over the classifier pin both edges — the real production error
-      retries; overflow / abort / auth / unrecognised do not.
-- [x] 710 tests pass, 8/8 typecheck, no existing test weakened.
+   It does nothing when the turn asks something, waits for the user, waits for a job or a wakeup, or says that the scope is not met. It also does nothing in a turn that MARVIN or the supervisor started. With `MARVIN_DESIGN_HOOKS=measure` it only logs; with `off` it is off.
+9. **A broken connection does not end the work.** When a turn fails with an error of the connection or of an overloaded service, the engine starts it again through the wakeups: after 60, 180 and 420 seconds, at most 3 times. The count is the depth of the wakeup chain ([ADR-0031](./0031-self-scheduled-wakeups.md)), so a turn that is already 3 deep is not retried.
+   - It retries, for example, on an idle or cut stream, a refused or reset connection, a timeout, HTTP 429 and 5xx, "overloaded" and rate limits.
+   - It does not retry when the message is too long for the context, when sign-in or permission fails, when a quota or credit is used up, when the turn was stopped or aborted, or when it does not know the error. These are looked at first.
+   - The new turn is told to go on from where the work stopped, with the error quoted.
 
 ## Consequences
 
-**Expected.** On a session shaped like the measured one, ~24.5 h of the 33.1 h
-of waiting becomes unnecessary, and the 5.1 h of dead time becomes minutes.
-Three days should become roughly one.
+- A plan of several steps can run to its end without the user.
+- The user sees results later and in larger pieces. The plan in the app shows the progress in between.
+- Rules 1 to 6 hold as well as MARVIN follows them. Rule 8 catches the common cases, and it reads the end of a turn from English words.
+- A project whose turns edit files gets one reminder per turn at most; then the turn may end as it is.
 
-**Risk, stated plainly.** This loosens stop-gates that were protecting against a
-real failure. The mitigation is that the *out-of-scope* stop is untouched and
-now stated more explicitly than before — but if the helpful spiral returns, this
-ADR is the first thing to re-examine. The honest test is whether the user still
-needs a "do NOT start a new audit" macro; that macro's disappearance is the
-success metric.
+## Where it is enforced
 
-**Not measured yet.** The behavioural change is prompt-level, so it cannot be
-unit-tested — only observed on the next long session. Re-run the transcript
-analysis in this ADR against the next multi-day plan and compare the four-way
-split. The same script also surfaced **106 rate-limit events**, which inflate
-the 15.9 h of "working" time; that is a separate, unexamined cost.
+- `rust/context/src/texts.rs`: "Scope boundaries — continue or stop" and "Questions", the prompt text. Tests: `rust/context/tests/personality.rs`.
+- `rust/hooks/src/turn_close.rs`: `decide_turn_close`. `rust/sessions/src/ending.rs`: `classify_turn_ending`. Tests: `rust/hooks/tests/close.rs`.
+- `rust/turns/src/transient.rs`: `classify`, `delay_seconds`, `MAX_AUTO_CONTINUES`. `rust/turns/src/orch.rs`: `auto_continue`. Tests: `rust/turns/tests/transient.rs`.
+- `rust/supervisor/src/policy.rs`: `NUDGES_PER_PLAN_STEP`.
 
-## Addendum (2026-08-18) — this regressed backlog closure
+## Alternatives not taken
 
-Reported: a session "worked on 3 items and didn't close any". Verified — session
-`ecdf068d` called `backlog_list` and `backlog_groom` and **zero**
-`backlog_resolve`, while doing real work.
-
-Cause is this ADR. The keep/dismiss review lives in Phase 7's handoff block
-("at THIS handoff, `backlog_list status: provisional` and batch-review"), and
-this ADR stopped that handoff firing at every milestone. Fewer handoffs, fewer
-reviews — and items that the work actually finished were never closed.
-
-An unintended coupling: resolving a backlog item was only ever expressed as
-handoff bookkeeping, so removing handoffs removed it entirely.
-
-**Fixed** by moving item closure out of the handoff and into the CONTINUE
-branch: if the milestone just finished resolves a parked item,
-`backlog_resolve … done` is called *then*, with evidence — not carried to a
-handoff that may be several steps away or may never come. The provisional
-keep/dismiss review stays at the real scope boundary, where it belongs.
-
-**Lesson worth keeping:** a rule that changes *when turns end* silently changes
-everything attached to a turn ending. Anything bound to the handoff should be
-re-checked against this ADR — the backlog review was the first casualty found,
-and is unlikely to be the only thing coupled that way.
-
-## Amendment (2026-10-30, [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)) — a supervisor nudge is a legitimate continuation
-
-An approved plan is standing authorization. A supervisor message telling a tab to continue its approved plan therefore asks for nothing the plan did not already grant, and the tab treats it like the Continue control: carry on, do not re-audit, do not re-ask. It cannot widen the authorization — it cannot approve a plan, add steps or scope, or change the DoD (ADR-0127 §4). At the plan's boundary the tab stops exactly as it would for the user, and asks the **user**, not the supervisor, for anything beyond it. Two nudges at the same step without plan-spine progress escalate to the user instead of a third (ADR-0127 §6).
+- **A timer that says "continue" to every idle tab:** it would also answer a real question.
+- **Retry every failed turn:** a message that is too long fails in the same way each time.

@@ -141,7 +141,7 @@ fn stamp(value: Option<&Value>) -> Option<&str> {
         .filter(|s| s.get(..10).is_some() && js::date_parse(s).is_some())
 }
 
-fn set_aside(path: &Path) {
+fn set_aside(path: &Path) -> Result<(), String> {
     let mut aside = path.as_os_str().to_owned();
     aside.push(format!(".corrupt-{}", js::now_ms()));
     eprintln!(
@@ -149,7 +149,10 @@ fn set_aside(path: &Path) {
         path.display(),
         Path::new(&aside).display()
     );
-    let _ = fs::rename(path, aside);
+    fs::rename(path, aside).map_err(|why| {
+        let path = path.display();
+        format!("{path} is damaged and could not be moved aside ({why}), so nothing was changed.")
+    })
 }
 
 struct FileCache {
@@ -184,13 +187,27 @@ impl CostFile {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A damaged file is moved aside, so the history survives the next write.
+    /// A file that cannot be read shows nothing spent.
     pub fn read(&self, data: &DataDir) -> Result<Arc<Ledger>, Unreadable> {
+        Ok(self.held(data).unwrap_or_default())
+    }
+
+    /// What a change starts from: a file that is there and cannot be read is
+    /// an error, for its history would be written over. A damaged one is moved
+    /// aside, so the history survives the next write.
+    fn held(&self, data: &DataDir) -> Result<Arc<Ledger>, String> {
         let path = cost_path(data);
         let mut slot = self.slot();
-        let Ok(stat) = fs::metadata(&path) else {
-            *slot = None;
-            return Ok(Arc::default());
+        let stat = match fs::metadata(&path) {
+            Ok(stat) => stat,
+            Err(why) => {
+                *slot = None;
+                return if why.kind() == std::io::ErrorKind::NotFound {
+                    Ok(Arc::default())
+                } else {
+                    Err(fsx::cannot_be_read(&path, &why))
+                };
+            }
         };
         let (mtime_ms, size) = (fsx::mtime_ms(&stat), stat.len());
         if let Some(hit) = slot.as_ref()
@@ -200,14 +217,12 @@ impl CostFile {
         {
             return Ok(hit.data.clone());
         }
-        let Ok(raw) = fsx::read_text(&path) else {
-            return Ok(Arc::default());
-        };
+        let raw = fsx::read_text(&path).map_err(|why| fsx::cannot_be_read(&path, &why))?;
         self.parses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Ok(parsed) = Ledger::parse(&raw) else {
             *slot = None;
-            set_aside(&path);
+            set_aside(&path)?;
             return Ok(Arc::default());
         };
         let parsed = Arc::new(parsed);
@@ -264,7 +279,7 @@ impl CostFile {
         let path = cost_path(data);
         marvin_base::keyed_lock::with_keyed_lock(&format!("cost:{}", path.display()), || {
             let _held = file_lock::hold(&path).map_err(|e| thrown(&e, "open", &path))?;
-            let mut file = self.read(data)?;
+            let mut file = self.held(data).map_err(Unreadable::Thrown)?;
             // Changed where it lies, as the original does: the cache gives up
             // its hold, and readers wait for the change and its write.
             let mut slot = self.slot();

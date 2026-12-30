@@ -419,7 +419,7 @@ final class GitGraphModel {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .foregroundStyle(tint)
+        .foregroundStyle(MarvinTheme.onWash(tint))
         .padding(.horizontal, 5)
         .padding(.vertical, 1)
         .background(

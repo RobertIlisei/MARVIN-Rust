@@ -202,15 +202,20 @@ fn writes_under_the_claude_folder_are_off() {
     for path in [
         "/api/skills/add",
         "/api/skills/park",
-        "/api/skills/update",
         "//api/Skills/%61dd/",
         "/api/plugins/install",
-        "/api/plugins/update",
+        "/api/library/check",
+        "/api/library/preview",
+        "/api/library/apply",
+        "/api/library/back",
+        "/api/library/source",
+        "/api/library/prefs",
     ] {
         assert!(is_shared_write(&Method::POST, path), "{path}");
     }
     assert!(is_shared_write(&Method::DELETE, "/api/skills/park"));
     assert!(!is_shared_write(&Method::GET, "/api/skills"));
+    assert!(!is_shared_write(&Method::GET, "/api/library/updates"));
     // These write the project's own `.marvin/`.
     assert!(!is_shared_write(&Method::POST, "/api/skills/enable"));
     assert!(!is_shared_write(&Method::POST, "/api/plugins"));

@@ -72,6 +72,7 @@ private struct LeftPaneWidthKey: PreferenceKey {
     @Environment(MarvinBridge.self) private var bridge
     /// Injectable for the snapshot fixtures; the app always uses `.shared`.
     var supervisor: SupervisorModel = .shared
+    var library: LibraryUpdatesModel = .shared
     @State private var tab: LeftPaneTab = .files
     /// Expanded Outline/Timeline/Tasks sections, reported up by the panel.
     @State private var toolsOpenSections = 0
@@ -315,6 +316,7 @@ private struct LeftPaneWidthKey: PreferenceKey {
             .allowsHitTesting(!collapsed)
         }
         .clipped()
+        .task(id: bridge.projectWorkDir) { await library.follow(project: bridge.projectWorkDir) }
         // A View-menu item or a Command Palette entry asks for a tab by
         // name; the pane owns which one is showing, so the request arrives
         // as bridge state and is cleared once honoured. A raw string rather
@@ -416,10 +418,14 @@ private struct LeftPaneWidthKey: PreferenceKey {
         // run long. Orange when a person is wanted or a wait is long, the accent
         // colour when it is only results; the tooltip says what it counts.
         let badge = t == .sessions ? SessionFleet.badge(SessionRegistry.shared.fleet) : nil
-        return ActivityBarButton(systemImage: t.systemImage, label: badge.map { "\(t.label): \($0.help)" } ?? t.label,
+        // ADR-0154: skills and plugins carry how many have a newer version. Only
+        // news, never a warning, so it has the colour the row's mark has.
+        let updates = t == .skills ? library.state.waiting("skill") : t == .plugins ? library.state.waiting("plugin") : 0
+        let help = badge?.help ?? (updates > 0 ? "\(updates) update\(updates == 1 ? "" : "s") available" : nil)
+        return ActivityBarButton(systemImage: t.systemImage, label: help.map { "\(t.label): \($0)" } ?? t.label,
                                  selected: tab == t,
-                                 badge: badge.map { PaneBadge.text($0.count) },
-                                 badgeTint: badge?.tone == .review ? Color.accentColor : MarvinTheme.warning) { view in
+                                 badge: badge.map { PaneBadge.text($0.count) } ?? (updates > 0 ? PaneBadge.text(updates) : nil),
+                                 badgeTint: updates > 0 ? MarvinTheme.info : badge?.tone == .review ? Color.accentColor : MarvinTheme.warning) { view in
             tab = t
             // Collapsed sidebar + a rail click means "show me this pane", not
             // "switch the tab hiding behind a zero-width pane" (user,
@@ -483,7 +489,7 @@ private struct LeftPaneWidthKey: PreferenceKey {
                     // the glyph behind it does not show through the tint.
                     Text(badge)
                         .font(MarvinFont.detail.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(badgeTint)
+                        .foregroundStyle(MarvinTheme.onWash(badgeTint))
                         .padding(.horizontal, 4)
                         .padding(.vertical, 0.5)
                         .background(Capsule().fill(badgeTint.opacity(0.18)))

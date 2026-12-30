@@ -479,6 +479,23 @@ fn unavailable_only_once_a_catalog_was_captured() {
     assert_eq!(words(&facts().unavailable), ["zzz-not-installed-anywhere"]);
 }
 
+/// A brief means a skill by its last name. Before a commit only an own review
+/// counts.
+#[test]
+fn another_plugins_review_is_there_for_a_brief_and_not_for_a_commit() {
+    let p = Session::new(json!({}), json!({}));
+    let ctx = p.f.ctx();
+    let captured = json!([
+        { "name": "toolbox:pr-review", "description": "", "argumentHint": "" },
+        { "name": "marvin:security-audit", "description": "", "argumentHint": "" },
+    ]);
+    slash::save(&ctx, "p", &captured, "2026-01-02T03:04:05.006Z");
+    let names = ["pr-review", "security-audit"].map(String::from);
+    assert!(brief::unavailable(&ctx, "p", &p.wd, &names).is_empty());
+    let gone = brief::reviews_unavailable(&ctx, "p", &p.wd, &names);
+    assert_eq!(words(&gone), ["pr-review"]);
+}
+
 #[test]
 fn no_seeded_list_no_close_facts() {
     let p = Session::new(json!({}), json!({}));

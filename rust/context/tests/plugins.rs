@@ -43,6 +43,7 @@ fn plugin(data: &Path, root: Option<&Path>, claude: &Path) -> PathBuf {
         root,
         claude_dir: claude,
         adopted: Some(&adopted),
+        off: &[],
     })
     .expect("written")
 }
@@ -111,18 +112,18 @@ fn unchanged_content_is_not_rewritten_and_dropped_skills_go() {
 #[test]
 fn adopted_skills_are_found_in_a_checkout_and_in_a_bundle() {
     assert_eq!(
-        adopted_skills_dir(&repo().join("sidecar")),
+        adopted_skills_dir(&repo().join("rust")),
         Some(repo().join(".claude/skills"))
     );
     let bundle = dir();
     bundle.put("scripts/build-knowledge-graph.py", "");
     bundle.put("skills/pr-review/SKILL.md", "x");
-    bundle.put("sidecar/sidecar/x", "");
+    bundle.put("engine/x", "");
     assert_eq!(
-        adopted_skills_dir(&bundle.path.join("sidecar/sidecar")),
+        adopted_skills_dir(&bundle.path.join("engine")),
         Some(bundle.path.join("skills"))
     );
-    let script = fs::read_to_string(repo().join("scripts/bundle-sidecar.sh")).expect("script");
+    let script = fs::read_to_string(repo().join("scripts/build-rust-app.sh")).expect("script");
     assert!(script.contains(&format!("for skill in {}; do", ADOPTED.join(" "))));
 }
 

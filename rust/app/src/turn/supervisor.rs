@@ -22,6 +22,7 @@ use marvin_supervisor::dispatch::{Host, Launch};
 use marvin_supervisor::runtime::Runtime;
 use marvin_supervisor::send::Message;
 use marvin_supervisor::{Loop, NoLoop, Supervisor, status};
+use marvin_turns::answer::Hand;
 use marvin_turns::reaper;
 use serde_json::{Map, Value, json};
 
@@ -30,6 +31,7 @@ use crate::config::Config;
 use crate::csrf;
 use crate::files::response;
 use crate::routes::{App, Behind};
+use crate::user_key::hand;
 
 const GROUND_KINDS: [&str; 6] = ["plan", "dod", "adr", "memory", "charter", "file"];
 
@@ -74,10 +76,7 @@ struct Machine {
 
 impl Host for Machine {
     fn launch(&self) -> Result<Launch, String> {
-        let executable = self
-            .program
-            .clone()
-            .ok_or("this engine has no claude program: set MARVIN_RUST_CLAUDE to one")?;
+        let executable = self.program.clone().ok_or(marvin_runner::NO_PROGRAM)?;
         let mut built = Err(String::new());
         self.with_ctx(&mut |ctx| built = program_environment(ctx, &self.config, &self.token));
         Ok(Launch {
@@ -186,7 +185,12 @@ macro_rules! change {
             if let Some(refusal) = csrf::require_marvin_client(&parts.headers) {
                 return refusal;
             }
-            blocking(move || service.supervisor.$name(token(&parts).as_deref(), &body)).await
+            blocking(move || {
+                service
+                    .supervisor
+                    .$name(token(&parts).as_deref(), hand(&parts), &body)
+            })
+            .await
         }
     };
 }
@@ -205,27 +209,66 @@ macro_rules! act {
             }
             let work = async move {
                 let supervisor = &service.supervisor;
-                supervisor.$name(token(&parts).as_deref(), &body).await
+                supervisor
+                    .$name(token(&parts).as_deref(), hand(&parts), &body)
+                    .await
             };
             response(tokio::spawn(work).await.unwrap_or_else(|_| Reply::thrown()))
         }
     };
 }
 
+/// As `read`, for an answer that waits for git.
+pub async fn report_get(
+    service: Arc<TurnService>,
+    parts: request::Parts,
+    _: Bytes,
+) -> Response<Body> {
+    let work = async move {
+        let query = Query::of(parts.uri.query());
+        let supervisor = &service.supervisor;
+        supervisor
+            .report_get(token(&parts).as_deref(), &query)
+            .await
+    };
+    response(tokio::spawn(work).await.unwrap_or_else(|_| Reply::thrown()))
+}
+
 read!(status_get);
 read!(stats_get);
 read!(ledger_get);
 read!(follows_get);
+read!(notes_get);
 read!(inbox_get);
 read!(message_get);
 read!(queue_get);
+read!(pull_get);
+read!(templates_get);
 read!(merge_get);
+read!(mandates_get);
+read!(decided_get);
+read!(grants_get);
+read!(commands_get);
+read!(machine_get);
+read!(reminders_get);
+read!(web_get);
 change!(status_post);
 change!(reveal_post);
 change!(follows_post);
+change!(notes_post);
 change!(message_post);
 change!(queue_post);
+change!(pull_post);
+change!(templates_post);
+change!(mandates_post);
+change!(grants_post);
+change!(commands_post);
+change!(machine_post);
+change!(reminders_post);
+change!(web_post);
+change!(report_post);
 act!(inbox_post);
+act!(decided_post);
 act!(merge_post);
 
 /// The supervisor role's stored model and effort, when its turns run here.
@@ -247,8 +290,8 @@ pub async fn supervisor_role(app: &App) -> Option<(Value, Value)> {
     .flatten()
 }
 
-/// Every enabled supervisor's ledger says that the user changed its role.
-pub async fn tell_supervisor(app: &App, before: Option<(Value, Value)>) {
+/// Every enabled supervisor's ledger says who changed its role.
+pub async fn tell_supervisor(app: &App, before: Option<(Value, Value)>, hand: Hand) {
     let (Some(before), Some(after), Behind::Rust(service)) =
         (before, supervisor_role(app).await, &app.behind)
     else {
@@ -257,10 +300,10 @@ pub async fn tell_supervisor(app: &App, before: Option<(Value, Value)>) {
     let supervisor = service.supervisor.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if before.0 != after.0 {
-            supervisor.note_role_change("model", after.0.as_str());
+            supervisor.note_role_change("model", after.0.as_str(), hand);
         }
         if before.1 != after.1 {
-            supervisor.note_role_change("effort", after.1.as_str());
+            supervisor.note_role_change("effort", after.1.as_str(), hand);
         }
     })
     .await;

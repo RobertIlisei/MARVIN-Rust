@@ -93,6 +93,21 @@ fn run_git(work_dir: &str, args: &[&str]) -> Result<String, String> {
     proc::output(command, GIT_TIMEOUT, GIT_MAX_BYTES)
 }
 
+/// A short read of git for another part of the notes.
+pub(crate) fn git_within(
+    work_dir: &Path,
+    args: &[&str],
+    patience: std::time::Duration,
+) -> Option<String> {
+    let mut command = marvin_base::spawn::command("git", None);
+    command
+        .arg("--literal-pathspecs")
+        .args(args)
+        .current_dir(work_dir)
+        .env(git::OPTIONAL_LOCKS, "0");
+    proc::output(command, patience, GIT_MAX_BYTES).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrationChoice {
     pub branch: Option<String>,

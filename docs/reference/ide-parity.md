@@ -1,6 +1,6 @@
 # IDE parity — menu bar comparison
 
-A menu-by-menu comparison of MARVIN with Antigravity IDE, a VS Code fork, so it doubles as a VS Code and Cursor comparison. First made 2026-08-31. Statuses rechecked against the code on 2026-12-27.
+What the menus of a VS Code style IDE offer, and what MARVIN has of it.
 
 ✅ shipped · 🟡 partial · ⬜ not started · 🚫 not planned, with the reason.
 

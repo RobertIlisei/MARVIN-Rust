@@ -26,7 +26,7 @@ import Foundation
 /// Resident-context band for the colour ramp. Stable enum values so
 /// the AppStatusBar can switch on the case without re-reading the
 /// thresholds.
-public enum ContextBand: Sendable {
+public enum ContextBand: String, Sendable {
     case healthy
     case climbing
     case high
@@ -47,6 +47,35 @@ public enum ContextBand: Sendable {
         case .critical: return "Approaching limit — start a new session"
         }
     }
+}
+
+/// How full a tab's context is, as the engine says (ADR-0022).
+public struct SessionContextLoad: Decodable, Equatable, Sendable {
+    public let tokens: Int
+    public let window: Int
+    public let band: ContextBand
+    /// The program summarises the conversation now; only while a turn runs.
+    public internal(set) var compacting: Bool
+
+    public init(from decoder: Decoder) throws {
+        enum Key: CodingKey { case tokens, window, band, compacting }
+        let c = try decoder.container(keyedBy: Key.self)
+        tokens = try c.decode(Int.self, forKey: .tokens)
+        window = try c.decode(Int.self, forKey: .window)
+        band = (try? c.decode(String.self, forKey: .band)).flatMap(ContextBand.init) ?? ContextUsageReader.band(forTokens: tokens, window: window)
+        compacting = (try? c.decode(Bool.self, forKey: .compacting)) ?? false
+    }
+
+    /// For a tab that is not on screen: nothing until it matters, then the
+    /// words of the status bar.
+    public var text: String? {
+        guard band.needsWarningGlyph else { return nil }
+        return compacting ? Compaction.activity : "ctx \(figure)"
+    }
+
+    public var spoken: String { (compacting ? "\(Compaction.headline)." : "Context \(figure).") + " \(band.hint)" }
+
+    private var figure: String { StatusBarText.contextFigure(residentTokens: tokens, window: window) }
 }
 
 public enum ContextUsageReader {
@@ -75,36 +104,21 @@ public enum ContextUsageReader {
         return .critical
     }
 
-    /// Resolve a model id to its context-window size, mirroring the sidecar's
-    /// `contextWindowFor`. The only free signal is the extended-window marker
-    /// the runtime appends (`claude-opus-4-8[1m]`); everything else is the
-    /// standard 200K window. Lets the status-bar chip colour itself correctly
+    /// The window of a model by its id alone (`ModelFacts`): the `[1m]` marker,
+    /// else the family and its version. Lets the status-bar chip colour itself
     /// without waiting on the /api/context fetch. Pinned by `context-window` test.
     public static func contextWindow(forModelId id: String?) -> Int {
-        guard let id else { return 200_000 }
-        let l = id.lowercased()
-        if l.contains("[1m]") || l.contains("-1m") || l.contains("1m]") {
-            return 1_000_000
-        }
-        return 200_000
+        id.map(ModelFacts.contextWindow) ?? 200_000
     }
 
     /// The window to divide by, in order of authority.
     ///
     /// `reported` is what the model that just ran actually said (ADR-0087) and
     /// always wins. `server` is `/api/context`'s figure. The model-id guess is
-    /// the last resort, and it is a GUESS: it returns 200K for anything
-    /// without a `[1m]` marker, so `claude-opus-5` — a 1M-window model whose
-    /// id carries no marker — comes back 200K.
-    ///
-    /// That is not hypothetical. On 2026-08-30 the status-bar chip preferred
-    /// `reported` and was right, while `ContextDetailPopover` consulted only
-    /// the server figure and the id guess and rendered **441K / 200K, 100 %,
-    /// "Approaching limit — start a new session"** for a session whose every
-    /// turn reported `contextWindow: 1000000` — 44 % used, no errors, turns
-    /// completing normally. The panel was telling the user to throw away a
-    /// session that was fine. One resolver, so the two surfaces cannot
-    /// disagree again.
+    /// the last resort, and it is a GUESS: a model of no family it knows is
+    /// taken for 200K. A guess that is too low tells the user to throw away a
+    /// session that is fine, so there is one resolver for every surface that
+    /// shows a window.
     public static func resolveWindow(reported: Int?, server: Int?, modelId: String?) -> Int {
         if let reported, reported > 0 { return reported }
         if let server, server > 0 { return server }
@@ -155,6 +169,8 @@ public enum ContextUsageReader {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String,
               type == "assistant",
+              // A subagent has a context of its own.
+              !(json["parent_tool_use_id"] is String),
               let message = json["message"] as? [String: Any],
               let usage = message["usage"] as? [String: Any]
         else { return (nil, nil) }

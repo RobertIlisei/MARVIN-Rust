@@ -609,3 +609,33 @@ async fn a_symlink_staged_by_a_failed_attempt_is_unstaged() {
         "?? node_modules"
     );
 }
+
+#[tokio::test]
+async fn a_squash_that_only_a_program_of_the_project_can_judge_is_left_open() {
+    let repo = Repo::new();
+    repo.commit(".gitattributes", "*.lock merge=own\n");
+    repo.commit("gen.lock", "base\n");
+    repo.git(&["config", "merge.own.driver", "cat %B >> %A"]);
+    let rec = task(&repo, "squashed").await;
+    commit_in(path(&rec), "gen.lock", "from the branch\n");
+    file(&rec, "a.ts");
+    repo.commit("gen.lock", "from main\n");
+    // Nothing of it is there yet.
+    assert!(!set(&reconciled(&repo).await[0], "mergeNote"));
+    repo.git(&["merge", "-q", "--squash", "marvin/squashed"]);
+    repo.git(&["commit", "-qm", "squash it"]);
+    let all = reconciled(&repo).await;
+    assert_eq!(text(&all[0], "state"), "ready");
+    let note = text(&all[0], "mergeNote");
+    assert!(
+        note.starts_with("It may be merged into main already"),
+        "{note}"
+    );
+    assert!(note.contains("gen.lock"), "{note}");
+    // What nobody can say reclaims nothing.
+    assert!(swept(&repo).await.is_empty());
+    assert!(exists(path(&rec)));
+    // The note goes when it no longer holds.
+    file(&rec, "b.ts");
+    assert!(!set(&reconciled(&repo).await[0], "mergeNote"));
+}

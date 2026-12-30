@@ -47,6 +47,8 @@ pub struct RunInput {
 pub struct RunResult {
     pub ok: bool,
     pub error: Option<String>,
+    /// What the app does something about, beside the words of `error`.
+    pub code: Option<&'static str>,
     pub session_id: Option<String>,
     pub duration_ms: Option<Value>,
     pub cost_usd: Option<Value>,
@@ -137,6 +139,8 @@ pub struct NewTree {
     pub tree: Value,
     pub cwd: String,
     pub setup: Option<Value>,
+    /// A closed tab's: cut from the current state, without its earlier branch.
+    pub fresh: bool,
 }
 
 /// Worktrees and the snapshot of a tree (P5).
@@ -253,6 +257,11 @@ pub trait Surroundings: Send + Sync {
         ready(Vec::new())
     }
 
+    /// The model of a tab that chose none.
+    fn default_model(&self) -> BoxFuture<'_, String> {
+        ready(String::new())
+    }
+
     fn provider_is_openrouter(&self) -> bool {
         false
     }
@@ -269,7 +278,8 @@ pub trait Surroundings: Send + Sync {
 
     fn refresh_tab_graph(&self, _work_dir: &str, _cwd: &str, _source: &'static str) {}
 
-    fn prose_question_off(&self) -> bool {
+    /// `builtin:prose-question` is off in this project.
+    fn prose_question_off(&self, _project: &str) -> bool {
         false
     }
 

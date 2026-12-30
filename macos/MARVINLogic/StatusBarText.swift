@@ -36,9 +36,13 @@ public enum StatusBarText {
     /// "ctx 196K / 1M" on the full bar, "196K/1M" when it is squeezed. With no
     /// known window the limit is left out rather than guessed.
     public static func context(residentTokens: Int, window: Int, full: Bool) -> String {
+        let figure = contextFigure(residentTokens: residentTokens, window: window)
+        return full ? "ctx \(figure)" : figure.replacingOccurrences(of: " / ", with: "/")
+    }
+
+    static func contextFigure(residentTokens: Int, window: Int) -> String {
         let used = "\(Int((Double(residentTokens) / 1000).rounded()))K"
-        let figure = window > 0 ? (full ? "\(used) / \(windowLabel(window))" : "\(used)/\(windowLabel(window))") : used
-        return full ? "ctx \(figure)" : figure
+        return window > 0 ? "\(used) / \(windowLabel(window))" : used
     }
 
     /// The chip is today's spend for this project; the full bar says so.

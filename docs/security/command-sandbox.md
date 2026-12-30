@@ -57,5 +57,5 @@ denied reads.
 | `sandbox_apply: Operation not permitted` from `swift build` | SwiftPM sandboxes itself | `swift build --disable-sandbox` |
 | A database driver or tool cannot resolve a host | it ignores the sandbox's proxy | run it in the Terminal pane |
 
-Node prints `EnvHttpProxyAgent is experimental`; it is harmless. An implementer
+In a Node project you may see `EnvHttpProxyAgent is experimental`; it is harmless. An implementer
 subagent cannot write to its own worktree from a command.

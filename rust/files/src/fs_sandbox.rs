@@ -6,7 +6,9 @@ use std::io;
 use crate::ctx::Ctx;
 use crate::nodefs;
 use crate::projects::Thrown;
+use crate::reply::Reply;
 use crate::session_cwd::validate_session_cwd;
+use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxError {
@@ -131,11 +133,8 @@ pub fn check_fs_path(
     }
     // The registered-project check makes the sandbox boundary a project the
     // user opened, not a path the caller supplied.
-    if validate_session_cwd(ctx, Some(cwd))?.is_err() {
-        return refuse(
-            SandboxError::CwdNotRegistered,
-            format!("cwd is not a registered project: {cwd}"),
-        );
+    if let Err((_, why)) = validate_session_cwd(ctx, Some(cwd))? {
+        return refuse(SandboxError::CwdNotRegistered, format!("{why} ({cwd})"));
     }
     if target.contains('\0') {
         return refuse(SandboxError::PathContainsNull, "target contains NUL byte");
@@ -341,25 +340,29 @@ pub fn viewable_temp_roots(ctx: &Ctx) -> Vec<String> {
     out
 }
 
+/// The code for whoever asked, and `reason`, the sentence for the user.
+pub fn refused(status: u16, error: SandboxError, target: &str) -> Reply {
+    let reason = describe(error, target);
+    Reply::json(status, &json!({"error": error.code(), "reason": reason}))
+}
+
 /// One sentence per refusal, for the user.
 pub fn describe(error: SandboxError, target: &str) -> String {
     match error {
         SandboxError::PathEscapesCwd | SandboxError::SymlinkEscapesCwd => {
-            format!("This file is outside the project and cannot be shown: {target}")
+            format!("This file is outside the project, so MARVIN does not open it: {target}")
         }
         SandboxError::SymlinkRejected => {
             format!("This path is a symbolic link, which MARVIN does not follow: {target}")
         }
         SandboxError::NotFound | SandboxError::ParentNotFound => {
-            format!("This file does not exist (any more): {target}")
+            format!("This file or folder does not exist (any more): {target}")
         }
         SandboxError::IsDirectory => format!("This is a folder, not a file: {target}"),
         SandboxError::NotADirectory | SandboxError::NotRegularFile => format!(
             "This is not a regular file (a pipe, socket or device) and cannot be shown: {target}"
         ),
-        SandboxError::CwdNotRegistered => {
-            "This project is not registered with MARVIN, so its files cannot be shown.".into()
-        }
+        SandboxError::CwdNotRegistered => marvin_base::projects::NOT_OPENED.into(),
         SandboxError::CwdNotAbsolute => {
             "The project folder was not given as an absolute path.".into()
         }

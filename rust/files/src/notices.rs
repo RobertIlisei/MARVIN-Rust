@@ -104,8 +104,18 @@ pub fn read_notices(work_dir: &str, now_ms: i64) -> Vec<Notice> {
     if !small {
         return Vec::new();
     }
-    let Some(Value::Array(entries)) = fsx::read_text(&path).ok().and_then(|t| json::parse(&t))
-    else {
+    let held = fsx::read_text(&path).ok().and_then(|t| json::parse(&t));
+    live_of(held, now_ms)
+}
+
+/// The notices a change starts from. A file that cannot be read may hold some.
+fn notices_to_change(work_dir: &str, now_ms: i64) -> io::Result<Vec<Notice>> {
+    let held = fsx::read_to_change(&notices_path(work_dir), Value::is_array);
+    Ok(live_of(held.map_err(io::Error::other)?, now_ms))
+}
+
+fn live_of(held: Option<Value>, now_ms: i64) -> Vec<Notice> {
+    let Some(Value::Array(entries)) = held else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
@@ -124,7 +134,6 @@ fn write_notices(work_dir: &str, notices: &[Notice]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    marvin_base::fsx::keep_unreadable(&path, Value::is_array);
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let value = serde_json::to_value(notices).map_err(io::Error::other)?;
@@ -172,7 +181,7 @@ pub fn add_notice(
     let Some(ttl) = ttl.filter(|t| *t > 0.0 && *t <= f64::from(MAX_NOTICE_TTL_HOURS)) else {
         return Ok(Err(Refusal::Ttl));
     };
-    let mut live = read_notices(work_dir, now_ms);
+    let mut live = notices_to_change(work_dir, now_ms)?;
     if live.len() >= MAX_LIVE_NOTICES {
         return Ok(Err(Refusal::Full));
     }
@@ -194,7 +203,7 @@ pub fn add_notice(
 
 /// Retire a notice by id. False when no live notice has it.
 pub fn retire_notice(work_dir: &str, id: &str, now_ms: i64) -> io::Result<bool> {
-    let live = read_notices(work_dir, now_ms);
+    let live = notices_to_change(work_dir, now_ms)?;
     let next: Vec<Notice> = live.iter().filter(|n| n.id != id).cloned().collect();
     if next.len() == live.len() {
         return Ok(false);

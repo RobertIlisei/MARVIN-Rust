@@ -50,6 +50,7 @@ pub async fn context(root: &Dir) -> ContextBlocks {
     let options = ContextOptions {
         first_message: true,
         env: Vec::new(),
+        off: Vec::new(),
     };
     project_context(&root.path, options).await
 }

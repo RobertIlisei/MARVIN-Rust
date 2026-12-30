@@ -60,10 +60,10 @@ public enum SessionRowText {
         switch state {
         case .needsYou:
             if let c = e.pendingConfirms.values.sorted(by: { ($0.since ?? "") < ($1.since ?? "") }).first {
-                let tool = ToolLabel.plain(c.toolName)
+                let tool = c.toolLabel
                 let what = (c.excerpt ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
                     .trimmingCharacters(in: .whitespaces)
-                return what.isEmpty ? "asks to use \(tool)" : "\(tool): \(what)"
+                return what.isEmpty ? "asks you to allow: \(tool)" : "\(tool): \(what)"
             }
             if let a = e.attention { return a.kind == "chain-cap" ? "stopped at the chain cap" : "asked you a question" }
             return "waiting for your answer"
@@ -105,9 +105,11 @@ public enum SessionRowText {
             if let b = w.behind, b > 0 { parts.append("behind by \(b)") }
             if let into = w.mergedInto { parts.append("merged into \(into)") }
             lines.append(parts.joined(separator: " \u{B7} "))
+            if let note = w.mergeNote { lines.append(note) }
         }
         if let d = changes(e) { lines.append(d) }
         if let p = planLine(e, now: now, withAge: true) { lines.append(p) }
+        if let load = e.context, let text = load.text { lines.append("\(text) \u{B7} \(load.band.hint)") }
         if let u = e.graphUsage {
             let reads = u.fileReads + u.bashReads
             var g = u.ratio.map { "graph \(u.graphCalls) \u{B7} reads \(reads) (\(String(format: "%.1f", $0))\u{D7})" }

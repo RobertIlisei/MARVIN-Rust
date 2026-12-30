@@ -354,7 +354,7 @@ import MARVINLogic
             }
             Picker("", selection: binding) {
                 Text(defaultLabel).tag(String?.none)
-                ForEach(["opus", "sonnet", "haiku", "other"], id: \.self) { tier in
+                ForEach(SupervisorModelPicker.tierOrder, id: \.self) { tier in
                     let group = available.filter { $0.tier == tier }
                     if !group.isEmpty {
                         // Tier header — section text via a divider-ish entry.
@@ -382,7 +382,7 @@ import MARVINLogic
         var req = URLRequest(url: url)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, _) = try await UserKey.send(req)
             struct Wire: Codable {
                 struct Pricing: Codable {
                     let completion: String?
@@ -406,6 +406,7 @@ import MARVINLogic
                 )
             }
             source = parsed.source
+            ModelList.shared.read(data)
         } catch {
             loadError = ErrorText.plain(error)
         }
@@ -425,7 +426,7 @@ import MARVINLogic
         let url = ServerConfig.baseURL.appendingPathComponent("api/models/roles")
         var req = URLRequest(url: url)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        guard let (data, _) = try? await UserKey.send(req),
               let parsed = try? JSONDecoder().decode(HelperRolesWire.self, from: data)
         else { return }
         roles = parsed.roles
@@ -448,7 +449,7 @@ import MARVINLogic
             let body: [String: Any] = ["role": change.role, "model": change.model.map { $0 as Any } ?? NSNull()]
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
             do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await UserKey.send(req)
                 guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                     struct Err: Decodable { let error: String }
                     roleSaveError = (try? JSONDecoder().decode(Err.self, from: data))?.error ?? "The engine refused it."

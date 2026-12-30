@@ -472,6 +472,13 @@ final class MarvinEditorTextView: STTextView {
         return scroll
     }
 
+    /// As large as its place. Asked itself, the scroll view answers with the height
+    /// it has: in a lower place it stayed too high and was centred there, and the
+    /// row of open files went up under the title bar (`window-editor`).
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let textView = scroll.documentView as? STTextView else {
             return

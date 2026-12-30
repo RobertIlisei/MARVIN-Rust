@@ -394,7 +394,7 @@ cmd_start() {
   local pf=$?
   if [ $pf -eq 10 ]; then
     warn "MARVIN already running — nothing to do"
-    dim "  open http://localhost:$PORT  or  run:  $0 restart"
+    dim "  open http://127.0.0.1:$PORT  or  run:  $0 restart"
     return 0
   fi
   if [ $pf -ne 0 ]; then
@@ -438,14 +438,14 @@ cmd_start() {
   info "waiting for /api/health …"
   local n=0
   while [ $n -lt 30 ]; do
-    if curl -sf "http://localhost:$PORT/api/health" >/dev/null 2>&1; then
-      local body; body="$(curl -sf "http://localhost:$PORT/api/health" 2>/dev/null || echo '{}')"
+    if curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+      local body; body="$(curl -sf "http://127.0.0.1:$PORT/api/health" 2>/dev/null || echo '{}')"
       local mode model
       mode="$(printf '%s' "$body" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p')"
       model="$(printf '%s' "$body" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"
       echo
       ok "MARVIN is up"
-      printf '  %-12s %s\n' "URL:"   "http://localhost:$PORT"
+      printf '  %-12s %s\n' "URL:"   "http://127.0.0.1:$PORT"
       printf '  %-12s %s\n' "auth:"  "${mode:-unknown}"
       printf '  %-12s %s\n' "model:" "${model:-unknown}"
       printf '  %-12s %s (pid $pid)\n' "logs:"  "tail -f $LOG_FILE"
@@ -514,19 +514,19 @@ cmd_status() {
     fi
   fi
 
-  if ! curl -sf "http://localhost:$PORT/api/health" >/dev/null 2>&1; then
+  if ! curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
     fail "MARVIN is up but /api/health is not responding"
     return 1
   fi
 
-  local body; body="$(curl -sf "http://localhost:$PORT/api/health" 2>/dev/null || echo '{}')"
+  local body; body="$(curl -sf "http://127.0.0.1:$PORT/api/health" 2>/dev/null || echo '{}')"
   local mode credhint model datadir
   mode="$(printf '%s' "$body"     | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p')"
   credhint="$(printf '%s' "$body" | sed -n 's/.*"credentialHint":"\([^"]*\)".*/\1/p')"
   model="$(printf '%s' "$body"    | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"
   datadir="$(printf '%s' "$body"  | sed -n 's/.*"dataDir":"\([^"]*\)".*/\1/p')"
 
-  printf '  %-14s %s\n' "URL:"     "http://localhost:$PORT"
+  printf '  %-14s %s\n' "URL:"     "http://127.0.0.1:$PORT"
   printf '  %-14s %s\n' "auth:"    "${mode:-unknown}"
   [ -n "$credhint" ] && printf '  %-14s %s\n' "credentials:" "$credhint"
   printf '  %-14s %s\n' "model:"   "${model:-unknown}"
@@ -971,11 +971,11 @@ PLIST
   info "waiting for sidecar on :$PORT"
   local n=0
   while [ $n -lt 20 ]; do
-    if curl -sf "http://localhost:$PORT/api/health" >/dev/null 2>&1; then
+    if curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
       echo
       ok "MARVIN is ready"
       printf '  %-14s %s\n' "app:"    "$MACOS_APP_BUNDLE_DIR"
-      printf '  %-14s %s\n' "server:" "http://localhost:$PORT"
+      printf '  %-14s %s\n' "server:" "http://127.0.0.1:$PORT"
       printf '  %-14s %s\n' "agent:"  "$AGENT_PLIST"
       printf '  %-14s %s\n' "logs:"   "${REPO_ROOT}/${STATE_DIR}/launchd-stderr.log"
       echo

@@ -173,6 +173,13 @@ async fn forbidden_flags_and_spawn_failures() {
         .await
         .unwrap_err();
     assert_eq!(err.error, RunGitError::SpawnFailed);
+
+    // A patch that a program of the repository could make is not asked for.
+    let err = run_git(repo.path(), &["diff"], options(&repo, 1000.0, &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error, RunGitError::SpawnFailed);
+    assert!(err.detail.contains("--no-textconv"), "{}", err.detail);
 }
 
 #[tokio::test]
@@ -181,7 +188,14 @@ async fn output_past_the_cap_is_a_buffer_overflow() {
     std::fs::write(repo.0.join("big"), "x".repeat(3 * 1024 * 1024)).unwrap();
     let out = run_git(
         repo.path(),
-        &["diff", "--no-index", "/dev/null", "big"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-index",
+            "/dev/null",
+            "big",
+        ],
         options(&repo, 10_000.0, &[]),
     )
     .await;

@@ -1,9 +1,9 @@
 # The confirm gate
 
-Every tool call passes through a gate before it runs. The gate is a callback the
-Agent SDK invokes before executing the tool (`canUseTool`). It is not a prompt
-instruction and not a wrapper around a command already running. A refused tool
-does not run.
+Every tool call passes through a gate before it runs. The gate is code in the
+engine that the `claude` program must ask before it executes a tool. It is not an
+instruction in a prompt, and not a wrapper around a command that is already
+running. A refused tool does not run.
 
 ## Three strategies
 
@@ -22,22 +22,27 @@ The full table of classes, deny patterns and exceptions is in
 
 ## How a confirm works
 
-```
-SwiftUI app             sidecar (127.0.0.1:3030)        Agent SDK
-    │  POST /api/chat            │                          │
-    ├───────────────────────────▶│  runAgent({ canUseTool })│
-    │                            ├─────────────────────────▶│
-    │                            │◀── canUseTool(Edit, …) ──┤
-    │  confirm.request (SSE)     │  class = confirm         │
-    │◀───────────────────────────┤                          │
-    │  card with diff or command │       … waits …          │
-    │  POST /api/confirm         │                          │
-    ├───────────────────────────▶│  resolve(allow | deny)   │
-    │                            ├─────────────────────────▶│
+```mermaid
+sequenceDiagram
+    participant A as MARVIN app
+    participant E as Engine
+    participant C as claude program
+    A->>E: POST /api/chat
+    E->>C: message, tools and rules
+    C->>E: may I run Edit on this file?
+    Note over E: policy says: ask the user
+    E-->>A: confirm.request
+    Note over A: card with the diff or command
+    A->>E: POST /api/confirm (with the user key)
+    E->>C: allow, or deny with a note
 ```
 
-- [`sdk-runner.ts`](../../sidecar/packages/runtime/src/sdk-runner.ts) installs the callback.
-- [`confirm-registry.ts`](../../sidecar/packages/runtime/src/confirm-registry.ts) holds pending confirms per turn and tool call.
+- [`gate.rs`](../../rust/runner/src/gate.rs) answers the question for every call.
+- [`rust/policy/`](../../rust/policy/src/) holds the rules it applies.
+- [`confirms.rs`](../../rust/turns/src/confirms.rs) holds the cards that wait.
+
+After a call has run, a second check compares it with what the gate allowed. A
+call that did not pass the gate stops the turn.
 
 The turn waits for your answer. Closing the window does not drop it; the card is
 replayed when you reconnect. A card nobody answers is denied after 5 minutes. A

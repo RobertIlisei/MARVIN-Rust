@@ -1,64 +1,52 @@
-# ADR-0134 — A standing merge authorisation: finished tab branches merge behind the project's gate, without a click each
+# ADR-0134 — A standing merge authorisation behind the project's test
 
-- **Status:** Accepted (2026-11-11), with the amendments under "Decisions" below; build plan in [`docs/plans/supervision-improvements.md`](../plans/supervision-improvements.md). Shipped in v1.1.0.
-- **Amends:** [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) §6 (merging is human-only) and [ADR-0109](./0109-batch-integration-and-metered-ci.md) (who starts `mergeAllWorktrees`)
-- **Related:** [ADR-0103](./0103-implementer-branch-lifecycle.md) (derived worktree state), [ADR-0104](./0104-ship-review-gate.md), [ADR-0123](./0123-parallel-tabs-share-a-machine-and-a-numbering.md)
-- **Evidence:** [`docs/reviews/2026-11-11-supervising-marvin-field-notes.md`](../reviews/2026-11-11-supervising-marvin-field-notes.md)
+**Status:** Accepted · **Date:** 2026-11-11
+
+[ADR-0153](./0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md), proposed and built in the engine, changes rules 1, 2 and 4: several targets, several branches behind one test, and conflict scripts the user approved.
 
 ## Context
 
-ADR-0109 gives the user one local pass that folds every `ready` branch into the current branch, oldest first, stopping at the first conflict. ADR-0127 keeps starting it human-only.
-
-On a real project about forty-five branches merged in two days under a standing instruction from the owner, each behind the project's own full test gate, by scripts outside MARVIN. What those scripts had to do, and what went wrong, is the requirement:
-
-- **Predict the conflict before spending a gate run.** A merge was tried in a scratch index first; a branch that conflicted went back to its tab with the file names. Nine bounces, none of which cost a gate run.
-- **Hold some branches for a window.** The owner's rule: a branch that changes the gate itself merges only in the evening.
-- **Refuse a branch with no hand-off note**, and let the supervisor override that with a recorded reason.
-- **Survive a restart.** A lock left by a killed merge blocked the queue for two hours until someone looked.
-- **Close the merged tab**, but never a tab that has not closed its scope.
-- **Never merge onto, push, or tag the protected branches.** The standing instruction covered one integration branch only.
+Finished branches wait for a click each, often at night, behind a test that takes an hour. The user wants to say once: merge finished work into this branch when that test passes. Merging stays the user's act ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) §4), so what they give must be narrow, visible and easy to take back, and no model may do the merging.
 
 ## Decision
 
-**The user may give a project a standing authorisation to merge finished tab branches into one named local branch, behind a gate command the project names. The runtime performs it; the supervisor's only merge verb is to hold or release.**
+The user may authorise a project's finished tab branches to merge into one named local branch behind a command they name, here called the gate. The engine does the merging. The supervisor can only hold a branch back.
 
-1. **The authorisation.** A card in the Supervisor workspace, the user's click: `{ target: <one local branch>, gate: <command>, holds: [...], expiresAt }`. Stored in the supervisor dir, shown on the workspace at all times, revocable in one click. No authorisation, no change from today.
-2. **What it never covers**, enforced in code: any branch but `target`; a push, a tag, a merge request, metered CI (ADR-0109 stays); a branch whose tab has not closed scope-met; a tree with uncommitted changes; a conflict (never resolved by the runtime, always sent back to the tab with the file list); discarding anything.
-3. **The pass.** For each `ready` branch (ADR-0103's derived state), oldest first: predict with `git merge-tree`; if clean, merge without committing, run `gate` with a timeout, commit on exit 0, abort on anything else and report the failing lines to the tab. One pass at a time, behind a lock that records its pid and is cleared at boot when that pid is gone.
-4. **Holds are data.** `holds: [{ pathGlob, window }]` ("branches touching `scripts/gate/**` merge between 21:00 and 07:00"). The supervisor's verb `hold_merge(branch, reason)` / `release_merge` only narrows: it can hold a branch, never force one through a hold or a failed gate. An override of a *project* check (the hand-off rule) is an escalation to the user.
-5. **After a merge**, the tab is closed only if its last close marker is scope-met and the worktree is clean; otherwise it is left open and listed.
-6. **Everything is ledgered**: branch, predicted result, gate exit code, commit, who held what and why.
+1. **The authorisation** is approved by the user's click on a card that shows it whole, and by nobody else: no mandate covers it. It names the target (an existing local branch, not one of MARVIN's own), the gate command, its time limit (90 minutes by default, 1 minute to 4 hours), holds, and an end (7 days by default, 14 at most). The card says in one sentence that the gate runs in the merged copy, so that it runs the tests and scripts of the branch, which the branch may have changed. One authorisation replaces another. Without one no tab's branch merges without a click ([ADR-0109](./0109-batch-integration-and-metered-ci.md)); a tab merges only what its own implementers wrote ([ADR-0081](./0081-implementer-subagents-on-isolated-worktrees.md)).
+   It counts only when three records agree: the approved card, the ledger's line of the user's click on it, and the file in the supervisor's data folder. A gate is a command, so a line in a file must not be enough to run one. When they disagree nothing merges, and a card says once which record is missing or different and that the user has to approve it again. A withdrawal is a line in the ledger too, so a returned copy of the file gives nothing back.
+2. **What it never covers:** any other branch; a push, a fetch, a tag, a merge request, CI; a reset, a rebase, a forced or deleted branch; resolving a conflict; discarding work. Every git command of the pass is checked against a list of allowed ones before it runs.
+3. **Which branches:** the branch of a chat tab that closed its scope, has given up its worktree and left it clean, oldest first. A branch whose tab still works in its worktree is not touched. A branch that does not qualify is listed with the reason.
+4. **The merge, one branch at a time:**
+   - The conflict is predicted first. A conflict goes back to the tab with the file names, costs no gate run and ends the pass. An unclear prediction is skipped, never guessed.
+   - The queue's guard command ([ADR-0133](./0133-an-approved-queue-the-user-approves-a-list-once.md)) and the disk floor are checked before a gate run.
+   - The branch is merged in a scratch worktree at the target's tip, with git hooks off, and the gate runs there. The user's checkout is never half merged.
+   - On success the target is moved forward to the tested commit, fast-forward only. While a checkout has the target open with uncommitted changes or a running turn, the tested commit waits and says so.
+   - If the target moved while the gate ran, the result is thrown away and tried again, 3 times at most.
+   - On failure the target does not move, and the end of the gate's output goes to the tab.
+5. **Holds are data.** Up to 20 rules "branches that touch this path merge only between these hours", in the Mac's local time. The supervisor may hold a branch with a reason and release its own hold (`hold_merge`, `release_merge`, under its `posture` category). It cannot release a window, pass a failed gate, or approve, change or revoke an authorisation.
+6. **It ends** when the user revokes it, which also ends a running gate, or when its time is over. The authorisation, its hours and the holds are read again before each branch and right before the target moves, also for a tested commit that waited. Outside the hours the tested commit keeps waiting. A hold drops it and its group, and the ledger says so; the other branches are tested again without the held one. The pass does not run while the supervisor is off, paused or stopped, and the emergency stop ends it. A pause or a kill lets a running gate finish.
+7. **One pass at a time** per project, behind a lock with a process id; the lock of a dead process is cleared.
+8. **After a merge** a tab whose record still says open is closed with its branch kept, but only when its scope is met and its worktree is clean. Otherwise it is left as it is and listed.
+9. **Everything is in the ledger:** branch, prediction, gate result, commit, holds, waits and refusals.
 
 ## Consequences
 
-- Merging stops being the supervisor's judgement at all: the gate decides, the runtime executes, the user authorised the pair once.
-- This is the widest of the three supervisor amendments. It is bounded to one local branch and reversible by `git reset` on that branch before anything is pushed, which stays the user's act.
-- A project with a weak gate gets weak protection. The card shows the gate command in full so the user approves what will actually run.
+- The gate runs code of the branch as the user, before anyone has read it. The card says so, and the user decides whether the branches of a target may do that.
+- The gate decides. A project with a weak test gets weak protection.
+- One branch per gate run is slow, and makes the culprit of a failure certain.
+- A wrong merge is local and can be undone before anything is pushed. Pushing stays the user's.
 
-## Alternatives considered
+## Where it is enforced
 
-- **Keep the click per pass** (ADR-0109 as is). With 25–55 minute gates and branches finishing through the night, the click is the bottleneck, and the user asked for the opposite.
-- **Let the supervisor model run `mergeAllWorktrees`.** A model with a merge verb; ADR-0127 gives it no write tools for a reason.
-- **Resolve simple conflicts automatically.** Nine conflicts were all "two tabs appended to one file"; the fix belonged in the project (a union merge attribute, one file per entry), and was made there.
+- `rust/supervisor/src/merge.rs`: the authorisation, limits, holds; `rust/supervisor/tests/port_stores.rs`.
+- `rust/supervisor/src/merge_pass.rs`: `eligibility`, `argv_violation`, `in_scratch`, `advance`, `after_merge`; `the_standing_merge_may_only_merge`; `rust/supervisor/tests/port_merge.rs`.
+- `rust/supervisor/src/approvals.rs`: card, ledger and file agree; `rust/supervisor/tests/approvals.rs`.
+- `rust/supervisor/src/shell.rs` (`run_gate`), `locks.rs`.
+- `macos/MARVIN/SupervisorMergeViews.swift`.
 
-## Open questions (recommended answer first)
+## Alternatives not taken
 
-1. Expiry of the authorisation? **Required, at most 14 days**, renewed by a click.
-2. May several branches merge as one octopus under one gate run? **Not in the first version**: one branch, one gate run, one culprit. The external scripts did batch, and a failed batch cost a second run each time.
-3. Does a gate run that falls back to a slower machine count? **Yes; but the pass waits while the machine's load is above a project-set number** (the same `openGuard` idea as ADR-0133): two merges failed on timeouts alone when gates ran locally.
-
-## Decisions (2026-11-11, by the owner's delegation, after checking the text against the code)
-
-The three open questions are answered as recommended. Three amendments:
-
-1. **The pass merges and runs the gate in a scratch worktree, never in the main checkout.** §3 as written merges without committing in the checkout that has `target` checked out and runs the gate there. With gates of 25–55 minutes that leaves the user's main checkout, and every shared-checkout tab (ADR-0102), in a half-merged state for that long. Instead: a scratch worktree is cut detached at `target`'s tip, set up like a tab's worktree (`worktree-setup.ts`), the branch is merged and committed there, and the gate runs there. On exit 0 `target` is fast-forwarded to that commit; on anything else the scratch tree is discarded and `target` never moved. The fast-forward waits, and says so, while the main checkout has `target` checked out with uncommitted changes or a live turn in a shared checkout.
-2. **If `target` moved while the gate ran, the result is discarded and the branch is retried**, because the commit that was tested is no longer the one that would land.
-3. **The load wait in open question 3 uses the guard command of ADR-0133** (user-approved, stored in the supervisor dir), not a second mechanism. Hold windows are read in the machine's local time zone, and the card says which.
-
-## Scope of Done
-
-- [ ] With no authorisation nothing merges without the user's click (regression test on ADR-0109's path).
-- [ ] The pass refuses: a non-target branch, a tab not closed scope-met, a dirty tree, a predicted conflict, a failed gate (one test each); it never pushes or tags (the git argv is asserted).
-- [ ] A stale lock from a dead pid is cleared at boot; two passes cannot run at once.
-- [ ] A hold by path and window keeps a branch out until the window; `hold_merge` cannot release past it.
-- [ ] Every step is in the ledger and visible in the workspace; revoking stops the next merge.
+- **A merge tool for the supervisor.** It has no write tools for a reason.
+- **Merging in the user's checkout.** It would stand half merged for the length of the gate.
+- **Several branches under one gate run.** A failure would name nobody.
+- **Resolving simple conflicts.** The tab that wrote the change knows what was meant.

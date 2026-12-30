@@ -7,9 +7,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 
-use crate::engine::{Engine, Fixture, Running, environment, leftovers};
+use crate::engine::{Engine, Fixture, Running, USER_KEY, environment, leftovers};
 use crate::observe::{self, Normaliser, Observation};
 
 /// How long one wait inside a scenario may take.
@@ -44,11 +45,6 @@ impl Scenario {
         self.file["needs"].as_str()
     }
 
-    /// Set when the original is known to fail what the file expects, and why.
-    pub fn known_fail(&self) -> Option<&str> {
-        self.file["known_fail"].as_str()
-    }
-
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.file["timeout_s"].as_u64().unwrap_or(60))
     }
@@ -65,6 +61,14 @@ pub fn all(folder: &Path) -> Result<Vec<Scenario>, String> {
     }
     found.sort_by_key(|s| (s.id(), s.name.clone()));
     Ok(found)
+}
+
+/// What the window sends with every request.
+fn user() -> HeaderMap {
+    HeaderMap::from_iter([(
+        HeaderName::from_static("x-marvin-user-key"),
+        HeaderValue::from_static(USER_KEY),
+    )])
 }
 
 /// The tab ids a scenario writes as `$T1`, `$T2`, `$T3`.
@@ -601,6 +605,7 @@ pub async fn run(
         ports: Vec::new(),
         client: reqwest::Client::builder()
             .no_proxy()
+            .default_headers(user())
             .build()
             .map_err(|e| e.to_string())?,
         streams: Vec::new(),

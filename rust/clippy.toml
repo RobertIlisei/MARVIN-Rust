@@ -1,3 +1,6 @@
+# A program is started by `posix_spawn` only, through `marvin_base::spawn`. A fork
+# in a process with many threads can die before its program runs, and then looks
+# like a program that was killed.
 disallowed-methods = [
     { path = "std::process::Command::new", reason = "marvin_base::spawn::command: a bare name can make std fork" },
     { path = "std::process::Command::spawn", reason = "marvin_base::spawn::Start::start never forks" },

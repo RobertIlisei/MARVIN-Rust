@@ -6,9 +6,10 @@
 // the run log, and the schedule. Every verb here is a POST to
 // /api/practice/*; nothing changes MARVIN's behaviour without a click.
 //
-//   Findings  — approve (creates a rule from the kind's template), dismiss
-//               with a reason, escalate a regressed rule one tier up.
-//   Rules     — change tier, retire, promote to global.
+//   Findings  — turn one into a rule at a place the user picks (ADR-0156),
+//               dismiss with a reason, or say that it is solved another way.
+//   Rules     — the rule set of the project, MARVIN's rules, the user's own
+//               (ADR-0158).
 //   Runs      — the log; Run now / Backtest in the header.
 
 import AppKit
@@ -55,6 +56,7 @@ import SwiftUI
     @State private var confirmingReset = false
     @State private var fixNote = ""
     @State private var editingRule: PracticeRule?
+    @State private var editingWorking: PracticeWorkingRule?
     @State private var ruleMessage = ""
     @State private var fit: PracticeFit?
     @State private var showFit = false
@@ -64,6 +66,13 @@ import SwiftUI
     @State private var draftText = ""
     /// The selected row, and which groups are closed (remembered per pane).
     @State private var selection: String?
+    @State private var writing = false
+    @State private var choosing = false
+    @State private var trying: PracticeFinding?
+    @State private var lineFor: LineRequest?
+    /// A change that ends the review before a commit, waiting for a yes.
+    @State private var ending: WorkingChange?
+    @State private var heldQuestion: WorkingChange?
     @State private var groups = PaneCollapseStore(pane: "practice")
 
     /// The snapshot harness shows a finding open (`SurfaceSnapshotPaneKit`).
@@ -76,9 +85,24 @@ import SwiftUI
         _draftText = State(initialValue: seedDraft?.message ?? "")
     }
 
-    private var projectId: String? {
-        bridge.projectWorkDir.map { ProjectIdSlug.from(workDir: $0) }
+    /// A line for the project's file, and what follows when it is saved.
+    private struct LineRequest: Identifiable {
+        let id = UUID()
+        let text: String
+        let remove: Bool
+        let line: PracticeLine
+        let then: () async -> Void
     }
+
+    private struct WorkingChange: Identifiable {
+        let id = UUID()
+        /// The engine's own sentence about what the change gives up.
+        let warning: String
+        /// The same change with the user's yes.
+        let go: () async -> Void
+    }
+
+    private var projectId: String? { bridge.activeProjectId }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -88,7 +112,7 @@ import SwiftUI
             } else if loadError != nil, view == nil {
                 practiceHeader(actions: false)
                 PaneEmptyView(
-                    state: .couldNotLoad("this project's practice ledger", reason: "Check that MARVIN's server is running, then try again."),
+                    state: .couldNotLoad("this project's practice ledger", reason: loadError),
                     actionTitle: "Retry",
                     action: { Task { await refresh() } }
                 ).frame(maxHeight: .infinity)
@@ -98,6 +122,20 @@ import SwiftUI
                 Spacer(minLength: 0)
             } else {
                 content
+                    .sheet(item: $lineFor) { request in
+                        PracticeLineSheet(
+                            projectId: projectId ?? "", workDir: bridge.projectWorkDir ?? "", text: request.text,
+                            remove: request.remove, line: request.line) { Task { await request.then() } }
+                    }
+                    .confirmationDialog(
+                        "Weaken the review before a commit?",
+                        isPresented: Binding(get: { ending != nil }, set: { if !$0 { ending = nil } }),
+                        presenting: ending
+                    ) { pending in
+                        Button("Change the Rule", role: .destructive) { Task { await pending.go() } }
+                    } message: { pending in
+                        Text(pending.warning)
+                    }
             }
             if let notice {
                 PaneNoticeStrip(
@@ -108,13 +146,15 @@ import SwiftUI
                 )
             }
         }
-        .task(id: bridge.projectWorkDir) { await refresh() }
+        .task(id: projectId) { await refresh() }
         .sheet(item: $dismissing) { finding in dismissSheet(finding) }
         .sheet(item: $fixing) { finding in fixedSheet(finding) }
-        .sheet(item: $editingRule) { rule in ruleMessageSheet(rule) }
+        .sheet(item: $editingRule, onDismiss: putHeld) { rule in ruleMessageSheet(rule) }
+        .sheet(item: $editingWorking, onDismiss: putHeld) { rule in workingMessageSheet(rule) }
         .sheet(isPresented: $showFit) { fitSheet }
-        .sheet(item: $draftFor) { f in draftSheet(findingId: f.id, rule: nil) }
-        .sheet(item: $draftForRule) { r in draftSheet(findingId: r.fingerprint, rule: r) }
+        .modifier(ruleSheets)
+        .sheet(item: $draftFor) { f in draftSheet(findingId: f.id, rule: nil, finding: f) }
+        .sheet(item: $draftForRule, onDismiss: putHeld) { r in draftSheet(findingId: r.fingerprint, rule: r) }
         .modifier(PaneGeometryProbe(name: "PracticePane"))
         // A pane absorbs compression and clips; it never negotiates for
         // width. All seven stay mounted in one ZStack, so the widest
@@ -125,6 +165,15 @@ import SwiftUI
         // under the title bar (2026-10-31; see FindInFilesView).
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
+    }
+
+    /// The sheets of the user's own rules, apart from `body` for the
+    /// type-checker's sake.
+    private var ruleSheets: some ViewModifier {
+        PracticeRuleSheetSet(
+            projectId: projectId, workDir: bridge.projectWorkDir, view: view,
+            writing: $writing, choosing: $choosing, trying: $trying,
+            onView: { view = $0 })
     }
 
     // MARK: - Content
@@ -143,14 +192,16 @@ import SwiftUI
         let rows: [(id: String, title: String)]
     }
 
-    private var findingGroups: (live: [PracticeFinding], below: [PracticeFinding], done: [PracticeFinding]) {
-        guard let view else { return ([], [], []) }
-        let failures = view.findings.filter { !$0.isSuccess }
+    private var findingGroups: (live: [PracticeFinding], below: [PracticeFinding], done: [PracticeFinding], marvin: [PracticeFinding]) {
+        guard let view else { return ([], [], [], []) }
+        let all = view.findings.filter { !$0.isSuccess }
+        let failures = all.filter { $0.aboutMarvin != true }
         let live = failures.filter { $0.state != "confirmed" && $0.state != "dismissed" && $0.state != "observed" }
             .sorted { $0.value > $1.value }
         return (live,
                 failures.filter { $0.state == "observed" }.sorted { $0.value > $1.value },
-                failures.filter { $0.state == "confirmed" || $0.state == "dismissed" })
+                failures.filter { $0.state == "confirmed" || $0.state == "dismissed" },
+                all.filter { $0.aboutMarvin == true })
     }
 
     private func plans(for tab: Section) -> [GroupPlan] {
@@ -162,14 +213,15 @@ import SwiftUI
             if !view.starters.isEmpty {
                 out.append(GroupPlan(id: "starters", startsCollapsed: false, rows: view.starters.map { (id: "starter:\($0.id)", title: $0.title) }))
             }
-            out.append(GroupPlan(id: "findings.live", startsCollapsed: false, rows: g.live.map { (id: $0.id, title: $0.id) }))
-            out.append(GroupPlan(id: "findings.below", startsCollapsed: true, rows: g.below.map { (id: $0.id, title: $0.id) }))
-            out.append(GroupPlan(id: "findings.done", startsCollapsed: true, rows: g.done.map { (id: $0.id, title: $0.id) }))
+            out.append(GroupPlan(id: "findings.live", startsCollapsed: false, rows: g.live.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "findings.below", startsCollapsed: true, rows: g.below.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "findings.done", startsCollapsed: true, rows: g.done.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "findings.marvin", startsCollapsed: true, rows: g.marvin.map { (id: $0.id, title: $0.title) }))
         case .working:
-            out.append(GroupPlan(id: "working", startsCollapsed: false, rows: view.findings.filter { $0.isSuccess }.map { (id: $0.id, title: $0.id) }))
+            out.append(GroupPlan(id: "working", startsCollapsed: false, rows: view.findings.filter { $0.isSuccess }.map { (id: $0.id, title: $0.title) }))
         case .rules:
             out.append(GroupPlan(id: "rules.mine", startsCollapsed: false, rows: view.rules.filter { !$0.isBuiltin }.map { (id: $0.id, title: $0.title) }))
-            out.append(GroupPlan(id: "rules.builtin", startsCollapsed: true, rows: view.rules.filter { $0.isBuiltin }.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "rules.marvin", startsCollapsed: false, rows: (view.working ?? []).map { (id: $0.id, title: $0.title) }))
         case .runs:
             out.append(GroupPlan(id: "runs", startsCollapsed: false, rows: view.runs.map { (id: "run:\($0.id)", title: Self.relative($0.at)) }))
         }
@@ -188,11 +240,12 @@ import SwiftUI
                 // ADR-0136: the loop is opt-in. Off, it reads nothing at night
                 // and proposes nothing; the built-in gates keep working.
                 PaneNoticeStrip(
-                    notice: PaneNotice(kind: .info, headline: "Practice is off. Each night it would read this project's sessions and propose rules; MARVIN's built-in gates work either way."),
+                    notice: PaneNotice(kind: .info, headline: "The nightly look back is off. It would read this project's sessions, on this Mac, and propose rules. Your rules work either way."),
                     actionTitle: "Turn On",
                     onAction: { Task { await setSchedule(enabled: true, hour: nil) } })
                     .padding(.bottom, PaneSpace.tight)
             }
+            damagedNotice
             // A segmented control cannot shrink: with counts ("Findings 5") the
             // fourth tab was cut off at 260 pt (U4). Counts when they fit,
             // plain labels when they do not.
@@ -240,25 +293,23 @@ import SwiftUI
         guard let view else { return s.label }
         switch s {
         case .findings:
-            let n = view.findings.filter { !$0.isSuccess && $0.state != "dismissed" && $0.state != "confirmed" && $0.state != "observed" }.count
+            let n = findingGroups.live.count
             return n > 0 ? "\(s.label) \(n)" : s.label
         case .working:
             let n = view.findings.filter { $0.isSuccess }.count
             return n > 0 ? "\(s.label) \(n)" : s.label
         case .rules:
-            let n = view.rules.filter { $0.status == "active" }.count
+            let own = view.choice.map { $0.set == "own" } ?? true
+            let n = (view.working ?? []).filter(\.on).count + (own ? view.rules.filter { !$0.isBuiltin && $0.status == "active" }.count : 0)
             return n > 0 ? "\(s.label) \(n)" : s.label
         case .runs:
             return s.label
         }
     }
 
-    /// Return on a finding opens it; on a starter adopts it.
+    /// Return opens a row; it never says yes to one.
     private func activate(_ id: String) {
-        guard let view else { return }
-        if id.hasPrefix("starter:"), let s = view.starters.first(where: { "starter:\($0.id)" == id }) {
-            Task { await adopt(s) }
-        }
+        if id.hasPrefix("starter:") { selection = id }
     }
 
     // MARK: Header
@@ -270,20 +321,25 @@ import SwiftUI
                    subtitle: actions ? (view?.lastRun.map { "ran \(Self.relative($0.at))" } ?? "never run") : nil) {
             if actions {
                 PaneActionButton(
-                    title: "Run Now", role: .primary, help: "Read every session that changed since the last run and update the findings (ADR-0105).",
+                    title: "Run Now", role: .primary, help: "Read every session that changed since the last run and update the findings.",
                     disabled: busy
                 ) { Task { await runNow(force: false) } }
                 PaneOverflowMenu(label: "More actions for Practice") {
+                    Button("New Rule…") { writing = true }.disabled(!ownList)
+                        .help(ownList ? "Write a rule in your own words." : "Switch the working rules to “Your own” first.")
+                    Button("Working Rules…") { choosing = true }
+                        .help("No rules, MARVIN’s rules, or your own.")
+                    Divider()
                     Button("Backtest: Re-read Every Transcript") { Task { await runNow(force: true) } }
                         .disabled(busy)
                         .help("Re-read every transcript from scratch. This is how the weights get tuned: rank what actually cost the most.")
                     Button("Fit Weights from Outcomes…") { Task { await fitWeights(apply: false) } }
                         .disabled(busy)
-                        .help("Fit the five score weights from every ledger's own outcomes (ADR-0105 phase 5). Shows the proposal; nothing changes until you apply.")
+                        .help("Fit the five score weights from what became of earlier findings. Shows the proposal; nothing changes until you apply.")
                     Divider()
                     Button("Refresh") { Task { await refresh() } }.disabled(busy)
                     Button("Open the Practice Guide") {
-                        NSWorkspace.shared.open(URL(string: "https://github.com/RobertIlisei/MARVIN/blob/main/docs/guides/practice.md")!)
+                        NSWorkspace.shared.open(URL(string: MarvinRepository.document("docs/guides/practice.md"))!)
                     }
                     .help("What it looks for, the tiers, verification, and a first-session walkthrough.")
                 }
@@ -309,12 +365,12 @@ import SwiftUI
                     ForEach(view.starters) { s in starterRow(s) }
                 }
             }
-            if g.live.isEmpty && g.below.isEmpty && g.done.isEmpty {
+            if g.live.isEmpty && g.below.isEmpty && g.done.isEmpty && g.marvin.isEmpty {
                 PaneEmptyView(
-                    state: .nothingYet("repeat failures",
+                    state: .nothingYet("findings",
                         hint: view.lastRun == nil
-                            ? "Use Run Now to read this project's sessions."
-                            : "Either the sessions are clean or there are fewer than three of them."))
+                            ? "Something that goes wrong in three sessions of this project appears here, with a rule against it. Use Run Now to read the sessions there are."
+                            : "Nothing went wrong in three sessions yet. When it does, it appears here after the next run, with a rule against it."))
             } else {
                 PaneGroup(
                     store: groups, id: "findings.live", title: "Needs a decision", count: g.live.count, tint: MarvinTheme.warning,
@@ -339,6 +395,14 @@ import SwiftUI
                         ForEach(g.done) { f in findingRow(f) }
                     }
                 }
+                if !g.marvin.isEmpty {
+                    PaneGroup(
+                        store: groups, id: "findings.marvin", title: "About MARVIN itself", count: g.marvin.count,
+                        help: "No rule of yours can change these. Each one says what you can do.", startsCollapsed: true
+                    ) {
+                        ForEach(g.marvin) { f in findingRow(f) }
+                    }
+                }
             }
         }
     }
@@ -347,27 +411,30 @@ import SwiftUI
     /// and how far it is from its first proposal.
     private func coldStartNotice(_ view: PracticeView) -> some View {
         let need = view.config.thresholds.minSessions
-        let builtins = view.rules.filter { $0.isBuiltin && $0.status == "active" }.count
+        let builtins = (view.working ?? []).filter(\.on).count
         let globals = view.rules.filter { !$0.isBuiltin && $0.isGlobal && $0.status == "active" }.count
-        let inForce = "\(builtins) built-in gate\(builtins == 1 ? "" : "s")\(globals > 0 ? " and \(globals) global rule\(globals == 1 ? "" : "s")" : "")"
+        let inForce = "\(builtins) of MARVIN's rules\(globals > 0 ? " and \(globals) global rule\(globals == 1 ? "" : "s")" : "")"
         return PaneNoticeStrip(notice: PaneNotice(
             kind: .info,
-            headline: "New project: \(view.sessionsSeen) of \(need) sessions before the first proposal. Already in force: \(inForce)."))
+            headline: "New project: \(view.sessionsSeen) of \(need) sessions before the first proposal. Already at work: \(inForce)."))
     }
 
     private func starterRow(_ s: PracticeStarterRule) -> some View {
         let id = "starter:\(s.id)"
         return PaneListRow(
-            rowID: id, title: s.title, leading: .glyph(tierGlyph(s.tier), tierTint(s.tier)),
-            secondary: "Confirmed in \(s.confirmedIn.count) project\(s.confirmedIn.count == 1 ? "" : "s") · \(s.tier)",
+            rowID: id, title: s.title, titleIsSentence: true, leading: .glyph(tierGlyph(s.tier), tierTint(s.tier)),
+            secondary: "Confirmed in \(s.confirmedIn.count) project\(s.confirmedIn.count == 1 ? "" : "s") · \(PracticePlace.word(s.tier))",
             selected: selection == id,
-            items: [PaneRowItem(id: "adopt", title: "Adopt", role: .primary, enabled: !busy,
-                                help: "Copy this rule here and start its own verification clock.", perform: { Task { await adopt(s) } })],
+            // What it tells MARVIN is what the click gives, so it is read first.
+            items: selection == id
+                ? [PaneRowItem(id: "adopt", title: "Adopt", role: .primary, enabled: !busy,
+                               help: "Copy this rule here and start its own verification clock.", perform: { Task { await adopt(s) } })]
+                : [PaneRowItem(id: "read", title: "Read the Rule", help: "Shows what the rule tells MARVIN. You can adopt it then.", perform: { selection = id })],
             onSelect: { selection = id },
             showsDetail: selection == id,
             detail: {
-                Text(s.fingerprint).font(PaneFont.secondaryMono).foregroundStyle(MarvinTheme.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                ExactText(text: ActText(s.message), isCode: false)
+                    .help(s.fingerprint)
             })
     }
 
@@ -396,50 +463,79 @@ import SwiftUI
         switch f.state {
         case "regressed": trailingText = "Regressed"; trailingTint = tint
         case "confirmed", "practice": trailingText = f.isSuccess ? nil : "Confirmed"; trailingTint = tint
-        case "fixed": trailingText = "Fixed"; trailingTint = tint
+        case "fixed": trailingText = "Solved"; trailingTint = tint
         case "dismissed": trailingText = "Dismissed"
-        case "report": trailingText = "Report only"; trailingTint = tint
+        case "report": trailingText = "For you"; trailingTint = tint
         default: break
         }
         return PaneListRow(
-            rowID: f.id, title: f.id, titleIsIdentifier: true,
+            rowID: f.id, title: f.title, titleIsIdentifier: f.say == nil, titleIsSentence: f.say != nil,
             leading: .glyph(stateGlyph(f.state), tint),
             secondary: summary(f, band: ["proposed", "observed"].contains(f.state) ? band : nil),
             trailingText: trailingText, trailingTint: trailingTint,
             selected: selection == f.id,
-            items: f.isSuccess ? [] : findingItems(f),
-            menuLabel: "More actions for \(f.id)",
+            items: f.isSuccess ? [] : reading(f.id, findingItems(f)),
+            menuLabel: "More actions for \(f.title)",
             onSelect: { selection = f.id },
             showsDetail: selection == f.id,
             detail: { findingDetail(f) })
+    }
+
+    /// Under a closed row the text of a rule is cut, so what makes the rule do
+    /// more waits behind “Read the Rule”.
+    private func reading(_ id: String, tier: String? = nil, _ items: [PaneRowItem]) -> [PaneRowItem] {
+        let waiting = items.filter { PracticeConsent.widens($0.id, tier: tier) }
+        guard selection != id, !waiting.isEmpty else { return items }
+        let read = PaneRowItem(id: "read", title: "Read the Rule", role: waiting.contains { $0.role == .primary } ? .primary : .normal,
+                               help: "Shows what the rule tells MARVIN. You can change what it does then.", perform: { selection = id })
+        return [read] + items.filter { item in !waiting.contains { $0.id == item.id } }
+    }
+
+    private func canApprove(_ f: PracticeFinding) -> Bool {
+        f.template && (f.state == "proposed" || (f.state == "regressed" && f.ruleId == nil))
+    }
+
+    /// The text that a yes to this finding is for: a new rule's, or that of the rule that stands.
+    private func offer(_ f: PracticeFinding) -> PracticeConsent.Offer? {
+        if !canApprove(f), let id = f.ruleId, let rule = view?.rules.first(where: { $0.id == id }) { return .init(text: rule.message, tier: rule.tier) }
+        return .init(text: f.ruleText, tier: f.tier)
     }
 
     /// One primary verb per finding; everything else is in the menu. The review
     /// found four buttons per card in small grey text.
     private func findingItems(_ f: PracticeFinding) -> [PaneRowItem] {
         var items: [PaneRowItem] = []
-        let canApprove = f.template && (f.state == "proposed" || (f.state == "regressed" && f.ruleId == nil))
+        let isTold = offer(f) != nil
         if f.state == "regressed", f.ruleId != nil {
-            items.append(PaneRowItem(id: "escalate", title: "Escalate Tier", systemImage: "arrow.up.circle", role: .primary, enabled: !busy,
-                                     help: "The rule is not holding. Move it one tier up and restart verification.", perform: { Task { await escalate(f) } }))
+            items.append(PaneRowItem(id: "escalate", title: "Make It Firmer", systemImage: "arrow.up.circle", role: .primary, enabled: !busy && offer(f).flatMap { PracticeConsent.firmer($0.tier) } != nil,
+                                     help: offer(f).map { PracticeConsent.firmer($0.tier) == nil } == true ? "Nothing is firmer than what this rule does now." : "The rule is not holding. Advice becomes a reminder, a reminder becomes a stop, and the check starts again.", perform: { Task { await escalate(f) } }))
         }
-        if canApprove {
-            items.append(PaneRowItem(id: "approve", title: "Approve", systemImage: "checkmark.circle", role: .primary, enabled: !busy,
-                                     help: "Create a rule from this finding at the template's own tier.", perform: { Task { await approve(f, tier: nil, global: false) } }))
-            items.append(PaneRowItem(id: "tier-prompt", title: "Approve as Prompt", enabled: !busy, perform: { Task { await approve(f, tier: "prompt", global: false) } }))
-            items.append(PaneRowItem(id: "tier-nudge", title: "Approve as Nudge", enabled: !busy, perform: { Task { await approve(f, tier: "nudge", global: false) } }))
-            items.append(PaneRowItem(id: "tier-deny", title: "Approve as Deny", enabled: !busy, perform: { Task { await approve(f, tier: "deny", global: false) } }))
-            items.append(PaneRowItem(id: "approve-global", title: "Approve for Every Project", enabled: !busy, perform: { Task { await approve(f, tier: nil, global: true) } }))
+        if canApprove(f) {
+            let places = PracticePlace.offered(f.places ?? ["prompt", "nudge", "deny"], recommended: f.recommended)
+            for (i, place) in places.enumerated() {
+                let allowed = ownList || place == .file
+                let shown = i == 0 && allowed
+                items.append(PaneRowItem(
+                    id: "place-\(place.rawValue)", title: shown ? place.action : place.menuTitle,
+                    role: shown ? .primary : .normal, enabled: !busy && allowed && isTold,
+                    help: !isTold ? PracticeConsent.notSent : allowed ? (i == 0 ? "Recommended. " : "") + place.explanation : "Switch the working rules to “Your own” first.",
+                    perform: { Task { await approve(f, at: place) } }))
+            }
+            items.append(PaneRowItem(id: "approve-global", title: "Accept for Every Project", enabled: !busy && ownList && isTold, perform: {
+                if let tier = f.tier { Task { await approve(f, tier: tier, global: true) } }
+            }))
+            items.append(PaneRowItem(id: "try", title: "Try It First…", systemImage: "clock.arrow.circlepath", enabled: !busy,
+                                     help: "What this rule would have done in the last 30 days.", perform: { trying = f }))
         }
         let decidable = ["proposed", "observed", "report", "regressed"].contains(f.state)
         if f.template && decidable {
             items.append(PaneRowItem(id: "draft", title: "Draft the Message…", systemImage: "text.badge.star", enabled: !busy,
-                                     help: "Ask a read-only model to write the rule message from this finding's aggregates (ADR-0105 phase 4). One small model call; you accept or discard.",
+                                     help: "Ask a read-only model to write the rule from this finding's totals. One small model call; you accept or discard.",
                                      perform: { draftText = ""; draft = nil; draftFor = f }))
         }
         if decidable {
-            items.append(PaneRowItem(id: "fixed", title: "Fixed in MARVIN…", systemImage: "wrench.and.screwdriver", enabled: !busy,
-                                     help: "You changed MARVIN's code for this. Verified like a rule: a recurrence after today is a regression, a quiet window confirms it.",
+            items.append(PaneRowItem(id: "fixed", title: "Solved Another Way…", systemImage: "wrench.and.screwdriver", enabled: !busy,
+                                     help: "You changed something else: a script, a setting, a habit. MARVIN then checks in the next sessions whether it holds.",
                                      perform: { fixNote = ""; fixing = f }))
             items.append(PaneRowItem(id: "dismiss", title: "Dismiss…", systemImage: "xmark.circle", enabled: !busy,
                                      help: "Silence it, with a reason. It returns if it is seen in twice as many sessions.",
@@ -474,20 +570,43 @@ import SwiftUI
     @ViewBuilder
     private func findingDetail(_ f: PracticeFinding) -> some View {
         VStack(alignment: .leading, spacing: PaneSpace.tight) {
-            if !f.latestDetail.isEmpty { Text(f.latestDetail).lineLimit(6) }
+            if canApprove(f) || (f.state == "regressed" && f.ruleId != nil) { offerDetail(f) }
+            if !f.latestDetail.isEmpty { ExactText(text: ActText(f.latestDetail), isCode: false, color: MarvinTheme.textMuted) }
             Text(metaLine(f))
             if !f.isSuccess {
                 Text("Priority \(PracticeScoreBand.summary(f.value, proposalBar: view?.config.thresholds.minValue ?? 0.6)). \(PracticeScoreBand.legend)")
             }
             if let reason = f.dismissReason, f.state == "dismissed" { Text("Dismissed: \(reason)") }
-            if let note = f.fixNote, !note.isEmpty, f.state == "fixed" { Text("Fixed: \(note)") }
-            if f.state == "report" || (!f.template && !f.isSuccess) {
-                Text("Report only: about MARVIN itself, not a behaviour a rule can change.")
+            if let note = f.fixNote, !note.isEmpty, f.state == "fixed" { Text("Solved: \(note)") }
+            if let advice = f.advice, !f.isSuccess { Text(advice) }
+            if ownList, f.state == "proposed", let place = f.recommended.flatMap(PracticePlace.init(rawValue:)) {
+                Text("Recommended: \(place.title). \(place.explanation)")
             }
         }
         .font(PaneFont.secondary)
         .foregroundStyle(MarvinTheme.textMuted)
         .fixedSize(horizontal: false, vertical: true)
+        .help(f.id)
+    }
+
+    /// The text that is agreed to, whole; without it the buttons wait.
+    @ViewBuilder
+    private func offerDetail(_ f: PracticeFinding) -> some View {
+        if let offer = offer(f) {
+            Text("What the assistant is told").font(PaneFont.group)
+            ExactText(text: offer.text, isCode: false)
+            if f.ruleId == nil {
+                Text("Accepted for every project, it would be: \(PracticePlace.word(offer.tier))")
+            } else if let firmer = PracticeConsent.firmer(offer.tier) {
+                Text("Now: \(PracticePlace.word(offer.tier)). Made firmer: \(PracticePlace.word(firmer)).")
+            } else {
+                Text("Now: \(PracticePlace.word(offer.tier))")
+            }
+        } else {
+            Label { Text(PracticeConsent.notSent).foregroundStyle(MarvinTheme.textPrimary) } icon: {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(MarvinTheme.warning)
+            }
+        }
     }
 
     /// The extras the secondary line leaves out: what it cost, and when.
@@ -504,15 +623,15 @@ import SwiftUI
     func fixedSheet(_ f: PracticeFinding) -> some View {
         VStack(alignment: .leading, spacing: MarvinSpace.l) {
             MarvinSheetHeader(
-                title: "Fixed in MARVIN",
-                message: "Starts the verification clock now. If \(f.id) recurs in a later session it comes back as regressed; \(view?.config.verifyWindow ?? 5) quiet sessions confirm the fix."
+                title: "Solved another way",
+                message: "\(PracticeChoiceWords.sentence(f.title)) MARVIN looks at the next \(view?.config.verifyWindow ?? 5) sessions: if it keeps happening, it comes back here; if not, it is confirmed."
             )
-            TextField("What changed? (version, ADR, mechanism)", text: $fixNote)
+            TextField("What did you change?", text: $fixNote)
                 .textFieldStyle(.roundedBorder)
             MarvinSheetFooter {
                 Button("Cancel", role: .cancel) { fixing = nil }
                     .keyboardShortcut(.cancelAction)
-                Button("Mark Fixed") { Task { await markFixed(f, note: fixNote); fixing = nil } }
+                Button("Mark Solved") { Task { await markFixed(f, note: fixNote); fixing = nil } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(fixNote.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -522,71 +641,201 @@ import SwiftUI
 
     // MARK: Rules
 
+    /// The project works with the user's own list, so rules can be added.
+    private var ownList: Bool { view?.choice.map { $0.set == "own" } ?? true }
+
+    /// A rules file that could not be read is never silent.
+    @ViewBuilder
+    private var damagedNotice: some View {
+        if view?.setsDamaged == true {
+            PaneNoticeStrip(
+                notice: PaneNotice(
+                    kind: .error, headline: "Your choice of working rules cannot be used.",
+                    detail: "It is damaged, or names something this version does not know. Until you choose again MARVIN’s rules are all on, as they are built. A damaged file is kept."),
+                actionTitle: "Choose…", onAction: { choosing = true })
+                .padding(.bottom, PaneSpace.tight)
+        }
+        if let left = view?.unreadable, left > 0 {
+            PaneNoticeStrip(notice: PaneNotice(
+                kind: .warning, headline: "\(left) damaged record\(left == 1 ? "" : "s") could not be read and \(left == 1 ? "is" : "are") not shown."))
+                .padding(.bottom, PaneSpace.tight)
+        }
+        if let reason = view?.rulesUnreadable {
+            PaneNoticeStrip(notice: PaneNotice(
+                kind: .error, headline: PracticeRulesTrouble.headline, detail: PracticeRulesTrouble.detail(reason)))
+                .padding(.bottom, PaneSpace.tight)
+        } else if let kept = view?.rulesKept {
+            PaneNoticeStrip(
+                notice: PaneNotice(kind: .warning, headline: "A damaged rules file was set aside \(Self.relative(kept.at)). Rules may be missing here."),
+                actionTitle: "Show the File",
+                onAction: { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: kept.file)]) })
+                .padding(.bottom, PaneSpace.tight)
+        }
+    }
+
     @ViewBuilder
     private var rulesTab: some View {
         if let view {
             let mine = view.rules.filter { !$0.isBuiltin }
-            let builtins = view.rules.filter { $0.isBuiltin }
+            let set = view.choice?.set ?? "own"
+            PaneListRow(
+                rowID: "rules.set", title: "Working rules: \(PracticeChoiceWords.title(set))",
+                leading: .glyph("list.bullet.rectangle"),
+                secondary: PracticeChoiceWords.status(
+                    set, own: mine.filter { $0.status == "active" }.count, marvin: view.working?.filter(\.on).count ?? 0),
+                selected: selection == "rules.set",
+                items: [PaneRowItem(id: "choose", title: "Change…", role: .primary, enabled: !busy, perform: { choosing = true })],
+                onSelect: { selection = "rules.set" }, showsDetail: selection == "rules.set",
+                detail: {
+                    Text(PracticeChoiceWords.protection)
+                        .font(PaneFont.secondary).foregroundStyle(MarvinTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                })
             PaneGroup(
-                store: groups, id: "rules.mine", title: "Your rules", count: mine.count, tint: Color.accentColor,
-                help: "Rules you accepted from findings, enforced at the tier you chose, then measured."
+                store: groups, id: "rules.mine", title: "Your rules", count: mine.filter { $0.status == "active" }.count, tint: Color.accentColor,
+                help: "Rules you wrote, and rules you accepted from findings."
             ) {
-                if mine.isEmpty { PaneNote(text: "No rules of your own yet. Approve a finding to create one.") }
+                if !ownList, !mine.isEmpty {
+                    PaneNote(text: "Set aside while this project works with “\(PracticeChoiceWords.title(set))”. They come back with “Your own”.")
+                }
+                if mine.isEmpty {
+                    PaneNote(text: ownList
+                        ? "No rules of your own yet. Write one with New Rule in the menu above, or accept a finding."
+                        : "Rules of your own need the choice “Your own”.")
+                }
                 ForEach(mine) { r in ruleRow(r) }
             }
-            if !builtins.isEmpty {
+            if let working = view.working {
                 PaneGroup(
-                    store: groups, id: "rules.builtin", title: "Built-in gates", count: builtins.count,
-                    help: "MARVIN's hand-written gates, as rows. Their logic stays in code; you decide the tier, switch one off, or reword it. Counts are real fires.",
-                    startsCollapsed: true
+                    store: groups, id: "rules.marvin", title: "MARVIN’s rules", count: working.filter(\.on).count,
+                    help: "The way of working MARVIN comes with. With “Your own” you can change each one or switch it off."
                 ) {
-                    ForEach(builtins) { r in ruleRow(r) }
+                    if !ownList {
+                        PaneNote(text: set == "blank"
+                            ? "All off. Choose “Your own” to use some of them."
+                            : "On as they are built. Choose “Your own” to change them.")
+                    }
+                    ForEach(working) { r in workingRow(r) }
                 }
+            }
+            if let off = view.offFindings, off > 0 {
+                PaneNote(text: "\(off) finding\(off == 1 ? " is" : "s are") not shown, because the rule behind \(off == 1 ? "it" : "them") is off here.")
             }
         }
     }
 
-    private func ruleRow(_ r: PracticeRule) -> some View {
-        let active = r.status == "active"
+    /// One of MARVIN's rules: what it asks, how firmly, and how often it acted.
+    private func workingRow(_ r: PracticeWorkingRule) -> some View {
         var items: [PaneRowItem] = []
-        if !active {
-            items.append(PaneRowItem(id: "reactivate", title: r.isBuiltin ? "Switch On" : "Reactivate", role: .primary, enabled: !busy,
-                                     perform: { Task { await setRule(r, status: "active") } }))
-        } else if r.suggestGlobal == true, !r.isGlobal {
-            items.append(PaneRowItem(id: "promote", title: "Promote", role: .primary, enabled: !busy,
-                                     help: "Confirmed in \(r.confirmedIn ?? 0) projects. Make it a rule in every project.",
-                                     perform: { Task { await setRule(r, global: true) } }))
+        func item(_ id: String, _ title: String, _ change: [String: Any], role: PaneRowAction.Role = .normal) {
+            items.append(PaneRowItem(id: id, title: title, role: role, enabled: !busy,
+                                     perform: { Task { await ask(r, change) } }))
         }
-        if active {
-            items.append(PaneRowItem(id: "tier-prompt", title: "Tier: Prompt", enabled: !busy, perform: { Task { await setRule(r, tier: "prompt") } }))
-            items.append(PaneRowItem(id: "tier-nudge", title: "Tier: Nudge", enabled: !busy, perform: { Task { await setRule(r, tier: "nudge") } }))
-            items.append(PaneRowItem(id: "tier-deny", title: "Tier: Deny", enabled: !busy, perform: { Task { await setRule(r, tier: "deny") } }))
-            items.append(PaneRowItem(id: "edit", title: "Edit Message…", systemImage: "pencil", enabled: !busy, perform: { ruleMessage = r.message; editingRule = r }))
-            if !r.isBuiltin {
-                items.append(PaneRowItem(id: "draft", title: "Draft the Message with the Model…", systemImage: "text.badge.star", enabled: !busy,
-                                         perform: { draftText = ""; draft = nil; draftForRule = r }))
+        if !ownList {
+            // The group's note says how to change them.
+        } else if r.on {
+            if r.builtTier != "prompt" {
+                for place in [PracticePlace.deny, .nudge] where place.rawValue != r.tier {
+                    item("tier-\(place.rawValue)", place.menuTitle, ["tier": place.rawValue])
+                }
             }
-            if !r.isGlobal && !r.isBuiltin && r.suggestGlobal != true {
-                items.append(PaneRowItem(id: "promote-menu", title: "Promote to Every Project", enabled: !busy, perform: { Task { await setRule(r, global: true) } }))
+            if r.canAlways, r.tier == "deny" {
+                if r.brake == "always" {
+                    item("brake-twice", PracticeBrakeWords.giveWay(passes: r.passes), ["brake": "twice"])
+                } else {
+                    item("brake-always", "Always Stop", ["brake": "always"])
+                }
             }
-            items.append(PaneRowItem(id: "retire", title: r.isBuiltin ? "Switch Off" : "Retire", role: .destructive, enabled: !busy,
-                                     perform: { Task { await setRule(r, status: "retired") } }))
+            if r.tier == "deny" {
+                items.append(PaneRowItem(id: "edit", title: "Edit Message…", systemImage: "pencil", enabled: !busy,
+                                         perform: { ruleMessage = r.message ?? ""; editingWorking = r }))
+            }
+            item("off", "Switch Off", ["on": false], role: .destructive)
+        } else {
+            item("on", "Switch On", ["on": true], role: .primary)
         }
-        let scopeWord = r.isBuiltin ? "Built-in" : (r.isGlobal ? "Every project" : nil)
+        let brake = r.tier == "deny" ? PracticeBrakeWords.text(brake: r.brake, passes: r.passes) : ""
         return PaneListRow(
-            rowID: r.id, title: r.title,
-            leading: .glyph(active ? tierGlyph(r.tier) : "pause.circle", active ? tierTint(r.tier) : MarvinTheme.textMuted),
-            secondary: r.message,
-            trailingText: active ? r.tier : "Retired",
-            selected: selection == r.id, items: items, menuLabel: "More actions for \(r.title)",
+            rowID: r.id, title: r.title, titleIsSentence: true,
+            leading: .glyph(r.on ? tierGlyph(r.tier) : "pause.circle", r.on ? tierTint(r.tier) : MarvinTheme.textMuted),
+            secondary: PracticeBrakeWords.tally(fired: r.fired, passed: r.bypasses),
+            trailingText: r.on ? PracticePlace.word(r.tier) : "Off",
+            selected: selection == r.id, items: reading(r.id, tier: r.tier, items), menuLabel: "More actions for \(r.title)",
             onSelect: { selection = r.id },
             showsDetail: selection == r.id,
             detail: {
                 VStack(alignment: .leading, spacing: PaneSpace.tight) {
-                    Text(r.message).lineLimit(8)
-                    Text("Fired \(r.metrics.fired)\(r.metrics.bypasses > 0 ? ", bypassed \(r.metrics.bypasses)" : "") · accepted \(Self.relative(r.acceptedAt))\(scopeWord.map { " · \($0)" } ?? "")")
+                    if !brake.isEmpty { Text(brake) }
+                    if r.tier == "deny", !r.canAlways { Text(PracticeBrakeWords.noAlways) }
+                    if r.tier == "prompt" { Text(PracticePlace.prompt.explanation) }
+                    if let message = r.message {
+                        Text("Your message").font(PaneFont.group)
+                        ExactText(text: ActText(message), isCode: false)
+                    }
+                }
+                .font(PaneFont.secondary).foregroundStyle(MarvinTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(r.id)
+            })
+    }
+
+    private func ruleRow(_ r: PracticeRule) -> some View {
+        let active = r.status == "active"
+        let working = active && ownList
+        var items: [PaneRowItem] = []
+        if !active {
+            items.append(PaneRowItem(id: "reactivate", title: "Switch On", role: ownList ? .primary : .normal, enabled: !busy,
+                                     perform: { Task { await setRule(r, status: "active") } }))
+        } else if r.suggestGlobal == true, !r.isGlobal {
+            items.append(PaneRowItem(id: "promote", title: "Use Everywhere", role: ownList ? .primary : .normal, enabled: !busy,
+                                     help: "Confirmed in \(r.confirmedIn ?? 0) projects. Make it a rule in every project.",
+                                     perform: { Task { await setRule(r, global: true) } }))
+        }
+        if active {
+            if r.inFile != nil {
+                items.append(PaneRowItem(id: "line-out", title: "Take It Out of \(r.inFile ?? "the File")…", enabled: !busy,
+                                         perform: { Task { await showLine(r.message, remove: true) } }))
+            } else {
+                items.append(PaneRowItem(id: "line-in", title: "Write It into the Project’s File…", enabled: !busy,
+                                         perform: { Task { await showLine(r.message, remove: false) } }))
+            }
+            if r.tier != "file" {
+                for place in [PracticePlace.deny, .nudge, .prompt] where place.rawValue != r.tier && (r.whenText != "In every turn." || place == .prompt) {
+                    items.append(PaneRowItem(id: "tier-\(place.rawValue)", title: place.menuTitle, enabled: !busy, help: place.explanation,
+                                             perform: { Task { await setRule(r, tier: place.rawValue) } }))
+                }
+                items.append(PaneRowItem(id: "edit", title: "Edit Message…", systemImage: "pencil", enabled: !busy, perform: { ruleMessage = r.message; editingRule = r }))
+                if !r.fingerprint.hasPrefix("manual:") {
+                    items.append(PaneRowItem(id: "draft", title: "Draft the Message with the Model…", systemImage: "text.badge.star", enabled: !busy,
+                                             perform: { draftText = ""; draft = nil; draftForRule = r }))
+                }
+                if !r.isGlobal && r.suggestGlobal != true {
+                    items.append(PaneRowItem(id: "promote-menu", title: "Use in Every Project", enabled: !busy, perform: { Task { await setRule(r, global: true) } }))
+                }
+            }
+            items.append(PaneRowItem(id: "retire", title: "Switch Off", role: .destructive, enabled: !busy,
+                                     help: r.inFile.map { "The line in \($0) stays until you take it out." },
+                                     perform: { Task { await setRule(r, status: "retired") } }))
+        }
+        let state = !active ? "Off" : r.tier != "file" ? (working ? PracticePlace.word(r.tier) : "Set aside")
+            : (r.inFile == nil ? "Not in the file" : PracticePlace.file.word)
+        return PaneListRow(
+            rowID: r.id, title: r.title, titleIsSentence: true,
+            leading: .glyph(active ? tierGlyph(r.tier) : "pause.circle", working ? tierTint(r.tier) : MarvinTheme.textMuted),
+            secondary: r.whenText ?? r.message,
+            trailingText: state, trailingHelp: r.inFile.map { "One line of \($0)" },
+            selected: selection == r.id, items: reading(r.id, tier: r.tier, items), menuLabel: "More actions for \(r.title)",
+            onSelect: { selection = r.id },
+            showsDetail: selection == r.id,
+            detail: {
+                VStack(alignment: .leading, spacing: PaneSpace.tight) {
+                    ExactText(text: ActText(r.message), isCode: false)
+                    if r.tier == "deny" { Text(PracticeBrakeWords.text(brake: r.brake, passes: "twice")) }
+                    if r.tier == "nudge" || r.tier == "deny" {
+                        Text("\(PracticeBrakeWords.tally(fired: Double(r.metrics.fired), passed: Double(r.metrics.bypasses))) · since \(Self.relative(r.acceptedAt))\(r.isGlobal ? " · every project" : "")")
+                    }
+                    if let file = r.inFile { Text("One line of \(file).") }
                     if let n = r.confirmedIn, r.suggestGlobal == true { Text("Confirmed in \(n) projects.") }
-                    Text(r.fingerprint).font(PaneFont.secondaryMono)
                 }
                 .font(PaneFont.secondary).foregroundStyle(MarvinTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -672,15 +921,17 @@ import SwiftUI
             }
             PaneGroup(store: groups, id: "about.how", title: "How this works", help: "What Practice looks for and what it will never do.", startsCollapsed: true) {
                 VStack(alignment: .leading, spacing: PaneSpace.standard) {
-                    Text("Repeat failures mined from this project's own sessions, next to the same acts done right. It proposes, you approve, and an accepted rule is enforced at the tier you choose, then measured.")
-                    howEntry("Every night", "Plain code reads this project's session transcripts and counts each failure kind by distinct session, and the same act done right, so a finding carries a rate.")
-                    howEntry("Proposed", "Three sessions and a priority of 0.6. Approve makes a rule; Dismiss silences it with a reason; Fixed in MARVIN says you changed MARVIN's code.")
+                    Text("Rules for how the assistant works in this project. MARVIN brings its own, you can write yours, and it proposes one when the same thing goes wrong in several sessions.")
+                    howEntry("Every night", "Plain code reads this project's sessions on this Mac and counts what went wrong, and the same act done right, so a finding carries a rate.")
+                    howEntry("Findings", "Three sessions and a priority of 0.6 make a finding. Turn it into a rule, say that you solved it another way, or dismiss it with a reason.")
                     howEntry("Priority", PracticeScoreBand.legend)
-                    howEntry("Tiers", "prompt = a line in the system prompt. nudge = the call runs, MARVIN sees the message first. deny = the call is refused, twice per turn, then allowed and counted. A deny needs a checkable way out, or it acts as a nudge.")
-                    howEntry("Verified", "Each fix and rule keeps the rate it was accepted at. Regressed means two recurring sessions at half that rate or more; five sessions below it confirm. The row shows both: was 31 %, now 5 %.")
-                    howEntry("Built-in gates", "MARVIN's own gates are rows too: tier, off, message, fired counts. No row means native behaviour.")
-                    howEntry("Never", "No model reads a transcript; nothing changes without your click. Draft message is the only model call, and it sees aggregates.")
-                    Text("Full guide: docs/guides/practice.md · design: ADR-0105").font(PaneFont.secondaryMono)
+                    howEntry("Rules and advice", "A stop is enforced: the step is refused until the rule is met. Reminders and advice can be ignored by the assistant.")
+                    howEntry("Your own rules", "Write one in plain words, say when it applies, and try it on the last 30 days before you add it.")
+                    howEntry("Does it hold?", "Each rule keeps the rate it was accepted at. It did not hold when at least two later sessions, and a fair share of them, show the same again. Five sessions below that confirm it.")
+                    howEntry("MARVIN's rules", "The way of working MARVIN comes with. Keep it, change it, or work without any.")
+                    howEntry("Protection", PracticeChoiceWords.protection)
+                    howEntry("Never", "No model reads your sessions, and nothing changes without your click. Drafting a message is the only model call, and it sees totals only.")
+                    Text("Full guide: docs/guides/practice.md").font(PaneFont.secondaryMono)
                 }
                 .font(PaneFont.secondary)
                 .foregroundStyle(MarvinTheme.textMuted)
@@ -706,7 +957,7 @@ import SwiftUI
         case "active": return MarvinTheme.info
         case "regressed": return GitDecorationColor.deleted
         case "confirmed", "practice": return GitDecorationColor.added
-        case "fixed": return .teal
+        case "fixed": return MarvinTheme.info
         case "report": return MarvinTheme.plan
         default: return MarvinTheme.textMuted
         }
@@ -731,6 +982,7 @@ import SwiftUI
         switch tier {
         case "deny": return "hand.raised.fill"
         case "nudge": return "bell.fill"
+        case "file": return "doc.plaintext"
         default: return "text.bubble"
         }
     }
@@ -749,7 +1001,7 @@ import SwiftUI
         VStack(alignment: .leading, spacing: MarvinSpace.l) {
             MarvinSheetHeader(
                 title: "Dismiss this finding?",
-                message: "\(f.id) stays quiet until it has been seen in \(f.distinctSessions * 2) sessions, twice as many as now. Your reason is kept with it."
+                message: "\(PracticeChoiceWords.sentence(f.title)) It stays quiet until it has been seen in \(f.distinctSessions * 2) sessions, twice as many as now. Your reason is kept with it."
             )
             TextField("Why is this not a problem here?", text: $dismissReason)
                 .textFieldStyle(.roundedBorder)
@@ -768,9 +1020,7 @@ import SwiftUI
         VStack(alignment: .leading, spacing: MarvinSpace.l) {
             MarvinSheetHeader(
                 title: "Edit the rule's message",
-                message: r.isBuiltin
-                    ? "\(r.title). A built-in gate's own message names the file, the query or the skill to run; a replacement is used word for word, so name the remedy too."
-                    : "\(r.title). This is what MARVIN reads when the rule fires, so name the remedy."
+                message: "\(PracticeChoiceWords.sentence(r.title)) This is what the assistant reads, so say what to do instead."
             )
             messageEditor($ruleMessage)
             MarvinSheetFooter {
@@ -784,9 +1034,27 @@ import SwiftUI
         .marvinSheet(width: 460)
     }
 
+    func workingMessageSheet(_ r: PracticeWorkingRule) -> some View {
+        VStack(alignment: .leading, spacing: MarvinSpace.l) {
+            MarvinSheetHeader(
+                title: "Edit the rule's message",
+                message: "\(PracticeChoiceWords.sentence(r.title)) MARVIN's own text names the file or the skill it is about. Yours is used word for word, so say what to do. Leave it empty for MARVIN's text."
+            )
+            messageEditor($ruleMessage)
+            MarvinSheetFooter {
+                Button("Cancel", role: .cancel) { editingWorking = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { Task { await ask(r, ["message": ruleMessage.trimmingCharacters(in: .whitespacesAndNewlines)]); editingWorking = nil } }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .marvinSheet(width: 460)
+    }
+
     private func messageEditor(_ text: Binding<String>) -> some View {
         TextEditor(text: text)
             .font(MarvinFont.code)
+            .hidesIdleScroller()
             .scrollContentBackground(.hidden)
             .padding(MarvinSpace.s)
             // fixed: a text editor in a sheet, or its placeholder
@@ -845,16 +1113,23 @@ import SwiftUI
         .marvinSheet(width: 420)
     }
 
-    func draftSheet(findingId: String, rule: PracticeRule?) -> some View {
-        VStack(alignment: .leading, spacing: MarvinSpace.l) {
+    func draftSheet(findingId: String, rule: PracticeRule?, finding: PracticeFinding? = nil) -> some View {
+        let words = PracticeConsent.words(draftText), tier = finding?.tier ?? finding?.recommended
+        return         VStack(alignment: .leading, spacing: MarvinSpace.l) {
             MarvinSheetHeader(
                 title: "Drafted message",
                 message: "\(findingId). A read-only model wrote this from the finding's totals, never from a transcript. Edit it, then accept it."
             )
             if let draft {
                 messageEditor($draftText)
+                // An editor cannot draw what cannot be seen.
+                if let note = ActText(draftText).fieldNote { ExactNote(note) }
+                if draftText.utf16.count > PracticeConsent.mostUnits {
+                    SupervisorNote("\(draftText.utf16.count) of \(PracticeConsent.mostUnits) characters. Shorten it to use it.")
+                }
+                if let tier { SupervisorNote("As a rule it would be: \(PracticePlace.word(tier))") }
                 if !draft.rationale.isEmpty {
-                    Text("Why: \(draft.rationale)")
+                    Text(ActText.visible("Why: \(draft.rationale)"))
                         .font(MarvinFont.detail)
                         .foregroundStyle(MarvinTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -875,13 +1150,14 @@ import SwiftUI
                 Button("Discard", role: .cancel) { draftFor = nil; draftForRule = nil }
                     .keyboardShortcut(.cancelAction)
                 if let rule {
-                    Button("Save as Message") { Task { await setRule(rule, message: draftText); draftForRule = nil } }
-                        .keyboardShortcut(.defaultAction).disabled(draft == nil || draftText.isEmpty || busy)
+                    ConsentButton("Save as Message", for: rule.id) { Task { await setRule(rule, message: draftText); draftForRule = nil } }
+                        .keyboardShortcut(.defaultAction).disabled(draft == nil || words == nil || busy)
                 } else {
-                    Button("Approve with This Message") {
-                        Task { await approveWithMessage(findingId: findingId, message: draftText); draftFor = nil }
+                    ConsentButton("Approve with This Message", for: findingId) {
+                        guard let words, let tier else { return }
+                        Task { await approveWithMessage(findingId: findingId, tier: tier, message: words); draftFor = nil }
                     }
-                    .keyboardShortcut(.defaultAction).disabled(draft == nil || draftText.isEmpty || busy)
+                    .keyboardShortcut(.defaultAction).disabled(draft == nil || words == nil || tier == nil || busy)
                 }
             }
         }
@@ -927,13 +1203,61 @@ import SwiftUI
         } catch { fail(error) }
     }
 
-    private func approve(_ f: PracticeFinding, tier: String?, global: Bool) async {
+    /// A rule from a finding at the place the user picked. One for the
+    /// project's file is shown as a change of that file next.
+    private func approve(_ f: PracticeFinding, at place: PracticePlace) async {
+        await approve(f, tier: place.rawValue, global: false)
+        guard place == .file, let rule = view?.rules.last(where: { $0.fingerprint == f.id && $0.status == "active" }) else { return }
+        await showLine(rule.message, remove: false)
+    }
+
+    private func showLine(_ text: String, remove: Bool) async {
+        guard let projectId else { return }
+        do {
+            let line = try await PracticeService.shared.projectLine(projectId: projectId, text: text, file: nil, remove: remove)
+            lineFor = LineRequest(text: text, remove: remove, line: line, then: { await refresh() })
+        } catch { fail(error) }
+    }
+
+    /// Asks first when a change would weaken the review before a commit.
+    private func ask(_ r: PracticeWorkingRule, _ change: [String: Any]) async {
+        guard let projectId else { return }
+        var full = change
+        full["id"] = r.id
+        do {
+            if let warning = try await PracticeService.shared.warning(projectId: projectId, change: full) {
+                put(WorkingChange(warning: warning) { await self.change(full, confirmed: true) })
+            } else {
+                await self.change(full, confirmed: false)
+            }
+        } catch { fail(error) }
+    }
+
+    /// A sheet that is still open would swallow the question: it comes when the sheet is gone.
+    private func put(_ question: WorkingChange) {
+        if editingRule == nil, editingWorking == nil, draftForRule == nil { ending = question } else { heldQuestion = question }
+    }
+
+    private func putHeld() {
+        guard let held = heldQuestion else { return }
+        heldQuestion = nil
+        ending = held
+    }
+
+    private func change(_ change: [String: Any], confirmed: Bool) async {
         guard let projectId else { return }
         busy = true; defer { busy = false }
+        do { view = try await PracticeService.shared.changeWorking(projectId: projectId, change: change, confirmed: confirmed) }
+        catch { fail(error) }
+    }
+
+    private func approve(_ f: PracticeFinding, tier: String, global: Bool) async {
+        guard let projectId, let shown = f.ruleText else { return }
+        busy = true; defer { busy = false }
         do {
-            view = try await PracticeService.shared.approve(projectId: projectId, id: f.id, tier: tier, global: global)
-            flash("Rule created for \(f.id)")
-        } catch { fail(error) }
+            view = try await PracticeService.shared.approve(projectId: projectId, id: f.id, tier: tier, global: global, shown: shown)
+            flash("New rule: \(f.title)")
+        } catch { fail(error); await refresh() }  // the text may be another one now
     }
 
     /// Take back a dismissal. The same transition recurrence would make on
@@ -945,7 +1269,7 @@ import SwiftUI
         do {
             view = try await PracticeService.shared.undismiss(projectId: projectId, id: id)
             undoable = nil
-            flash("\(id) is back in the findings")
+            flash("It is back in the findings")
         } catch { fail(error) }
     }
 
@@ -959,7 +1283,7 @@ import SwiftUI
             // dismissal itself had no reverse anywhere (ADR-0114).
             undoable = f.id
             action = { await undoDismiss(f.id) }
-            show(PaneNotice(kind: .success, headline: "Dismissed \(f.id).", detail: "It stays quiet until it recurs in twice as many sessions."))
+            show(PaneNotice(kind: .success, headline: "Dismissed: \(f.title)", detail: "It stays quiet until it recurs in twice as many sessions."))
         } catch { fail(error) }
     }
 
@@ -968,7 +1292,7 @@ import SwiftUI
         busy = true; defer { busy = false }
         do {
             view = try await PracticeService.shared.markFixed(projectId: projectId, id: f.id, note: note)
-            flash("Verification clock started for \(f.id)")
+            flash("MARVIN checks the next sessions for it")
         } catch { fail(error) }
     }
 
@@ -977,15 +1301,19 @@ import SwiftUI
         busy = true; defer { busy = false }
         do {
             view = try await PracticeService.shared.escalate(projectId: projectId, id: f.id)
-            flash("Escalated \(f.id)")
+            flash("The rule is firmer now")
         } catch { fail(error) }
     }
 
-    private func setRule(_ r: PracticeRule, tier: String? = nil, status: String? = nil, global: Bool? = nil, message: String? = nil) async {
+    private func setRule(_ r: PracticeRule, tier: String? = nil, status: String? = nil, global: Bool? = nil, message: String? = nil, confirmed: Bool = false) async {
         guard let projectId else { return }
         busy = true; defer { busy = false }
-        do { view = try await PracticeService.shared.updateRule(projectId: projectId, id: r.id, tier: tier, status: status, global: global, message: message) }
-        catch { fail(error) }
+        do {
+            view = try await PracticeService.shared.updateRule(
+                projectId: projectId, id: r.id, tier: tier, status: status, global: global, message: message, confirmed: confirmed)
+        } catch PracticeError.asks(let question) where !confirmed {
+            put(WorkingChange(warning: question) { await setRule(r, tier: tier, status: status, global: global, message: message, confirmed: true) })
+        } catch { fail(error) }
     }
 
     private func fitWeights(apply: Bool) async {
@@ -1010,13 +1338,13 @@ import SwiftUI
         }
     }
 
-    private func approveWithMessage(findingId: String, message: String) async {
+    private func approveWithMessage(findingId: String, tier: String, message: String) async {
         guard let projectId else { return }
         busy = true; defer { busy = false }
         do {
-            view = try await PracticeService.shared.approve(projectId: projectId, id: findingId, tier: nil, global: false, message: message)
-            flash("Rule created for \(findingId)")
-        } catch { fail(error) }
+            view = try await PracticeService.shared.approve(projectId: projectId, id: findingId, tier: tier, global: false, shown: message, message: message)
+            flash("Rule created")
+        } catch { fail(error); await refresh() }
     }
 
     private func adopt(_ s: PracticeStarterRule) async {
@@ -1086,26 +1414,6 @@ import SwiftUI
         } else {
             content
         }
-    }
-}
-
-/// The sidecar keys practice data on the registered project id, which is
-/// `slugifyWorkDir(workDir)` (projects.ts). Same function, in Swift, so the
-/// pane can ask for a project by the path the bridge already holds.
-enum ProjectIdSlug {
-    static func from(workDir: String) -> String {
-        let resolved = (workDir as NSString).standardizingPath
-        var out = ""
-        var pendingDash = false
-        for ch in resolved.dropFirst(resolved.hasPrefix("/") ? 1 : 0) {
-            if ch.isASCII && (ch.isLetter || ch.isNumber) {
-                if pendingDash { out.append("-"); pendingDash = false }
-                out.append(ch.lowercased())
-            } else {
-                pendingDash = !out.isEmpty || true
-            }
-        }
-        return out.isEmpty ? "default" : out
     }
 }
 

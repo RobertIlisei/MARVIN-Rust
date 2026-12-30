@@ -54,10 +54,14 @@ public struct SessionEntry: Equatable, Identifiable, Sendable {
     /// ADR-0127 — the tab's delegation and the supervisor's marks on it, from
     /// the last snapshot. nil from an older sidecar.
     public var supervisor: SessionSupervisorWire?
+    /// ADR-0022 — how full the tab's context is, from the feed and the last snapshot.
+    public var context: SessionContextLoad?
 
     public init(id: String) { self.id = id }
 
     public var isLive: Bool { liveTurnId != nil }
+    /// History: closed, and no turn of it runs.
+    public var isClosed: Bool { closedAt != nil && !isLive }
     /// Confirms waiting on the user, plus an attention item (ADR-0130) as one.
     public var needsYou: Int { pendingConfirms.count + (attention == nil ? 0 : 1) }
 
@@ -75,7 +79,7 @@ public struct SessionEntry: Equatable, Identifiable, Sendable {
         switch a {
         case .thinking: return "thinking"
         case .writing: return "writing"
-        case .tool: return activityTool.map { "using \($0)" } ?? "using a tool"
+        case .tool: return activityTool.map { "using \(ToolSummary.badge($0))" } ?? "using a tool"
         }
     }
 }
@@ -135,12 +139,14 @@ public struct SessionLedger: Equatable, Sendable {
             e.activityTool = nil
             // The sidecar auto-denies every pending confirm when a turn ends.
             e.pendingConfirms.removeAll()
+            e.context?.compacting = false
             e.lastOutcome = outcome
             e.lastTurnAt = now
             if let c = costUsd { e.costUsd = (e.costUsd ?? 0) + c }
-        case .confirmPending(_, let turnId, let toolUseId, let toolName):
-            e.pendingConfirms[toolUseId] = PendingConfirmInfo(turnId: turnId, toolUseId: toolUseId, toolName: toolName)
-            if e.liveTurnId == nil { e.liveTurnId = turnId }
+        case .confirmPending(_, let card):
+            // The chat on screen sends only the name of the tool: it must not take back what the feed said.
+            if e.pendingConfirms[card.toolUseId]?.whole == nil { e.pendingConfirms[card.toolUseId] = card }
+            if e.liveTurnId == nil { e.liveTurnId = card.turnId }
         case .confirmResolved(_, _, let toolUseId, _, _):
             e.pendingConfirms[toolUseId] = nil
             // Remember it briefly. A snapshot already in flight still lists
@@ -158,6 +164,8 @@ public struct SessionLedger: Equatable, Sendable {
             if e.liveTurnId == nil { e.liveTurnId = turnId; e.isDraft = false }
             e.activity = state
             e.activityTool = state == .tool ? tool : nil
+        case .context(_, let load):
+            e.context = load
         case .posture:
             // The posture itself lives in NativePrefs; the registry re-reads the row.
             break
@@ -240,6 +248,7 @@ public struct SessionLedger: Equatable, Sendable {
             if let plan = row.plan { e.plan = plan }
             if let usage = row.graphUsage { e.graphUsage = usage }
             e.skills = row.skills
+            e.context = row.context
             if let cost = row.cost { e.costUsd = cost.costUsd }
             if let title = row.title, !title.isEmpty { e.title = title }
             if let last = row.lastTurn {
@@ -259,6 +268,11 @@ public struct SessionLedger: Equatable, Sendable {
             e.waitingOn = row.state == "waiting" ? (row.waitingOn ?? .init(kind: "job")) : nil
             e.isDone = row.state == "done"
             e.attention = row.attention
+            // No word of it says nothing: an older engine never tells.
+            if !e.isLive, let at = row.closedAt.flatMap(Self.parseISO) {
+                e.closedAt = at
+                e.attention = nil
+            }
             entries[row.marvinSessionId] = e
         }
     }

@@ -7,12 +7,14 @@ make outbound calls. This page lists them.
 
 ## Topology
 
-```
-MARVIN.app (SwiftUI) ── HTTP/SSE, loopback ──▶ sidecar on 127.0.0.1:3030
-                                                   │
-                                                   ├─ files, git, shell  (your user)
-                                                   ├─ Claude Code CLI ──▶ model provider
-                                                   └─ other calls below
+```mermaid
+flowchart LR
+    app["MARVIN app"] -- "HTTP on 127.0.0.1:3030" --> engine["marvin-engine"]
+    engine --> local["Files, git, shell<br/>as your user"]
+    engine --> claude["claude program"]
+    claude --> provider(["Model provider"])
+    engine --> other(["The other calls below"])
+    app --> github(["GitHub: is there a new release?"])
 ```
 
 ## Outbound calls
@@ -22,13 +24,13 @@ MARVIN.app (SwiftUI) ── HTTP/SSE, loopback ──▶ sidecar on 127.0.0.1:30
 | `api.anthropic.com` | Turns, subagents and the model list, with an Anthropic key |
 | `openrouter.ai` | The same with an OpenRouter key, through a local proxy; also credit and key usage |
 | `api.github.com` | The app checks for a new release about once a day. Anonymous. Nothing is installed automatically. |
-| Git hosts you name | Installing or updating a skill or plugin |
+| Git hosts you name | Installing a skill or plugin; once a day a look whether the ones with a recorded source have a newer version. Only the Git request is sent, and Settings turns the look off. |
 | Your git remotes | When you push, pull or fetch, or ask MARVIN to |
 | Any site | `WebFetch`, `WebSearch`, commands MARVIN runs, the preview pane |
 | Whatever a plugin's MCP server talks to | When you enable that plugin for a project |
 | Honeycomb | Only if you add a Honeycomb config. See [Observability](../operations/observability.md). |
 
-The Claude Code CLI that runs each turn follows its own network and telemetry
+The `claude` program that runs each turn follows its own network and telemetry
 defaults. MARVIN does not change them. See Anthropic's documentation for what it
 sends.
 
@@ -52,6 +54,8 @@ files MARVIN has no reason to open.
 
 ## What stays local
 
+- The engine listens on this Mac only and answers only to the names `localhost`,
+  `127.0.0.1` and `[::1]`, so a web page cannot read it through a name of its own.
 - Session transcripts, the cost ledger, the project list, practice data and
   supervisor ledgers under `~/.marvin/`.
 - Project files under `.marvin/`. Note that they are read into prompts when

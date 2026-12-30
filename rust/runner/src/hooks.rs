@@ -56,7 +56,10 @@ fn side_door(gate: Arc<Gate>) -> HookCallback {
                 return Ok(json!({}));
             }
             let name = input["tool_name"].as_str().unwrap_or_default();
-            let hit = supervisor_boundary_denial(&gate.engine.policy, name, &input["tool_input"]);
+            // Where the shell stands now, also after a `cd` in a call before.
+            let here = input["cwd"].as_str().filter(|dir| dir.starts_with('/'));
+            let env = gate.policy_in(here.unwrap_or(&gate.facts.cwd));
+            let hit = supervisor_boundary_denial(&env, name, &input["tool_input"]);
             Ok(hit.map_or_else(|| json!({}), |hit| denial(&hit.reason)))
         }
     })
@@ -83,6 +86,22 @@ fn ask(gate: Arc<Gate>) -> HookCallback {
 
 /// RUST-010: a call that ran without passing the gate is a fault. It is logged
 /// and the turn is stopped.
+pub fn ran_ungated(gate: &Gate, tool: &str, id: &str) -> String {
+    telemetry::log(json!({
+        "kind": "gate.bypassed",
+        "turnId": gate.turn.turn,
+        "tool": tool,
+        "toolUseId": id,
+    }));
+    let why = format!(
+        "{tool} ran without passing MARVIN's gate; the turn is stopped. A hook outside MARVIN \
+         may have allowed it: look in your Claude Code settings and skills."
+    );
+    let why = gate.bypass(why).to_string();
+    gate.turn.abort();
+    why
+}
+
 fn passed(gate: Arc<Gate>, then: Option<HookCallback>) -> HookCallback {
     hook(move |input, tool_use| {
         let id = input["tool_use_id"].as_str().map(str::to_string);
@@ -99,15 +118,7 @@ fn passed(gate: Arc<Gate>, then: Option<HookCallback>) -> HookCallback {
                 };
             }
             let tool = input["tool_name"].as_str().unwrap_or_default();
-            telemetry::log(json!({
-                "kind": "gate.bypassed",
-                "turnId": gate.turn.turn,
-                "tool": tool,
-                "toolUseId": id,
-            }));
-            let why = format!("{tool} ran without passing MARVIN's gate; the turn is stopped.");
-            let why = gate.bypass(why);
-            gate.turn.abort();
+            let why = ran_ungated(&gate, tool, &id);
             Ok(json!({"continue": false, "stopReason": why}))
         }
     })
@@ -120,6 +131,8 @@ fn matcher(event: &str, hooks: Vec<HookCallback>) -> (String, Vec<HookMatcher>) 
             matcher: None,
             hooks,
             timeout: None,
+            // The program runs the call after a failed hook unless told not to.
+            block_on_failure: event == "PreToolUse",
         }],
     )
 }

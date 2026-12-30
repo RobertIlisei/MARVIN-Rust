@@ -112,6 +112,11 @@ public enum EditorSourceGuard {
             out.append("the Markdown toggle lost its ⇧⌘V shortcut")
         }
 
+        // The text takes the height it is given, or a lower pane pushes the tab bar up.
+        if !fileViewer.contains("func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView") {
+            out.append("FileViewerNSView keeps the height it had")
+        }
+
         // 3. The editor area builds the viewer.
         if !contentView.contains("FileViewerView()") {
             out.append("ContentView never builds FileViewerView")

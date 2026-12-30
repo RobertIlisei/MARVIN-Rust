@@ -1,6 +1,7 @@
 //! `integration.ts`: what merging the finished branches would do, and the turn
 //! that brings a tab's branch up to date.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use marvin_base::js;
@@ -19,18 +20,71 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub struct DryRun {
     pub verdict: &'static str,
     pub conflicts: Vec<String>,
+    /// Of these, what the project merges with a program of its own.
+    pub own_program: Vec<String>,
+}
+
+impl DryRun {
+    /// What the forecast cannot know, for whoever reads the verdict.
+    pub fn note(&self) -> Option<String> {
+        (!self.own_program.is_empty()).then(|| {
+            format!(
+                "This project merges {} with its own program. MARVIN does not run it to look ahead, so the real merge may go differently.",
+                listed(&self.own_program)
+            )
+        })
+    }
+}
+
+pub(crate) fn listed(files: &[String]) -> String {
+    let more = if files.len() > 5 { ", …" } else { "" };
+    let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
+    format!("{}{more}", shown.join(", "))
+}
+
+/// `git config --show-scope -z` over the merge settings: the names of the
+/// programs that only the repository's own configuration gives, and the one a
+/// file without the attribute gets.
+fn own_programs(said: &str) -> (HashSet<String>, String) {
+    let mut fields = said.split('\0');
+    let mut users: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut last: HashMap<&str, (bool, &str)> = HashMap::new();
+    let mut default = "";
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if key == "merge.default" {
+            default = value;
+            continue;
+        }
+        let name = key.strip_prefix("merge.");
+        let Some(name) = name.and_then(|k| k.strip_suffix(".driver")) else {
+            continue;
+        };
+        let repositorys = matches!(scope, "local" | "worktree");
+        if !repositorys {
+            users.entry(name).or_default().insert(value);
+        }
+        last.insert(name, (repositorys, value));
+    }
+    let only_its = |(name, (repositorys, value)): (&str, (bool, &str))| {
+        let same = users.get(name).is_some_and(|own| own.contains(value));
+        (repositorys && !same).then(|| name.to_string())
+    };
+    let names = last.into_iter().filter_map(only_its).collect();
+    (names, default.to_string())
 }
 
 fn verdict(verdict: &'static str) -> DryRun {
     DryRun {
         verdict,
         conflicts: Vec::new(),
+        own_program: Vec::new(),
     }
 }
 
 /// The NUL-ended output of `merge-tree --write-tree --name-only -z`: the tree,
 /// one field per conflicted path, an empty field, then the messages.
-fn read_merge_tree(out: &str) -> DryRun {
+pub(crate) fn read_merge_tree(out: &str) -> DryRun {
     let mut fields = out.split('\0');
     let tree = fields.next().unwrap_or("");
     let is_tree = tree.len() == 40 && tree.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -43,6 +97,7 @@ fn read_merge_tree(out: &str) -> DryRun {
             .take_while(|f| !f.is_empty())
             .map(str::to_string)
             .collect(),
+        own_program: Vec::new(),
     }
 }
 
@@ -69,7 +124,7 @@ pub fn sync_prompt(branch: &str, target: &str, target_head: &str, conflicts: &[S
 
 impl Trees {
     /// The exit status and output of a read.
-    async fn integration_git(&self, cwd: &str, args: &[&str]) -> (i32, String) {
+    pub(crate) async fn integration_git(&self, cwd: &str, args: &[&str]) -> (i32, String) {
         let mut all = marvin_policy::read_git::READ_GIT_ARGS.to_vec();
         all.extend_from_slice(args);
         let env = [("GIT_OPTIONAL_LOCKS", "0")];
@@ -106,9 +161,48 @@ impl Trees {
         ];
         match self.integration_git(work_dir, &args).await {
             (0, _) => verdict("clean"),
-            (1, out) => read_merge_tree(&out),
+            (1, out) => {
+                let mut dry = read_merge_tree(&out);
+                dry.own_program = self.own_program_files(work_dir, &dry.conflicts).await;
+                dry
+            }
             _ => verdict("unknown"),
         }
+    }
+
+    /// The files among `files` that a program named only by the repository
+    /// merges. No read runs it, and git then leaves each of them as a conflict
+    /// when both sides changed it.
+    pub(crate) async fn own_program_files(&self, work_dir: &str, files: &[String]) -> Vec<String> {
+        const SETTINGS: &str = r"^merge\.(default|.*\.driver)$";
+        let ask = ["config", "--show-scope", "-z", "--get-regexp", SETTINGS];
+        let (code, said) = self.integration_git(work_dir, &ask).await;
+        let (names, default) = own_programs(&said);
+        if code != 0 || names.is_empty() || files.is_empty() {
+            return Vec::new();
+        }
+        let asked = files.join("\0");
+        let mut args = marvin_policy::read_git::READ_GIT_ARGS.to_vec();
+        args.extend(["check-attr", "-z", "--stdin", "merge"]);
+        let opts = Opts {
+            env: &[("GIT_OPTIONAL_LOCKS", "0")],
+            timeout: Some(TIMEOUT),
+            input: Some(asked.as_bytes()),
+            ..Opts::default()
+        };
+        let Ok(out) = self.git().raw(work_dir, &args, opts).await else {
+            return Vec::new();
+        };
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let fields: Vec<&str> = out.split('\0').collect();
+        let own = fields.as_chunks::<3>().0.iter().filter(|[_, _, name]| {
+            let name = match *name {
+                "unspecified" => default.as_str(),
+                name => name,
+            };
+            names.contains(name)
+        });
+        own.map(|[file, ..]| file.to_string()).collect()
     }
 
     async fn said(&self, cwd: &str, args: &[&str]) -> String {
@@ -170,6 +264,9 @@ impl Trees {
             row["removed"] = w.get("removed").cloned().unwrap_or(0.into());
             row["behind"] = behind.into();
             row["verdict"] = if commits == 0 { "clean" } else { dry.verdict }.into();
+            if let Some(note) = dry.note() {
+                row["mergeNote"] = note.into();
+            }
             row["conflicts"] = dry.conflicts.into();
             if let Some(reason) = skip_reason(&w) {
                 row["skipReason"] = reason.into();
@@ -189,6 +286,7 @@ impl Trees {
         project: &str,
         session: &str,
         work_dir: &str,
+        external: bool,
     ) -> Result<Value, Refused> {
         let refuse = |status: u16, code: &str, error: &str| Refused {
             status,
@@ -237,7 +335,7 @@ impl Trees {
         let dry = self.dry_run_merge(work_dir, &target, &branch).await;
         let prompt = sync_prompt(&branch, &target, &target_head, &dry.conflicts);
         self.world()
-            .resume_session(project, session, &prompt)
+            .resume_session(project, session, &prompt, external)
             .await?;
         Ok(json!({"ok": true, "turnDispatched": true, "branch": branch, "target": target}))
     }

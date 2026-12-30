@@ -1,262 +1,61 @@
-# ADR-0015 — Auto-mode policy floor + audit log
+# ADR-0015 — `auto` runs without cards, above a floor of refusals, and leaves an audit log
 
-**Status:** Accepted
-**Date:** 2026-04-26
-**Deciders:** @robertilisei, MARVIN
-**Extends:** [ADR-0004 — Structural confirm gate](./0004-structural-confirm-gate.md),
-[ADR-0007 — Advisor as a userland subagent pattern](./0007-advisor-as-subagent-pattern.md),
-[ADR-0014 — Read-only scout subagents](./0014-scout-subagents-read-only.md)
+**Status:** Accepted · **Date:** 2026-04-26
 
 ## Context
 
-MARVIN's permission model has always exposed two strategies:
-
-- **`gated`** — every mutating tool call (Edit, Write, non-allowlisted
-  Bash) renders an inline confirm card. The user clicks allow / deny.
-- **`auto`** (default) — full bypass. Documented as
-  "matches `claude --dangerously-skip-permissions`."
-
-The `auto` default was a deliberate productivity choice — most users
-running MARVIN against a project they own want it to *go*, not pause
-on every diff. But the implementation took the SDK's
-`permissionMode: "bypassPermissions"` literally: no `canUseTool`
-callback was installed, the SDK skipped the gate entirely, and there
-was no record of what auto-allowed actions actually fired.
-
-The 2026-04-26 audit (`docs/reviews/2026-04-26-full-audit.md`,
-finding #2) made three concrete observations:
-
-1. **The hard-deny floor was leaky.** The Bash regex set in
-   `packages/tools/src/policy.ts` matched `rm -rf /…` literally but
-   not `rm -rf $HOME/…`, `rm -rf ~`, `rm -rf ../`, `rm -rf *`,
-   `git push -f`, `git clean -fd`, `chmod -R 777`, or
-   `curl … | sh`. In `auto` mode those silently ran.
-2. **`Task` and `NotebookEdit` weren't in `KNOWN_TOOL_NAMES`.** The
-   gate's classifier short-circuits to `allow` for anything outside
-   that set. A bare `Task` call (no `subagent_type`) inherited the
-   parent's permission posture — i.e. bypass — and could spawn a
-   subagent doing arbitrary writes. NotebookEdit was unprotected too.
-3. **No audit trail.** Even when the auto-allowed call was benign,
-   there was no record. The user couldn't, after the fact, ask "what
-   did MARVIN actually run today?"
-
-The audit also surfaced a related gap (finding #5): pending confirms
-in `gated` mode had no timeout. If the user closed the tab without
-deciding, the SDK loop blocked forever waiting on the registry.
+Most people who let an assistant work on their own project want it to go on, not to stop at every edit. If the safe setting stops too often, they switch the safety off. So the default has to be both fast and safe enough: no card for normal work, refusals for what cannot be undone, and a record of what ran.
 
 ## Decision
 
-We change four things in one coherent move. They share a single
-underlying principle: **every mutating tool call goes through a
-classification step, regardless of the user's permission strategy.
-The strategy decides what the gate *does* with confirm-class calls,
-not whether the gate runs.**
+1. **`auto` is the default strategy.** `gated` asks before each `confirm` call, `auto` runs it, and `full` is [ADR-0115](./0115-full-auto-is-the-third-posture.md). All three classify every call ([ADR-0004](./0004-structural-confirm-gate.md)).
+2. **`auto` still asks** in these cases, each a card of its own: a write outside a declared lane and a HEAD-moving git command in a checkout that another live session shares ([ADR-0102](./0102-multiple-sessions-one-worktree.md)), a shell command of a worktree tab that reaches out of its tree ([ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md)), a forced removal of a worktree, and anything that spends CI minutes ([ADR-0109](./0109-batch-integration-and-metered-ci.md)).
+3. **The floor: refused in `gated`, `auto` and `full`, for the main loop, for subagents and for background jobs.**
 
-### 1. `auto` mode now installs `canUseTool` (logging shim)
+| Refused | Detail |
+|---|---|
+| recursive `rm` | on a path starting with `/`, on `$HOME`, `~`, `..`, `*` and `.*` |
+| forced push | `--force`, `--force-with-lease`, `-f`, a `+refspec`, `--mirror` |
+| losing changes with git | every spelling of `git reset --hard`, `git checkout -- …`, `git clean` with `-f`, `-d` or `-x` |
+| databases | `drop database`, `drop table`, `drop schema`, in any case |
+| rights | `chown -R /…`, `chmod -R 777` |
+| running a download | `curl` or `wget` piped into a shell, and the other spellings of rule 4 |
+| losing a protected folder | see rule 5 |
+| killing by name or pattern | `pkill`, `killall`, `kill $(pgrep …)`, `… \| xargs kill`; also with `pidof` and `lsof`; see [ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md) |
+| publishing | `gh release create`, `edit`, `upload` and `delete`, `publish` with npm, pnpm, yarn, bun or cargo, `twine upload`, `docker push`, pushing tags, and `gh workflow run` of a release workflow; see [ADR-0077](./0077-ai-native-sdlc-selective-adoption.md) |
+| weakening tests | an edit of a test file that adds a skip, comments out an assertion or removes all assertions; see ADR-0077 |
+| running in the background | see [ADR-0032](./0032-deny-background-bash.md) |
+| MARVIN's own records | direct writes to `.marvin/plans/`, `.marvin/memory.md`, `.marvin/memory/`, `.marvin/notices.json`, `role-models.json` and `role-efforts.json` |
+| MARVIN's own control routes and supervisor data | see [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) |
 
-Before:
-
-```ts
-// sdk-runner.ts (pre-#2)
-permissionMode: permissionStrategy === "auto"
-  ? "bypassPermissions"
-  : "default",
-...(permissionStrategy === "gated" ? { canUseTool } : {}),
-```
-
-After:
-
-```ts
-// sdk-runner.ts (post-#2)
-permissionMode: "default",
-canUseTool: permissionStrategy === "gated"
-  ? canUseTool          // user-prompting gate
-  : autoModeLogger,     // logging-only shim
-```
-
-The `autoModeLogger` runs the same `classifyToolCall` the prompting
-gate runs. `deny` decisions still deny (the hard-deny floor stays
-load-bearing). `confirm` and `allow` decisions both downgrade to
-`allow`, but the call is appended to the audit log first. The user
-sees no UI change; the SDK loop is no longer in true bypass mode.
-
-### 2. `BASH_HARD_DENY` tightened — seven new patterns
-
-Pinned at `packages/tools/tests/policy.test.ts` (26 cases). New
-patterns cover:
-
-- `rm -rf $HOME(\b|/)`
-- `rm -rf ~(\/|\s|$)` — `\b` doesn't anchor on `~`, explicit boundary
-- `rm -rf \.\.(\/|\s|$)`
-- `rm -rf (\*|\.\*)` — wildcard glob
-- `rm -[rR]f?` (was `-rf` only, now matches `-Rf`, `-r`)
-- `git push … -f` (shorthand)
-- `git clean -[fdx]`
-- `chmod -R 777`
-- `(curl|wget) … | (sh|bash|zsh)` — pipe-to-shell installer
-
-A 26-case Vitest suite at `packages/tools/tests/policy.test.ts`
-asserts each new pattern matches the bad string and that
-representative safe commands (`git status`, `pnpm ls`, `make build`)
-do not.
-
-### 3. `Task` and `NotebookEdit` now go through the gate
-
-`KNOWN_TOOL_NAMES` is the single set the runner consults; previously
-it lived in two places (`packages/tools/src/policy.ts` and
-`packages/runtime/src/sdk-runner.ts`) — drift waiting to happen.
-Deduped and exported from `@marvin/tools/policy`. Now includes
-`Task` and `NotebookEdit`.
-
-`Task` is special-cased in `toolPolicy()`:
-
-- `subagent_type: "scout"` (ADR-0014) → `auto`
-- `subagent_type: "general-purpose"` (ADR-0007 advisor) → `auto`
-- any other `subagent_type` → `confirm`
-- bare `Task` (no subagent_type) → `confirm`
-
-`NotebookEdit` is treated like `Edit` — confirm by default.
-
-### 4. Auto-mode audit log
-
-A new module `packages/runtime/src/auto-audit.ts` exposes
-`appendAutoAuditEntry` and `readAutoAuditTail`. The append path
-writes one JSON-line per auto-allowed mutating call to
-`<workDir>/.marvin/auto-audit.jsonl`. The reader returns the tail
-(default 50, hard cap 500) for the Settings UI.
-
-Entry shape:
-
-```ts
-{
-  at: string;          // ISO-8601
-  tool: "Edit" | "Write" | "Bash";
-  reason: string;      // policy classifier's reason
-  descriptor: string;  // first 200 chars of the descriptor — Bash command, file path
-  turnId: string;
-  toolUseId: string;
-}
-```
-
-A new HTTP route exposes the tail to the UI:
-[`GET /api/audit/auto?cwd=…&limit=…`](../reference/api.md#audit).
-
-The append is **best-effort and never throws**. A failure to write
-the audit line must not block the SDK turn; the user's call is
-already happening.
-
-### 5. Confirm prompts get a 5-minute auto-deny
-
-Adjacent fix (audit finding #5): the registry now schedules a timer
-when `registerPendingConfirm` is called and clears it on resolve /
-clearTurnConfirms. Default 5 minutes, configurable via
-`MARVIN_CONFIRM_TIMEOUT_MS` (`0` disables — used in tests). On
-timeout, the registry resolves the pending promise with `deny` and
-a "no user response" message. Closing the tab no longer hangs the
-SDK loop.
-
-### 6. First-run banner
-
-The Empty-state hero renders a one-time banner explaining `auto`
-mode when:
-
-- `permissionStrategy === "auto"` (default), AND
-- the user has never dismissed it (persisted as
-  `marvin.autoModeBannerDismissed === "true"` in localStorage).
-
-Click "got it" → dismiss persistently. **`reset()` does NOT clear
-the dismissed flag** — the user has already learned the message;
-re-explaining it on every reset is annoying.
+4. **A refused command is refused in every spelling.** The command is read, not only matched: flags in any order or length, quotes, a backslash, `command`, `env`, `sudo` and `nice` in front, chains, subshells, loops, functions, `sh -c`, `eval`, `xargs rm`, `find -exec rm`, `find -delete` without a test that chooses files, a download that is saved and then run, `<(…)`, `$(…)` and `source`. One exception: a delete in another spelling than the table's stays allowed strictly inside a tab's worktree, inside a temporary folder, or under the folder where the command starts. The table's own spelling (`rm -rf /tmp/x`) is refused there too.
+5. **Protected folders.** `mv`, `rm` with any flags, `truncate`, `dd of=`, `>`, `rsync --delete` and `--remove-source-files`, recursive `chmod` and `chown`, and `find` with `-delete`, `-exec rm` or `-exec mv` are refused when their target is a home folder, `/`, a system folder (`/Users`, `/home`, `/root`, `/etc`, `/usr`, `/System`, `/Library`, `/bin`, `/sbin`, `/opt`, `/var`, `/dev`, `/Applications`, `/Volumes`, `/private`, `/private/var`, `/private/etc`) or a device under `/dev` (`null`, `stdout`, `stderr`, `tty` and `fd` are fine). Only the folder itself is protected; a file below it is ordinary work. Links and variables set earlier in the same command are followed.
+6. **The refusal of a hard reset names other ways:** `git merge --abort`, `git stash push -m <name>`, `git restore --staged --worktree <path>`, `git switch <branch>`, `git reset --keep <commit>`.
+7. **Reading comes first.** A `Bash` command proven to only read this project's files is `auto` and is not matched against the table, so a search for `drop table` is allowed.
+8. **Subagent dispatch.** `scout`, `advisor`, `general-purpose`, `graph-extractor`, `Explore`, `Plan` and `implementer` are `auto`. Any other type, or none, is `confirm`. An `advisor` dispatch is refused unless it says `run_in_background: false`.
+9. **Audit log.** Each allowed `Bash`, `Edit` and `Write` call adds one line to `<project>/.marvin/auto-audit.jsonl`: `at`, `tool`, `reason`, `descriptor` (the first 200 characters of the command or path), `turnId`, `toolUseId`. A `confirm` call that ran without a card has the reason `auto-mode bypass: …` or `full-auto-mode bypass: …`; one that a containment, CI or supervisor card allowed has `confirmed by the user (<rules>)`. A call that a design hook refused, such as the ship-review gate, adds a line with `design-hook deny: <rule>`, whatever the tool. The file has mode 0600. At 5 MB it is renamed to `auto-audit.<time>.jsonl`, and the newest four of those are kept. A failed write never stops the call.
+10. **Reading the log:** `GET /api/audit/auto?cwd=…&limit=…` answers the newest entries of the active file, 50 by default and 500 at most. The activity popover in the status bar shows them.
+11. **The ordinary `gated` card is denied after 5 minutes without an answer.** `MARVIN_CONFIRM_TIMEOUT_MS` changes the time; `0` or less switches the limit off. Questions, containment, CI, discard and supervisor cards have no limit.
 
 ## Consequences
 
-### Good
+- The dangerous shapes are refused whatever the user has set, so `auto` can be the default.
+- "What did MARVIN run today" has an answer on disk, in the user's project.
+- The log leaves out what the gate itself refused, allowed calls of `NotebookEdit` and other tools, and a call the user allowed on an ordinary `gated` card. The lines call every answer "the user", also one another program gave; the transcript has the exact name.
+- The floor reads text. It does not see a target, a script or a program that only a running shell knows, paths that arrive on standard input, a script file on disk, an alias, a program that deletes by itself, or another machine (`ssh`, `docker exec`).
+- The engine treats a strategy it does not know as `auto`.
 
-- The hard-deny floor is now load-bearing in **both** `auto` and
-  `gated` modes. The audit's finding #2 was that this was true on
-  paper but false in practice; it's now true in code with test
-  coverage.
-- After-the-fact audits work. A user can review what MARVIN did
-  yesterday by reading `<project>/.marvin/auto-audit.jsonl` (or the
-  Settings UI surface that reads it).
-- `Task` and `NotebookEdit` no longer slip the gate. ADR-0007 +
-  ADR-0014 promised "subagents are bounded" — that promise is now
-  enforceable. A contractor adding a new subagent type with no ADR
-  registration gets a confirm prompt; the user can refuse.
-- No more hung SDK loops on tab close (audit finding #5).
-- The first-run banner makes the `auto` default an informed choice
-  rather than a surprise.
+## Where it is enforced
 
-### Acceptable
+- `rust/policy/src/policy.rs`: `bash_policy`, `bash_hard_deny`, `publish_hard_deny`, `process_kill_by_pattern`, `test_weakening_denial`, `SANCTIONED_SUBAGENT_TYPES`.
+- `rust/policy/src/destructive_forms.rs`: `canonical_forms`; `rust/policy/src/protected_paths.rs`: `protected_path_denial`; `rust/policy/src/read_only_shell.rs`: the read-only proof.
+- `rust/policy/src/gate.rs`: `mutates_protected_path` (MARVIN's own records), `as_shell_call` (background jobs).
+- Tests: `rust/policy/tests/hardening.rs`, `rust/policy/tests/proven_reads.rs`, `rust/policy/tests/fuzz.rs`.
+- `rust/runner/src/audit.rs`: `append`; `rust/hooks/src/design.rs`: the lines of refused hooks; `rust/followups/src/routes.rs`: `audit_auto`; `rust/turns/src/confirms.rs`: the time limit.
+- `macos/MARVINLogic/PermissionStrategyChoice.swift`, `macos/MARVIN/SettingsView.swift`, `macos/MARVIN/ActivityPopover.swift`.
 
-- The `autoModeLogger` adds one synchronous file-system call
-  (append) per mutating tool use. The append is to a small JSONL
-  file in the user's project; cost is negligible compared to the
-  tool call itself (a Bash spawn or a Read-Edit-Write round-trip).
-- The audit log grows unboundedly. Acceptable because (a) the file
-  lives inside the project the user controls — they can rotate it
-  with `mv` if it gets large, (b) the read-side hard caps the tail
-  at 500 entries, (c) we don't read the whole file under normal
-  operation.
+## Alternatives not taken
 
-### Bad / one-way doors
-
-- The audit log file format is now part of MARVIN's public surface
-  (the user could write a tail-watcher). Schema changes need a
-  migration. Mitigation: the JSONL shape is intentionally narrow
-  and keyed by the audit entry's `at` field; backward-compatible
-  additions are easy, removals are not.
-- `MARVIN_CONFIRM_TIMEOUT_MS` is a public env contract. Tests pass
-  `0` to disable; users could set arbitrary values. The 5-minute
-  default is a guess based on the audit author's intuition; if
-  users complain it's too short the value is easy to bump.
-
-### Not done
-
-- The audit log doesn't roll over by date. If a user runs MARVIN
-  for a year on the same project, the file will grow. We accept
-  this for now; a follow-up ADR can introduce a rotation policy
-  if the file becomes a problem.
-- The audit log records auto-allowed calls but does not record
-  hard-denied ones. Symmetry would be nice; deferred to keep this
-  ADR focused.
-- Non-Mutating tools (Read, Grep, Glob, WebFetch, WebSearch) are
-  filtered out at the `appendAutoAuditEntry` layer. If we ever
-  want a "MARVIN read these files" view, we'd need a separate log
-  or extend the filter.
-
-## Alternatives considered
-
-**A. Keep `bypassPermissions` and add a separate audit hook.** The
-SDK doesn't have a per-tool-call hook independent of the gate.
-Either we install `canUseTool` (this ADR) or we observe `cli.event`
-post-hoc and try to reconstruct what ran — fragile and racy.
-
-**B. Make `gated` the default.** Considered and rejected. The user-
-research signal (audit author + maintainer overlap) is that gated
-mode interrupts flow enough that users in practice always switch
-to auto. Defaulting to gated would push users back into the
-"`--dangerously-skip-permissions` is fine, just don't tell anyone"
-pattern, only via env var instead of UI toggle. Better to make
-auto safe by default than to force the user to overcome friction
-to reach it.
-
-**C. Separate hard-deny floor + leave auto-mode bypassed.** Keeps
-`bypassPermissions` for performance, runs only the deny regex set
-in a pre-spawn hook. Was tempting until we realised the hook point
-also gives us the audit log essentially for free. Doing both at
-once is cheaper than two ADRs.
-
-## References
-
-- [Audit 2026-04-26 finding #2](../reviews/2026-04-26-full-audit.md)
-- [Audit 2026-04-26 finding #3](../reviews/2026-04-26-full-audit.md)
-- [Audit 2026-04-26 finding #5](../reviews/2026-04-26-full-audit.md)
-- [`packages/tools/src/policy.ts`](../../sidecar/packages/tools/src/policy.ts) — classifier + regex sets
-- [`packages/tools/tests/policy.test.ts`](../../sidecar/packages/tools/tests/policy.test.ts) — 26-case pin
-- [`packages/runtime/src/sdk-runner.ts`](../../sidecar/packages/runtime/src/sdk-runner.ts) — `canUseTool` + `autoModeLogger`
-- [`packages/runtime/src/auto-audit.ts`](../../sidecar/packages/runtime/src/auto-audit.ts) — log writer / reader
-- [`packages/runtime/src/confirm-registry.ts`](../../sidecar/packages/runtime/src/confirm-registry.ts) — timeout
-- [`apps/web/src/app/api/audit/auto/route.ts`](../../sidecar/src/app/api/audit/auto/route.ts) — HTTP read surface
-- `apps/web/src/app/page.tsx` — first-run banner render
-- `apps/web/src/lib/use-prefs.tsx` — banner-dismissed flag
+- `gated` as the default: people switch it off, and then nothing protects them.
+- Only the refusals, without classifying the rest: there would be no log.
+- An audit from the event stream after the fact: it guesses what the gate knows.

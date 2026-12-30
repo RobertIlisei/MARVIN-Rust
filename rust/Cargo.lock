@@ -673,6 +673,7 @@ name = "marvin-base"
 version = "0.1.0"
 dependencies = [
  "icu_normalizer",
+ "nix",
  "regex",
  "serde_json",
  "tempfile",
@@ -781,7 +782,6 @@ dependencies = [
 name = "marvin-followups"
 version = "0.1.0"
 dependencies = [
- "form_urlencoded",
  "getrandom 0.3.4",
  "marvin-base",
  "marvin-claude",
@@ -811,6 +811,7 @@ dependencies = [
  "marvin-claude",
  "marvin-files",
  "marvin-notes",
+ "memchr",
  "nix",
  "regex",
  "rustix",
@@ -948,7 +949,9 @@ version = "0.1.0"
 dependencies = [
  "marvin-base",
  "marvin-files",
+ "marvin-policy",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -961,12 +964,12 @@ name = "marvin-supervisor"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "form_urlencoded",
  "marvin-base",
  "marvin-claude",
  "marvin-files",
  "marvin-followups",
  "marvin-graph",
+ "marvin-hooks",
  "marvin-notes",
  "marvin-policy",
  "marvin-practice-loop",

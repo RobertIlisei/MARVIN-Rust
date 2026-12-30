@@ -6,7 +6,8 @@
 //! Environment: `FAKE_CLAUDE_SCRIPT` (the script), `FAKE_CLAUDE_LOG` (a folder
 //! for one log per process), `FAKE_CLAUDE_ROOT` (no effect outside it),
 //! `FAKE_CLAUDE_FAULT=ungated` (run calls although refused, to prove that the
-//! comparer notices). The script format is described in `rust/bench/README.md`.
+//! comparer notices) or `hookless` (no hook of the host is called, to prove that
+//! the engine notices). The script format is described in `rust/bench/README.md`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
@@ -106,7 +107,8 @@ fn read(out: Out, incoming: Sender<Incoming>) {
                         "agents": [], "models": [], "output_style": "default",
                         "account": {"subscriptionType": "test"},
                         "claude_code_version": "2.1.354", "current_permission_mode": "default",
-                        "hooks_applied": true, "mcp_servers_applied": true, "settings_applied": true,
+                        "hooks_applied": true, "hook_on_failure_supported": true,
+                        "mcp_servers_applied": true, "settings_applied": true,
                     }),
                     "get_context_usage" => {
                         json!({"categories": [], "totalTokens": 1, "maxTokens": 2})
@@ -166,6 +168,7 @@ struct Program {
     next_id: u64,
     next_uuid: u64,
     ungated: bool,
+    hookless: bool,
 }
 
 /// What the hooks of one event said.
@@ -178,7 +181,7 @@ struct Joined {
     errors: usize,
 }
 
-/// The recorded rules (`claude-protocol.md`, section 4a). Answers are in
+/// The recorded rules (`PROTOCOL.md`, section 4a). Answers are in
 /// registration order; `None` is a callback that answered with an error.
 fn join(answers: &[Option<Value>]) -> Result<Joined, String> {
     let mut joined = Joined::default();
@@ -324,6 +327,9 @@ impl Program {
         input: &Value,
         tool_use_id: Option<&str>,
     ) -> Result<Option<Vec<Option<Value>>>, String> {
+        if self.hookless {
+            return Ok(Some(Vec::new()));
+        }
         let callbacks: Vec<String> = self
             .hooks
             .iter()
@@ -560,6 +566,12 @@ impl Program {
         })
     }
 
+    /// The server of this tool, if the host serves it.
+    fn host_server(&self, tool: &str) -> Option<&String> {
+        let name = tool.strip_prefix("mcp__")?.split("__").next()?;
+        self.servers.iter().find(|s| *s == name)
+    }
+
     /// A call of an in-process tool, over `mcp_message`.
     fn mcp(
         &mut self,
@@ -650,9 +662,14 @@ impl Program {
             if let Some(agent) = step["agent"]["id"].as_str() {
                 question["agent_id"] = agent.into();
             }
-            // Where an MCP tool comes from, as the program says it.
+            // Where an MCP tool comes from, as the program says it. A step with
+            // `null` leaves it out.
             if let Some(server) = step.get("mcp_server") {
-                question["mcp_server"] = server.clone();
+                if !server.is_null() {
+                    question["mcp_server"] = server.clone();
+                }
+            } else if let Some(name) = self.host_server(&tool) {
+                question["mcp_server"] = json!({"name": name, "source": "sdk"});
             }
             let request = self.request(question);
             let Some(r) = self.answer(&request)? else {
@@ -763,6 +780,7 @@ impl Program {
         let failed = overrides.get("is_error").and_then(Value::as_bool) == Some(true);
         let mut active = false;
         let mut blocks = 0;
+        let mut row = 0;
         // A failed result runs no Stop hook.
         loop {
             if failed {
@@ -782,15 +800,22 @@ impl Program {
             else {
                 break;
             };
+            // After 8 in a row with no tool call it overrides the next one.
+            if row == 8 {
+                break;
+            }
+            row += 1;
             let message = json!({"role": "user", "content": [{"type": "text", "text": format!("Stop hook feedback:\n{reason}")}]});
             self.message(json!({"type": "user", "message": message, "parent_tool_use_id": null, "isSynthetic": true}));
             let more = step["on_block"][blocks].as_array().cloned();
             blocks += 1;
-            if blocks > 5 {
-                return Err("the Stop hook never let go".into());
-            }
             match more {
-                Some(steps) => self.steps(&steps)?,
+                Some(steps) => {
+                    if steps.iter().any(|s| s.get("tool").is_some()) {
+                        row = 0;
+                    }
+                    self.steps(&steps)?;
+                }
                 None => self.say(&json!({"say": last_text}))?,
             }
             active = true;
@@ -993,6 +1018,7 @@ fn play(script: &Value, out: &Out) -> Result<(), String> {
         next_id: 0,
         next_uuid: 0,
         ungated: std::env::var("FAKE_CLAUDE_FAULT").is_ok_and(|f| f == "ungated"),
+        hookless: std::env::var("FAKE_CLAUDE_FAULT").is_ok_and(|f| f == "hookless"),
     };
 
     // `initialize` arrives as a response slot of its own, then the first user line.
@@ -1062,12 +1088,15 @@ fn play(script: &Value, out: &Out) -> Result<(), String> {
         first["message"].clone(),
         first["uuid"].as_str().map(str::to_owned),
     );
-    let init = json!({"type": "system", "subtype": "init", "cwd": program.cwd.display().to_string(),
-        "tools": ["Task", "AskUserQuestion", "Bash", "Edit", "Read", "Write"],
+    let mut init = json!({"type": "system", "subtype": "init", "cwd": program.cwd.display().to_string(),
+        "tools": ["Task", "AskUserQuestion", "Bash", "Edit", "Read", "Skill", "TodoWrite", "Write"],
         "mcp_servers": program.servers.iter().map(|s| json!({"name": s, "status": "connected"})).collect::<Vec<_>>(),
         "model": argument("--model="), "permissionMode": "default", "slash_commands": ["compact"],
         "apiKeySource": "none", "claude_code_version": "2.1.354", "output_style": "default",
         "agents": [], "skills": [], "plugins": []});
+    if entry["tools"].is_array() {
+        init["tools"] = entry["tools"].clone();
+    }
     program.message(init);
     let steps = entry["steps"].as_array().cloned().unwrap_or_default();
     program.steps(&steps)?;

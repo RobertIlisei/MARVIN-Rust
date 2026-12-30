@@ -69,7 +69,7 @@ extension SupervisorService {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 // No Return: rewinding rewrites files, so it takes a click.
-                Button("Rewind") { Task { await apply() } }
+                ConsentButton("Rewind", for: "\(scope)") { Task { await apply() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(working || preview.map { $0.unavailable(scope) != nil } ?? true)
             })

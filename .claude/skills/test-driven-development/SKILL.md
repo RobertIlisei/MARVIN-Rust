@@ -123,23 +123,17 @@ no runner. In a user's project, read its `package.json`, `pom.xml`,
 `Makefile`, CI file or `CLAUDE.md` / `AGENTS.md` and run what they use.
 
 In MARVIN's own repository (this skill is installed user-level, so this
-applies only when the working tree is MARVIN's source): the sidecar suites
-run with `npx vitest run` from the repo root (`vitest.config.ts`, which sets
-`isolate: false`, so a test that leaks module state shows up only in the full
-run), a single file with `npx vitest run <path>`, and the macOS logic with
+applies only when the working tree is MARVIN's source): the engine's
+tests run with `cargo test --workspace` in `rust/`, one crate with
+`cargo test -p <crate>`, and the macOS logic with
 `cd macos && swift run MARVINTests`. The first test of a new behaviour goes
-next to the code it covers (`sidecar/packages/<pkg>/tests/`). See
+next to the code it covers (`rust/<crate>/tests/`). See
 `docs/development/testing.md`.
 
 ## Attribution
 
 Adapted from the `test-driven-development` skill and its
 `writing-good-tests.md` in [github.com/obra/superpowers](https://github.com/obra/superpowers)
-(MIT, Copyright (c) 2025 Jesse Vincent), refreshed 2026-11-25 against
-upstream v7.0.2 (first ported 2026-04-19). MARVIN's changes: rewritten in a
-short form; the full-suite-and-name-every-failure rule added (upstream v6.4.1)
-with MARVIN's own `isolate: false` lesson; six rationalisation rows kept of
-eleven; no graphviz diagram, long examples or checklist; no "human partner"
-asides; no pointers to other Superpowers skills; the project-specific section
-replaced by a generic "Running tests" section. Single assistant: no
-subagent-driven steps.
+(MIT, Copyright (c) 2025 Jesse Vincent), v7.0.2.
+MARVIN's changes: a short form; the full-suite-and-name-every-failure rule; a
+generic "Running tests" section; no subagent-driven steps.

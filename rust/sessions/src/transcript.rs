@@ -191,8 +191,8 @@ pub fn session_tool_counts(
     Ok(total)
 }
 
-fn thrown(error: &io::Error, path: &Path) -> Unreadable {
-    Unreadable::Thrown(fsx::node_error(error, "read", path))
+pub(crate) fn thrown(error: &io::Error, path: &Path) -> Unreadable {
+    Unreadable::Thrown(format!("{}.", fsx::not_read(path, error)))
 }
 
 /// One record as a reader gets it: its JSON, and what a rewind looks at.

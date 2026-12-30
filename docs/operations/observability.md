@@ -10,9 +10,9 @@ What MARVIN records, where to look, and what it does not send.
 | Cost ledger | `~/.marvin/cost-tracker.json` |
 | Supervisor ledger | `~/.marvin/supervisor/<projectId>/` |
 | Auto-approved edits and commands | `<project>/.marvin/auto-audit.jsonl` |
-| Sidecar log | `~/Library/Logs/MARVIN/sidecar.log` (app), `.marvin/dev.log` (`bin/marvin start`) |
+| The engine's log and the app's exceptions | `~/Library/Logs/MARVIN/` |
 
-The sidecar log rotates when it passes 10 MB.
+The engine's log rotates when it passes 10 MB.
 
 ## In the app
 
@@ -29,7 +29,7 @@ list is in [Data flow](../security/data-flow.md).
 ## Optional Honeycomb export
 
 If a Honeycomb config is present, MARVIN sets the OpenTelemetry variables for
-the Claude Code CLI it runs, and the CLI sends **metrics and logs** to
+the `claude` program it runs, and that program sends **metrics and logs** to
 Honeycomb. Traces are not sent. With no config, MARVIN sets none of them.
 
 The config is read in this order:
@@ -37,7 +37,7 @@ The config is read in this order:
 1. `HONEYCOMB_API_KEY` and `HONEYCOMB_ENVIRONMENT` (optional
    `HONEYCOMB_DATASET`, `HONEYCOMB_API_URL`).
 2. `<project>/.marvin/honeycomb.json`.
-3. `~/.marvin/honeycomb.json`.
+3. `honeycomb.json` in the data folder (`~/.marvin/`).
 
 ```json
 { "apiKey": "hcbik_…", "environment": "prod", "dataset": "claude-code" }
@@ -57,7 +57,7 @@ leave your machine.
 
 1. Read the end of the session's `.jsonl`.
 2. Look for `confirm.request`, `confirm.decision` and `turn.error` lines.
-3. Read the sidecar log for runtime errors.
+3. Read the engine's log for errors.
 4. Check `/api/health`. Fix `ok: false` first.
 
 ## Related

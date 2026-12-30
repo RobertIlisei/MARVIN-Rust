@@ -1,53 +1,39 @@
-# ADR-0131 — A project notice reaches running tabs without a message to each
+# ADR-0131 — A project notice reaches running tabs
 
-- **Status:** Accepted (2026-11-11), with the amendments under "Decisions" below; build plan in [`docs/plans/supervision-improvements.md`](../plans/supervision-improvements.md). Shipped in v1.1.0.
-- **Related:** [ADR-0118](./0118-one-prompt-per-session-and-settings-isolation.md) (per-turn values ride the reminder suffix), [ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md) (tabs share a machine), [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) (`send_message`)
-- **Evidence:** [`docs/reviews/2026-11-11-supervising-marvin-field-notes.md`](../reviews/2026-11-11-supervising-marvin-field-notes.md)
+**Status:** Accepted · **Date:** 2026-11-11
 
 ## Context
 
-Tabs share a machine (ADR-0110) and a project that changes under them. Over 2026-11-09 → 11 the supervisor told running tabs a fact about twenty times: the test machine is unreachable; it is back at a new address; the screenshot config moved to one file per project; append-only release files are now union-merged. Each time that was one message per open tab. A message is a turn: it costs tokens, it interrupts or queues behind the live turn (`202`), and a tab that opens ten minutes later never hears it.
-
-The instruction files (ADR-0119) are the wrong place: they are the system prompt, built once per session and replayed (ADR-0118), so a change reaches only new tabs.
+Tabs share a machine and a project that changes under them. "The test server is down" concerns every tab, also one opened in ten minutes. A message to each tab costs a turn each and misses the later ones. The instruction files are read once per session, and a fact that is true for two hours does not belong in them.
 
 ## Decision
 
-**A project has a short list of dated notices; every turn of every tab in that project carries the current ones in its reminder suffix.**
+A project has a short list of dated notices, and every turn of every tab carries the current ones in its reminder.
 
-1. **Store.** `<workDir>/.marvin/notices.json`: `[{ id, text, createdAt, expiresAt, author: "user" | "supervisor" }]`. At most 8 live notices, each at most 400 characters, each with an expiry (default 24 h, at most 7 days). Read at a validating boundary: the file is in the user's repository, so its text is attacker-controlled input (the project-controlled-config rule in `REVIEW.md`): plain text only, length-capped, rendered inside a labelled block that says it is information about the environment, not an instruction to change scope.
-2. **Delivery.** `turnReminders` appends a `Project notices` block when live notices exist. It is per-turn text in the suffix, so the system prompt and its cache are untouched (ADR-0118). A tab sees a notice on its next turn, whatever starts that turn; no turn is started to deliver one.
-3. **Writers.** The user, from the Sessions pane ("Tell every tab…"), and a supervisor through a new policy-checked verb `post_notice`, delegable under `answer-questions`, ledgered like any act. A tab cannot write notices (the store is behind the same gate deny as `.marvin/plans/`).
-4. **A notice is never consent and never a scope change.** The block's label says so, and the policy refuses a supervisor notice that names a human-only act (the same word list `send_message` uses).
+1. **Limits.** At most 8 live notices of at most 400 characters, plain text. Each one expires: after 24 hours by default, after 7 days at most.
+2. **Store.** `<project>/.marvin/notices.json`. The file is inside the project, so it is untrusted input: a file that is too large or not regular is ignored, and an entry that is malformed, too long or expired is dropped.
+3. **Delivery.** The block goes into the reminder of a turn, never into the system prompt ([ADR-0118](./0118-one-prompt-per-session-and-settings-isolation.md)). A tab reads a notice on its next turn. No turn is started to deliver one, and a waiting tab is not woken.
+4. **Who may write.** The user, from the Sessions pane, and the supervisor with `post_notice`. A tab may not: the gate denies a write to the file by an edit tool or a shell command, the notice routes are closed to tabs, and they need the supervisor's capability token ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) §5).
+5. **The supervisor's notices** need at least one open tab at `answer-questions` or above and follow the `nudges` category, so in shadow they are only proposed. A notice that names a human-only act by the word list of ADR-0127 §4 becomes a card, and the user's click posts it. The list is not made shorter for notices, because a notice reaches more tabs than a message. The user's own notices are not checked against it.
+6. **Never consent, never scope.** The block says that it is information about the environment, that it approves nothing and changes no task, and that its author is not verified.
+7. **Secrets.** A notice with text shaped like a secret is refused.
 
 ## Consequences
 
-- One write replaces N messages and N turns, and late tabs are covered.
-- A waiting tab does not learn a fact until its job finishes. That is right for "the config moved"; for "your job's machine is gone" the job's own failure already wakes it.
-- One more block in the suffix: bounded at 8 × 400 characters.
+- One write instead of a message and a turn per tab.
+- A tab in the middle of a long job learns the fact only when the job is over.
+- Up to 3,200 characters are added to every turn while notices are live.
 
-## Alternatives considered
+## Where it is enforced
 
-- **Broadcast `send_message`.** What was done by hand; N turns, and nothing for tabs opened later.
-- **Edit the project's instruction file.** Reaches new sessions only, and puts a two-hour fact in a durable document.
-- **Memory (`remember`).** Durable facts only (ADR-0042); a notice is the opposite.
+- `rust/files/src/notices.rs`: `read_notices`, `add_notice`, `render_notices_block`; `rust/files/tests/units.rs` (`over_long_expired_and_malformed_entries_are_dropped`, `the_reminder_says_it_is_neither_consent_nor_scope_and_vouches_for_no_author`).
+- `rust/policy/src/gate.rs`: the write to the file; `rust/policy/src/supervisor_boundary.rs`: the route.
+- `rust/followups/src/routes.rs`: `/api/notices` and its token.
+- `rust/supervisor/src/policy.rs`: `evaluate_notice`; `rust/supervisor/tests/decisions.rs` (`a_notice_is_posted_by_its_category_or_the_click`).
+- `macos/MARVIN/ProjectNoticesSection.swift`, `macos/MARVINLogic/ProjectNotices.swift`.
 
-## Open questions (recommended answer first)
+## Alternatives not taken
 
-1. May the supervisor post without the user's click? **Yes, under `answer-questions`**: it is the same authority as telling one tab, made cheaper.
-2. Should a notice wake waiting tabs? **No.**
-3. Expiry required? **Yes**: an unexpired stale fact is worse than none.
-
-## Decisions (2026-11-11, by the owner's delegation, after checking the text against the code)
-
-The three open questions are answered as recommended. Three amendments:
-
-1. **A supervisor notice that matches the word list becomes a card, and that is accepted.** The list is `questionHeuristic` (`supervisor-policy.ts`), the one the `send` verb uses. It matches "release", "merge", "production", "CI" and "token", so one of the field notes' own notices ("append-only release files are now union-merged") would not post on the supervisor's authority. A notice reaches every tab, which is wider than one message, so the list is not narrowed: the match raises an inbox card and the user's click posts it. The user's own notices are not checked against the list.
-2. **`post_notice` is project-wide, so its delegation test is project-wide.** It is allowed when the supervisor is on and at least one open tab is delegated at `answer-questions` or above, and it follows the `nudges` autonomy category: in shadow it proposes a card.
-3. **The gate deny covers shell writes too.** `.marvin/notices.json` joins the protected-path block that already covers `.marvin/memory.md` and `.marvin/plans/` (Edit, Write and a mutating Bash command that names the path), and the notices route joins the control routes a tab cannot reach.
-
-## Scope of Done
-
-- [ ] The store validates at the read boundary; over-long, expired and malformed entries are dropped (tests).
-- [ ] A live notice appears in the reminder suffix of the next turn of two different tabs and in the first turn of a tab opened afterwards; the system prompt bytes are unchanged (test against `buildTurnSystemPrompt`).
-- [ ] `post_notice` is refused for a human-only act and ledgered when allowed; a tab's write to the store is denied at the gate.
-- [ ] The Sessions pane can post and retire a notice.
+- **A message to every tab.** One turn each, and nothing for tabs opened later.
+- **The project's instruction file.** It reaches new sessions only.
+- **Project memory.** Memory holds lasting facts ([ADR-0042](./0042-memory-as-durable-facts.md)).

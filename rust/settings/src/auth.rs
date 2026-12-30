@@ -131,7 +131,7 @@ pub fn write_config(
         next.insert("apiKey".into(), key.into());
     }
     next.insert("savedAt".into(), now.into());
-    fsx::keep_unreadable(&path, Value::is_object);
+    fsx::keep_unreadable(&path, Value::is_object).map_err(WriteError::Refused)?;
     write_private(&path, &json::stringify_pretty(&Value::Object(next))).map_err(WriteError::Refused)
 }
 

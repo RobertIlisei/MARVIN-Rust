@@ -8,12 +8,12 @@ tests, docs and security, and asks before the acts that are yours.
 
 ## What it is
 
-- **One assistant per conversation**, built on the
-  [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview). Not a
-  team of agents. See [Single assistant](../concepts/single-assistant.md).
+- **One assistant per conversation.** MARVIN runs Claude through the
+  [Claude Code](https://code.claude.com/docs) program it ships with. Not a team
+  of agents. See [Single assistant](../concepts/single-assistant.md).
 - **A native app** (SwiftUI and AppKit) with chat, file tree, editor, source
-  control, terminal and browser preview, backed by a local Node sidecar on
-  `127.0.0.1:3030`. See [Architecture](./architecture.md).
+  control, terminal and browser preview, and a local engine written in Rust that
+  listens on `127.0.0.1:3030`. See [Architecture](./architecture.md).
 - **Several tabs at once.** Each tab can work on its own git branch, in its own
   worktree. See [Chat tabs](../guides/tabs-and-sessions.md).
 - **Per project.** Instructions, ADRs, memory, backlog and graphs live in the
@@ -49,11 +49,12 @@ tests, docs and security, and asks before the acts that are yours.
 
 ## What you need
 
-- macOS 14 or later.
+- A Mac with Apple Silicon and macOS 14 or later.
 - Your Claude Code login on this Mac, or an API key from Anthropic or
   OpenRouter. Read Anthropic's rule first: [Credentials](../security/credentials.md).
 - `git`, for tabs with their own branch.
 - Optional: the `graphify` CLI for knowledge graphs, and Playwright's Chromium
   for browser work.
 
-Install with Homebrew. See the [Quickstart](./quickstart.md).
+There is no release yet: you build the app yourself. See the
+[Quickstart](./quickstart.md).

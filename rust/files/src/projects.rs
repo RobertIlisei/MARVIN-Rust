@@ -21,7 +21,7 @@ use crate::nodefs;
 pub use marvin_base::projects::slugify_work_dir;
 
 static LOCK: Mutex<()> = Mutex::new(());
-/// Where the original threw.
+/// Why a call could not be done, as the user reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thrown(pub String);
 
@@ -80,17 +80,38 @@ fn active_file(data: &DataDir) -> std::path::PathBuf {
     data_dir(data).join("active-project.json")
 }
 
-/// The whole file, or `{ projects: [] }`.
-fn read_projects_file(data: &DataDir) -> Map<String, Value> {
-    data_dir(data);
-    if let Stored::Read(Value::Object(map)) = read_json(&data.projects())
-        && map.get("projects").is_some_and(Value::is_array)
-    {
-        return map;
-    }
+fn is_list(value: &Value) -> bool {
+    value["projects"].is_array()
+}
+
+fn no_projects() -> Map<String, Value> {
     let mut empty = Map::new();
     empty.insert("projects".into(), value!([]));
     empty
+}
+
+/// The whole file, or `{ projects: [] }` when there is none. One that is there
+/// and says nothing is an error, never an empty list.
+fn read_projects_file(data: &DataDir) -> Result<Map<String, Value>, Thrown> {
+    data_dir(data);
+    match read_json(&data.projects()) {
+        Stored::Read(Value::Object(map)) if map.get("projects").is_some_and(Value::is_array) => {
+            Ok(map)
+        }
+        _ => projects::list_problem(data).map_or_else(|| Ok(no_projects()), |why| Err(Thrown(why))),
+    }
+}
+
+/// The file a change starts from, with the lock held. A list that cannot be
+/// read is not an empty one.
+fn projects_to_change(data: &DataDir) -> Result<Map<String, Value>, Thrown> {
+    if let Ok(map) = read_projects_file(data) {
+        return Ok(map);
+    }
+    match fsx::read_to_change(&data.projects(), is_list).map_err(Thrown)? {
+        Some(Value::Object(map)) => Ok(map),
+        _ => Ok(no_projects()),
+    }
 }
 
 fn records(file: &Map<String, Value>) -> &[Value] {
@@ -121,13 +142,12 @@ fn write(path: &Path, content: &str) -> Result<(), Thrown> {
 
 fn write_projects_file(data: &DataDir, file: &Map<String, Value>) -> Result<(), Thrown> {
     let text = json::stringify_pretty(&Value::Object(file.clone()));
-    fsx::keep_unreadable(&data.projects(), |v| v["projects"].is_array());
     write(&data.projects(), &text)
 }
 
 /// Newest-used first, falling back to `createdAt`.
 pub fn list_projects(data: &DataDir) -> Result<Vec<Value>, Thrown> {
-    let file = read_projects_file(data);
+    let file = read_projects_file(data)?;
     let mut keyed = Vec::new();
     for record in records(&file) {
         // It stays in the file; it is only not a project.
@@ -151,7 +171,7 @@ pub fn resolved_work_dir(ctx: &Ctx, record: &Value) -> Result<String, Thrown> {
     match record.get("workDir") {
         Some(Value::String(dir)) => Ok(nodefs::resolve(&ctx.server_dir, dir)),
         _ => Err(Thrown(
-            "TypeError: The \"paths[0]\" argument must be of type string".into(),
+            "The list of projects holds a project without a folder.".into(),
         )),
     }
 }
@@ -173,7 +193,7 @@ pub fn validate_project_cwd(
             return Ok(Ok(resolved));
         }
     }
-    Ok(Err((403, "workDir is not a registered project")))
+    Ok(Err((403, projects::NOT_OPENED)))
 }
 
 fn has_id(record: &Value, id: &Value) -> bool {
@@ -182,7 +202,7 @@ fn has_id(record: &Value, id: &Value) -> bool {
 
 /// `getProject(id)`; `id` is whatever the file or the request held.
 pub fn get_project(data: &DataDir, id: &Value) -> Result<Option<Value>, Thrown> {
-    for record in records(&read_projects_file(data)) {
+    for record in records(&read_projects_file(data)?) {
         if has_id(record, id) {
             return Ok(Some(record.clone()));
         }
@@ -198,12 +218,12 @@ pub fn add_project(data: &DataDir, name: Option<&Value>, work_dir: &str) -> Resu
     let trimmed = match name {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(js::trim(s).to_string()),
-        Some(_) => return Err(Thrown("TypeError: name.trim is not a function".into())),
+        Some(_) => return Err(Thrown("The name of a project must be a text.".into())),
     };
     let trimmed = trimmed.filter(|t| !t.is_empty());
 
     let _held = hold(data)?;
-    let mut file = read_projects_file(data);
+    let mut file = projects_to_change(data)?;
     let mut list = records(&file).to_vec();
     let wanted = Value::from(id.clone());
     let mut found = None;
@@ -248,7 +268,7 @@ pub fn add_project(data: &DataDir, name: Option<&Value>, work_dir: &str) -> Resu
 
 pub fn remove_project(data: &DataDir, id: &str) -> Result<bool, Thrown> {
     let _held = hold(data)?;
-    let mut file = read_projects_file(data);
+    let mut file = projects_to_change(data)?;
     let wanted = Value::from(id);
     let before = records(&file).len();
     let mut kept = Vec::with_capacity(before);
@@ -271,7 +291,7 @@ pub fn remove_project(data: &DataDir, id: &str) -> Result<bool, Thrown> {
 /// Bump `lastUsedAt` to now.
 pub fn touch_project(data: &DataDir, id: &str) -> Result<(), Thrown> {
     let _held = hold(data)?;
-    let mut file = read_projects_file(data);
+    let mut file = projects_to_change(data)?;
     let wanted = Value::from(id);
     let mut list = records(&file).to_vec();
     for record in &mut list {
@@ -296,7 +316,7 @@ pub fn active_project_id(data: &DataDir) -> Value {
 
 fn write_active(data: &DataDir, id: &Value) -> Result<(), Thrown> {
     let text = json::stringify_pretty(&value!({ "projectId": id }));
-    fsx::keep_unreadable(&active_file(data), Value::is_object);
+    fsx::keep_unreadable(&active_file(data), Value::is_object).map_err(Thrown)?;
     write(&active_file(data), &text)
 }
 

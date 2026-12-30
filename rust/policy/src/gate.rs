@@ -13,9 +13,9 @@ use crate::env::PolicyEnv;
 use crate::js::{Unreadable, js_re};
 use crate::paths::{PathAt, fold_name, lexical_path, namings, physical_path};
 use crate::policy::{
-    KNOWN_TOOL_NAMES, McpProvenance, ToolPolicyClass, discards_work, is_subagent_dispatch,
-    is_trusted_mcp_name, looks_like_subagent_dispatch, marvin_tool_refusal, mcp_tool_policy,
-    try_tool_policy,
+    KNOWN_TOOL_NAMES, McpProvenance, ToolPolicyClass, changes_a_tree, discards_work,
+    is_subagent_dispatch, is_trusted_mcp_name, looks_like_subagent_dispatch, marvin_tool_refusal,
+    mcp_tool_policy, try_tool_policy,
 };
 use crate::read_only_shell::ReadScope;
 use crate::shell_writes::shell_writes;
@@ -37,6 +37,8 @@ pub const OUTWARD_BUILTIN_TOOLS: &[&str] = &[
     "SavePlugin",
     "PublishPlugin",
     "SendToProject",
+    "CodeHost",
+    "McpEvents",
 ];
 /// Built-ins that read, plan, track or talk to the user or the turn's agents.
 pub const HARMLESS_BUILTIN_TOOLS: &[&str] = &[
@@ -45,7 +47,6 @@ pub const HARMLESS_BUILTIN_TOOLS: &[&str] = &[
     "EndConversation",
     "EnterPlanMode",
     "ExitPlanMode",
-    "ListAgents",
     "ListMcpResourcesTool",
     "LSP",
     "McpTaskCheck",
@@ -74,7 +75,57 @@ pub const HARMLESS_BUILTIN_TOOLS: &[&str] = &[
     "WaitForMcpServers",
 ];
 /// Removed from every main session's tool surface.
-pub const MAIN_DISALLOWED_TOOLS: &[&str] = &["ScheduleWakeup", "EnterWorktree", "ExitWorktree"];
+pub const MAIN_DISALLOWED_TOOLS: &[&str] = &[
+    "ScheduleWakeup",
+    "EnterWorktree",
+    "ExitWorktree",
+    // It lists the user's other sessions, which a turn may not write to.
+    "ListAgents",
+    // Claude 2.1.354 offers it at times. It is called with empty input and is
+    // not documented.
+    "Yield",
+];
+
+/// The answer to a call of one that comes all the same: never a card, and with
+/// the way to go on.
+fn not_offered(name: &str, in_agent: bool, read_only: bool) -> String {
+    let instead = match name {
+        "ListAgents" => {
+            "A turn cannot list or write to the user's other sessions. Go on without it."
+        }
+        "EnterWorktree" | "ExitWorktree" if in_agent || read_only => {
+            "Stay in the checkout you have."
+        }
+        "EnterWorktree" | "ExitWorktree" => {
+            "This tab stays in the checkout it has. For an implementer's own worktree, call mcp__marvin-control__worktree_create."
+        }
+        _ if in_agent => "Do not wait. Go on with your work, or finish with your report.",
+        _ => {
+            "Go on with your work, or end your turn with what you have. To be called back at a set time, call mcp__marvin-control__schedule_wakeup. For a command that takes long, call mcp__marvin-control__run_background_job: its end starts a new turn."
+        }
+    };
+    format!("{name} is not offered in MARVIN, so it was not run. {instead}")
+}
+
+/// A built-in no list here names, so no rule says what it may do. The user
+/// decides on each call, in every permission mode.
+pub fn is_unknown_tool(name: &str) -> bool {
+    !name.starts_with("mcp__")
+        && ![
+            KNOWN_TOOL_NAMES,
+            SHELL_BUILTIN_TOOLS,
+            OUTWARD_BUILTIN_TOOLS,
+            HARMLESS_BUILTIN_TOOLS,
+            MAIN_DISALLOWED_TOOLS,
+        ]
+        .iter()
+        .any(|list| list.contains(&name))
+}
+
+/// The card of a call to one.
+pub fn unknown_tool_reason(name: &str) -> String {
+    format!("MARVIN does not know the tool {name}, so no rule says what it may do.")
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClassifyOptions<'a> {
@@ -282,6 +333,21 @@ pub fn is_mutating_tool_call(tool_name: &str, input: &Value) -> bool {
         || !js_re!(r"^\s*(git\s+(status|log|diff|show|branch|rev-parse)|ls|cat|head|tail|grep|rg|find|wc|pwd|echo|which|stat|file|du|df)\b").is_match(cmd)
 }
 
+/// Of the tools that are neither edits nor `Bash`: can this one change something
+/// that a call cut off in the middle would leave half done? One that nobody
+/// knows can.
+pub fn may_change_something(tool_name: &str, server: Option<&McpProvenance>) -> bool {
+    if tool_name.starts_with("mcp__") {
+        return match mcp_tool_policy(tool_name, server) {
+            Some(class) => class != ToolPolicyClass::Auto,
+            None => changes_a_tree(tool_name),
+        };
+    }
+    is_unknown_tool(tool_name)
+        || SHELL_BUILTIN_TOOLS.contains(&tool_name)
+        || OUTWARD_BUILTIN_TOOLS.contains(&tool_name)
+}
+
 /// True for the posture that skips the containment confirms.
 pub fn skips_containment_confirms(strategy: &str) -> bool {
     strategy == "full"
@@ -312,6 +378,12 @@ fn classify(
     // Ahead of everything: MARVIN's own tools are otherwise allowed by name.
     if let Some(refused) = marvin_tool_refusal(name, agent_id, opts.read_only) {
         return decide(Decision::Deny, refused);
+    }
+    if MAIN_DISALLOWED_TOOLS.contains(&name) {
+        return decide(
+            Decision::Deny,
+            not_offered(name, agent_id.is_some(), opts.read_only),
+        );
     }
     let dispatch_shaped = looks_like_subagent_dispatch(name, input);
     // RENAME CANARY (ADR-0088): an unknown tool taking `subagent_type`.
@@ -348,14 +420,23 @@ fn classify(
     }
 
     let (base, policy_reason) = if !KNOWN_TOOL_NAMES.contains(&name) && !dispatch_shaped {
-        // Tools outside the named set are allowed by default, except external
-        // MCP servers (ADR-0045) and built-ins that reach beyond the turn.
+        // Outside the named set, MARVIN's own servers and the built-ins listed as
+        // harmless are allowed.
         let mcp_class = mcp_tool_policy(name, opts.mcp_server);
         if is_trusted_mcp_name(name) && opts.mcp_server.is_none() {
             telemetry.push(json!({ "kind": "gate.mcp_provenance_missing", "tool": name, "agentID": opts.agent_id }));
         }
         let discards = discards_work(name, input);
-        if mcp_class.is_none() && !discards && !OUTWARD_BUILTIN_TOOLS.contains(&name) {
+        let unknown = is_unknown_tool(name);
+        if unknown {
+            telemetry.push(json!({
+                "kind": "gate.unknown_tool",
+                "tool": name,
+                "agentID": opts.agent_id,
+                "note": "a built-in in none of the gate's lists: asked, or refused in a sub-agent and a read-only turn",
+            }));
+        }
+        if mcp_class.is_none() && !discards && !unknown && !OUTWARD_BUILTIN_TOOLS.contains(&name) {
             return decide(Decision::Allow, format!("{name} is not in the gated set."));
         }
         let base = match mcp_class {
@@ -378,6 +459,7 @@ fn classify(
             _ if discards => format!(
                 "{name} with force throws away the checkout's uncommitted work — that is the user's decision."
             ),
+            (None, _) if unknown => unknown_tool_reason(name),
             (None, _) => format!(
                 "{name} reaches beyond this turn (fan-out, a schedule, a notification or a publish) — confirm in the main loop, never from a sub-agent or a read-only turn."
             ),
@@ -413,14 +495,15 @@ fn classify(
     };
 
     // PLAN-FILE OWNERSHIP (ADR-0052).
-    let protected: [fn(&str) -> bool; 4] = [
+    let protected: [fn(&str) -> bool; 5] = [
         |p| p.contains(".marvin/plans/"),
         |p| p.contains(".marvin/memory.md") || p.contains(".marvin/memory/"),
         |p| p.contains(".marvin/notices.json"),
         |p| js_re!(r"role-(?:models|efforts)\.json").is_match(p),
+        |p| p.contains(".marvin/worktrees.json"),
     ];
     let written = Written::new();
-    let mut touches = [false; 4];
+    let mut touches = [false; 5];
     for (touched, matches) in touches.iter_mut().zip(protected) {
         match mutates_protected_path(env, name, input, &written, matches) {
             Ok(true) => {
@@ -431,7 +514,7 @@ fn classify(
             Err(unreadable) => return decide(Decision::Deny, unreadable.to_string()),
         }
     }
-    let [plans, memory, notices, roles] = touches;
+    let [plans, memory, notices, roles, trees] = touches;
     if plans {
         return decide(
             Decision::Deny,
@@ -455,6 +538,16 @@ fn classify(
                  MCP tool (ADR-0042). Call remember with a name, a one-line hook, \
                  and the durable fact; it writes the fact file and rebuilds the \
                  index. Use `recall` to read facts."
+            ),
+        );
+    }
+    // THE LIST OF WORKTREES (ADR-0081): it says which tab made which.
+    if trees {
+        return decide(
+            Decision::Deny,
+            format!(
+                "{name} targets .marvin/worktrees.json — MARVIN keeps the list of worktrees itself \
+                 (ADR-0081). Use the worktree_* tools; worktree_list reads it."
             ),
         );
     }

@@ -58,7 +58,7 @@ import SwiftUI
                     modelPill(
                         role: "executor",
                         value: trim(bridge.executorModel) ?? "default",
-                        tint: bridge.executorModel == nil ? MarvinTheme.textMuted : .accentColor
+                        tint: bridge.executorModel == nil ? MarvinTheme.textMuted : MarvinTheme.accentText
                     )
                     Image(systemName: "arrow.right")
                         .font(.system(size: 9))
@@ -66,7 +66,7 @@ import SwiftUI
                     modelPill(
                         role: "advisor",
                         value: bridge.advisorModel.flatMap(trim) ?? "—",
-                        tint: bridge.advisorModel == nil ? MarvinTheme.textMuted : .accentColor
+                        tint: bridge.advisorModel == nil ? MarvinTheme.textMuted : MarvinTheme.accentText
                     )
                 }
                 HStack(spacing: 6) {
@@ -89,13 +89,13 @@ import SwiftUI
     private func postureRow(namesAdvisor: Bool) -> some View {
         HStack(spacing: 5) {
             Text(trim(bridge.executorModel) ?? "default")
-                .foregroundStyle(bridge.executorModel == nil ? MarvinTheme.textMuted : Color.accentColor)
+                .foregroundStyle(bridge.executorModel == nil ? MarvinTheme.textMuted : MarvinTheme.accentText)
             dot
             if namesAdvisor, bridge.advisorModel != nil {
                 Text("advisor").foregroundStyle(MarvinTheme.textMuted)
             }
             Text(bridge.advisorModel.flatMap(trim) ?? "no advisor")
-                .foregroundStyle(bridge.advisorModel == nil ? MarvinTheme.textMuted : Color.accentColor)
+                .foregroundStyle(bridge.advisorModel == nil ? MarvinTheme.textMuted : MarvinTheme.accentText)
             dot
             Text(bridge.personality ?? "ultron")
                 .foregroundStyle(MarvinTheme.textMuted)
@@ -167,7 +167,7 @@ import SwiftUI
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .foregroundStyle(active == "neutral" ? MarvinTheme.textMuted : Color.accentColor)
+            .foregroundStyle(active == "neutral" ? MarvinTheme.textMuted : MarvinTheme.accentText)
             .background(
                 RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
                     .fill(MarvinTheme.elevated)

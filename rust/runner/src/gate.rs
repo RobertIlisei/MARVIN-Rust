@@ -12,15 +12,18 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use futures_util::FutureExt;
 use marvin_claude::{CanUseTool, McpGate, PermissionResult, can_use_tool};
+use marvin_policy::PolicyEnv;
 use marvin_policy::Unreadable;
 use marvin_policy::containment::{
     Decision, SessionTree, local_only_integration_policy, session_worktree_policy,
 };
 use marvin_policy::gate::{
     ClassifyOptions, GateDecision, SessionDirs, as_shell_call, classify_tool_call,
-    is_mutating_tool_call, remap_graph_extraction_dispatch, skips_containment_confirms,
+    is_mutating_tool_call, is_unknown_tool, may_change_something, remap_graph_extraction_dispatch,
+    skips_containment_confirms, unknown_tool_reason,
 };
 use marvin_policy::lanes::{describe_lane, lane_verdict};
+use marvin_policy::mcp_words::from_own_server;
 use marvin_policy::metered_ci::{
     classify_metered_ci_risk, describe_metered_ci_risk, metered_ci_alternative,
 };
@@ -28,6 +31,7 @@ use marvin_policy::policy::{
     McpProvenance, discards_work, forced_removal_reason, is_subagent_dispatch, marvin_tool_refusal,
 };
 use marvin_policy::protected_paths::sibling_tree_denial;
+use marvin_policy::read_only_shell::{ReadScope, is_proven_read};
 use marvin_policy::shared_tree::{classify_shared_tree_risk, describe_shared_tree_risk};
 use marvin_policy::supervisor_boundary::supervisor_boundary_denial;
 use marvin_sessions::posture::{narrower_mode, narrower_strategy};
@@ -135,6 +139,8 @@ pub struct Call {
     pub display_name: Option<String>,
 }
 
+const WORKTREE_MERGE: &str = "mcp__marvin-control__worktree_merge";
+
 /// One reason a call must reach the user.
 struct Question {
     rule: Rule,
@@ -180,6 +186,7 @@ fn str_of<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 const READS_ONLY: &[&str] = &[
     "mcp__marvin-graph__graph_summary",
     "mcp__marvin-graph__graph_search",
+    "mcp__marvin-graph__graph_lookup",
     "mcp__marvin-graph__graph_neighbors",
     "mcp__marvin-graph__graph_path",
     "mcp__marvin-graph__graph_query",
@@ -476,6 +483,7 @@ impl Gate {
                     &call.input,
                     &self.facts.cwd,
                     matches!(self.facts.tree, Tree::Worktree { .. }),
+                    !from_own_server(&call.tool_name, call.mcp_server.as_ref()),
                     |path| self.hooks.boundary_path(path),
                 );
             }
@@ -507,7 +515,7 @@ impl Gate {
         let gated = strategy == "gated";
         let waived = !gated && skips_containment_confirms(strategy);
         let name = call.tool_name.as_str();
-        let input = if call.input.is_object() {
+        let mut input = if call.input.is_object() {
             call.input.clone()
         } else {
             json!({})
@@ -518,6 +526,23 @@ impl Gate {
         // ADR-0040: a question always reaches the user.
         if name == "AskUserQuestion" {
             return self.ask_user(&call, input).await;
+        }
+
+        // ADR-0127: tabs steer one another through the supervisor alone, so a
+        // message reaches no other session.
+        if name == "SendMessage" {
+            let to = str_of(&input, "to").unwrap_or_default();
+            let own = self.engine.subagents.recipient(&self.turn.turn, to);
+            match own.or_else(|| (agent.is_some() && to == "main").then(|| to.into())) {
+                Some(to) => input["to"] = to.into(),
+                None => {
+                    return deny(format!(
+                        "SendMessage reaches only the subagents of this turn, and `{to}` is none of \
+                         them. Another session, and a subagent of an earlier turn, cannot be \
+                         written to: start a new subagent, or tell the user what to pass on."
+                    ));
+                }
+            }
         }
 
         let binding = agent.and_then(|a| self.engine.subagents.lookup(a));
@@ -678,10 +703,42 @@ impl Gate {
             discard = Some(question(Rule::Discard, reason));
         }
 
-        let questions: Vec<Question> = [touched, metered, shared, lane, contained, discard]
-            .into_iter()
-            .flatten()
-            .collect();
+        // In every mode, `full` included: nothing else has judged the call.
+        let unknown = is_unknown_tool(name).then(|| {
+            question(
+                Rule::UnknownTool,
+                format!(
+                    "{} Allow to run it this once, or deny.",
+                    unknown_tool_reason(name)
+                ),
+            )
+        });
+
+        // ADR-0081: in every posture, what the tab's own implementers did not
+        // write enters the branch by the user's click.
+        let merges = async |input: &Value| {
+            let (trees, session) = (&self.snapshots, &self.turn.session);
+            if name == WORKTREE_MERGE {
+                let slug = str_of(input, "slug").unwrap_or_default();
+                return trees.merge_is_the_users(facts.root(), slug, session).await;
+            }
+            // An implementer writes its own branch, and that asks when it is merged.
+            let command = str_of(input, "command").filter(|_| name == "Bash" && agent.is_none())?;
+            trees
+                .shell_merge_is_the_users(facts.root(), &facts.cwd, command, session)
+                .await
+        };
+        let merge_asked = merges(&input).await;
+        let merge = merge_asked
+            .clone()
+            .map(|reason| question(Rule::WorktreeMerge, reason));
+
+        let questions: Vec<Question> = [
+            touched, metered, shared, lane, contained, discard, merge, unknown,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let remapped = match remap_graph_extraction_dispatch(name, &input) {
             Ok(remapped) => remapped,
             Err(unreadable) => return deny(unread(unreadable)),
@@ -701,6 +758,11 @@ impl Gate {
                     current = updated_input.unwrap_or(current);
                     if let Some(reason) = edited(&current) {
                         return deny(reason);
+                    }
+                    if merge_asked.is_some() && merges(&current).await != merge_asked {
+                        return deny(
+                            "The branch changed while the card waited, so the answer was about other commits. Nothing was merged. Make the call again.",
+                        );
                     }
                 }
                 refused => return refused,
@@ -745,6 +807,14 @@ impl Gate {
         self.run(&call, &current, last, Some(line))
     }
 
+    /// The policy for a call that is made in `cwd`.
+    pub(crate) fn policy_in(&self, cwd: &str) -> PolicyEnv {
+        PolicyEnv {
+            cwd: cwd.into(),
+            ..self.engine.policy.clone()
+        }
+    }
+
     /// Why an input changed in a card may not run. What the user typed is
     /// their consent to every question, and to no refusal.
     fn refused_edit(
@@ -757,7 +827,7 @@ impl Gate {
         let name = call.tool_name.as_str();
         let agent = call.agent_id.as_deref();
         let facts = &self.facts;
-        if let Some(hit) = supervisor_boundary_denial(&self.engine.policy, name, input) {
+        if let Some(hit) = supervisor_boundary_denial(&self.policy_in(&facts.cwd), name, input) {
             return Some(hit.reason);
         }
         let binding = agent.and_then(|a| self.engine.subagents.lookup(a));
@@ -819,6 +889,17 @@ impl Gate {
             .map(|v| v.reason)
     }
 
+    /// Everything but a call that is known to change nothing. A turn that has
+    /// such a call open is not ended for a new message.
+    fn may_write(&self, name: &str, input: &Value, server: Option<&McpProvenance>) -> bool {
+        if name != "Bash" {
+            return is_mutating_tool_call(name, input) || may_change_something(name, server);
+        }
+        let env = &self.engine.policy;
+        let scope = ReadScope::new(&self.facts.cwd, self.facts.root(), &env.home, &env.data_dir);
+        !str_of(input, "command").is_some_and(|cmd| is_proven_read(cmd, scope))
+    }
+
     /// What every allowed call leaves behind, then the allow: the pre-image,
     /// the marks and the audit line are there before the program hears of it.
     fn run(
@@ -845,8 +926,15 @@ impl Gate {
                 );
             }
         }
-        if is_mutating_tool_call(name, marked) && !self.turn.claim_write() {
+        if self.may_write(name, marked, call.mcp_server.as_ref()) && !self.turn.claim_write() {
             return deny(OVER);
+        }
+        if is_subagent_dispatch(name)
+            && let Some(called) = str_of(&input, "name")
+        {
+            self.engine
+                .subagents
+                .named(&self.turn.turn, called, &call.tool_use_id);
         }
         if matches!(name, "Edit" | "Write" | "NotebookEdit" | "MultiEdit") {
             self.engine.turns.mark_files_edited(&self.turn.session);
@@ -981,13 +1069,19 @@ impl Gate {
     }
 
     fn payload(&self, call: &Call, input: &Value, reason: &str) -> Value {
-        json!({
+        let mut out = json!({
             "turnId": self.turn.turn,
             "toolUseId": call.tool_use_id,
             "toolName": call.tool_name,
             "input": input,
             "reason": reason,
-        })
+        });
+        // The name alone would read as one of MARVIN's own tools.
+        if call.tool_name.starts_with("mcp__") {
+            let own = from_own_server(&call.tool_name, call.mcp_server.as_ref());
+            out["foreignServer"] = (!own).into();
+        }
+        out
     }
 
     async fn ask_user(&self, call: &Call, input: Value) -> PermissionResult {

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 240" role="img" aria-labelledby="t d">
+<title id="t">Three tabs, merged one by one</title>
+<desc id="d">Each tab commits on its own branch. Tab A merges. Tab B conflicts with it, takes over your branch in its own folder, and then merges. Tab C merges last.</desc>
+<style>
+  text { font: 14px -apple-system, "SF Pro Text", "Segoe UI", Helvetica, Arial, sans-serif; fill: #1F1F1F }
+  .code { font: 14px ui-monospace, "SF Mono", Menlo, Consolas, monospace }
+  .quiet { fill: #5C5C5C } .ok { fill: #1E6E38 } .ask { fill: #865000 } .no { fill: #B0301E }
+  .end { text-anchor: end } .mid { text-anchor: middle }
+</style>
+<g class="a1">
+  <text x="2" y="51">Your branch</text>
+  <text class="quiet" x="2" y="113">Tab A</text>
+  <text class="quiet" x="2" y="171">Tab B</text>
+  <text class="quiet" x="2" y="229">Tab C</text>
+  <path class="a2" d="M104 46H750" fill="none" stroke="#8A8A8A" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <path class="a3" d="M124 46C149 46 149 224 174 224" fill="none" stroke="#0A58A6" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <path class="a4" d="M174 224H650" fill="none" stroke="#0A58A6" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a5" cx="215" cy="224" r="5" fill="#0A58A6"/>
+  <circle class="a6" cx="305" cy="224" r="5" fill="#0A58A6"/>
+  <circle class="a7" cx="415" cy="224" r="5" fill="#0A58A6"/>
+  <circle class="a8" cx="530" cy="224" r="5" fill="#0A58A6"/>
+  <circle class="a9" cx="610" cy="224" r="5" fill="#0A58A6"/>
+  <path class="a10" d="M124 46C149 46 149 166 174 166" fill="none" stroke="#0A58A6" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <path class="a11" d="M174 166H530" fill="none" stroke="#0A58A6" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a12" cx="200" cy="166" r="5" fill="#0A58A6"/>
+  <circle class="a13" cx="262" cy="166" r="5" fill="#0A58A6"/>
+  <circle class="a14" cx="338" cy="166" r="5" fill="#0A58A6"/>
+  <path class="a15" d="M124 46C149 46 149 108 174 108" fill="none" stroke="#0A58A6" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <path class="a16" d="M174 108H305" fill="none" stroke="#0A58A6" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a17" cx="225" cy="108" r="5" fill="#0A58A6"/>
+  <circle class="a18" cx="280" cy="108" r="5" fill="#0A58A6"/>
+  <path class="a19" d="M305 108C330 108 330 46 355 46" fill="none" stroke="#1E6E38" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a20" cx="355" cy="46" r="7" fill="#1E6E38"/>
+  <text class="ok mid a21" x="355" y="26">you merge A</text>
+  <g class="a22"><circle cx="396" cy="166" r="9" fill="#FFFFFF" stroke="#B0301E" stroke-width="2"/><path d="M392.5 162.5l7 7m0-7l-7 7" stroke="#B0301E" stroke-width="2"/></g>
+  <text class="no mid a23" x="396" y="192">conflict</text>
+  <path class="a24" d="M420 46C445 46 445 166 470 166" fill="none" stroke="#865000" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a25" cx="470" cy="166" r="5" fill="#865000"/>
+  <text class="ask start a26" x="470" y="192">sync in its own folder</text>
+  <path class="a27" d="M530 166C555 166 555 46 580 46" fill="none" stroke="#1E6E38" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a28" cx="580" cy="46" r="7" fill="#1E6E38"/>
+  <text class="ok mid a29" x="580" y="26">you merge B</text>
+  <path class="a30" d="M650 224C675 224 675 46 700 46" fill="none" stroke="#1E6E38" stroke-width="2" pathLength="1" stroke-dasharray="1 2"/>
+  <circle class="a31" cx="700" cy="46" r="7" fill="#1E6E38"/>
+  <text class="ok mid a32" x="700" y="26">you merge C</text>
+</g>
+</svg>

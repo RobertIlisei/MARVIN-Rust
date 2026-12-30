@@ -23,6 +23,12 @@ public enum GitConfirmPolicy {
     public static func defaultButton(severity: String?) -> ConfirmDefaultButton {
         severity == "danger" ? .cancel : .confirm
     }
+
+    /// The files of the act, one whole path a line. A line break in a name is
+    /// written out, or one file would look like two.
+    public static func files(_ paths: [String]) -> SupervisorActPart {
+        SupervisorActPart("", paths.map { $0.replacingOccurrences(of: "\n", with: "\\u{A}") }.joined(separator: "\n"), isCode: true)
+    }
 }
 
 /// What a Review Changes "reject" is about to revert.

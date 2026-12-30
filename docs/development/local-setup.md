@@ -3,66 +3,89 @@
 For work on MARVIN itself. To use MARVIN, see the
 [Quickstart](../getting-started/quickstart.md).
 
-## Prerequisites
+## What you need
 
-- macOS 14 or later, for the app. The TypeScript side also runs on Linux (CI
-  does).
-- Node 22 or later and pnpm 10.33 (the `packageManager` field; Corepack works).
-- Xcode, or only the Command Line Tools (`xcode-select --install`).
+- An Apple Silicon Mac with macOS 14 or later.
+- A stable Rust toolchain from [rustup](https://rustup.rs), with `rustfmt` and `clippy`. The code uses the 2024 edition.
+- Xcode. For the tests alone, its command line tools are enough (`xcode-select --install`).
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen), to build the app (`brew install xcodegen`).
 - `git`.
-- A model API key. See [Credentials](../security/credentials.md).
+- Access to Claude, for real turns. See [Credentials](../security/credentials.md).
 
-## Clone and install
+## Clone
 
 ```bash
-git clone https://github.com/RobertIlisei/MARVIN.git ~/marvin
-cd ~/marvin
-pnpm install
+git clone https://github.com/RobertIlisei/MARVIN.git
+cd MARVIN
 git config core.hooksPath .githooks   # refuses commit messages with session links
 ```
 
-## Sidecar
-
-The sidecar is an HTTP API with no web UI. The macOS app is the client.
+## Compile and test
 
 ```bash
-pnpm dev                 # next dev on 127.0.0.1:3030
-curl -s localhost:3030/api/health
+cd rust && cargo build && cargo test --workspace
+cd ../macos && swift build && swift run MARVINTests
 ```
 
-`bin/marvin start` runs a production build instead, and `bin/marvin stop`,
-`restart`, `status`, `logs` and `doctor` manage it.
+More in [Testing](./testing.md).
 
-An installed MARVIN.app owns port 3030: it starts its own sidecar and takes the
-port back. Quit the app before running a sidecar from the checkout.
+## Build the app
 
-## macOS app
+The engine runs a pinned version of the `claude` program and ships it inside the
+app. The version is `SDK_VERSION` in `rust/claude-cli/src/lib.rs`. Download it
+once per version:
 
 ```bash
-cd macos
-swift build              # compile check
-swift run MARVINTests    # logic tests
-cd ..
-bin/marvin install-macos-app     # build and install to ~/Applications
+scripts/fetch-claude.sh
 ```
 
-See [`macos/BUILD.md`](../../macos/BUILD.md).
+It comes from Anthropic's npm package, is checked against a checksum in the
+script and goes to `vendor/claude/`. `MARVIN_CLAUDE_PACKAGE=<folder>` makes the
+build use another copy of that package.
 
-## Checks
+Then build one of the two apps. Neither command installs anything.
+
+| Command | Result |
+|---|---|
+| `scripts/build-rust-app.sh --replace` | MARVIN, in `macos/build-replace/` |
+| `scripts/build-rust-app.sh` | The development app, in `macos/build-rust/` |
+
+`MARVIN_BUILD_LOCK=<file>` makes builds in several checkouts take turns, which
+helps when memory is short.
+
+## The development app
+
+"MARVIN Dev" runs beside an installed MARVIN and shares nothing with it but your
+`~/.claude/` folder.
+
+| | MARVIN | MARVIN Dev |
+|---|---|---|
+| Port | 3030 | 3130 |
+| Data | `~/.marvin/` | `~/.marvin-dev/` |
+| App settings, logs, icon | its own | its own |
+| Update check | yes | no |
+
+- It does not open a project that MARVIN uses, because both would write the same `.marvin/` folder. It offers to work on a copy.
+- It does not install, update or remove skills and plugins, because `~/.claude/` is shared.
+
+## The engine alone
 
 ```bash
-pnpm typecheck
-pnpm test
-pnpm lint                # biome
+cd rust
+cargo run -p marvin-engine
+curl -s 127.0.0.1:3130/api/health     # in another terminal
 ```
 
-## Data directory
+Started this way, the engine uses the development port and data folder, and
+refuses port 3030 and `~/.marvin/`. It also refuses to run turns until you allow
+them. These variables are for development only:
 
-`~/.marvin/` is shared with any installed MARVIN. Keep development data apart:
-
-```bash
-MARVIN_DATA_DIR=~/.marvin-dev pnpm dev
-```
+| Variable | Default | Meaning |
+|---|---|---|
+| `MARVIN_PORT` | `3130` | Port of the engine |
+| `MARVIN_DEV_DATA_DIR` | `~/.marvin-dev` | Data folder |
+| `MARVIN_DEV_ALLOW_TURNS` | off | `1` allows turns. They use your Claude access and cost what they normally cost. |
+| `MARVIN_DEV_CLAUDE` | none | Path of the `claude` program that turns run with |
 
 ## A throwaway project
 
@@ -71,16 +94,16 @@ mkdir -p ~/scratch/marvin-test && cd ~/scratch/marvin-test
 git init && echo "# Test" > README.md && git add . && git commit -m initial
 ```
 
-Open it in MARVIN to exercise edits and commands safely.
+Open it in MARVIN to try edits and commands safely.
 
 ## Working on skills
 
 Turns read skills from `~/.claude/skills/`, not from the repository's
 `.claude/skills/`. `scripts/install-skills.sh` copies missing ones only; it does
 not overwrite. To try an edit, copy the skill folder over by hand. MARVIN's own
-`marvin:` skills are written from
-[`core-skills.ts`](../../sidecar/packages/runtime/src/core-skills.ts) on every
-turn.
+`marvin:` skills are part of the engine
+([`core_skills.rs`](../../rust/context/src/core_skills.rs)) and are written to
+the data folder when a turn starts.
 
 ## Related
 

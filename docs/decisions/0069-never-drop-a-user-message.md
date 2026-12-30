@@ -1,175 +1,61 @@
-# ADR-0069 — Never drop a user message: durable queue + safe preemption
+# ADR-0069 — A message that was sent is never lost
 
-- **Status:** Accepted
-- **Date:** 2026-08-17
-- **Related:** [ADR-0031](./0031-self-scheduled-wakeups.md) (self-scheduled wakeups),
-  [ADR-0038](./0038-background-jobs-event-wakeups.md) (background-job completion turns),
-  [ADR-0043](./0043-server-turn-announcements.md) (turn announcements),
-  [ADR-0052](./0052-durable-plan-spine-and-plan-file-ownership.md) (state next to the transcript),
-  [ADR-0067](./0067-gate-on-scope-not-turn-boundaries.md) (transport auto-continue)
+**Status:** Accepted · **Date:** 2026-08-17
 
 ## Context
 
-MARVIN runs **one turn per session**. Machine-initiated turns — scheduled
-wakeups (ADR-0031), background-job completions (ADR-0038), auto-reconcile
-(ADR-0057) and transport auto-continue (ADR-0067) — occupy that single slot
-exactly like a human turn. A user message arriving during one was answered with
-`409 turn-in-progress` and **discarded**.
+A session runs one turn at a time. The user writes while a turn runs, while a wakeup or a finished job has started one, or shortly before the app closes. If the message is kept only in the window, or is refused because the session is busy, it is gone without a trace.
 
-Observed 2026-08-17 (local times):
-
-| Time | Event |
-|---|---|
-| 22:19:07 | `commit and push.` completes |
-| 22:19:20 | **wakeup fires** (background job done) → turn `97337619` |
-| ~22:19:2x | user sends *"Update graphify and check what else needs to be updated"* → **409, discarded** |
-| 22:20:02 | wakeup turn answers — about the M5 streak, not about graphify |
-| 22:20:13 | **second wakeup fires** (auto-reconcile) |
-| 22:20:36 | answers again |
-
-Verified against the transcript: **150 `turn.user` records, none of them that
-message.** Two machine turns talked past the human for 76 seconds and the only
-thing thrown away was the human's input. (The nine text matches for "Update
-graphify" are all inside the user's own resume macro, not a sent message.)
-
-The user was left watching two answers to questions they had not asked, with a
-stale 409 banner offering a **Retry** button that cannot work — the web client
-already knows retrying "just 409s again until the running turn ends"; the macOS
-client never got that fix.
-
-### Why "just preempt" is not available
-
-The 409 was itself a fix. From `route.ts`:
-
-> …would otherwise evict the running turn and surface as "replaced by a newer
-> turn" — **silently orphaning a possibly-heavy in-flight turn** … Refuse
-> instead: to interrupt, the client must POST `/api/chat/cancel` first.
-
-So blind eviction is the *older* bug: turns kept mutating the workspace after
-the UI believed they had stopped. Any design that evicts unconditionally
-regresses that.
+A turn that MARVIN started by itself is less urgent than what the user has to say. But a turn that is stopped in the middle of an edit leaves half a change behind.
 
 ## Decision
 
-### 1. A human message is never refused
+**Taking the message**
 
-`POST /api/chat` no longer returns 409 to a user. The message is **persisted to
-disk first** — `<dataDir>/sessions/<projectId>/<sessionId>.pending.json`, beside
-the transcript and plan state (ADR-0052) — and only then is scheduling decided.
-Everything after the write is best-effort; the words are already safe.
+1. **`POST /api/chat` answers a message in one of three ways:** it starts a turn, it goes into the running turn ([ADR-0076](./0076-mid-turn-steering-streaming-input.md), `202` `injected-into-turn`), or it is stored to run next (`202` `queued-behind-turn`, with the reason).
+2. **A stored message is on disk before the answer.** The file is `<session>.pending.json` in the session's folder under the data folder, written in one step and under one lock. If it cannot be stored, the answer is 500, not a success.
+3. **The queue holds 20 messages;** the oldest falls out when a 21st comes. An empty text and an unsafe id are refused. An unreadable file is set aside, and the session goes on.
 
-Disk, not memory: this app is reinstalled, relaunched and occasionally
-OOM-killed. A queued instruction is the user's own words and the one thing in
-the system that cannot be regenerated.
+**Making room**
 
-### 2. Preemption only when nothing has been written
+4. **A turn that MARVIN started gives way to the user,** as long as it has changed nothing. The message is stored first, then the turn is ended with the code `preempted`, then the message starts its turn. A turn that the user started is never ended for this.
+5. **A turn that has changed something is left to finish.** The message runs next ("a background turn is mid-write; your message runs next"). What counts as a change: `Edit`, `Write`, `NotebookEdit`, `MultiEdit`, a shell command that the gate cannot prove to only read (`cat a > b` writes), a tool of a server that is not MARVIN's own, a tool that creates, merges or removes a worktree, and every tool that MARVIN does not know. The browser tools that only look do not count.
+6. **Only one of the two can win.** Before a call that changes something runs, the turn claims the right to write. If the user's message has ended the turn before, the claim fails and the call is refused.
+7. **A supervisor may not end a turn that has written.** It must escalate ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)).
 
-The rule is decided by **observed behaviour, not by turn kind**:
+**Running what waits**
 
-```
-preemptible = turn.kind === "machine" && !turn.mutated
-```
+8. **When a turn ends, well or badly, the queue becomes the next turn,** with the settings of the last one, narrowed to what the tab allows. One message is passed on word for word. Several become one text, oldest first, with the note that a later one wins. A message that waited for more than 3 minutes carries its age and the note to check whether it is still needed.
+9. **A message that a turn took but never gave to the model goes back to the queue.**
+10. **After a restart of the engine** the messages for which a turn had already been ended start by themselves, when the tab is not closed and its checkout exists. All others wait for the next turn of the session.
 
-`mutated` is set in the permission gate the instant a mutating call is
-*allowed* — before the write lands, because a turn midway through an edit is
-exactly the one that must not be interrupted. `isMutatingToolCall` is
-deliberately conservative: the file-writing tools always count, `Bash` counts
-unless it matches a short read-only allowlist, and an unreadable command counts
-as mutating. A false positive only costs the user a queue; a false negative
-corrupts an edit.
+**Wakeups and jobs**
 
-Classifying by *kind* alone would have been wrong: a transport auto-continue
-(ADR-0067) is machine-started but resumes **real implementation work**, and the
-mutation flag protects it automatically.
+11. **A wakeup never interrupts.** When the session is busy or being rewound, it is tried again after 20 seconds: at most 60 times for a check-in, and for six hours when it brings the result of a job ([ADR-0120](./0120-stalls-are-the-machine-asleep-and-a-turn-held-by-a-hung-search.md)) or was itself ended for the user. A wakeup that is given up is logged.
+12. **What the user's message ended comes back.** The wakeup of a preempted turn is set again for 20 seconds later. A check-in is not, when the ended turn had already set its next one.
+13. **Two turns that MARVIN starts are at least 60 seconds apart** in a session.
 
-A preempted turn is aborted through the same `abortController` path
-`/api/chat/cancel` uses, and its wakeup re-arms, so nothing is lost.
+**In the app**
 
-### 3. Coalescing and staleness
-
-Drained messages become **one** turn, not N: three messages sent while blocked
-would otherwise produce three sequential turns each acting on partial intent,
-and the later ones routinely supersede the earlier. A message queued longer than
-3 minutes is rendered with its age and an explicit instruction to check whether
-it is still what's needed — turns here routinely run 5+ minutes, and "park it as
-a backlog item" means something different once the context has moved on.
-
-The queue caps at 20 and drops the **oldest** first: if someone is queuing
-faster than MARVIN drains, their most recent intent is what still matters.
-
-### 4. Machine turns are rate-limited
-
-ADR-0031 bounds wakeup *depth* and *pending count* but never **rate** — which is
-why two fired 53 seconds apart. `MIN_MACHINE_TURN_SPACING_MS = 60_000` makes a
-too-soon wakeup re-arm on the existing deferral backoff, treated exactly like
-"the session is busy". This reduces collision pressure at the source rather than
-only handling it afterwards.
-
-## Scope of Done
-
-- [x] A human message is persisted before any scheduling decision; 409 removed
-      for user sends (202 `queued-behind-turn` when it must wait).
-- [x] Preemption gated on `machine && !mutated`; human turns never preempted;
-      `registerLiveTurn` defaults to `"human"` so an un-migrated caller is never
-      mistaken for a machine.
-- [x] Queue drains on BOTH terminal paths (completion and error), coalesced,
-      with staleness surfaced.
-- [x] Machine-turn spacing wired into the scheduler's deferral path.
-- [x] 25 new tests (13 queue, 12 preemption/mutation); 735 total pass, 8/8
-      typecheck.
+14. **Only a request that failed keeps the text in the app,** as a chip that the user can remove. A message that the engine took is the engine's.
 
 ## Consequences
 
-**Good.** The failure that motivated this — a user instruction silently
-vanishing — becomes structurally impossible, including across a crash. A wakeup
-no longer outranks the person it exists to serve.
+- The user can write at any time. The worst case is that the message waits for the end of a turn.
+- A turn that was started by a wakeup can end without a result; the wakeup comes again.
+- A message that is stored may not match the state any more when it runs. That is why its age is said.
+- After a restart most waiting messages stay in the queue until somebody writes in that tab again.
 
-**Risk.** Preemption depends on the abort genuinely stopping the SDK
-subprocess. It is wired (`abortController` → `signal`), but that path has bitten
-this repo before, which is precisely why it is gated on "nothing mutated yet" —
-worst case, an abort that does not fully take still cannot corrupt anything.
+## Where it is enforced
 
-**Deliberately not done.** The **macOS client** still shows the raw 409 JSON and
-a Retry button. With this change 409 largely disappears for user sends, so the
-banner should become rare — but the client should still adopt the web client's
-handling and, more importantly, **retain the composer text until the server
-acknowledges**. That is client work and belongs in its own change.
+- `rust/turns/src/pending.rs`; tests in `rust/turns/tests/pending.rs`.
+- `rust/app/src/turn/chat.rs`: `join_running`. `rust/turns/src/registry.rs`: `preempt`, `claim_write`, `is_preemptible`. `rust/policy/src/gate.rs`: `is_mutating_tool_call`, `may_change_something`. `rust/runner/src/gate.rs`: the claim before a call.
+- `rust/turns/src/orch.rs`: `drain_queued`, `start_messages_left_by_restart`.
+- `rust/followups/src/wakeups.rs`: the limits and `rearm_preempted`. `rust/supervisor/src/policy.rs`: `mid-write`.
+- `macos/MARVIN/ChatPreviewView.swift`: `deliver`.
 
-**Unverified.** Preemption and the drain are runtime behaviours that unit tests
-can only approximate — the queue logic and the preemption predicate are covered,
-the end-to-end path is not. Watch for: a queued message running twice (drain
-called on both terminal paths), and a preempted wakeup that fails to re-arm.
+## Alternatives not taken
 
-## Addendum (2026-12-27) — the gated gate marks what it allows
-
-The gated gate never marked a turn as writing or editing, so a machine turn stayed
-preemptible while a change the user had just allowed was being written. Both gates
-now call one `noteAllowedCall` after any allow (pre-image, mutating mark, file-edit
-mark). A pending card marks nothing.
-
-## Addendum (2026-12-27) — a preempting message runs once
-
-A message that preempted a machine turn stayed in the durable queue and also
-started its own turn, so it ran twice, or the aborted turn's drain started a second
-turn that evicted the user's. It is still persisted first. The starting turn now
-claims the queued copy (in memory, under the session lock) and removes it when the
-program is about to start; a drain skips claimed entries, reads the queue only under
-that lock and never while a turn is live. A process that dies before the removal
-forgets the claim: at boot, entries marked `startNow` are run.
-
-## Addendum (2026-12-27) — a preempted wakeup is armed again
-
-The promise above had no code. The preempted turn's wakeup record is persisted
-again under the same id and fires after the user's turn, with the six-hour
-deferral budget a job result has, so repeated preemption never piles up records.
-It is not armed again when the cut turn had already scheduled its own follow-up
-(a timed check-in only). A stopped turn is not preemptible, and a cancel, stop-all
-or rewind removes the record like any pending wakeup.
-
-## Addendum (2026-12-27) — long project ids
-
-The queue, session meta, plan state, graph counts, the session routes and the
-supervisor's ledger checked the project part of an id against the 128-character
-session rule, so a deeply nested project could not queue a message or keep its
-posture. They now use the folder rule (`isSafeProjectDir`, 255); session ids stay
-at 128.
+- **Refuse with "busy":** the user would have to watch for the end and send again.
+- **End every running turn for a new message:** half edits.
+- **Keep the queue in the window:** it dies with the app.

@@ -4,7 +4,7 @@
 //   • connecting — soft "starting up" message + spinner
 //   • online     — native SwiftUI chat/file-tree/terminal/source-control
 //                  shell, talking to the sidecar's `/api/**` routes over
-//                  `http://localhost:3030`. No browser or WKWebView is
+//                  `http://127.0.0.1:3030`. No browser or WKWebView is
 //                  involved — the sidecar's own UI was removed (ADR-0075);
 //                  it's an API-only backend now.
 //   • offline    — the failure reason, plus a copyable command for
@@ -78,6 +78,7 @@ import SwiftUI
             AppStatusBar()
                 .environment(bridge)
                 .environment(health)
+                .modifier(WorkingRulesQuestion(projectId: bridge.activeProjectId))
         }
         .frame(minWidth: 480, minHeight: 320)
         .preferredColorScheme(bridge.preferredColorScheme)

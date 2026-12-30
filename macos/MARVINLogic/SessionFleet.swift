@@ -95,10 +95,12 @@ public enum SessionFleet {
     /// the badge at the moment it began to wait, which is the state a person who
     /// supervises many tabs most wants to see. A tab the person closed is
     /// history whatever it waits on; a live turn is shown regardless, as before.
+    /// So is a tab whose session was closed elsewhere, from the row that says so.
     public static func memberIds(openTabs: [String], entries: [SessionEntry], state: (SessionEntry) -> SessionRowState) -> [String] {
         var ids: [String] = []
         var seen = Set<String>()
-        for id in openTabs where seen.insert(id).inserted { ids.append(id) }
+        let closed = Set(entries.filter(\.isClosed).map(\.id))
+        for id in openTabs where seen.insert(id).inserted && !closed.contains(id) { ids.append(id) }
         let extra = entries
             .filter { e in
                 !seen.contains(e.id) && e.closedAt == nil
@@ -108,6 +110,12 @@ public enum SessionFleet {
             .map(\.id)
             .sorted()
         return ids + extra
+    }
+
+    /// The tabs to take out of the strip: their session was closed elsewhere and
+    /// no turn of it runs. The one on screen stays until the person leaves it.
+    public static func closedTabs(openTabs: [String], onScreen: String?, entry: (String) -> SessionEntry?) -> [String] {
+        openTabs.filter { $0 != onScreen && entry($0)?.isClosed == true }
     }
 
     /// Sessions the ledger holds that are not a tab, were not closed here, have

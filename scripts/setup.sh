@@ -224,8 +224,8 @@ setup_graphify() {
 
   cat <<EOF
   $(printf '%s%s%s' "$C_BLD" "What it gives you" "$C_RST"): Golden Rule 7 graph queries
-    (graph_search / graph_neighbors / graph_path) + the brain pane data.
-    ~36× cheaper than file reads on architecture questions.
+    (graph_search / graph_lookup / graph_affected) + the brain pane data.
+    A few hundred tokens for the file and the line, instead of whole files.
   $(printf '%s%s%s' "$C_BLD" "If skipped" "$C_RST"): MARVIN still works for code, but the graph MCP
     tools return empty results so MARVIN falls back to grep + read.
     Slower and less accurate on structural questions. Install later with

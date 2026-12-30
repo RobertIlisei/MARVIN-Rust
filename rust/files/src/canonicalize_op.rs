@@ -20,7 +20,7 @@ fn canon(
     must_exist: bool,
 ) -> Result<Result<String, SandboxError>, Thrown> {
     let Some(Value::String(target)) = target else {
-        return Err(Thrown("TypeError: path is not a string".into()));
+        return Err(Thrown("A file operation needs its path as a text.".into()));
     };
     Ok(match check_fs_path(ctx, cwd, target, must_exist, true)? {
         Ok(ok) => Ok(ok.absolute_path),
@@ -110,6 +110,6 @@ pub fn canonicalize_op(ctx: &Ctx, op: &Value, cwd: &str) -> Result<Canonical, Th
         "delete-permanent" => StoredOp::DeletePermanent {
             paths: list!("paths"),
         },
-        _ => return Err(Thrown("TypeError: unknown op kind".into())),
+        _ => return Err(Thrown("This kind of file operation does not exist.".into())),
     }))
 }

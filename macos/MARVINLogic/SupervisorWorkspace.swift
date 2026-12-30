@@ -8,26 +8,89 @@ import Foundation
 
 // MARK: - The inspector (§13.6)
 
-/// The right column's segments. There is deliberately no *Needs you* segment:
-/// the Sessions pane is the one inbox list (brief discovery answer 1, ADR-0112).
+/// The right column's four parts, in the order of use
+/// (docs/design/supervisor-screens.md). There is deliberately no *Needs you*
+/// part: the Sessions pane is the one inbox list (ADR-0112).
 public enum SupervisorInspectorSegment: String, CaseIterable, Sendable {
-    case tabs, queue, log, settings
+    /// What happened: decided for you, the report, the log.
+    case today
+    /// What runs and what waits: the tabs, and a page for each kind of work.
+    case work
+    /// What it may do.
+    case rights
+    /// What it is told, what it costs, and the limits around it.
+    case settings
 
     public var title: String {
         switch self {
-        case .tabs: return "Tabs"
-        case .queue: return "Queue"
-        case .log: return "Log"
+        case .today: return "Today"
+        case .work: return "Work"
+        case .rights: return "Rights"
         case .settings: return "Settings"
         }
     }
 
-    /// Tabs is the default; Settings never is — the autonomy switches sit one
-    /// deliberate step from a fluent reply (§13.6, brief §1). A stored value
-    /// that is not a segment, or is Settings, reads as Tabs.
+    /// Work is the default. Rights and Settings never are: the switches sit one
+    /// deliberate step from a fluent reply (§13.6, brief §1).
     public static func restored(_ raw: String?) -> SupervisorInspectorSegment {
-        guard let raw, let s = SupervisorInspectorSegment(rawValue: raw), s != .settings else { return .tabs }
-        return s
+        raw == SupervisorInspectorSegment.today.rawValue ? .today : .work
+    }
+}
+
+/// A page behind a row of a part: one job, one file, one page.
+public enum SupervisorPage: String, CaseIterable, Sendable {
+    case report, log
+    case queue, merge, backlog, commands, notes, texts
+    case machine, reminders, web
+    /// The Rights part itself; a feed event names it so that it is read again.
+    case rights
+
+    public var segment: SupervisorInspectorSegment {
+        switch self {
+        case .report, .log: return .today
+        case .queue, .merge, .backlog, .commands, .notes, .texts: return .work
+        case .rights: return .rights
+        case .machine, .reminders, .web: return .settings
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .report: return "Report"
+        case .log: return "Log"
+        case .queue: return "Queue"
+        case .merge: return "Merge"
+        case .backlog: return "Backlog"
+        case .commands: return "Commands"
+        case .notes: return "Its Notes"
+        case .texts: return "First Messages"
+        case .machine: return "Machine Limits"
+        case .reminders: return "Reminders"
+        case .web: return "Web Sites"
+        case .rights: return "Rights"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .report: return "doc.text"
+        case .log: return "list.bullet.rectangle"
+        case .queue: return "tray.full"
+        case .merge: return "arrow.triangle.merge"
+        case .backlog: return "checklist"
+        case .commands: return "terminal"
+        case .notes: return "note.text"
+        case .texts: return "text.quote"
+        case .machine: return "gauge.with.dots.needle.33percent"
+        case .reminders: return "bell"
+        case .web: return "globe"
+        case .rights: return "checkmark.shield"
+        }
+    }
+
+    /// The pages of one part, in the order of its rows.
+    public static func pages(in segment: SupervisorInspectorSegment) -> [SupervisorPage] {
+        allCases.filter { $0.segment == segment && $0 != .rights }
     }
 }
 
@@ -58,8 +121,9 @@ public enum SupervisorWorkspace {
 
 public struct SupervisorPaneLine: Equatable, Sendable {
     public enum Chip: Equatable, Sendable {
-        case kill
         case resume(enabled: Bool)
+        /// Everything is stopped: the end of the stop, which asks first.
+        case release
     }
 
     /// SF Symbol for the leading glyph; nil = the binoculars mark (or the
@@ -73,14 +137,17 @@ public struct SupervisorPaneLine: Equatable, Sendable {
     public let meter: SupervisorStrip.Meter?
     public let chip: Chip?
     public let showsPause: Bool
+    /// Stop Everything: on every line but the one that is stopped already.
+    public let showsStop: Bool
     /// The full state sentence — the line's help text and VoiceOver value.
     public let sentence: String
 
     /// The fixed vocabulary. Each fits beside the title, Pause and the chevron at 260 pt.
-    public static let words = ["Shadow", "Autonomous", "At daily cap", "Paused", "Wake failed",
-                               "Not waking", "Reconnecting", "No control"]
+    public static let words = ["Shadow", "Autonomous", "Working", "At daily cap", "Paused", "Wake failed",
+                               "Not waking", "Reconnecting", "No control", "Stopped"]
 
     /// nil while the supervisor is off: the pane keeps §6.7's off line instead.
+    /// A stop holds with the supervisor off too, so it has its line.
     public static func make(_ strip: SupervisorStrip) -> SupervisorPaneLine? {
         let near = strip.meter?.level == "near"
         func line(_ word: String?, chip: Chip? = nil, pause: Bool = true, meterReplaces: Bool = false) -> SupervisorPaneLine {
@@ -88,14 +155,16 @@ public struct SupervisorPaneLine: Equatable, Sendable {
                                word: meterReplaces && near ? nil : word,
                                meter: meterReplaces && near ? strip.meter : nil,
                                chip: chip, showsPause: pause && strip.controlsEnabled,
+                               showsStop: strip.controlsEnabled && strip.state != .stopped,
                                sentence: strip.accessibilityValue)
         }
         switch strip.state {
         case .off: return nil
         case .shadow: return line("Shadow", meterReplaces: true)
         case .autonomous: return line("Autonomous", meterReplaces: true)
+        case .stopped: return line("Stopped", chip: .release, pause: false)
+        case .waking: return line("Working")
         // A chip carries the state; with the word too it truncated at 260 pt.
-        case .waking: return line(nil, chip: .kill)
         case .pausedByUser, .killed, .pausedByFault:
             if case .resume(let enabled) = strip.primary { return line(nil, chip: .resume(enabled: enabled), pause: false) }
             return line("Paused", pause: false)
@@ -139,7 +208,8 @@ public struct SupervisorBrainFace: Equatable, Sendable {
         // "woke" before "following": a follow's tab title is long, and the line
         // truncates from the tail (critique, polish).
         if let at = status?.lastWake?.at.flatMap(SessionLedger.parseISO) {
-            normal.append("woke " + SupervisorStrip.Format(now: now, timeZone: timeZone).ago(at))
+            let why = SupervisorLabels.wakes(status?.lastWake?.triggers ?? []).map { ": " + $0.lowercasedStart } ?? ""
+            normal.append("woke " + SupervisorStrip.Format(now: now, timeZone: timeZone).ago(at) + why)
         }
         if !following.isEmpty { normal.append("following " + following.joined(separator: ", ")) }
         let normalSummary = normal.joined(separator: " · ")
@@ -158,7 +228,8 @@ public struct SupervisorBrainFace: Equatable, Sendable {
             let on = status?.autonomousCategories ?? []
             let lead = on.isEmpty ? [] : ["autonomous: " + on.joined(separator: ", ")]
             return face(.idle, "idle", summary: (lead + normal).joined(separator: " · "))
-        case .waking: return face(.thinking, strip.modeLabel.lowercased())
+        case .stopped: return face(.idle, "stopped", still: true, summary: strip.detail)
+        case .waking: return face(.thinking, strip.modeLabel.lowercased(), summary: strip.help)
         case .pausedByUser: return face(.idle, "paused", still: true, summary: strip.detail)
         case .killed: return face(.idle, "paused · wake aborted", still: true, summary: strip.detail)
         case .overBudget: return face(.idle, "paused · daily cap", still: true, summary: strip.detail)

@@ -1,0 +1,29 @@
+# Monthly and grouped. Actions stay pinned to commits: Dependabot updates the
+# SHA and its "# vX.Y.Z" comment together. The cooldown leaves a new version two
+# weeks to show its faults.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /rust
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]

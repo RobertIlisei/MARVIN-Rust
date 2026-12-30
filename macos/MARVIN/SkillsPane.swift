@@ -4,7 +4,7 @@
 // and words, the sheets, and the calls:
 //
 //   Installed   ~/.claude/skills (a switch per project) and .marvin/skills (always on)
-//   Updates     what `/api/skills/update` said, for skills with a recorded source
+//   Updates     what waits, and sources to confirm (`LibraryUpdatesModel`, ADR-0154)
 //   Suggested   from the project's fingerprint, from the model (ADR-0028), and
 //               the review reminder
 //
@@ -25,27 +25,8 @@ import SwiftUI
 /// Recorded install provenance for one skill (ADR-0071).
 struct SkillSourceInfo: Decodable {
     let url: String?
-    let marketplace: String?
-    let plugin: String?
     let installedAt: String
     let lastUpdated: String
-    /// False when the record exists but can't be re-fetched from.
-    let updatable: Bool
-}
-
-/// One row's result from POST /api/skills/update.
-private struct SkillUpdateOutcome: Decodable {
-    let name: String
-    let scope: String
-    /// "updated" | "up-to-date" | "update-available" | "error"
-    let status: String
-    let error: String?
-}
-
-private struct SkillUpdateResponse: Decodable {
-    let ok: Bool?
-    let error: String?
-    let results: [SkillUpdateOutcome]?
 }
 
 struct SkillsIndexResponse: Decodable {
@@ -84,10 +65,10 @@ struct SkillsIndexResponse: Decodable {
         let name: String
         let description: String
         let path: String
-        /// Where MARVIN fetched this from (ADR-0071). Absent for skills the
-        /// user authored, copied in by hand, or installed before provenance
-        /// existed — those get a one-time "set source" instead of Update.
+        /// Where it was fetched from (ADR-0071); nil when nothing is recorded.
         let source: SkillSourceInfo?
+        /// It loads; what makes it hard for MARVIN to choose.
+        let loadIssue: SkillLoadIssue?
         var id: String { path }
     }
 
@@ -155,8 +136,6 @@ struct SkillsIndexResponse: Decodable {
     /// The tab, the filter, the selected row and whether its detail is open.
     @State private var place: LibraryPlace
     @State private var groups = PaneCollapseStore(pane: "skills")
-    /// "Update all" is at entry `done` of `total`.
-    @State private var bulk: (done: Int, total: Int)?
     /// Skill content shown in the View sheet. Loaded via /api/skills/content,
     /// which whitelists ~/.claude/skills/ and <workDir>/.marvin/skills/.
     /// Skills live outside the project workDir so the standard sandboxed
@@ -172,33 +151,14 @@ struct SkillsIndexResponse: Decodable {
     /// Detailed-explanation popover for a discovered suggestion's rationale + body.
     @State private var inspectedDiscovered: SkillsIndexResponse.DiscoveredSuggestion?
 
-    // ADR-0071 — update state, keyed by `LibraryUpdateRun.key`: a project-local
-    // and a user-global skill can share a name (project-local shadows it), and so
-    // can the skills of two projects.
-    @State private var updates: [String: LibraryUpdate] = [:]
-    @State private var updatingSkill: String?
-    @State private var checkingUpdates = false
-    @State private var checkedAt: Date?
-    /// "Set source" sheet — binds a URL to a skill that has no provenance.
-    @State private var bindSourceFor: BindTarget?
-    @State private var bindURL = ""
-    @State private var bindBusy = false
-    @State private var bindError: String?
+    /// New versions: the shared model, and this pane's sheets and outcomes.
+    @State private var desk: LibraryUpdateDesk
 
-    /// The snapshot harness shows the pane after an update check ran and at a
-    /// place in it (`SurfaceSnapshotPaneKit`); nothing else passes arguments.
-    init(seedUpdates: [String: LibraryUpdate] = [:], seedCheckedAt: Date? = nil, seedPlace: LibraryPlace = LibraryPlace()) {
-        _updates = State(initialValue: seedUpdates)
-        _checkedAt = State(initialValue: seedCheckedAt)
+    /// The snapshot harness shows the pane with a fixed answer of the engine and
+    /// at a place in it (`SurfaceSnapshotPaneKit`); nothing else passes arguments.
+    init(library: LibraryUpdatesModel = .shared, seedPlace: LibraryPlace = LibraryPlace()) {
+        _desk = State(initialValue: LibraryUpdateDesk(one: "skill", model: library))
         _place = State(initialValue: seedPlace)
-    }
-
-    struct BindTarget: Identifiable {
-        let name: String
-        let scope: String
-        /// The project the skill was listed in.
-        let project: String?
-        var id: String { LibraryUpdateRun.key(name: name, scope: scope, project: project) }
     }
 
     // ADR-0039 — "Add from GitHub" sheet state.
@@ -242,7 +202,7 @@ struct SkillsIndexResponse: Decodable {
             discoveredDetailSheet(suggestion)
         }
         .sheet(isPresented: $addSheetOpen) { addFromGitSheet }
-        .sheet(item: $bindSourceFor) { target in bindSourceSheet(target) }
+        .libraryUpdateSheets(desk) { await refresh() }
         // A pane absorbs compression and clips; it never negotiates for
         // width. All seven stay mounted in one ZStack, so the widest
         // intrinsic minimum among them becomes the sidebar's, and the
@@ -377,7 +337,7 @@ struct SkillsIndexResponse: Decodable {
             struct Marketplace: Decodable { let name: String; let plugins: [AddCandidate] }
         }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             let decoded = try? JSONDecoder().decode(AddResponse.self, from: data)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 await MainActor.run { addError = decoded?.error ?? "Add failed (HTTP \(http.statusCode))." }
@@ -488,7 +448,7 @@ struct SkillsIndexResponse: Decodable {
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             // A 500 carrying a JSON body is NOT a URLSession error, so without
             // this check the failure was swallowed whole: no toast, no error,
             // and `refresh()` re-read an unchanged cache. That is exactly what
@@ -523,7 +483,7 @@ struct SkillsIndexResponse: Decodable {
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await UserKey.send(req)
             if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
                 let detail = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
                     ?? "HTTP \(http.statusCode)"
@@ -592,7 +552,7 @@ struct SkillsIndexResponse: Decodable {
         ],
         nothingYet: "Add one from GitHub, or look under Suggested for ones that fit this project.",
         browseEmpty: ("Nothing suggested", "MARVIN found no skill that fits this project."),
-        nothingToCheck: "No installed skill has a recorded source. Choose Set Source… in a skill's details, and MARVIN can fetch its updates.",
+        nothingToCheck: "No installed skill has a source. Compare them with a repository (in the menu above), or choose Set Source… in a skill's details. Skills you wrote need none.",
         groupHelp: [
             "attention": "Installed, but not working as it should.",
             "enabled": "The skills MARVIN is told to use here. It picks them from the project's own files until you switch one yourself.",
@@ -601,8 +561,8 @@ struct SkillsIndexResponse: Decodable {
 
     private var model: PaneLibraryModel {
         var m = PaneLibraryModel(phase: .ready)
-        m.notice = notice
-        m.onDismissNotice = { withAnimation { notice = nil } }
+        m.notice = notice ?? desk.notice
+        m.onDismissNotice = { withAnimation { notice = nil; desk.notice = nil } }
         m.onRefresh = { Task { await refresh() } }
         m.onAdd = { openAddSheet() }
         guard bridge.projectWorkDir != nil else { m.phase = .noProject; return m }
@@ -624,13 +584,18 @@ struct SkillsIndexResponse: Decodable {
             "ideas": ideasExtra(index.discovered),
         ]
         m.offered = index.suggestions.filter { !$0.alreadyInstalled }.count + (index.discovered?.suggestions.count ?? 0)
-        m.checkable = updatableSkillCount
-        m.checkedAt = checkedAt
-        m.checking = checkingUpdates
-        m.bulk = bulk
+        m.extras.merge(desk.extras(project: shownProject)) { own, _ in own }
+        m.checkable = desk.model.state.checkable("skill")
+        m.checkedAt = desk.model.checkedAt
+        m.checking = desk.model.checking || desk.model.state.checking
+        m.looks = desk.model.state.look
+        m.bulk = desk.model.bulk
         m.isStale = loadError != nil
-        m.onCheck = { Task { await checkAllSkillUpdates() } }
-        m.onUpdateAll = { ids in Task { await updateAll(ids) } }
+        m.onCheck = { desk.check(project: shownProject) }
+        m.onUpdateAll = { ids in updateAll(ids) }
+        if desk.model.state.rows(of: "skill").contains(where: { $0.state == .yours }) {
+            m.onCompare = { desk.sheet = .compare(project: shownProject) }
+        }
         return m
     }
 
@@ -653,10 +618,12 @@ struct SkillsIndexResponse: Decodable {
 
     private func item(_ s: SkillsIndexResponse.InstalledSkill) -> PaneLibraryItem {
         let on = sync.isOn(s.name, in: sync.readFor)
-        var item = installed(name: s.name, description: s.description, path: s.path, scope: "user-global", source: s.source, issue: nil, on: on)
+        let issue = s.loadIssue.map { LibraryIssue(blocked: $0.blocked, reason: $0.reason) }
+        var item = installed(name: s.name, description: s.description, path: s.path, scope: "user-global", source: s.source, issue: issue, on: on)
         item.kind = "Installed for all projects"
         item.switchNote = on ? "MARVIN is told to use it here when a task calls for it." : "Installed, but not among the skills MARVIN is told to use here."
         item.onToggle = { on in Task { await toggleSkill(s.name, on: on) } }
+        if issue != nil { item.remedy = Self.remedy }
         return item
     }
 
@@ -670,33 +637,23 @@ struct SkillsIndexResponse: Decodable {
             item.tagHelp = "It belongs to this project, so it has no switch"
         }
         item.switchNote = "A skill that belongs to a project has no switch. To turn it off, move its folder out of .marvin/skills."
-        if issue != nil { item.remedy = "Correct the top of its SKILL.md, then choose Refresh." }
+        if issue != nil { item.remedy = Self.remedy }
         return item
     }
 
+    private static let remedy = "Correct the top of its SKILL.md, then choose Refresh."
+
     private func installed(name: String, description: String, path: String, scope: String, source: SkillSourceInfo?,
                            issue: LibraryIssue?, on: Bool) -> PaneLibraryItem {
-        let key = LibraryUpdateRun.key(name: name, scope: scope, project: sync.readFor)
-        let update = updates[key] ?? .none
-        let updatable = source?.updatable == true
+        let folder = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        let row = desk.model.row(LibraryRow.skillID(folder: folder, inProject: scope == "project-local"))
         let text = SkillRowDescription.display(description)
         let entry = LibraryEntry(id: path, name: name, summary: text.isPlaceholder ? "" : text.text,
-                                 place: .installed(on: on), issue: issue, update: update)
+                                 place: .installed(on: on), issue: issue, update: row.map(desk.model.update(of:)) ?? .none,
+                                 proposed: row?.proposalSentence != nil)
         var item = PaneLibraryItem(entry: entry)
-        item.updateLine = update.line(fetched: source?.lastUpdated)
-        item.updateSentence = update.sentence(fetched: source?.lastUpdated)
-        item.busy = updatingSkill == key
-        if entry.failure != nil { item.remedy = "Check that its source is still there, then try again." }
         if text.isPlaceholder, issue == nil { item.notes = ["MARVIN chooses a skill by its description, so it will hardly pick this one."] }
 
-        let idle = updatingSkill == nil && !checkingUpdates && bulk == nil
-        let refetch = { (title: String, main: Bool) in
-            PaneRowItem(id: "update", title: title, systemImage: "arrow.triangle.2.circlepath", role: main ? .primary : .normal, enabled: idle,
-                        help: "Fetch the newest version from \(source?.url ?? "its recorded source").", menuOnly: !main,
-                        perform: { Task { await updateOneSkill(name: name, scope: scope) } })
-        }
-        if entry.isWaiting { item.actions.append(refetch("Update", true)) }
-        if entry.failure != nil { item.actions.append(refetch("Try Again", true)) }
         item.actions.append(PaneRowItem(id: "view", title: "View SKILL.md", systemImage: "doc.text", perform: { openSkillFile(path) }))
         item.actions.append(PaneRowItem(id: "reveal", title: "Show in Finder", systemImage: "folder", perform: {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -704,25 +661,16 @@ struct SkillsIndexResponse: Decodable {
         if issue != nil {
             item.actions.append(PaneRowItem(id: "refresh", title: "Refresh", systemImage: "arrow.clockwise", perform: { Task { await refresh() } }))
         }
-        if !updatable {
-            item.actions.append(PaneRowItem(id: "source", title: "Set Source…", systemImage: "link",
-                                            help: "Say where this skill comes from, so MARVIN can fetch its updates.",
-                                            perform: { bindURL = ""; bindError = nil; bindSourceFor = BindTarget(name: name, scope: scope, project: sync.readFor) }))
-        }
-        if updatable, !entry.isWaiting, entry.failure == nil { item.actions.append(refetch("Fetch Again", false)) }
         item.actions.append(copy("Copy Name", name))
         if let url = source?.url { item.actions.append(copy("Copy Source URL", url)) }
 
-        item.facts = [
-            PaneLibraryFact(label: "Source", value: source.map { $0.url.map(PaneLibraryFact.address) ?? $0.marketplace ?? "Recorded, without an address" }
-                            ?? "Not recorded, so MARVIN cannot fetch updates", mono: source?.url != nil),
-        ]
         if let source {
             item.facts.append(PaneLibraryFact(label: "Added", value: FriendlyDate.day(source.installedAt)))
             item.facts.append(PaneLibraryFact(label: "Last fetched", value: FriendlyDate.day(source.lastUpdated)))
         }
         item.facts.append(PaneLibraryFact(label: "Folder", value: ((path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath, mono: true))
         item.facts.append(PaneLibraryFact(label: "To remove it", value: "Delete the folder, then choose Refresh."))
+        desk.dress(&item, row: row, fetched: source?.lastUpdated, project: shownProject) { await refresh() }
         return item
     }
 
@@ -826,13 +774,6 @@ struct SkillsIndexResponse: Decodable {
         }
     }
 
-    /// How many installed skills have a source to look at.
-    private var updatableSkillCount: Int {
-        guard let idx = index else { return 0 }
-        return idx.userGlobal.filter { $0.source?.updatable == true }.count
-            + idx.projectLocal.filter { $0.source?.updatable == true }.count
-    }
-
     /// The open project, when the list on screen is its own. Every action takes it
     /// once, at the start: what follows can outlast the project being open.
     private var shownProject: String? { sync.shows(bridge.projectWorkDir) ? bridge.projectWorkDir : nil }
@@ -844,188 +785,16 @@ struct SkillsIndexResponse: Decodable {
         show(PaneNotice(kind: .info, text: "Another project was opened. Nothing was changed; try again when its skills are listed."))
     }
 
-    // MARK: - Updates (ADR-0071)
-
-    /// POST /api/skills/update. `checkOnly` reports without installing.
-    private func postSkillUpdate(body: [String: Any]) async -> SkillUpdateResponse? {
-        var req = URLRequest(url: apiBase.appendingPathComponent("api/skills/update"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("1", forHTTPHeaderField: "X-Marvin-Client")
-        // A bulk check shallow-clones once per skill — generous, but bounded.
-        req.timeoutInterval = 180
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            return try? JSONDecoder().decode(SkillUpdateResponse.self, from: data)
-        } catch {
-            await MainActor.run { self.fail("Update check failed", ErrorText.plain(error)) }
-            return nil
+    /// Update the rows of these entries. The run stays with the project it began
+    /// in, also when another one is opened meanwhile.
+    private func updateAll(_ ids: [String]) {
+        guard let project = shownProject else { return sayListIsOld() }
+        let rows = ids.compactMap { path -> LibraryRow? in
+            let folder = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+            let inProject = index?.projectLocal.contains { $0.path == path } == true
+            return desk.model.row(LibraryRow.skillID(folder: folder, inProject: inProject))
         }
-    }
-
-    /// Check both scopes. Installs nothing, so it is always safe to run.
-    /// project-local is only checked when a project is open — the route
-    /// requires a validated workDir for that scope.
-    private func checkAllSkillUpdates() async {
-        let run = LibraryUpdateRun(project: shownProject)
-        await MainActor.run { checkingUpdates = true }
-        defer { Task { @MainActor in checkingUpdates = false } }
-
-        var all: [SkillUpdateOutcome] = []
-        if let resp = await postSkillUpdate(
-            body: ["all": true, "checkOnly": true, "scope": "user-global"]
-        ) {
-            all.append(contentsOf: resp.results ?? [])
-        }
-        if let workDir = run.project,
-           let resp = await postSkillUpdate(
-               body: ["all": true, "checkOnly": true, "scope": "project-local", "workDir": workDir]
-           ) {
-            all.append(contentsOf: resp.results ?? [])
-        }
-
-        await MainActor.run {
-            for r in all { updates[run.key(name: r.name, scope: r.scope)] = .from(status: r.status, error: r.error) }
-            if !all.isEmpty { checkedAt = Date() }
-            // The skills of a project that is no longer open are not on screen.
-            let here = all.filter { $0.scope != "project-local" || run.project == bridge.projectWorkDir }
-            let available = here.filter { $0.status == "update-available" }.count
-            let failed = here.filter { $0.status == "error" }.count
-            // The tab says how many wait and what is up to date; only what went
-            // wrong needs a notice as well.
-            if available == 0, failed > 0 {
-                show(PaneNotice(kind: .warning, headline: "\(failed) skill\(failed == 1 ? "" : "s") could not be checked.",
-                                detail: "Each says why, under Could not be updated."))
-            }
-        }
-    }
-
-    /// Update the given skills (SKILL.md paths) one after another, and say once
-    /// what happened. It ends in the project it began in, also when another one is
-    /// opened meanwhile.
-    private func updateAll(_ ids: [String]) async {
-        guard let idx = index, let project = shownProject, bulk == nil else { return }
-        var run = LibraryUpdateRun(project: project)
-        let all = idx.userGlobal.map { (id: $0.path, name: $0.name, scope: "user-global") }
-            + idx.projectLocal.map { (id: $0.path, name: $0.name, scope: "project-local") }
-        let targets = all.filter { ids.contains($0.id) }
-        guard !targets.isEmpty else { return }
-        await MainActor.run { bulk = (0, targets.count) }
-        defer { Task { @MainActor in bulk = nil; updatingSkill = nil } }
-        for (i, t) in targets.enumerated() {
-            guard let body = run.request(name: t.name, scope: t.scope) else { continue }
-            let key = run.key(name: t.name, scope: t.scope)
-            await MainActor.run { bulk = (i, targets.count); updatingSkill = key }
-            let outcome = await postSkillUpdate(body: body)?.results?.first
-            await MainActor.run {
-                if let outcome { updates[run.key(name: outcome.name, scope: t.scope)] = .from(status: outcome.status, error: outcome.error) }
-                else { updates[key] = .failed("MARVIN's server did not answer.") }
-            }
-            run.record(worked: outcome != nil && outcome?.status != "error", scope: t.scope)
-        }
-        let end = run.outcome(one: "skill", open: bridge.projectWorkDir)
-        show(PaneNotice(kind: run.failed == 0 ? .success : .warning, headline: end.headline, detail: end.detail))
-        await refresh()
-    }
-
-    /// Fetch and install the latest for one skill. `url` re-binds provenance
-    /// (the "Set source" path) and is otherwise omitted.
-    private func updateOneSkill(name: String, scope: String, url: String? = nil) async {
-        let run = LibraryUpdateRun(project: shownProject)
-        guard let body = run.request(name: name, scope: scope, url: url) else { return sayListIsOld() }
-        let home = scope == "project-local" ? run.project : nil
-        let key = run.key(name: name, scope: scope)
-        await MainActor.run { updatingSkill = key }
-        defer { Task { @MainActor in updatingSkill = nil } }
-
-        guard let resp = await postSkillUpdate(body: body) else {
-            await MainActor.run { updates[key] = .failed("MARVIN's server did not answer.") }
-            return
-        }
-        guard let outcome = resp.results?.first else {
-            let why = resp.error ?? "The update returned nothing."
-            await MainActor.run { updates[key] = .failed(why); self.fail("Could not update \(name)\(elsewhere(home))", why) }
-            return
-        }
-        await MainActor.run {
-            // An update can RENAME the skill (upstream changed its frontmatter),
-            // so record the status under the returned name, not the one we sent.
-            updates[run.key(name: outcome.name, scope: scope)] = .from(status: outcome.status, error: outcome.error)
-            switch outcome.status {
-            case "updated": flash("Updated \(outcome.name)\(elsewhere(home)).")
-            case "up-to-date": flash("\(outcome.name) is already up to date.")
-            default: fail("Could not update \(outcome.name)\(elsewhere(home))", outcome.error ?? "unknown error")
-            }
-        }
-        if outcome.status == "updated" { await refresh() }
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-    }
-
-    /// Bind a Git URL to a skill that has none, then immediately update from it.
-    func bindSourceSheet(_ target: BindTarget) -> some View {
-        VStack(alignment: .leading, spacing: MarvinSpace.l) {
-            MarvinSheetHeader(
-                title: "Set where \(target.name) comes from",
-                message: "MARVIN has no record of where this skill came from, so it can't fetch updates. Paste the Git URL of its folder; it is saved beside the skill."
-            )
-            TextField("https://github.com/owner/repo/tree/main/skills/\(target.name)", text: $bindURL)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Source URL")
-            if let bindError {
-                Label(bindError, systemImage: "exclamationmark.triangle.fill")
-                    .font(MarvinFont.label)
-                    .foregroundStyle(MarvinTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            MarvinSheetFooter(leading: {
-                if bindBusy { ProgressView().controlSize(.small) }
-            }, actions: {
-                Button("Cancel", role: .cancel) { bindSourceFor = nil }
-                    .keyboardShortcut(.cancelAction)
-                Button("Set and Update") {
-                    Task { await bindAndUpdate(target) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(bindBusy || bindURL.trimmingCharacters(in: .whitespaces).isEmpty)
-            })
-        }
-        .marvinSheet(width: 520)
-    }
-
-    private func bindAndUpdate(_ target: BindTarget) async {
-        let url = bindURL.trimmingCharacters(in: .whitespaces)
-        guard !url.isEmpty else { return }
-        await MainActor.run { bindBusy = true; bindError = nil }
-        defer { Task { @MainActor in bindBusy = false } }
-
-        let run = LibraryUpdateRun(project: target.project)
-        guard let body = run.request(name: target.name, scope: target.scope, url: url) else {
-            await MainActor.run { bindError = "Open a project first." }
-            return
-        }
-        guard let resp = await postSkillUpdate(body: body) else {
-            await MainActor.run { bindError = "The request failed." }
-            return
-        }
-        guard let outcome = resp.results?.first else {
-            await MainActor.run { bindError = resp.error ?? "Nothing came back." }
-            return
-        }
-        if outcome.status == "error" {
-            // Keep the sheet open — the URL is probably wrong and the user is
-            // one edit away from a working one.
-            await MainActor.run { bindError = outcome.error ?? "Update failed." }
-            return
-        }
-        await MainActor.run {
-            updates[run.key(name: outcome.name, scope: target.scope)] = .from(status: outcome.status, error: outcome.error)
-            bindSourceFor = nil
-            bindURL = ""
-            flash("Source set for \(outcome.name)\(target.scope == "project-local" ? elsewhere(run.project) : "").")
-        }
-        await refresh()
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        desk.updateAll(rows, project: project) { await refresh() }
     }
 
     /// Switch a user-global skill on or off in the project (ADR-0037). The first
@@ -1058,7 +827,7 @@ struct SkillsIndexResponse: Decodable {
     @discardableResult
     private func send(_ req: URLRequest, orSay headline: String, in project: String) async -> Bool {
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             guard let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else { return true }
             fail(headline + elsewhere(project), (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? "HTTP \(http.statusCode)")
         } catch {
@@ -1082,7 +851,7 @@ struct SkillsIndexResponse: Decodable {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, _) = try await UserKey.send(req)
             let parsed = try JSONDecoder().decode(SkillsIndexResponse.self, from: data)
             // Only user-global skills have a switch; project-local ones are always
             // active and never sent.
@@ -1091,6 +860,7 @@ struct SkillsIndexResponse: Decodable {
             guard sync.finishRead(read, enabled: enabled, open: bridge.projectWorkDir) else { return }
             index = parsed
             loadError = nil
+            await desk.model.load(project: workDir)
         } catch {
             // The project changed under the request; the new one reads for itself.
             guard !Task.isCancelled, sync.isCurrent(read, open: bridge.projectWorkDir) else { return }
@@ -1184,7 +954,7 @@ struct SkillsIndexResponse: Decodable {
             var req = URLRequest(url: url)
             req.cachePolicy = .reloadIgnoringLocalCacheData
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await UserKey.send(req)
                 if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
                     let errBody = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
                         ?? "HTTP \(http.statusCode)"

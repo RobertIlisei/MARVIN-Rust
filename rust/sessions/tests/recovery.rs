@@ -234,6 +234,14 @@ fn builds_a_resume_record_from_posture_and_tree() {
     let prompt: &str = record["prompt"].as_str().unwrap();
     assert!(prompt.contains("t-abc123") && prompt.contains("git status"));
     assert_ne!(record["id"], Value::Null);
+    assert_eq!(record.get("external"), None);
+    // Another program's turn goes on as that; a later one is not held to it.
+    for (turn, external) in [("t-abc12345", Some(&Value::Bool(true))), ("older", None)] {
+        let mut theirs = meta.clone();
+        theirs.insert("externalTurn".into(), turn.into());
+        let record = build_resume_record(&policy, &env.data(), &theirs, None, 1000).unwrap();
+        assert_eq!(record.get("external"), external, "{turn}");
+    }
 }
 
 #[test]

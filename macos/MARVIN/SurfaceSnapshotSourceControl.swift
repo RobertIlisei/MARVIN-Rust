@@ -155,19 +155,20 @@ enum SurfaceSourceControlFixtures {
     """#
 
     private static func wt(_ slug: String, _ task: String, _ state: String, commits: Int, files: Int, dirty: Bool = false,
-                           present: Bool = true, merged: String? = nil, at: String? = nil, added: Int? = nil, removed: Int? = nil) -> String {
+                           present: Bool = true, merged: String? = nil, at: String? = nil, added: Int? = nil, removed: Int? = nil, note: String? = nil) -> String {
         let mergedInto = merged.map { "\"\($0)\"" } ?? "null"
         let last = at.map { "\"\($0)\"" } ?? "null"
         let a = added.map(String.init) ?? "null"
         let r = removed.map(String.init) ?? "null"
-        return #"{"slug":"\#(slug)","path":"@ROOT@/.marvin/worktrees/\#(slug)","branch":"marvin/tab/\#(slug)","base":"a1b2c3d","task":"\#(task)","state":"\#(state)","commits":\#(commits),"filesChanged":\#(files),"dirty":\#(dirty),"checkoutPresent":\#(present),"mergedInto":\#(mergedInto),"lastCommitAt":\#(last),"added":\#(a),"removed":\#(r)}"#
+        return #"{"slug":"\#(slug)","path":"@ROOT@/.marvin/worktrees/\#(slug)","branch":"marvin/tab/\#(slug)","base":"a1b2c3d","task":"\#(task)","state":"\#(state)","commits":\#(commits),"filesChanged":\#(files),"dirty":\#(dirty),"checkoutPresent":\#(present),"mergedInto":\#(mergedInto),"lastCommitAt":\#(last),"added":\#(a),"removed":\#(r)\#(note.map { ",\"mergeNote\":\"\($0)\"" } ?? "")}"#
     }
 
     /// Fourteen branches in mixed states: three ready (one whose checkout is gone),
     /// a build, five open tabs, three merged, two empty (one with uncommitted work).
     private static let worktrees: String = {
         let rows = [
-            wt("typed-error-classes", "Introduce typed error classes", "ready", commits: 3, files: 5, at: "2026-11-25T08:55:00.000Z", added: 142, removed: 27),
+            wt("typed-error-classes", "Introduce typed error classes", "ready", commits: 3, files: 5, at: "2026-11-25T08:55:00.000Z", added: 142, removed: 27,
+               note: "It may be merged into main already: all its other changes are there, and this project merges CHANGELOG.md with its own program, which MARVIN does not run to look."),
             wt("add-rate-limit-headers", "Add rate-limit headers to the API client", "ready", commits: 2, files: 4, at: "2026-11-24T18:20:00.000Z", added: 96, removed: 11),
             wt("replay-buffered-body", "Replay a buffered body across attempts", "ready", commits: 1, files: 2, present: false, at: "2026-11-23T10:05:00.000Z", added: 38, removed: 4),
             wt("add-retry-jitter", "Add jitter to the retry delay", "running", commits: 0, files: 0, dirty: true),

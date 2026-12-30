@@ -2,7 +2,7 @@
 //! runner takes before a write, their routes and the sweep at start.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 use axum::body::Body;
 use axum::http::{Response, request};
@@ -94,11 +94,21 @@ impl marvin_trees::World for World {
         self.design.forget_skill_runs(cwd);
     }
 
+    /// The engine goes on from the id it remembers, not from the transcript.
+    fn sdk_session_after_rewind(&self, project: &str, session: &str, sdk: Option<&str>) {
+        if let Some(engine) = self.engine() {
+            let ids = engine.sdk_ids.lock();
+            let mut ids = ids.unwrap_or_else(PoisonError::into_inner);
+            ids.set_after_rewind(project, session, sdk);
+        }
+    }
+
     fn resume_session<'a>(
         &'a self,
         project: &'a str,
         session: &'a str,
         prompt: &'a str,
+        external: bool,
     ) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
             let Some(followups) = self.followups().filter(|_| self.allow_turns) else {
@@ -109,7 +119,7 @@ impl marvin_trees::World for World {
                 });
             };
             followups
-                .resume_session(project, session, Some(prompt))
+                .resume_session(project, session, Some(prompt), external)
                 .await
                 .map_err(|(status, code, error)| Refused {
                     status,
@@ -180,6 +190,26 @@ impl marvin_runner::parts::Snapshots for Registry {
 
     fn removal_loses<'a>(&'a self, work_dir: &'a str, slug: &'a str) -> BoxFuture<'a, String> {
         Box::pin(self.0.removal_loses(work_dir, slug))
+    }
+
+    fn merge_is_the_users<'a>(
+        &'a self,
+        work_dir: &'a str,
+        slug: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(self.0.merge_is_the_users(work_dir, slug, session))
+    }
+
+    fn shell_merge_is_the_users<'a>(
+        &'a self,
+        work_dir: &'a str,
+        cwd: &'a str,
+        command: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        let trees = &self.0;
+        Box::pin(trees.shell_merge_is_the_users(work_dir, cwd, command, session))
     }
 
     fn bind_task(&self, work_dir: &str, worktree: &str, task_id: &str) {

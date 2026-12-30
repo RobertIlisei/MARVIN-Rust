@@ -45,8 +45,9 @@ waives the tree and `HEAD` confirms. Hard denies apply in all three. See
 **What it is.** Exploration and explanation. MARVIN reads, queries the
 knowledge graph, traces call paths, and answers — but **cannot** edit,
 write, or run a mutating command. This isn't a prompt-level promise: the
-permission gate hard-denies any mutating tool in Ask mode, with an
-SDK-level `disallowedTools` backstop. Read-only is *enforced*, not advised.
+permission gate denies any tool that changes something in Ask mode, and the
+`claude` program is started without those tools. Read-only is *enforced*, not
+advised.
 
 **When to use it.** "How does X work?", "Where is Y implemented?",
 "What breaks if I change Z?" — any time you want understanding without
@@ -57,18 +58,17 @@ risk of the workspace changing under you.
 ```
 [Mode: Ask]
 
-You:  How does session auth flow through the sidecar?
+You:  How does session auth flow through the API?
 
 MARVIN: Querying the knowledge graph first…
         [graph: 6 nodes matched — auth path]
 
-        Auth enters at `POST /api/chat` (sidecar/src/app/api/chat/route.ts),
-        which calls `getAnthropicAuth()` in packages/runtime/src/auth.ts.
-        That takes the key configured in Settings and falls back to
+        Auth enters at `POST /api/chat` (src/routes/chat.rs:41),
+        which calls `read_auth()` in src/auth.rs:18. That takes the key configured in Settings and falls back to
         `ANTHROPIC_API_KEY`. The key is never persisted to the
         transcript — it's read per turn.
 
-        Want me to trace where it's attached to the outbound SDK call?
+        Want me to trace where it's attached to the outbound request?
 
 You:  actually just fix the fallback to log a warning
 
@@ -230,10 +230,10 @@ The graph tools MARVIN reaches for, in rough order of a session:
 | Tool | What it's for |
 |---|---|
 | `graph_summary` | Orient on a cold project — god nodes, communities, size. |
-| `graph_query` | Ask a natural-language question; get BFS-ranked nodes with source citations. |
-| `graph_search` | Keyword lookup for a specific symbol or concept. |
-| `graph_neighbors` | Trace the couplings around one node. |
-| `graph_affected` | Who calls a symbol, with file and line (blast radius). |
+| `graph_search` | Words or a name in, the matching files and symbols out, with their lines. |
+| `graph_lookup` | One fact: where it is defined, what it calls, which tests call it, who implements it. |
+| `graph_affected` | Who calls a symbol, with file and line. Lines only the text shows are marked. |
+| `graph_query` | What lies around the symbols of a question. |
 
 **Real anonymized example.** In the same session, a surprising behaviour
 needed a root cause. MARVIN's first move was the graph, not a grep:
@@ -346,119 +346,11 @@ is cheapest to catch here.
 
 ---
 
-## A real session, anonymized — a multi-turn plan
+## A plan over many turns
 
-The examples above are illustrative. This one is **a real MARVIN Plan-mode
-session**, with the domain generalized: it was a compliance-reporting
-platform that has to satisfy a national regulator and an EU-level
-framework, and the goal was to move toward a defensible "100% compliant"
-claim. Everything below preserves the *shape* of the actual exchange — the
-domain specifics (industry, jurisdiction, regulator, filenames, regulation
-numbers) are scrubbed.
-
-**The ask (Plan mode):**
-
-```
-You:  [screenshot attached] Prepare a deep research pass. Make sure our
-      report generation contains every detail the national + EU regulators
-      require — I want to know exactly where we stand on 100% compliance.
-```
-
-**What MARVIN produced** — not a to-do list, but a plan *grounded in the
-project's own history*, because past decisions bind (this is the
-cross-session ramification discipline in action):
-
-```
-[Plan — Regulatory-Completeness Deep Research]
-
-# Plan — Regulatory-Completeness Deep Research
-
-## Context this plan is built on (already verified, read-only)
-- A dozen report types exist (found in the report-type registry).
-- Two prior audits already mapped the gap taxonomy, and an earlier ADR
-  in this project closed the first batch of gaps — but they cited code +
-  secondary regulatory summaries, not primary authoritative texts. A
-  "100% compliant" claim needs each mandatory field traced to a primary
-  article/annex/table.
-- Known-open gaps and one deferred decision (no authoritative national
-  source held for it yet) are carried forward, not rediscovered.
-
-## Research steps (1–7 read-only; 8 produces decisions)
-1. Assemble the authoritative primary-source corpus; flag every source we
-   CANNOT obtain (drives the no-fabrication boundary).
-2. Build the master requirement matrix — every mandatory field × report
-   type × primary-source citation × in-force date × severity.
-3. Re-verify current output against the matrix, field by field, down to
-   file:line in the templates and schemas.
-4. Machine-readable-readiness assessment for the upcoming mandate.
-5. Re-assess the single largest credibility gap — decide: build the engine
-   now, or disclaim-and-defer with a documented trigger.
-6. Cross-register / feeder completeness pass.
-7. Consolidate into one triaged gap register (blocking-now / dated-mandate
-   / future), de-duplicated against the backlog.
-8. Produce the remediation roadmap (decisions, not code) — advisor consult
-   on the one high-stakes call before any ADR is drafted.
-
-## Calls for you
-- Steps 1–7 are read-only research; step 8's decisions come back for
-  approval before any code.
-- Primary-source acquisition is the critical dependency: I can fetch the
-  EU-level texts; the national regulator's binding orders often aren't
-  web-fetchable — you may need to supply those PDFs. Anything I can't cite
-  stays marked "not evaluated" under the no-fabrication rule.
-- Scope question: include the 2027+ forward-looking requirement now, or
-  hold it as explicitly future?
-```
-
-Three things this real plan shows that a toy example can't: it **built on
-two prior audits and an earlier ADR** instead of starting from zero; it
-drew a hard **no-fabrication boundary** (won't claim compliance for a field
-it can't cite to a primary source); and it **surfaced its own blockers and
-scope questions** rather than guessing.
-
-**Approve and execute:**
-
-```
-You:  The plan you just presented is approved — execute it now. Work
-      through it in order, and maintain a TodoWrite checklist.
-
-MARVIN: [Plan — Regulatory-Completeness Deep Research]  ← ticking off live
-        ✓ 1  primary-source corpus assembled (EU texts fetched; 3 national
-             PDFs flagged as user-supply)
-        ~ 2  requirement matrix — 40+ fields mapped…
-```
-
-**Staying on the rails across many turns.** A plan this size spanned a
-full working day and many turns. Each time work resumed, the **Continue**
-control re-anchored MARVIN to *this* plan — not a fresh scan of the repo:
-
-```
-You:  Resume the ACTIVE plan below — and ONLY this plan. Do NOT start a new
-      audit, do NOT scan the project for other open work.
-```
-
-That guardrail is exactly the anti-"helpful-spiral" discipline: a paused
-plan resumes itself instead of ballooning into a whole-project re-audit.
-
-**Decisions, with the advisor:**
-
-```
-You:  Review the ADR with the advisor, and if it holds up, continue.
-
-MARVIN: [advisor] stress-tested the decision — flagged five blocking gaps
-        (an overflow bug, a missing 404 path, resolve idempotency, a
-        server-side scope check, an auth clarification). Amended the ADR to
-        close all five, plus the retention questions. Presenting it now.
-
-You:  For each open decision you just raised, proceed with your own
-      recommended option. If one has no clear recommendation, pick the
-      lowest-risk option and say which you chose. Then resume the plan.
-```
-
-The advisor caught five real defects *before* the decision was ratified;
-MARVIN folded them in and only then brought the ADR back. That's the whole
-loop — **plan → approve → execute-on-rails → decide-with-a-second-opinion →
-verify** — running on a genuine, complex piece of work.
+A long plan can take a day and many turns. The **Continue** control resumes the
+active plan and says so in the message: only this plan, no new audit, no search
+for other open work. So a paused plan picks up where it stopped.
 
 ---
 

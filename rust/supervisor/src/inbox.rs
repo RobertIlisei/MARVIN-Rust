@@ -1,4 +1,4 @@
-//! `supervisor-inbox.ts`: the cards. An act the supervisor may not perform is a
+//! The cards. An act the supervisor may not perform is a
 //! card, and only the user's click on its raw act is consent.
 
 use std::sync::LazyLock;
@@ -6,28 +6,113 @@ use std::sync::LazyLock;
 use marvin_base::{js, json};
 use marvin_followups::supervisor::acts::{shell_write_targets, without_git_global_options};
 use marvin_followups::supervisor::ledger::digest_args;
+use marvin_policy::mcp_words::{ARGUMENT_UNITS, main_argument, mcp_tool_words};
+use marvin_policy::policy::discards_work;
+use marvin_trees::seen::Seen;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::Supervisor;
 use crate::policy::WS;
-use crate::util::{append_line, ellipsis, lock, read_lines, show, str_of};
+use crate::util::{append_line, ellipsis, lock, read_lines, show, str_of, to_you};
 use crate::view::GroundView;
 
 pub const MAX_RECOMMENDATION_CHARS: usize = 500;
 pub const MAX_REPLY_ITEMS: usize = 10;
 
+/// The first line of a text, and how many follow it.
 fn first_line(text: &str, most: usize) -> String {
-    ellipsis(text.split('\n').next().unwrap_or_default(), most)
+    let text = js::trim(text);
+    let line = ellipsis(text.split('\n').next().unwrap_or_default(), most);
+    match text.matches('\n').count() {
+        0 => line,
+        1 => format!("{line} (+1 more line)"),
+        n => format!("{line} (+{n} more lines)"),
+    }
+}
+
+/// How much of the act its summary leaves out, or nothing when it is all there
+/// or stands on another part of the card.
+fn not_shown(tool: &str, input: &Value, foreign: bool) -> Value {
+    let rest = |text: &str, most: usize| {
+        let text = js::trim(text);
+        let line = js::len(text.split('\n').next().unwrap_or_default());
+        let shown = if line > most { most - 1 } else { line };
+        (text.matches('\n').count(), js::len(text) - shown)
+    };
+    let of = |key: &str, most: usize| rest(&string_of(input.get(key)), most);
+    let beside = |seen: &[&str]| {
+        let fields = input.as_object().into_iter().flatten();
+        fields
+            .filter(|(k, v)| !seen.contains(&k.as_str()) && json::truthy(Some(v)))
+            .map(|(_, v)| show(v))
+            .fold((0, 0), |(lines, n), text| {
+                (lines + 1 + text.matches('\n').count(), n + js::len(&text))
+            })
+    };
+    let (lines, characters) = match tool {
+        "Bash" => {
+            let (lines, n) = of("command", COMMAND_UNITS);
+            let more = beside(&["command", "description", "timeout", "run_in_background"]);
+            (lines + more.0, n + more.1)
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            beside(&["file_path", "notebook_path", "path"])
+        }
+        "send" => of("message", TEXT_UNITS),
+        "post_notice" => of("text", TEXT_UNITS),
+        "named_command" => of("command", COMMAND_UNITS),
+        "answer" => rest(&answered(input), COMMAND_UNITS),
+        _ if tool.starts_with("worktrees.") || SHOWN_BY_THE_CARD.contains(&tool) => (0, 0),
+        _ => match main_argument(tool, input).filter(|_| !foreign) {
+            Some((key, value)) => {
+                let ((lines, n), more) = (rest(value, ARGUMENT_UNITS), beside(&[key]));
+                (lines + more.0, n + more.1)
+            }
+            None => beside(&[]),
+        },
+    };
+    if characters == 0 {
+        return Value::Null;
+    }
+    json!({"lines": lines, "characters": characters})
+}
+
+const COMMAND_UNITS: usize = 160;
+const TEXT_UNITS: usize = 120;
+
+/// The summary or another part of the card has all of these.
+const SHOWN_BY_THE_CARD: &[&str] = &[
+    "close_session",
+    "set_posture",
+    "cancel",
+    "queue_hold",
+    "new_session",
+    "investigate",
+    "propose_queue",
+    "propose_guard",
+    "propose_merge",
+    "approve_plan",
+    "mandate",
+];
+
+fn answered(input: &Value) -> String {
+    let labels: Vec<String> = ["answers", "other"]
+        .iter()
+        .filter_map(|k| input[k].as_object())
+        .flat_map(|m| m.iter().map(|(q, a)| format!("{q} → {}", show(a))))
+        .collect();
+    format!("Answer: {}", labels.join("; "))
 }
 
 static OUTWARD_SHELL: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let s = format!("[{WS}]+");
     let b = r"(?-u:\b)";
     [
-        format!("{b}git{s}push{b}"),
+        format!("{b}git({s}push|{s}send-pack|-send-pack){b}"),
         format!("{b}(gh{s}pr|glab{s}mr){s}(create|merge){b}"),
-        format!("{b}(gh|glab){s}(workflow|ci|pipeline|run){b}"),
+        // A call of the API can do each of these, so none counts as a mere read.
+        format!("{b}(gh|glab){s}(workflow|ci|pipeline|run|api){b}"),
     ]
     .iter()
     .filter_map(|p| Regex::new(p).ok())
@@ -44,10 +129,17 @@ fn string_of(value: Option<&Value>) -> String {
 
 /// The act as a card shows it: built from the input, never the model's words.
 pub fn build_raw_act(tool: &str, input: &Value) -> Value {
+    raw_act(tool, input, false)
+}
+
+/// The same for the act of an open card. `foreign`: the tool's MCP server is not
+/// MARVIN's.
+pub(crate) fn raw_act(tool: &str, input: &Value, foreign: bool) -> Value {
     let digest = digest_args(&json!({"toolName": tool, "input": input}));
     let make = |summary: String, outward: bool, destructive: bool, paths: Vec<String>| {
         let mut out = json!({"toolName": tool, "input": input, "digest": digest,
-            "summary": summary, "outward": outward, "destructive": destructive});
+            "summary": summary, "outward": outward, "destructive": destructive,
+            "notShown": not_shown(tool, input, foreign)});
         if !paths.is_empty() {
             out["paths"] = paths.into();
         }
@@ -61,12 +153,17 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
         .filter_map(Value::as_str)
         .collect();
     let tab = || string_of(input.get("marvinSessionId"));
+    // The commits the card was made on, where it knows them.
+    let at = || {
+        let seen = Seen::read(&input["seen"]).filter(|s| !s.branches.is_empty());
+        seen.map_or_else(String::new, |s| format!(" ({})", s.commits()))
+    };
     match tool {
         "Bash" => {
             let command = input["command"].as_str().map_or("", js::trim);
             let bare = without_git_global_options(command);
             make(
-                first_line(command, 160),
+                first_line(command, COMMAND_UNITS),
                 OUTWARD_SHELL.iter().any(|r| r.is_match(&bare)),
                 false,
                 shell_write_targets(&bare),
@@ -86,18 +183,20 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
             make(format!("{tool} {path}"), false, false, paths)
         }
         "worktrees.merge" => plain(format!(
-            "Merge {} into the current branch, locally",
-            slugs.join(", ")
+            "Merge {} into the current branch, locally{}",
+            slugs.join(", "),
+            at()
         )),
-        "worktrees.merge-all" => {
-            plain("Merge every finished branch into the current branch, locally".into())
-        }
+        "worktrees.merge-all" => plain(format!(
+            "Merge every finished branch into the current branch, locally{}",
+            at()
+        )),
         "worktrees.prepare-mr" => {
             let push = input["push"] == true;
             let request = input["openMergeRequest"] == true;
             make(
                 format!(
-                    "Squash {} branch{} into one merge-request branch{}{}",
+                    "Squash {} branch{} into one merge-request branch{}{}{}",
                     slugs.len(),
                     if slugs.len() == 1 { "" } else { "es" },
                     if push { ", push it" } else { "" },
@@ -106,6 +205,7 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
                     } else {
                         ""
                     },
+                    at(),
                 ),
                 push || request,
                 false,
@@ -114,8 +214,9 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
         }
         "worktrees.drop" => make(
             format!(
-                "Drop worktree {} and its branch, with its commits and changes",
-                slugs.join(", ")
+                "Drop worktree {} and its branch, with its commits and changes{}",
+                slugs.join(", "),
+                at()
             ),
             false,
             true,
@@ -128,7 +229,7 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
                 _ => "keep its branch",
             };
             make(
-                format!("Close tab {} and {how}", tab()),
+                format!("Close tab {} and {how}{}", tab(), at()),
                 false,
                 input["worktree"] == "discard",
                 Vec::new(),
@@ -150,11 +251,11 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
         "send" => plain(format!(
             "Send to tab {}: {}",
             tab(),
-            first_line(&string_of(input.get("message")), 120)
+            first_line(&string_of(input.get("message")), TEXT_UNITS)
         )),
         "post_notice" => plain(format!(
             "Post a notice to every tab in the project: {}",
-            first_line(&string_of(input.get("text")), 120)
+            first_line(&string_of(input.get("text")), TEXT_UNITS)
         )),
         "cancel" => plain(format!("Stop the running turn in tab {}", tab())),
         "queue_hold" => plain(format!(
@@ -163,6 +264,7 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
             string_of(input.get("detail"))
         )),
         "new_session" => plain("Open a new tab in a fresh worktree".into()),
+        "investigate" => plain("Open a tab that looks into one question".into()),
         "propose_queue" => {
             let n = input["entries"].as_array().map_or(0, Vec::len);
             plain(format!(
@@ -170,6 +272,26 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
                 if n == 1 { "" } else { "s" }
             ))
         }
+        "answer" => plain(first_line(&answered(input), COMMAND_UNITS)),
+        "approve_plan" => plain(format!(
+            "Approve the plan of tab {} and let it start",
+            tab()
+        )),
+        "named_command" => plain(format!(
+            "Run \"{}\" as a command of this project: {}",
+            string_of(input.get("name")),
+            first_line(&string_of(input.get("command")), COMMAND_UNITS)
+        )),
+        "mandate" => plain(format!(
+            "Let {} act without asking: {} ({})",
+            match input["program"].as_str() {
+                Some(name) => format!("another program (\"{name}\")"),
+                None => "the supervisor".into(),
+            },
+            crate::mandate::Category::parse(input["category"].as_str().unwrap_or_default())
+                .map_or("unknown", crate::mandate::Category::label),
+            string_of(input.get("mode"))
+        )),
         "propose_guard" => plain(format!(
             "Run this command before each queued tab opens (a non-zero exit holds the queue): {}",
             string_of(input.get("command"))
@@ -200,17 +322,45 @@ pub fn build_raw_act(tool: &str, input: &Value) -> Value {
             } else {
                 format!(". Holds ({zone}): {holds}")
             };
+            let list = |key: &str| {
+                let all = input[key].as_array().into_iter().flatten();
+                all.map(show).collect::<Vec<_>>().join(", ")
+            };
+            let mut more = String::new();
+            if let Some(n) = input["group"].as_i64().filter(|n| *n > 1) {
+                more += &format!(". Up to {n} branches are tested together");
+            }
+            if let Some(command) = input["culprit"].as_str() {
+                more += &format!(". When a group fails, this command names the branch: {command}");
+            }
+            if input["takes"].is_array() {
+                more += &format!(". It also takes tabs cut from {}", list("takes"));
+            }
+            if input["carries"].is_array() {
+                more += &format!(". It also takes the commits of {}", list("carries"));
+            }
+            for script in input["scripts"].as_array().into_iter().flatten() {
+                let files = script["files"].as_array().into_iter().flatten();
+                let files = files.map(show).collect::<Vec<_>>().join(", ");
+                more += &format!(
+                    ". The script {} may settle conflicts in {files}",
+                    string_of(script.get("path"))
+                );
+            }
             plain(format!(
-                "Merge finished tab branches into {} (local only — no push, tag, merge request or CI), each only after this gate command exits 0 within {} min: {}{held}. Valid for {} hours from your click.",
+                "Merge finished tab branches into {} (local only — no push, tag, merge request or CI), each only after this gate command exits 0 within {} min: {}{held}{more}. The gate runs in the merged copy, so it runs the tests and scripts of the branch, which the branch may have changed. Valid for {} hours from your click.",
                 string_of(input.get("target")),
                 js::number_to_string(minutes),
                 string_of(input.get("gate")),
                 string_of(input.get("validForHours")),
             ))
         }
-        _ if tool.starts_with("mcp__") => {
-            plain(format!("{tool} (a server MARVIN did not register)"))
-        }
+        _ if tool.starts_with("mcp__") => make(
+            mcp_tool_words(tool, input, foreign),
+            false,
+            !foreign && discards_work(tool, input),
+            Vec::new(),
+        ),
         _ => plain(tool.to_string()),
     }
 }
@@ -281,13 +431,20 @@ pub fn actions_for(item: &Value) -> Vec<Value> {
     if !json::truthy(Some(act)) {
         return vec![dismiss];
     }
-    let outward = item["rawAct"]["outward"] == true;
+    let raw = &item["rawAct"];
+    let outward = raw["outward"] == true;
+    // Consent is given on the act, not on a part of it.
+    // Only what this card's own summary says counts as seen.
+    let (tool, input) = (str_of(raw, "toolName"), &raw["input"]);
+    let foreign = raw["summary"] != mcp_tool_words(tool, input, false);
+    let cut = !not_shown(tool, input, foreign).is_null();
     let recommended = item["recommendation"]["actionId"].as_str();
     let kind = str_of(act, "type");
     match kind {
         "answer" => {
             let mut all = Vec::new();
-            if json::truthy(item["recommendation"].get("answer")) {
+            let ready = |key: &str| json::truthy(item["recommendation"].get(key));
+            if ready("answer") || ready("other") {
                 all.push(action(
                     "answer",
                     "Answer as recommended",
@@ -306,7 +463,7 @@ pub fn actions_for(item: &Value) -> Vec<Value> {
                 "Allow",
                 "consent",
                 recommended == Some("allow"),
-                outward,
+                outward || cut,
             ),
             action("deny", "Deny", "refuse", recommended == Some("deny"), false),
             dismiss,
@@ -317,7 +474,7 @@ pub fn actions_for(item: &Value) -> Vec<Value> {
             dismiss,
         ],
         "send" => vec![
-            action("perform", "Send to the tab", "consent", true, false),
+            action("perform", "Send to the tab", "consent", true, cut),
             action("edit", "Edit…", "edit", false, false),
             dismiss,
         ],
@@ -326,6 +483,9 @@ pub fn actions_for(item: &Value) -> Vec<Value> {
             let label = match what {
                 "guard" => "Approve command",
                 "merge" => "Approve standing merge",
+                "mandate" => "Allow this",
+                "grant" => "Allow once",
+                "command" => "Approve command",
                 _ => "Approve all",
             };
             let mut all = vec![action("approve", label, "consent", true, what != "entries")];
@@ -341,6 +501,10 @@ pub fn actions_for(item: &Value) -> Vec<Value> {
             all.push(dismiss);
             all
         }
+        "plan" => vec![
+            action("approve", "Approve plan", "consent", true, true),
+            dismiss,
+        ],
         "guardrail" => {
             if item["guardrail"]["verb"] == "raise-cap" {
                 vec![
@@ -371,7 +535,7 @@ pub fn actions_for(item: &Value) -> Vec<Value> {
                 "notice" => "Post to every tab",
                 _ => "Perform",
             };
-            let expanded = outward || item["rawAct"]["destructive"] == true;
+            let expanded = outward || cut || raw["destructive"] == true;
             vec![action("perform", label, "consent", true, expanded), dismiss]
         }
     }
@@ -500,7 +664,7 @@ impl Supervisor {
         self.write_item(project, item, "added")
     }
 
-    fn revise(
+    pub(crate) fn revise(
         &self,
         project: &str,
         id: &str,
@@ -624,7 +788,22 @@ impl Supervisor {
         })
     }
 
-    /// A card as the window shows it.
+    /// A card as the window shows it. A long plan is shortened there, which is
+    /// said; `GET /inbox` with `whole=1` has all of it.
+    pub fn short_inbox_item(&self, item: &Value, view: &GroundView, all: &[Value]) -> Value {
+        const PLAN_UNITS: usize = 4_000;
+        let mut out = self.project_inbox_item(item, view, all);
+        let plan = out["rawAct"]["input"]["plan"].as_str().unwrap_or_default();
+        let units = js::len(plan);
+        if units > PLAN_UNITS {
+            let short = ellipsis(plan, PLAN_UNITS);
+            out["rawAct"]["input"]["plan"] = short.into();
+            out["rawAct"]["shortened"] = json!({"field": "plan", "shown": PLAN_UNITS, "of": units});
+        }
+        out
+    }
+
+    /// A card as it is stored, with its actions.
     pub fn project_inbox_item(&self, item: &Value, view: &GroundView, all: &[Value]) -> Value {
         let session = item["sessionId"].as_str();
         let rank = all
@@ -659,6 +838,9 @@ impl Supervisor {
                 "recommendation",
             ],
         );
+        if let Some(label) = item["escalatedBecause"]["label"].as_str() {
+            out["escalatedBecause"]["label"] = to_you(label).into();
+        }
         let grounds: Vec<Value> = item["grounds"]
             .as_array()
             .into_iter()

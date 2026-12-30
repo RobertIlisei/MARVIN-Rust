@@ -102,7 +102,7 @@ fn owned(body: &Map<String, Value>, key: &str) -> Option<String> {
 }
 
 fn validate(data: &DataDir, raw: Option<&str>) -> Result<String, Response<Body>> {
-    projects::validate_project_cwd(data, raw).map_err(|(status, message)| failure(status, message))
+    projects::validate_project_cwd(data, raw).map_err(|(status, message)| failure(status, &message))
 }
 
 /// A row as the pane reads it: `severity` still `med` for medium.

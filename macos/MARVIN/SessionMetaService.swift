@@ -14,6 +14,17 @@ enum SessionMetaService {
         let closedAt: String?
         struct LastTurn: Decodable { let turnId: String; let outcome: String? }
         let lastTurn: LastTurn?
+
+        private enum CodingKeys: String, CodingKey { case marvinSessionId, tree, title, closedAt, lastTurn }
+        /// Where the session works decides what a click does to its files. The rest may be damaged.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            marvinSessionId = try c.decode(String.self, forKey: .marvinSessionId)
+            tree = try c.decode(SessionTreeWire.self, forKey: .tree)
+            title = try? c.decodeIfPresent(String.self, forKey: .title)
+            closedAt = try? c.decodeIfPresent(String.self, forKey: .closedAt)
+            lastTurn = try? c.decodeIfPresent(LastTurn.self, forKey: .lastTurn)
+        }
     }
 
     struct CloseResponse: Decodable {
@@ -44,7 +55,7 @@ enum SessionMetaService {
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
+        guard let (data, response) = try? await UserKey.send(req),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
         else { return nil }
         struct Envelope: Decodable { let meta: MetaWire? }
@@ -81,7 +92,7 @@ enum SessionMetaService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["projectId": projectId, "marvinSessionId": sessionId])
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await UserKey.send(req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
     }
@@ -93,7 +104,7 @@ enum SessionMetaService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["projectId": projectId, "marvinSessionId": sessionId])
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await UserKey.send(req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
     }
@@ -107,7 +118,7 @@ enum SessionMetaService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["projectId": projectId, "marvinSessionId": sessionId])
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await UserKey.send(req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
         struct Out: Decodable { let branch: String?; let target: String? }
@@ -120,7 +131,7 @@ enum SessionMetaService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await UserKey.send(req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
         struct Envelope: Decodable { let meta: MetaWire }
@@ -146,7 +157,7 @@ enum SessionMetaService {
         // fail while the merge went on to SUCCEED server-side, and the user
         // would be told the close failed for work that actually landed.
         req.timeoutInterval = 600
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await UserKey.send(req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
         return try JSONDecoder().decode(CloseResponse.self, from: data)

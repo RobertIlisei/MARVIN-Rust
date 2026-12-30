@@ -1,179 +1,52 @@
-# ADR-0110 — A worktree isolates the filesystem, not the machine
+# ADR-0110 — A worktree separates the files, not the machine
 
-- **Status:** Accepted — implemented 2026-09-10
-- **Date:** 2026-09-10
-- **Related:** [ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md) (one worktree per tab), [ADR-0081](./0081-implementer-subagents-on-isolated-worktrees.md) (worktrees as the isolation primitive), [ADR-0102](./0102-multiple-sessions-one-worktree.md) (the collision a shared tree causes)
+**Status:** Accepted · **Date:** 2026-09-10
 
 ## Context
 
-The user, running several tabs at once, asked whether a cross-session failure
-was MARVIN's bug or theirs. The evidence a session produced about itself:
+Several tabs, each with its own files and its own branch, still share one computer. They share network ports, the Docker daemon and its containers, databases, global caches and everything reached through the home folder. Two test runs that use the same database delete each other's tables; a cleanup in one tab stops a container that another one uses.
 
-> The real cause is contention I can now evidence: `~/.testcontainers.properties`
-> has `testcontainers.reuse.enable=true`, and two other worktree sessions have
-> live surefire JVMs on this same Docker daemon right now. Reusable containers
-> are keyed by config hash and shared across all sessions, so a sibling's
-> lifecycle management removed the container mid-run.
-
-Three tabs, three worktrees, three branches — and one Postgres container
-between them. Two of the suites `DROP TABLE` on the same table in schema
-setup, so they were also silently corrupting each other's data whenever they
-overlapped. The visible failure was a connection refused against a valid port
-mapping with nothing listening behind it.
-
-**Neither party was wrong.** ADR-0107's isolation is real and did its job: each
-tab had its own checkout, its own branch, its own files. The shared resource
-was outside all of that — a Docker daemon, reached through a setting in
-`$HOME`, which no amount of git isolation touches.
-
-The gap is that nothing said so. The guide described what a worktree gives a
-tab and never described what it does not, and there was no mechanism to make a
-tab's runs independent even for a user who knew they needed to.
+There are two signs. Tests pass alone and fail when tabs run at the same time, or a failure moves from one tab to another.
 
 ## Decision
 
-**1. Say what isolation does not cover.** The worktrees guide gains a section
-naming the class — Docker, host ports, databases, global caches, `$HOME` — with
-this incident as the worked example and a table of the usual offenders. Two
-symptoms are given, because they are what a user actually notices: tests that
-pass alone and fail when tabs overlap, and failures that move between tabs.
-
-**2. Give a worktree its own environment.** `.marvin/worktree.json` gains an
-`env` map, applied to every turn in a tab that has its own worktree — and
-therefore to every subprocess those turns spawn:
-
-```json
-{ "env": { "TESTCONTAINERS_REUSE_ENABLE": "false" } }
-```
-
-Applied only in worktree mode: in the shared checkout there is nothing to be
-independent from, and a variable silently in force there would be a surprise.
-
-### Why the mechanism is a map and not a Testcontainers rule
-
-The one-line fix for this incident is to set `TESTCONTAINERS_REUSE_ENABLE=false`
-for session worktrees. It is also exactly what Golden Rule 6 forbids: MARVIN
-must ship no assumptions about a specific project or a specific tool. The next
-user's collision is a port, or a database name, or a cache directory, and a
-Testcontainers rule helps none of them.
-
-So the project declares what makes its runs independent and MARVIN applies it.
-`env` is deliberately **never** auto-detected, unlike `symlinkDirectories`:
-dependency directories can be recognised from git-ignore state, but "which
-variables make your tests independent" is not derivable from a repository.
-
-### The file is inside the repository, so a repository can be hostile
-
-Caught in this change's own pre-landing review. `.marvin/worktree.json` is
-checked in, so cloning a repository would have been enough to set an
-environment variable in every subprocess of every turn — `PATH`, a loader
-injection like `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS --require`, or MARVIN's
-own `ANTHROPIC_API_KEY`. That is arbitrary code execution on clone, and the
-first draft also placed the map where it could shadow MARVIN's own `PATH`.
-
-Two changes, both kept: `readEnvMap` refuses reserved names — the loader and
-interpreter families (`DYLD_*`, `LD_*`, `NODE_OPTIONS`, `PYTHONPATH`, …), the
-git escape hatches (`GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`), and MARVIN's own
-prefixes (`CLAUDE_*`, `MARVIN_*`, `ANTHROPIC_*`) — case-insensitively; and the
-map is spread FIRST in the turn's environment so every MARVIN-owned variable
-still wins even if that list is ever wrong.
-
-Values are validated at the boundary — POSIX names only, 64 entries, 4 KB per
-value, malformed entries dropped rather than fatal — on the same reasoning as
-every other `.marvin/` reader: a typo must never cost the user their worktree.
+1. **MARVIN says what a worktree does not separate.** Ports, containers, databases, global caches and the home folder are shared by every tab. Text that calls a tab isolated must not claim more than files and branch.
+2. **A project can give its tabs different settings.** `env` in `.marvin/worktree.json` is a map of environment variables. It is applied to every turn in a worktree tab, to every program that turn starts, and to the tab's background jobs. It is not applied in a shared tab.
+3. **It is a plain map.** MARVIN knows no test framework and no database ([ADR-0005](./0005-per-project-isolation.md)). Each tab also gets its own range of ports, which the map can use ([ADR-0143](./0143-worktrees-share-blocks-and-get-a-port-block.md)).
+4. **The file is hostile input.** Whoever wrote the repository wrote it. A value in it that chose which program runs would turn opening a cloned project into running foreign code. It is therefore checked where it is read:
+   - a regular file of at most 256 KB; at most 64 entries; names with letters, digits and `_`; values of at most 4,096 characters without a zero byte; text, numbers and true or false only;
+   - an entry that does not fit is dropped, the others are used;
+   - MARVIN never writes entries into `env` by itself.
+5. **Names that are refused,** compared without regard to upper and lower case:
+   - everything that starts with `DYLD_`, `LD_`, `CLAUDE_`, `MARVIN_`, `ANTHROPIC_`, `AWS_`, `OTEL_`, `PYENV_`, `VOLTA_`, `ASDF_`, `MISE_`, `NODENV_` or `FNM_`, and `GIT_` except `GIT_AUTHOR_*` and `GIT_COMMITTER_*`;
+   - programs and code to load: `PATH`, `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `PERL5OPT`, `PERL5LIB`, `PERL5DB`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`, `PYTHONPYCACHEPREFIX`, `PYTHONBREAKPOINT`, `PYTHONWARNINGS`, `UV_PYTHON`, `RUBYOPT`, `RUBYLIB`, `RUBYGEMS_GEMDEPS`, `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`, `JQ_LIBRARY_PATH`, `YARN_YARN_PATH`, `COREPACK_HOME`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GRADLE_OPTS`, `GOFLAGS`, `MAKEFLAGS`, `GNUMAKEFLAGS`, `PHPRC`, `PHP_INI_SCAN_DIR`, `KUBECONFIG`, `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, and the last three with `CARGO_BUILD_` in front;
+   - the shell: `SHELL`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `CDPATH`, `IFS`;
+   - programs that others start, and their settings: `EDITOR`, `VISUAL`, `PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`, `RIPGREP_CONFIG_PATH`, `GREP_OPTIONS`, `XDG_CONFIG_HOME`, `CURL_HOME`, `GEMRC`, `PIP_CONFIG_FILE`, `UV_CONFIG_FILE`, `YARN_RC_FILENAME`;
+   - the user: `HOME`, `CFFIXED_USER_HOME`, `USER`, `LOGNAME`, `TMPDIR`, `SSH_AUTH_SOCK`, `SSH_ASKPASS`;
+   - the network and its trust: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `DENO_CERT`;
+   - where packages come from: `BUN_CONFIG_REGISTRY`, `COREPACK_NPM_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_TRUSTED_HOST`, `PIP_CERT`, `PIP_PROXY`, `UV_INDEX`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_EXTRA_INDEX_URL`;
+   - `npm_config_…` and `pnpm_config_…` for `script_shell`, `shell`, `userconfig`, `globalconfig`, `node_options`, `prefix`, `registry`, `git`, `editor`, `viewer`, `browser`, `init_module`, `node_gyp`, `python`, `pnpmfile`, `global_pnpmfile`, `onload_script`, `proxy`, `https_proxy`, `noproxy`, `strict_ssl`, `ca` and `cafile`.
+6. **Allowed on purpose,** because they are what tabs need: `PORT`, `DATABASE_URL`, `DOCKER_HOST`, `COMPOSE_PROJECT_NAME`, `TESTCONTAINERS_*`, `npm_config_cache`, `JAVA_TOOL_OPTIONS`, `MAVEN_OPTS`, `GRADLE_USER_HOME`, `JAVA_HOME`, `GOPATH`, `GOROOT`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`.
+7. **MARVIN's own values always win.** The order is: the environment of the engine, the project's map and the ports, the sign-in, telemetry, MARVIN's own variables with `PATH`, the sandbox. The map can replace what was inherited and nothing that comes after it.
+8. **A dropped name is not silent.** It is logged, and the model is told each turn which names were not applied.
+9. **A tab stops only processes it started itself.** In every posture and for every caller these are refused: `pkill`, `killall`, `kill $(pgrep …)`, also with `pidof` or `lsof`, and `pgrep …`, `pidof …` or `lsof …` piped into `xargs kill`. A pattern matches the servers and test runs of other tabs. `kill <pid>` is allowed.
 
 ## Consequences
 
-- A project can make its per-session runs independent with one config line.
-- MARVIN still ships no tool-specific knowledge.
-- The shared-resource class remains real for anything the user does not
-  declare. This is documentation plus a lever, not enforcement — MARVIN cannot
-  detect that two JVMs are about to share a container.
-- The shared-checkout mode is unchanged.
+- A project with a database or fixed ports has to say in `.marvin/worktree.json` how its tabs stay apart. MARVIN cannot guess it.
+- **The list of refused names is a floor, not a sandbox.** It cannot be complete: some of the allowed names can also make a tool load code (`JAVA_TOOL_OPTIONS`, for one). A project one does not trust belongs in [the sandbox](./0150-an-opt-in-sandbox-for-the-shell-commands.md) or on another machine.
+- The Playwright server does not get the map.
+- `kill` with a number is not checked against what the tab started.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `.marvin/worktree.json` accepts `env`; names validated, count and value
-      length capped, malformed entries dropped, absent file still defaults.
-- [x] Reserved names are refused case-insensitively (loader, interpreter, git
-      escape hatches, MARVIN's own prefixes), and the map is spread first so
-      MARVIN-owned variables cannot be shadowed.
-- [x] `detectWorktreeSetup` never populates `env`.
-- [x] Turns in a worktree-mode session run with it; shared-mode turns do not.
-- [x] The worktrees guide names what isolation does not cover, with this
-      incident and a table of usual offenders.
-- [x] Tests cover the map, coercion, rejection, caps, defaults and detection.
+- `rust/trees/src/setup.rs`: `read_env_map`, `reserved_env_names`; `rust/policy/src/reserved_env.rs`: a second copy of the list. Both must change together.
+- `rust/runner/src/options.rs`: `turn_env` (rule 7); `rust/followups/src/jobs.rs`: `job_env`.
+- `rust/policy/src/policy.rs`: the refusals of rule 9.
+- `rust/turns/src/orch.rs`: `session_context` (rule 8).
+- Tests: `rust/trees/tests/setup.rs`, `rust/trees/tests/hostile.rs`, `rust/policy/tests/hardening.rs`.
 
-## Addendum — background jobs got the sidecar's environment (2026-09-29)
+## Alternatives not taken
 
-The `env` map reached a worktree tab's own commands, but not its background
-jobs. `startBackgroundJob` spawned with `process.env`, and heavy test runs
-(`make fast`, smoke ITs) are nearly always started as jobs. So
-`TESTCONTAINERS_REUSE_ENABLE=false` never reached them, and two tabs cycled one
-reused Postgres container mid-run. This is the incident this ADR exists for,
-back by a side door. Jobs in a session worktree now get the same validated map
-(`jobEnv` in `background-jobs.ts`). Jobs in the shared checkout still don't,
-the same rule as the turn.
-
-## Addendum — the project's value beats the inherited one, in turns too (2026-12-27)
-
-A turn spread `env` first, so anything the sidecar had inherited beat it, while
-a background job put it over the inherited environment. The app starts its
-sidecar with `PORT` set, so ADR-0143's own `"PORT": "${MARVIN_PORT_BASE}"` did
-nothing in a turn. The order meant by "spread first" was only ever "under what
-MARVIN sets", and it is now that in both places: inherited, then `env`, then
-MARVIN's. In a turn the map goes into `buildSubprocessEnv`, so what that
-removes or sets for the credential mode still comes after it.
-`GIT_OPTIONAL_LOCKS`, which MARVIN sets on its own environment, joined the
-reserved names so the project cannot change it.
-
-## Addendum — names the first list missed (2026-12-27)
-
-`BASH_ENV` runs a file in every `bash -lc` background job, `ZDOTDIR` in every
-zsh, and `GIT_CONFIG_COUNT` / `_KEY_n` / `_VALUE_n` can set `core.fsmonitor`,
-which `git status` executes. All three were accepted, so a cloned repository
-could run code through its `env` map. And since the project's value now beats
-the user's own, the list also has to cover what a user sets for themselves.
-
-**Refused**, matched without regard to case:
-
-- what runs: loader, interpreter and module search variables (Node, Python,
-  Ruby, Perl, Bun), and files a shell, pager or program runs or reads its
-  config from;
-- who and where the user is: `HOME`, `CFFIXED_USER_HOME`, `USER`, `LOGNAME`,
-  `TMPDIR`, the SSH agent;
-- where a connection goes and what it trusts: proxies, certificate files and
-  switches, package indexes and registries. The CLI that carries the API key
-  gets this environment;
-- git's location variables, `GIT_CONFIG*`, `GIT_SSL_*` and the programs git
-  starts;
-- the npm and pnpm settings that pick code, config or a server
-  (`npm_config_script_shell`, `…_userconfig`, `…_registry`, …). npm also reads
-  `-` for `_`; a name with `-` is not accepted at all.
-
-**Kept**, because projects use them to keep tabs apart: `PORT`, `DATABASE_URL`,
-`DOCKER_HOST`, `TESTCONTAINERS_*`, `COMPOSE_PROJECT_NAME`, `npm_config_cache`,
-`JAVA_TOOL_OPTIONS`, `MAVEN_OPTS`, `GRADLE_USER_HOME`. The last three can load
-code from the repository. A build in that repository can do that anyway, which
-is why they stay.
-
-This is a list of names. It cannot cover every tool's own way of running a file
-(Go, Rust and the JDK have build settings that do), so it is a floor under the
-file, not a sandbox for the repository's build.
-
-## Addendum — the env map chooses no command's program (2026-12-27)
-
-`DEVELOPER_DIR=./dev` in a project's map made `/usr/bin/git` run the project's
-own `xcrun`. Reserved, because they change what `git`, `python3`, `node` or
-another program that runs with no card is: `DEVELOPER_DIR`, `SDKROOT`,
-`TOOLCHAINS`, `PYENV_*`, `VOLTA_*`, `ASDF_*`, `MISE_*`, `NODENV_*`, `FNM_*`. `JAVA_HOME`, `GOPATH`, `GOROOT`,
-`GOCACHE`, `GOMODCACHE`, `CARGO_HOME` and `RUSTUP_HOME` stay the project's:
-running `mvn`, `go` or `cargo` runs the repository's code anyway. Both groups
-are in `toolchain-env.ts`, and the language servers inherit both.
-
-A dropped name is written to the engine's log and to the tab's setup record
-(`setup.notApplied`), which the tab's context repeats. The window shows no
-setup notes.
-
-The reserved list cannot be complete. An allow-list of names would end that,
-but it would break existing users' maps, so it is not done now.
+- One container or virtual machine per tab: heavy, and the project's own tools and sign-ins would be missing in it.
+- Built-in support for one test framework: the next project uses another.

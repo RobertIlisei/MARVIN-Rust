@@ -8,13 +8,14 @@ use crate::Supervisor;
 use crate::util::{append_line, lock, str_of};
 
 pub const FOLLOW_UNTIL: [&str; 2] = ["scope-met", "merge-ready"];
-const FOLLOW_ENDS: [&str; 6] = [
+const FOLLOW_ENDS: [&str; 7] = [
     "scope-met",
     "merge-settled",
     "merge-dismissed",
     "closed",
     "unfollow",
     "user",
+    "external",
 ];
 pub const MAX_OPEN_FOLLOWS: usize = 5;
 pub const REQUEST_WINDOW_MS: i64 = 24 * 60 * 60_000;

@@ -12,7 +12,7 @@ use marvin_base::paths::DataDir;
 use marvin_files::projects::add_project;
 use marvin_sessions::meta::{Seed, upsert_session_meta};
 use marvin_trees::integration::sync_prompt;
-use marvin_trees::worktrees::text;
+use marvin_trees::worktrees::{Record, text};
 use serde_json::{Value, json};
 
 fn row<'a>(preview: &'a Value, slug: &str) -> &'a Value {
@@ -166,7 +166,7 @@ async fn sync_refuses_a_shared_tab_a_live_tab_and_a_missing_tree() {
             .unwrap();
     };
     let refused = async |session: &str| {
-        repo.sync_with_target(&project, session, &repo.dir)
+        repo.sync_with_target(&project, session, &repo.dir, false)
             .await
             .unwrap_err()
             .code
@@ -313,4 +313,211 @@ fn a_running_job_is_never_aged_out_and_notes_after_the_end_are_ignored() {
         &repo.integration_job(&repo.dir).unwrap(),
         json!({"running": false, "ok": false, "phase": "committing"}),
     );
+}
+
+/// ADR-0081: a tab merges what its own implementers wrote, and nothing that
+/// carries the commits of another branch.
+#[tokio::test]
+async fn only_an_implementers_own_work_is_the_tabs_to_merge() {
+    let repo = Repo::new();
+    let made = async |task: &str, session: &str| {
+        let rec = repo.create_worktree_for(&repo.dir, task, session).await;
+        let rec = rec.unwrap();
+        commit_in(text(&rec, "path"), &format!("{task}.txt"), "x\n");
+        rec
+    };
+    let asked = async |rec: &Record, session: &str| {
+        let slug = text(rec, "slug");
+        repo.merge_is_the_users(&repo.dir, slug, session).await
+    };
+    let (one, two) = (made("one", "a").await, made("two", "a").await);
+    assert_eq!(asked(&one, "a").await, None);
+    // The commits of its own other implementer are its own too.
+    git_in(
+        text(&two, "path"),
+        &["merge", "-q", "--no-edit", text(&one, "branch")],
+    );
+    assert_eq!(asked(&two, "a").await, None);
+
+    let why = asked(&one, "b").await.unwrap();
+    assert!(
+        why.contains("This tab did not make that worktree."),
+        "{why}"
+    );
+    let old = repo.create_worktree(&repo.dir, "old").await.unwrap();
+    assert!(asked(&old, "a").await.is_some(), "nobody is named");
+    assert!(
+        asked(&old, "").await.is_some(),
+        "a turn with no tab made none"
+    );
+
+    let tab = repo.tab("c", Some("other")).await;
+    commit_in(text(&tab, "path"), "c.txt", "c\n");
+    let why = asked(&tab, "c").await.unwrap();
+    assert!(why.contains("the work of a chat tab"), "{why}");
+    git_in(
+        text(&one, "path"),
+        &["merge", "-q", "--no-edit", text(&tab, "branch")],
+    );
+    let why = asked(&one, "a").await.unwrap();
+    assert!(why.contains("commits of another branch"), "{why}");
+    assert!(why.contains("It brings 3 commit(s)"), "{why}");
+    assert_eq!(repo.merge_is_the_users(&repo.dir, "none", "a").await, None);
+}
+
+/// The same by the shell: what a tree of someone else holds asks, and the
+/// user's own branches do not.
+#[tokio::test]
+async fn a_shell_command_takes_in_only_what_is_the_tabs_or_the_users() {
+    let repo = Repo::new();
+    let main = git_in(&repo.dir, &["branch", "--show-current"]);
+    let main = main.trim();
+    let other = repo.tab("other", Some("other")).await;
+    let theirs = text(&other, "branch");
+    let made = async |task: &str, session: &str| {
+        let rec = repo.create_worktree_for(&repo.dir, task, session).await;
+        let rec = rec.unwrap();
+        commit_in(text(&rec, "path"), &format!("{task}.txt"), "x\n");
+        rec
+    };
+    let (own, foreign) = (made("own", "a").await, made("foreign", "b").await);
+    let asked = async |cwd: &str, command: &str| {
+        repo.shell_merge_is_the_users(&repo.dir, cwd, command, "a")
+            .await
+    };
+    let root = repo.dir.as_str();
+    // Nothing to take in yet.
+    assert_eq!(asked(root, &format!("git merge {theirs}")).await, None);
+    commit_in(text(&other, "path"), "o1.txt", "1\n");
+    commit_in(text(&other, "path"), "o2.txt", "2\n");
+    let tip = git_in(root, &["rev-parse", theirs]);
+    let tip = tip.trim();
+    git_in(root, &["branch", "topic"]);
+    git_in(root, &["checkout", "-q", "topic"]);
+    commit_in(root, "t.txt", "t\n");
+    git_in(root, &["checkout", "-q", main]);
+    git_in(root, &["update-ref", "refs/remotes/o/topic", "topic"]);
+    git_in(root, &["tag", "kept", theirs]);
+
+    let path = text(&other, "path");
+    let foreign = text(&foreign, "branch");
+    for command in [
+        format!("git merge {theirs}"),
+        format!("git merge --squash refs/heads/{theirs}"),
+        format!("git merge {tip}"),
+        format!("git merge {}", &tip[..9]),
+        format!("git merge {theirs}~1"),
+        "git merge kept".into(),
+        format!("git merge topic {theirs}"),
+        format!("git merge {foreign}"),
+        format!("git pull . {theirs}"),
+        format!("git pull {path}"),
+        format!("git pull origin {theirs}"),
+        format!("git fetch . {theirs} && git merge FETCH_HEAD"),
+        format!("git branch new {theirs} && git merge new"),
+        format!("git rebase {theirs}"),
+        format!("git rebase --onto {theirs} HEAD"),
+        format!("git cherry-pick {tip}"),
+        format!("git cherry-pick HEAD..{theirs}"),
+        format!("git reset --hard {theirs}"),
+        "B=x; git merge \"$B\"".into(),
+        "B=x; git reset --keep \"$B\"".into(),
+        format!("git checkout -B {main} {theirs}"),
+        format!("git switch -C {main} {theirs}"),
+        format!("echo {theirs} | xargs git merge"),
+        format!("bash -c 'git merge {theirs}'"),
+    ] {
+        assert!(asked(root, &command).await.is_some(), "{command}");
+    }
+    let why = asked(root, &format!("git merge {theirs}")).await.unwrap();
+    assert!(why.contains(theirs), "{why}");
+    assert!(why.contains("2 commit(s)"), "{why}");
+    assert!(why.contains(&tip[..10]), "{why}");
+
+    for command in [
+        "git merge topic".into(),
+        "git merge o/topic".into(),
+        "git pull origin topic".into(),
+        "git rebase topic".into(),
+        "git cherry-pick topic".into(),
+        "git merge nothing-of-that-name".into(),
+        "git merge --abort".into(),
+        "git reset --hard HEAD~0".into(),
+        "git reset o1.txt".into(),
+        "git checkout -B topic o/topic".into(),
+        format!("git merge {}", text(&own, "branch")),
+        format!("git log {theirs}"),
+        format!("git diff {main}...{theirs}"),
+    ] {
+        assert_eq!(asked(root, &command).await, None, "{command}");
+    }
+
+    // A tab in its own tree takes the main line in, and nothing of another.
+    let mine = repo.tab("a", Some("mine")).await;
+    let (at, branch) = (text(&mine, "path"), text(&mine, "branch"));
+    commit_in(at, "m.txt", "m\n");
+    commit_in(root, "later.txt", "l\n");
+    assert_eq!(asked(at, &format!("git merge {main}")).await, None);
+    assert_eq!(asked(at, &format!("git rebase {main}")).await, None);
+    assert_eq!(asked(at, &format!("git merge {branch}")).await, None);
+    assert!(asked(at, &format!("git merge {theirs}")).await.is_some());
+    let into_main = format!("git -C {root} merge {branch}");
+    assert!(asked(at, &into_main).await.is_some());
+
+    // Taken in once, or on a branch of the user, it is no question any more.
+    git_in(root, &["checkout", "-q", "topic"]);
+    git_in(root, &["merge", "-q", "--no-edit", theirs]);
+    git_in(root, &["checkout", "-q", main]);
+    assert_eq!(asked(root, "git merge topic").await, None);
+    git_in(root, &["merge", "-q", "--no-edit", "topic"]);
+    assert_eq!(asked(root, &format!("git merge {theirs}")).await, None);
+    let none = tempfile::tempdir().unwrap();
+    let none = none.path().to_str().unwrap();
+    assert_eq!(asked(none, "git merge x").await, None);
+}
+
+/// A program that only the repository names is not run to look ahead.
+#[tokio::test]
+async fn the_preview_says_when_the_project_has_its_own_merge_program() {
+    let repo = Repo::new();
+    repo.commit(".gitattributes", "*.lock merge=own\nold.txt merge=text\n");
+    repo.commit("gen.lock", "base\n");
+    repo.commit("a.ts", "base\n");
+    let a = repo.tab("sa", Some("one")).await;
+    commit_in(text(&a, "path"), "gen.lock", "from a\n");
+    commit_in(text(&a, "path"), "a.ts", "from a\n");
+    repo.commit("gen.lock", "from main\n");
+    repo.commit("a.ts", "from main\n");
+    repo.close("sa");
+    let look = async || {
+        let preview = repo.preview_integration(&repo.dir, None, false).await;
+        preview.unwrap()["rows"][0].clone()
+    };
+    let both = json!({"verdict": "conflict", "conflicts": ["a.ts", "gen.lock"]});
+    // Named in the attributes, and no configuration gives a program.
+    let row = look().await;
+    has(&row, both.clone());
+    assert_eq!(row.get("mergeNote"), None, "{row}");
+    repo.git(&["config", "merge.own.driver", "cat %B >> %A"]);
+    let row = look().await;
+    has(&row, both.clone());
+    let note = row["mergeNote"].as_str().unwrap();
+    assert!(
+        note.starts_with("This project merges gen.lock with its own program"),
+        "{note}"
+    );
+    assert!(note.contains("may go differently"), "{note}");
+    // For every file that names none.
+    repo.git(&["config", "merge.default", "own"]);
+    let note = look().await["mergeNote"].as_str().unwrap().to_string();
+    assert!(note.contains("a.ts, gen.lock"), "{note}");
+    // The user's own program runs, here and in the real merge.
+    repo.git(&["config", "--unset", "merge.default"]);
+    let own = "[merge \"own\"]\n\tdriver = cat %B >> %A\n";
+    fs::write(repo.users_config(), own).unwrap();
+    // Another text, so that the settings are read anew.
+    repo.git(&["config", "core.abbrev", "12"]);
+    let row = look().await;
+    has(&row, json!({"verdict": "conflict", "conflicts": ["a.ts"]}));
+    assert_eq!(row.get("mergeNote"), None, "{row}");
 }

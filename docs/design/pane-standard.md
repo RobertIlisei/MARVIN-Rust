@@ -1,48 +1,16 @@
 # The pane standard
 
-*One standard for every side pane and panel. Written 2026-11-25; enforced by the
-kit (`macos/MARVIN/Pane*.swift`), by the rules in `macos/MARVINLogic/`, and by
-two source scans in `MARVINTests`. Builds on
-[ADR-0114](../decisions/0114-one-vocabulary-for-the-left-pane.md).*
+One standard for every side pane and panel. The kit (`macos/MARVIN/Pane*.swift`)
+carries it, the rules in `macos/MARVINLogic/` decide it, and two source scans in
+`MARVINTests` hold it. It builds on
+[ADR-0114](../decisions/0114-one-vocabulary-for-the-left-pane.md).
 
-The owner's review (2026-11-24): *"we are not using a standard, each thing has
-its own design, which is confusing."* A person who has learned one pane has to
-have learned them all. This document is what they learn, the inventory that
-shows how far the panes drifted, and the kit that makes the right thing the
-short thing to write.
+## 1. Why there is one
 
-## 1. What was measured
-
-Every pane and panel, 2026-11-25, before this work. "Private" means a header,
-row or section-header view the pane defines itself instead of the kit's.
-"Below 11 pt" counts `.font(.system(size: <11))` on text and the 10 pt text
-styles (`.caption`, `.caption2`, `.footnote` are all 10 pt on macOS).
-
-| Surface | File | Kit used | Private chrome | Below 11 pt | Sizes in use (pt) |
-|---|---|---|---|---|---|
-| Files | `FileTreeView` | header, empty, loading, icon button, notice | `FileTreeRow` | 7 | 10, 10.5, 11 |
-| Search | `FindInFilesView` | empty | `matchRow` | 15 | 8, 9, 10, 11, 12 |
-| Source control | `SourceControlView` | header, group header, empty, loading, icon button | 8 (`worktreeRow`, `repoHeaderRow`, `panelHeader`, `SourceControlRow`, …) | 34 | 7 to 15, nine sizes |
-| Sessions | `SessionsPane` | header, group header, empty, icon button, notice | `sessionRow`, `sectionHeader`, `header`, `integrateRow` | 8 | 9, 10, 11, 12 |
-| Skills | `SkillsPane` | header, group header, empty, loading, toggle, notice | `discoveredRow`, `suggestionRow`, a private `sectionHeader` | 36 | 9 to 12 |
-| Plugins | `PluginsPane` | group header, empty, toggle, notice | `pluginRow`, `catalogRow`, a hand-drawn header | 21 | 8 to 12 |
-| Practice | `PracticePane` | header, empty, notice | `findingRow`, `ruleRow`, `howRow`, a `header` | 67 | 9 to 11 |
-| Supervisor workspace | `SupervisorWorkspaceView` | group header, icon button, notice | `SupervisorWorkspaceHeader`, rows | 12 | 8 to 12 |
-| Supervisor (rows, inbox, queue, merge) | `SupervisorViews`, `SupervisorInboxViews`, `SupervisorQueueViews`, `SupervisorMergeViews` | `paneRow`, group header, toggle, notice | `SupervisorInboxRow`, `entryRow`, `capRow`, `branchRow`, … | 21 / 31 / 14 / 12 | 8 to 12 |
-| Backlog panel | `BacklogPanel` | none | `groupHeader`, `header`, `row`, `metaRow` | 26 | 9, 10, 12 |
-| Plans panel | `PlansPanel`, `PlanCardView` | none | `header`, `planRow`, `stepRow` | 8 / 2 | 9 to 12 |
-| Project tools | `ProjectToolsPanel` | none | none | 10 | 8 to 11 |
-| Diagnostics | `DiagnosticsPanelView` | none | `header`, `fileHeader`, `row` | 13 | 8 to 26 |
-| To-do strip | `TodoListView` | none | `row` | 8 | 9, 10, 11 |
-| Terminal / Preview / Graph | `TerminalPaneView`, `PreviewPaneView`, `GraphPaneView` | none | a header each (Terminal, Graph) | 6 / 2 / 0 | 8 to 13 |
-
-What this adds up to: five section-header shapes, five icon-button styles,
-three registers of empty text, a group header that could not be collapsed
-anywhere but one place, rows with up to four visible buttons in 9.5 pt grey, and
-type from 7 pt to 15 pt with no scale behind it. After this work Skills,
-Plugins and Practice are at **zero** private chrome and **zero** text below 11 pt
-(before: 36, 21 and 67). The scans below keep them there, and keep every file
-that has not moved yet on a visible, named allowlist.
+A person who has learned one pane should have learned them all. The kit makes
+the right thing the short thing to write. Skills, Plugins and Practice are built
+from it entirely. Panes that still draw some of their own rows or headers are on
+a named allowlist (§4), and the list only gets shorter.
 
 ## 2. The standard
 
@@ -75,7 +43,7 @@ here, how do I get out*) is answered by the same four places in every pane.
 | **Is** | Title (uppercase 11 pt semibold, or the project name at 12 pt), an optional count (`count:`), an optional one-phrase subtitle ("ran 2h ago"), and **at most two trailing actions**: the one verb the pane exists for, and a `PaneOverflowMenu` for everything else. Search sits directly under it. |
 | **Convention** | A toolbar holds the primary verb and an overflow; the rest is in a menu (Finder, Mail, Xcode). Hierarchy: the most important thing is the most obvious. |
 | **Do** | Skills: `SKILLS 46   [Add…] […]`. Check for updates and Reload are in the menu. |
-| **Do not** | Practice's old header: five buttons, three with labels, so *Run now* rendered as *Run no…*. |
+| **Do not** | Five buttons, three with labels: at sidebar width *Run now* becomes *Run no…*. |
 | **Kit** | `PaneHeader(title:symbol:uppercase:subtitle:count:trailing:)`, `PaneActionButton`, `PaneOverflowMenu`. |
 
 ### 2.3 Group header
@@ -85,7 +53,7 @@ here, how do I get out*) is answered by the same four places in every pane.
 | **Is** | Disclosure chevron, label (11 pt semibold, muted, not uppercase: the pane title is the uppercase line), a count capsule (tinted: orange for "needs attention", accent for an update; hidden at zero), and **at most one bulk action** on the right ("Update all (3)", "Discover"). Click, Space or Return opens and closes it. The choice is remembered per pane and per group. A filter that is active shows its matches even in a closed group. |
 | **Convention** | Source lists and disclosure groups (Finder sidebar, Xcode navigator): disclosure is how a long list is made short; the state is remembered across launches. Agency: the person decides what is in the way. |
 | **Do** | Skills opens with *Off in this project (25)* closed: 46 skills read as 20 rows. |
-| **Do not** | Sessions' "Finished" list: forty rows, no way to minimise them (the owner's first complaint). A paragraph under every header explaining the group: it is the header's tooltip (`help:`). |
+| **Do not** | A list of forty finished sessions with no way to fold it. A paragraph under every header explaining the group: it is the header's tooltip (`help:`). |
 | **Kit** | `PaneGroup(store:id:title:count:tint:help:startsCollapsed:filterActive:trailing:content:)`, `PaneCollapseStore(pane:)`, `PaneSectionHeader` (the header alone, with `onToggle`). |
 
 A group with nothing in it is **not drawn**; a group with a reason to exist
@@ -104,7 +72,7 @@ a height transition inside a mounted pane slot re-lays out the whole sidebar
 |---|---|
 | **Leading** | A glyph that says what the row *is* (a shape, never colour alone). One width, so titles align down a group. |
 | **Title** | One line, 12 pt, truncated in the middle. An identifier (skill, plugin, rule id) is monospaced. |
-| **Secondary** | **One** line, 11 pt, muted, truncated at the tail. What would be a second and third line is a *detail*: shown under the row when it is selected. A missing description is a dim, italic "No description", never a blank and never a stray ">" (the YAML marker the sidecar once passed through). |
+| **Secondary** | **One** line, 11 pt, muted, truncated at the tail. What would be a second and third line is a *detail*: shown under the row when it is selected. A missing description is a dim, italic "No description", never a blank and never a stray ">" (a YAML marker that slipped through). |
 | **Trailing state** | State as **text**, with a glyph when it is a warning or an error ("⚠ Not loaded", "✓ Updated"). If it does not fit, the text goes and the glyph stays. Colour only agrees with the words. |
 | **Action** | **At most one visible**: the first `.primary` item, which is the point of the row ("Update", "Approve", "Install"). A destructive verb is **never** visible. Everything else is in the "…" menu, which is also the context menu: right-click and the ellipsis offer one list. |
 | **Busy** | A spinner takes the action's place while its work runs. |
@@ -114,7 +82,7 @@ detail on the right, controls on hover. Consistency: things that look the same
 behave the same and live in the same place.
 **Do**: Practice findings: `ship.unreviewed … ⚑ High priority · 3 sessions ·
 10 % of sessions   [Approve]  […]`, with Fixed in MARVIN, Draft, Dismiss and
-the tier choices in the menu. **Do not**: the old card with four small grey
+the tier choices in the menu. **Do not**: a card with four small grey
 buttons and a bare `0.67 / 1.00`.
 
 Kit: `PaneListRow(rowID:title:titleIsIdentifier:leading:secondary:secondaryStyle:trailingText:trailingSymbol:trailingTint:trailingHelp:selected:busy:items:menuLabel:onSelect:showsDetail:detail:)`,
@@ -177,8 +145,8 @@ because the failure is the message that has to be read. One verb at most
 
 Glyphs (a chevron, a status symbol) are not text and are not on the scale. The
 values are `PaneTypeScale` in `MARVINLogic`; a test holds every token to the
-floor. Since [ADR-0149](../decisions/0149-the-ui-standard-after-the-2026-12-overhaul.md)
-the floor is app-wide (the rail's count badge included) and these tokens sit on
+floor. The floor is app-wide
+([ADR-0149](../decisions/0149-ui-standard.md)) (the rail's count badge included) and these tokens sit on
 the one scale in `MarvinFont`; colours are the `MarvinTheme` tokens, not
 `.secondary` or `.tertiary`.
 
@@ -187,8 +155,7 @@ the one scale in `MarvinFont`; colours are the `MarvinTheme` tokens, not
 `PaneSpace`: `hairline 2`, `tight 4`, `compact 6`, `standard 8`, **`gutter 10`**,
 `section 12`, `roomy 16`; rows are at least 26 pt tall (a pointer target with one
 line of text); the overflow button is 24 × 24. The gutter is the left and right
-edge of the header, the group header and the row, so they line up. It is 10 and
-not 12 because it was already 10 in the header, the rows and the file tree.
+edge of the header, the group header and the row, so they line up.
 
 ### 2.10 Keyboard
 
@@ -215,10 +182,6 @@ the words and the glyph, never in colour alone. A row's text is one element
 Reduced motion drops the scale on press and keeps the colour change.
 
 ### 2.12 Height: the last open flexible section fills the pane
-
-The owner, 25.11: *"the history seems to be cut if the other menu is minimised."*
-Source Control drew its commit graph at a fixed 200 pt. With a clean tree and
-Stashes folded, 500 pt of grey sat under a graph that was cut mid-row.
 
 **The rule: the last open flexible section fills the pane; no fixed-height band
 leaves empty space under it.** A band that scrolls is never given a literal
@@ -269,10 +232,8 @@ it is not plain open: "In progress · tab: fix-it", "Blocked · waits on the law
 ### 2.14 A library: installed things, their updates, and more of them
 
 Skills and Plugins draw through `PaneLibrary` and hold no list of their own (a
-test checks it). The layout replaced two lists that mixed six kinds of group in
-one scroll and put a button on nearly every row. At 1,240 pt, half of a large
-window, those rows had their switch at the far left and their buttons some 900 pt
-away at the far right.
+test checks it). The layout keeps state, work and catalogue apart, and keeps a
+row's controls near its name in a wide window.
 
 | Rule | |
 |---|---|
@@ -284,14 +245,13 @@ away at the far right.
 | **One column below** | The detail covers the list, which stays mounted, so Back finds it scrolled and selected as it was. |
 | **Keys** | As in 2.10. Return opens a row; on one that is open it presses the detail's main button. Space moves the switch in Installed. Esc goes back, then clears the filter, then the selection. |
 | **Updates when empty** | "Not checked yet" is not "up to date", and neither is "nothing has a source": three texts. |
+| **What waits** | "Ready to update" leads; a row there says from, to, and what deserves a look. What's New is its main button: an update is read before it is installed. "Update All" counts only the rows that need no look. "Sources to confirm" holds proposals. A source that does not answer is a muted line in a closed group, without a mark. |
+| **On the rail** | The number of waiting updates, in the colour of news. No other state of the library is counted there. |
 
 The width comes from one `GeometryReader` at the root of the pane, which writes no
 state (ADR-0062) and asks for no width (ADR-0114).
 
 ## 3. The kit on one screen
-
-Existing components keep their signatures; everything below was added with
-defaults, so a branch written against the earlier kit still compiles.
 
 ```swift
 // Tokens
@@ -390,11 +350,9 @@ A "pane file" is `Pane*.swift` (the kit: scanned for size only), `*Pane.swift`,
 `*Panel.swift`, `*PaneView.swift`, `*PanelView.swift`, and a short named list. A
 new `FooPane.swift` is scanned the day it appears.
 
-`PaneSourceScan.migrating` is the allowlist: each file with who is moving it.
-It starts with the panes not yet on the kit (Sessions, Backlog, Plans, Plan
-card, Source control: one agent each on 2026-11-25; the rest *unassigned*, from
-the inventory above). **Entries leave as those branches merge; nothing joins
-it.** Migrated files are asserted off the list by name.
+`PaneSourceScan.migrating` is the allowlist: the files that are not on the kit
+yet. **Entries leave; nothing joins it.** Files that left are asserted off the
+list by name.
 
 ## 5. How a pane moves onto the standard
 
@@ -402,7 +360,7 @@ it.** Migrated files are asserted off the list by name.
 2. Replace each section with a `PaneGroup`; move the explaining paragraph into
    its `help:`.
 3. Replace each row with `PaneListRow` and a list of `PaneRowItem`s (one
-   `.primary`); anything a row used to show as a second or third line becomes its
+   `.primary`); a second or third line becomes its
    `detail`.
 4. Replace empty, loading and error text with `PaneEmptyState`.
 5. Put `PaneScrollList` around the rows and feed it the visible ids.
@@ -412,12 +370,8 @@ it.** Migrated files are asserted off the list by name.
 
 ## 6. Known gaps, on purpose
 
-- `InlineActionChip.swift` still draws its label at 10 / 10.5 pt. `PaneActionButton`
-  sets the label at 11 pt on top of it; folding the two (one style, 11 pt) is a
-  one-line change in a file other panes are editing today, so it waits.
-- Keyboard behaviour is tested as logic (`PaneKeyNav`, `PaneTypeAhead`) and
-  rendered; it has **not** been driven by a person in the running app, which this
-  work was not allowed to touch. Verify arrows, Return, Space, Esc and type-ahead
-  in a live Skills pane before relying on it.
+- Keyboard behaviour is tested as logic (`PaneKeyNav`, `PaneTypeAhead`), not in
+  the running app. After a change, try arrows, Return, Space, Esc and type-ahead
+  in a live Skills pane.
 - Group disclosure persists in `UserDefaults` under `marvin.pane.<pane>.collapsedGroups`.
   Two windows share it; that is the intended behaviour, not a bug.

@@ -474,7 +474,29 @@ struct Places<'a> {
     work: usize,
 }
 
-impl Places<'_> {
+impl<'a> Places<'a> {
+    fn of(read: &'a Reading) -> Self {
+        Places {
+            values: &read.values,
+            out: Vec::new(),
+            work: 0,
+        }
+    }
+
+    fn add_words(&mut self, c: &ShellCommand, here: PathAt) -> Result<(), Unreadable> {
+        let moves = c.tool == "cd" || c.tool == "pushd";
+        let args: &[String] = if c.tool == "echo" || c.tool == "printf" {
+            &[]
+        } else {
+            &c.args
+        };
+        for w in args.iter().chain(&c.reads).chain(&c.writes) {
+            let w = if w == "-" && moves { "$OLDPWD" } else { w };
+            self.add(w, here, moves)?;
+        }
+        Ok(())
+    }
+
     fn add(&mut self, raw: &str, here: PathAt, folder: bool) -> Result<(), Unreadable> {
         let all = spellings(raw, self.values, &mut self.work)?;
         let all: Vec<Option<&HashMap<String, String>>> = match &all {
@@ -532,28 +554,31 @@ impl Places<'_> {
     }
 }
 
+/// Asks `each` about every simple command, with the places its words name.
+/// `echo` and `printf` only print theirs.
+pub(crate) fn each_command(
+    command: &str,
+    at: PathAt,
+    mut each: impl FnMut(&ShellCommand, &[ShellPlace]),
+) -> Result<(), Unreadable> {
+    let read = reading(command, at)?;
+    let mut places = Places::of(&read);
+    for c in &read.commands {
+        let from = places.out.len();
+        places.add_words(c, read.here(at.home, c))?;
+        each(c, &places.out[from..]);
+    }
+    Ok(())
+}
+
 /// Every place the command itself names: its words, the values it gives
 /// variables and loops, and the readable start of a word that goes on into
-/// something unreadable. `echo` and `printf` only print theirs.
+/// something unreadable.
 pub fn shell_places(command: &str, at: PathAt) -> Result<Vec<ShellPlace>, Unreadable> {
     let read = reading(command, at)?;
-    let mut places = Places {
-        values: &read.values,
-        out: Vec::new(),
-        work: 0,
-    };
+    let mut places = Places::of(&read);
     for c in &read.commands {
-        let here = read.here(at.home, c);
-        let moves = c.tool == "cd" || c.tool == "pushd";
-        let args: &[String] = if c.tool == "echo" || c.tool == "printf" {
-            &[]
-        } else {
-            &c.args
-        };
-        for w in args.iter().chain(&c.reads).chain(&c.writes) {
-            let w = if w == "-" && moves { "$OLDPWD" } else { w };
-            places.add(w, here, moves)?;
-        }
+        places.add_words(c, read.here(at.home, c))?;
     }
     if let Some(first) = read.commands.first() {
         let from = PathAt {

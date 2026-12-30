@@ -44,6 +44,28 @@ fn index(
     }
 }
 
+/// The tag of a framework carries its main version, and the table names none.
+#[test]
+fn a_framework_is_recommended_for_in_any_version() {
+    let f = Fixture::new();
+    for (name, version, wanted) in [
+        ("react", "^19.0.0", true),
+        ("next", "15.1.0", true),
+        ("vite", "latest", true),
+        ("react-native", "0.80.0", false),
+    ] {
+        let wd = f.project(name);
+        let package = json!({"dependencies": {name: version}}).to_string();
+        write(&wd.join("package.json"), &package);
+        let index = build_index(&f.ctx(), &wd).unwrap();
+        let found = index
+            .suggestions
+            .iter()
+            .any(|s| s.name == "frontend-design");
+        assert_eq!(found, wanted, "{name} in {:?}", index.tags);
+    }
+}
+
 fn has(list: &[String], name: &str) -> bool {
     list.iter().any(|n| n == name)
 }
@@ -296,6 +318,35 @@ fn names_a_skill_after_its_folder() {
     assert_eq!(skills[0].name, "real-dir");
     let (blocked, reason) = skills[0].load_issue.clone().unwrap();
     assert!(!blocked && reason.contains("real-dir"));
+}
+
+/// The program loads a skill of the user's without a description too, so it
+/// stays active. But the model then has only its first line to go by.
+#[test]
+fn a_user_skill_that_says_too_little_carries_a_note() {
+    let f = Fixture::new();
+    let wd = f.project("p");
+    for (name, body) in [
+        ("plain", "# Skill: plain\n\nssh prod\n"),
+        ("no-desc", "---\nname: no-desc\n---\n\nbody\n"),
+        ("no-name", "---\nname:\ndescription: d\n---\n\nbody\n"),
+        ("good", "---\nname: good\ndescription: d\n---\n\nbody\n"),
+    ] {
+        let file = f.home.join(".claude/skills").join(name).join("SKILL.md");
+        write(&file, body);
+    }
+    let index = build_index(&f.ctx(), &wd).unwrap();
+    let note = |name: &str| {
+        let skill = index.user_global.iter().find(|s| s.name == name);
+        skill.unwrap_or_else(|| panic!("{name}")).load_issue.clone()
+    };
+    let (blocked, why) = note("plain").expect("a note");
+    assert!(!blocked && why.contains("frontmatter"), "{why}");
+    let (blocked, why) = note("no-desc").expect("a note");
+    assert!(!blocked && why.contains("description"), "{why}");
+    assert_eq!((note("good"), note("no-name")), (None, None));
+    let chosen = ["plain".to_string()];
+    assert!(has(&select_active(&index, Some(&chosen)), "plain"));
 }
 
 #[test]

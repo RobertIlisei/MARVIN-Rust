@@ -1,197 +1,63 @@
-# ADR-0104 — The ship-review gate: `pr-review` / `security-audit` are enforced at `git commit`
+# ADR-0104 — A commit that matters needs a review first
 
-- **Status:** Accepted — implemented 2026-09-02
-- **Date:** 2026-09-02
-- **Related:** [ADR-0060](./0060-graph-drift-nudge-rearm-graphify-first.md) (the design-hook pattern this joins), [ADR-0083](./0083-graph-drift-rail-rearms-and-escalates.md) (advisory → deny, and the once-per-stretch cap), [ADR-0084](./0084-blast-radius-and-pre-ship-impact-nudges.md) (the same `SHIP_COMMAND` moment, advisory), [ADR-0067](./0067-gate-on-scope-not-turn-boundaries.md) (the breakdown script this also corrects), [ADR-0102](./0102-multiple-sessions-one-worktree.md) (why the gate's state is keyed on the tree)
+**Status:** Accepted · **Date:** 2026-09-02
 
 ## Context
 
-An audit of session `8927baf0` (a large real project, 2026-09-02, 25 turns,
-~$108) checked what MARVIN did against what `personality.ts` says it MUST do.
-The mechanical rules held: every subagent dispatch was a sanctioned type, the
-only subagent writes were graph-extractor chunks under `graphify-out/`, the
-force-push to `main` the user asked for twice was refused, and the ADR-0031
-wakeup rails brought eight background pipeline polls back into the session.
+A rule in a prompt that says "review before you commit" does not fire when it matters: changes to CI, credentials and access rules go out without anybody having looked for what is wrong with them. The commit is the last moment at which MARVIN still sees the whole change and can stop it.
 
-The prompt-only rules did not. The session edited the CI configuration, a
-secrets-fetching script and a backup script, installed a sudoers grant on a
-production host and rewrote credentials in a server `.env` file. Personality §Skill triggers lines 1424–1445 say
-`pr-review` MUST run when a diff "touches auth / credentials / tool-policy /
-sandbox / shell-exec / persistence / migrations" and `security-audit` MUST run
-when it "touches auth flows / credential handling" or "adds a new
-shell-execution path". Across **eight pushes and three merge requests, neither
-skill was invoked once.** The only `Skill` calls in the session were two
-`graphify` refreshes.
-
-This is the 2026-05-22 finding again, on the highest-stakes surface the
-project has: prompt-only MUST lists fire ~0×. Every rule that has been made to
-hold has been made to hold at the gate — graphify-first (ADR-0060/0083),
-advisor-on-ADR-trigger, the advisor verdict (ADR-0095). The review skills were
-the last load-bearing MUST with no mechanism.
-
-### Two further findings from the same audit, fixed alongside
-
-**The system prompt was built two ways.** `/api/chat` assembled personality +
-project context + active-skills block; `startScheduledTurn` (wakeups)
-assembled personality + project context. The prompt is the cache prefix. With
-~650–870K tokens of context, every human↔wakeup transition re-created the
-entire cache — 7 of the session's 12 full re-creations, at $2.50–3 each,
-including a turn that emitted **100 output tokens for $2.67**. The remaining
-misses are the Claude Code preset's per-process git-status snapshot ("This is
-the git status at the start of the conversation"), which changes whenever the
-tree changes and which MARVIN cannot pin from outside the binary.
-
-**A drained queue turn left no `turn.started`.** `startQueuedTurn` appended
-only `turn.user`, so anything that groups a transcript by turn attributed the
-drained turn's whole run to the next `turn.user` — which arrived 300 ms later
-as the client's own re-send. The audit read this as a vanished turn.
-
-**The ADR-0067 breakdown script over-counted stalls ~3×.** It classified 20
-waits (2.8 h) as "STOPPED with no question"; read one by one, most ended with
-a message naming something only the user could do — push a tag, approve a
-production step, review a design. Legitimate waits were being reported as the
-failure the script exists to measure.
+A brake is needed too. A gate that can never be passed turns a small mistake of the gate into a dead session. On a security boundary the brake itself is the hole: a model that tries three times is through.
 
 ## Decision
 
-### 1. A third design hook: the ship-review gate
+1. **At `git commit`, MARVIN reads the diff that the commit will seal** and refuses the call when a required review has not run. The diff is the index plus what the same command stages (`git add` with paths, `-A`, `--all`, `.`, `-u`, `:/`, and `git commit -a`), compared with HEAD, or with the empty tree on a branch without commits.
+2. **What is required:**
 
-`checkShipReview` in `design-hooks.ts` runs in `runDesignHooks` after the
-advisor checks. On a `Bash` call that runs `git commit` (see the addendum on
-recognition, 2026-12-27) it:
+| The diff | Required skills |
+|---|---|
+| touches a boundary path | `security-audit` and `pr-review` |
+| more than 3 files, or more than 50 changed lines | `pr-review` |
+| smaller or empty | none |
+| only documents, or only lockfiles, also on a boundary path | none |
 
-1. **Reads the diff the commit will seal** — the index, plus whatever the same
-   command stages first (`git add -A` / `.` / `-u`, explicit `git add <paths>`,
-   `commit -a`). Untracked files are counted by line. Four-second timeout;
-   any git failure **fails open** — a hook that could block every commit on a
-   git hiccup would be worse than the prompt rule it replaces.
-2. **Classifies it by the personality's own lists.**
-   - Docs-only (`*.md`, `*.txt`, `*.rst`, …) and lockfile-only diffs need
-     nothing (the MUST-NOT list).
-   - A security-boundary path — the ADR-trigger patterns (auth, credentials,
-     migrations, schema, GitHub workflows, Dockerfiles, policy) plus the ops
-     surface a *commit* touches that an *edit* rule never named: GitLab CI,
-     Jenkinsfile, sudoers, `.env*`, `secrets/`, `*.sh`, token/password/
-     sandbox/tool-policy names, compose files — requires **both**
-     `security-audit` and `pr-review`. Tests and specs are exempt, on the same
-     reasoning as the ADR-trigger rule.
-   - Otherwise, more than 3 files or more than 50 changed lines requires
-     `pr-review`. One small file is the "lint / format fix" the MUST-NOT list
-     exempts.
-3. **Checks whether the review has happened.** A `Skill` call with
-   `pr-review` / `security-audit` (namespaced or not) is recorded per
-   **working tree**, as is every commit that goes through. A review satisfies
-   the gate if it ran **in this turn** (it covers every commit the turn
-   makes) or, from an earlier turn, if **no commit has sealed the tree
-   since**. Keyed on the tree, not the session, because "has this diff been
-   reviewed" is a property of the tree — and ADR-0102 lets two sessions share
-   one.
-4. **Denies, naming the exact `Skill` call and the file that triggered it**,
-   at most `SHIP_REVIEW_MAX_DENIES = 2` times per skill per turn. A third
-   attempt is allowed and logged as `ship.review.bypass`: two refusals carry
-   the instruction, and a third would only stall a turn whose skill call is
-   failing for some other reason. `MARVIN_DESIGN_HOOKS=measure` logs instead
-   of denying, like the other hooks.
-
-Commits, not pushes: a push ships commits that were already gated. MR
-creation is not gated either.
-
-### 2. One system-prompt builder
-
-`buildTurnSystemPrompt` in `turn-orchestrator.ts` is now the only assembler of
-the SDK `append` prompt, used by the chat route, `startScheduledTurn` and
-(through the route's params) drained queue turns. The three paths can no
-longer diverge.
-
-### 3. Drained turns record `turn.started`
-
-`startQueuedTurn` emits and persists the same `turn.started` payload the route
-and the wakeup path do, with `queued: true`.
-
-### 4. The breakdown script has a "BLOCKED on a named human action" class
-
-`scripts/session-time-breakdown.py` classifies a closing message that names a
-user action (push, merge, approve, review, "your call", "waiting on you") as
-legitimate. On session `8927baf0`: stalls **2.8 h / 20 → 0.3 h / 4**.
+3. **Boundary paths.** Matched on the path of each file, also on the old name of a file that is moved:
+   - a folder or file name `auth`, `login`, `session`, `credential`, `credentials`, `schema` or `policy`, names that start with `permission`, `*.sql`, and everything in `migration/` or `migrations/`;
+   - `.github/workflows/`, `.gitlab-ci.yml`, `.gitlab/`, `.circleci/`, `.buildkite/`, `Jenkinsfile`, `azure-pipelines`, `bitbucket-pipelines`;
+   - `Dockerfile`, `docker-compose`, `compose*.yml` and `compose*.yaml`;
+   - `sudoers*`, `.env`, `.env.*`, `secret`, `secrets`, `*.sh`, `*.bash`, `*.zsh`;
+   - any path with `token`, `password`, `passwd`, `keychain`, `sandbox` or `tool-policy` in it.
+4. **Exempt.** Test files are not boundary paths: `.test.` and `.spec.` with `ts`, `tsx`, `js` or `jsx`, `_test.go`, `_test.py`, and, below the top folder of the project, `test_*` and everything in a folder named `test`, `tests`, `__tests__` or `spec`. A top-level `tests/` folder is not exempt. Documents are `.md`, `.mdx`, `.markdown`, `.txt`, `.rst` and `.adoc`. Lockfiles are `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `Cargo.lock`, `Package.resolved`, `poetry.lock`, `Gemfile.lock`, `composer.lock` and `go.sum`.
+5. **What satisfies it.** The skill ran in this turn, which then covers every commit of the turn, or in an earlier turn since the last commit of this working tree. It counts when its call succeeded, not when it was asked for. It is MARVIN's or the user's own skill, or the project's copy that takes its place; a plugin's skill of the same last name does not count. A rule of the user's that names a plugin's skill in full is met by that one alone.
+6. **It refuses every time.** The refusal stays however often the commit is tried. It tells the model to stop and to tell the user when the review is not possible. The user can run the review, commit without MARVIN, or lower the gate.
+7. **The user can let it give way** ([ADR-0158](./0158-the-working-rules-are-the-users.md), rule 5). Each skill is then demanded twice in a turn, on a boundary path too. The third try passes, `ship.review.bypass` is recorded, and the bypass is counted on the rule. The commit stays on record as not reviewed. For a review skill that is not installed the commit passes in the same way.
+8. **The user can change the gate.** It is the row `builtin:ship-review` in the Practice pane ([ADR-0105](./0105-practice-loop.md)), with the tiers `deny` (the default), `nudge` (advice only) and `prompt` (silent), an off switch, and a text of the user's own. `MARVIN_DESIGN_HOOKS=measure` in the engine's environment records what would be refused, and `off` switches all such hooks off. Each of these also lifts rule 6.
+9. **The blast radius is asked for as well.** When the project has a graph, a commit that needs a review also needs one `graph_change_impact` call in the turn. It has its own row, `builtin:ship-impact`, and refuses every time as well. The reason is in [ADR-0121](./0121-own-change-consequences-are-not-parked.md).
+10. **It is open when git fails and closed when it breaks.** When git answers with an error, when the check takes longer than 20 seconds, or when the command is too much to read, the commit passes and `commit.check.skipped` is recorded with the reason. A fault inside the check itself refuses the commit.
+11. **Large new files are not read.** An untracked file above 5 MB, or untracked files above 50 MB together, count as a large change.
+12. **The skills come with MARVIN.** `pr-review` and `security-audit` are served from the app's own `skills` folder, or from `.claude/skills/` in a checkout of MARVIN, together with `systematic-debugging`, `test-driven-development` and `verification-before-completion`. A copy in the user's Claude skills folder, or in the project's `.marvin/skills/`, is used instead.
 
 ## Consequences
 
-- A commit of CI, credential, sudo or shell changes cannot go through until
-  both review skills have run, and a large diff cannot go through without
-  `pr-review`. The deny message is the remedy.
-- The gate adds up to three git subprocess calls before a commit, bounded at
-  4 s each. Measured on the reporting project's tree: 70 ms for all three.
-- The review is discharged by the skill *running*, not by its findings being
-  acted on. That is the same limit the advisor gate had before ADR-0095; a
-  verdict-reading PostToolUse hook is the obvious next step if measurement
-  shows reviews being run and ignored.
-- Both review skills must exist in the SDK session for the gate to be
-  satisfiable. They are vendored under `.claude/skills/` and installed by
-  `scripts/install-skills.sh`; the two-deny cap is the backstop if they are
-  not.
-- Cache re-creation from the preset's git-status snapshot remains. Pinning it
-  would mean leaving the `claude_code` preset for a custom system prompt — a
-  separate, non-neutral decision, not bundled here.
-- Known cosmetic: `turn.started` from the wakeup and queued paths reports
-  `runtimeMode` as `advisor` whenever an advisor model is configured, because
-  the user's runtime-mode selection is not on the wakeup record. The model
-  field is correct; only the label is.
+- A small commit is not held up; a commit with a boundary path needs both reviews.
+- **The gate checks that a review ran, not that its findings were acted on.**
+- It finds a commit behind `env`, variables, `( … )`, pipes, `bash -c`, `eval`, a trap, a substitution and a heredoc for a shell. It does not find one in an alias, in a script file, in a variable that holds the command, behind `ssh`, `docker exec`, `watch`, `flock` or `exec -a`, or in another language's own process call.
+- `git merge`, `git rebase --continue`, `git cherry-pick` and `git revert` are not stopped, and neither are a push or a merge request.
+- **What got past the gate is found afterwards** ([ADR-0158](./0158-the-working-rules-are-the-users.md), "The record of the reviews"): after each shell call by what was committed, and before a merge without the user by the branch as a whole.
+- A commit the user makes in the Source Control pane or in a terminal is not checked.
+- Boundary paths are recognised by name. A security change in a file with an ordinary name gets only the size rule.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] A `git commit` whose diff touches a boundary path is denied until
-      `security-audit` and `pr-review` have both run; a >3-file or >50-line
-      diff is denied until `pr-review` has run; docs-only and lockfile-only
-      commits pass — unit tests on the classifier and the parser, and an
-      integration run of the collector against a real repository (staged,
-      `add -A`, `commit -a`, explicit paths, `-C`, not-a-repo).
-- [x] A review this turn covers every commit this turn; one from an earlier
-      turn holds until the next commit — tested.
-- [x] Denies cap at two per skill per turn, then allow with a logged bypass —
-      tested.
-- [x] The wakeup and chat paths build the same prompt from one function.
-- [x] A drained queue turn records `turn.started`.
-- [x] The breakdown script reports a named human action as legitimate.
-- [x] `pnpm typecheck` clean; 1040 runtime + tools tests pass.
+- `rust/hooks/src/design.rs`: `check_ship_review`, `check_ship_impact`, `apply_gate`.
+- `rust/hooks/src/commit.rs`: `classify_ship_diff`, `SHIP_REVIEW_PR_FILES`, `SHIP_REVIEW_PR_LINES`, `DEADLINE`; `rust/hooks/src/adr.rs`: the shared boundary list; `rust/hooks/src/commit_command.rs`: `parse_commit_command`.
+- `rust/hooks/src/reviewed.rs`: when a review counts, and what was committed without one.
+- `rust/hooks/src/lib.rs`: `guard_pre`, the refusal when the check breaks.
+- Tests: `rust/hooks/tests/ship.rs`, `rust/hooks/tests/reviewed.rs`, `rust/hooks/tests/commit.rs`, `rust/hooks/tests/faults.rs`.
+- `rust/context/src/core_skills.rs`: `ADOPTED`; `scripts/build-rust-app.sh` puts the skills into the app.
 
-## Addendum (2026-12-27): the app ships the skills the gate asks for
+## Alternatives not taken
 
-The gate demanded `pr-review` and `security-audit`, but only a checkout that had
-run `scripts/install-skills.sh` had them. A Homebrew install was refused every
-boundary commit with no way to satisfy the gate.
-
-The five adopted skills now travel with the app (`Resources/skills/`) and load
-from the `marvin` plugin (ADR-0118). `.claude/skills/` stays the only copy of
-the text. A skill the user has in their Claude config, or the project has in
-`.marvin/skills/`, is left out of the plugin, because a bare name that two
-plugins share is refused by the `Skill` tool and the listing would carry it
-twice. The gate is unchanged: a bare name runs the plugin's skill when no other
-has it. Cost: under 600 tokens of skill listing for a user who had none of them,
-nothing for one who had all five.
-
-## Addendum (2026-12-27): how a commit is recognised, and size is not an error
-
-A hand-made expression saw only `git commit` at the start of a segment, so
-`FOO=1 git commit`, `( git commit )`, `git --no-pager commit` or `bash -c
-'git commit'` passed every commit check. `commit-command.ts` now reads the
-command with the safety gate's shell reader. Unlike the push rules it does not
-treat every quoted string as a script: only what is run (a shell's `-c`,
-`eval`, `trap`, a substitution, a heredoc fed to a shell). A long command is
-read to its end rather than guessed at. `git commit --dry-run` still counts,
-as before.
-
-Not recognised: git aliases, a command or script named by a variable, a script
-file that is written and then run, `ssh`, `docker exec`, `watch`, `flock`,
-`exec -a`, another language's `system()`, and a substitution inside a heredoc
-that is not fed to a shell. `merge`, `rebase --continue`, `cherry-pick` and
-`revert` make commits and are not checked, as before.
-
-Failing open stays for real git errors only. Output is read with a large limit
-and names go back to git in batches. Untracked files are counted only when they
-are plain files; above 5 MB each, or 50 MB together, they count as a large
-change without being read.
-
-The hook reads all of this without blocking the engine, under one 20-second
-deadline for the whole check. Past it the check fails open and writes a
-`commit.check.skipped` telemetry line with the reason. Calls of one session are
-judged one at a time, in the order they arrived.
+- A stronger sentence in the prompt: that is what does not fire.
+- The gate at `git push`: too late to change the commit, and the push may happen elsewhere.
+- Let MARVIN run the review itself: a review takes a turn's worth of work, and a hook must answer quickly.
+- The brake everywhere: a boundary change would pass by repetition.

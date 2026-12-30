@@ -1,140 +1,41 @@
-# ADR-0031 — MARVIN may self-schedule bounded wakeups
+# ADR-0031 — MARVIN can schedule its own next turn
 
-**Status:** Accepted — 2026-05-30
-**Reverses (partially):** the "You are not a scheduler" clause in
-`personality.ts` cross-phase rule 7 / Golden Rule "the user is the loop".
-**Touches:** [chat route](../../sidecar/src/app/api/chat/route.ts),
-[turn-registry](../../sidecar/packages/runtime/src/turn-registry.ts),
-`personality.ts`.
+**Status:** Accepted · **Date:** 2026-05-30
 
 ## Context
 
-MARVIN routinely narrated asynchronous follow-through it could not perform:
+Some work has to wait: a build runs for ten minutes, a deploy settles, a server has to come up. A turn that ends cannot come back by itself, so "I'll check again in ten minutes" is an empty promise unless something starts a turn at that time.
 
-> *"Monitor armed — it watches health, boot failure, process death, and
-> timeout, so silence won't mask a crash. I'll continue when it reports.
-> The API cold-starts in ~30-60s."*
-
-`Monitor` / `ScheduleWakeup` are **Claude Code harness** tools. MARVIN's
-sidecar exposes no such tool, so the model imitated the phrasing from
-training. The promise can never fire: a turn is a detached async loop
-started **only** by `POST /api/chat → runAgentDetached` (`chat/route.ts`).
-When the loop ends nothing re-enters it. The `turn-registry` + `/api/chat/
-resume` machinery decouples a turn from the browser *tab*, never from the
-*initiating request*. There is no server-side timer that starts a turn.
-
-`personality.ts` already forbade this ("no 'I'll wait for the notification
-and check the result' framing… You are not a scheduler"), but the rule was
-written around three concrete **bash** anti-patterns (`&`/`nohup`,
-`until…sleep`, marker files) plus one general clause. The "Monitor armed"
-surface form slipped past — it reads like narrating a real harness tool, not
-backgrounding a shell command. The MUST-NOT list never named the
-hallucinated-watcher failure mode.
-
-Two ways to close the gap: **forbid** the false promise harder, or **make it
-real**. The project owner chose make-it-real: a build kicked off in one turn
-should be able to report its own result in a later, self-started turn.
+A tool that starts turns can also run away: one turn schedules the next, and every turn costs tokens. The tool therefore has hard limits, and the user can see and cancel what is pending.
 
 ## Decision
 
-Add a **bounded** server-side wakeup scheduler and a `schedule_wakeup` tool
-MARVIN calls instead of narrating. This reverses "the user is the loop" for
-one narrow, mechanically-bounded case: **time-delayed self-continuation**.
-
-### What "bounded" means (the rails that keep this from becoming an
-autonomous agent loop)
-
-1. **Time-based only.** `schedule_wakeup({ delaySeconds, reason, prompt })`.
-   `delaySeconds ∈ [60, 86_400]` (1 min – 24 h). No event/process watchers in
-   v1 (a `watch_command` exit-trigger is a deliberate future extension).
-2. **Per-session cap.** At most **5** pending wakeups per `marvinSessionId`.
-   A 6th call is refused, not queued.
-3. **Re-schedule depth guard.** A turn *started by a wakeup* may itself
-   schedule at most **3** further wakeups, and a single causal chain is
-   capped at **depth 8** — past that the scheduler drops the wakeup and logs
-   it. This is the infinite-self-respawn backstop.
-4. **Same permission posture, not elevated.** A fired turn resumes the
-   session's SDK context and runs under the **same** model / permission
-   strategy the scheduling turn used. No new capability; only a new *trigger*.
-   The subagent read-only invariant (ADR-0030) is untouched — a wakeup starts
-   a **main-loop** turn, not a subagent.
-5. **Durable + idempotent.** Pending wakeups persist to
-   `<dataDir>/wakeups/<projectId>.json` and are re-armed once on server boot.
-   A wakeup whose fire-time elapsed during downtime fires **once, immediately**
-   (not N times); a wakeup more than 24 h past-due is dropped as stale.
-6. **Visible + cancellable.** `cancel_wakeup(id)` and the pending list are
-   exposed to MARVIN; fired turns land in the transcript like any other turn.
-
-### Delivery
-
-The fired turn reuses the **existing** plumbing: it registers a `LiveTurn`
-on the `turn-registry` bus and writes to the on-disk transcript, exactly as
-a user-initiated turn does. An open tab on `/api/chat/resume` sees it live;
-a closed tab sees it on next load from the transcript. No new always-on
-client subscription in v1 (a persistent session-events SSE is the future
-"push to an idle tab" extension).
+1. **`schedule_wakeup` starts one real turn later.** It takes `delaySeconds` (a whole number from 60 to 86,400), `reason` (shown to the user), `prompt` (what the turn has to do) and optionally `effort`. It is based on time only: there is no recurring wakeup and no watcher. For the end of a process there is [ADR-0038](./0038-background-jobs-event-wakeups.md).
+2. **`list_wakeups` and `cancel_wakeup {id}` go with it.** The three tools are in the in-process server `marvin-control`. A subagent may list, but not schedule or cancel. When a turn ends on a promise with nothing scheduled, MARVIN schedules the wakeup itself ([ADR-0055](./0055-checkback-promise-auto-arm-guard.md)).
+3. **At most 5 pending wakeups per session.** A sixth is refused.
+4. **A chain is at most 8 deep.** A turn that the user starts has depth 0, and a turn that a wakeup starts is one deeper than the turn that scheduled it. Past 8, scheduling is refused, MARVIN is told to end the turn, and the user is told that the tab stopped ([ADR-0130](./0130-a-session-says-what-it-is-waiting-on.md)).
+5. **A wakeup has no more rights than the tab.** The turn resumes the same conversation in the checkout that the tab has now, with the tab's posture ([ADR-0108](./0108-per-session-posture.md)) and behind the same gate. `effort` can lower the effort below the user's setting, never raise it. If the tab's worktree is missing, no turn starts and the transcript gets a `turn.error` with the code `worktree-missing`.
+6. **It is saved, and it runs at most once.** Pending wakeups are in `<data>/wakeups/<projectId>.json`. A record is taken off the disk before its turn starts. When the engine starts, it arms what is on disk: a wakeup that is past due runs at once, one that is more than 24 hours late is dropped. A file that cannot be read is put aside as `.json.unreadable` before a new one is written.
+7. **It waits for a busy tab.** When a turn is running, when another turn that MARVIN started began less than 60 seconds ago, or when the session is being rewound, the wakeup is tried again 20 seconds later. After 60 tries (about 20 minutes) it is dropped with a warning in the log. The report of a finished job, and a wakeup whose turn the user's message cut off, get 1,080 tries (6 hours).
+8. **The user's message goes first.** When it replaces a wakeup's turn that has not changed anything yet, the wakeup is armed again 20 seconds later, unless that turn had already scheduled its own follow-up ([ADR-0069](./0069-never-drop-a-user-message.md)).
+9. **The user sees it.** The Activity popover lists what is pending, with a cancel button, over `GET` and `DELETE /api/wakeups`. Stop All lists and cancels the wakeups of one session. The turn's message starts with `[scheduled wakeup — <reason>]`.
 
 ## Consequences
 
-- MARVIN stops lying about Monitors. The `personality.ts` MUST-NOT-scheduler
-  block is replaced by a `schedule_wakeup` MUST trigger + the rails above.
-- A fired wakeup **costs a turn** (real tokens, billed). The rails (cap,
-  depth guard, 60 s floor) bound the blast radius; cost lands in the normal
-  cost-tracker ledger.
-- Single-process, in-memory timers — consistent with `turn-registry`'s
-  existing "MARVIN is a single-process web app" assumption. Multi-process
-  would need the same Redis swap the registry already calls out.
+- Each wakeup costs a turn. The limits hold the cost of a chain, not the cost of one turn.
+- Timers live in the engine. While the engine is not running or the Mac sleeps, nothing fires; it fires afterwards.
+- If the engine dies between taking a record off the disk and starting its turn, that wakeup is lost. The other order could run the same work twice.
+- A wakeup that waited too long for a busy tab is dropped, and only the log says so.
 
-### Known limitation (v1)
+## Where it is enforced
 
-`registerLiveTurn` keeps **one** live turn per `marvinSessionId` — a newer
-turn evicts an in-flight one. So a wakeup that fires *while the user has a
-turn running on the same session* would clobber it (and vice versa: the SDK
-`resume` can't safely run two concurrent turns on one session anyway). v1
-accepts this — wakeups are minutes-apart checks, the window is small. The
-guard (on fire, if a live turn is active, re-arm +N s instead of clobbering)
-is a deliberate follow-up, not silently half-built here.
+- `rust/followups/src/wakeups.rs`: `schedule`, `arm_all`, `defer`, `fire`, `rearm_preempted` and the constants. Tests: `rust/followups/tests/wakeups.rs`, `rust/followups/tests/wakeup_crash.rs`.
+- `rust/followups/src/control.rs` and `rust/followups/src/control_tools.json`: the tools. `rust/policy/src/policy.rs`: `marvin_tool_refusal`, for a subagent.
+- `rust/turns/src/orch.rs`: `start_scheduled`. `rust/sessions/src/posture.rs`: `scheduled_turn_posture`.
+- `rust/followups/src/routes.rs`: `wakeups_get`, `wakeups_delete`. `rust/followups/src/stop_all.rs`: Stop All.
+- `macos/MARVIN/ActivityPopover.swift`: the list in the app.
 
-## Implementation note — standalone module isolation (fixed in v0.1.16)
+## Alternatives not taken
 
-The first cut wired the fire handler ONLY from `instrumentation.ts` and kept
-scheduler state (`fireHandler`, `timers`) as plain module-locals. That worked
-in `next dev`/unit tests but **silently failed in the brew-distributed
-standalone `.app`**: in Next's standalone output, `instrumentation.ts` is a
-separate entry point and the bundler gives it its OWN copy of
-`wakeup-scheduler`. The handler landed on instrumentation's copy while the
-timers (armed during a chat turn) lived on the route chunk's copy — so
-`fire()` ran, dropped the persisted record, found `fireHandler === null`, and
-the wakeup evaporated with no turn. Symptom: `schedule_wakeup` succeeds and
-persists, the timer fires, but **no follow-up turn ever appears**.
-
-Fix: (1) pin scheduler state to a `globalThis` singleton so every module copy
-shares one object; (2) ALSO wire the handler from `turn-orchestrator` (the
-request-path chunk that schedules + fires timers), idempotently, so it's set
-even if instrumentation never runs. Verified end-to-end against a real
-standalone build (boot-time `armAll` fires a past-due wakeup → a
-`[scheduled wakeup …]` turn is written). The lesson generalises: **any
-cross-cutting singleton reachable from both `instrumentation` and route
-chunks must be `globalThis`-pinned in standalone.**
-
-## Scope of Done
-
-- [ ] `schedule_wakeup` / `cancel_wakeup` tools callable from a MARVIN turn.
-- [ ] A wakeup fires a real turn after the delay, resuming the SDK session,
-      posting output to the transcript + bus.
-- [ ] Wakeups persist and re-arm across a sidecar restart; past-due fires
-      once; >24 h-stale is dropped.
-- [ ] Per-session cap (5), re-schedule depth guard (8) enforced + unit-tested.
-- [ ] `personality.ts` no longer claims MARVIN isn't a scheduler; the
-      "Monitor armed" narration is replaced by the real tool.
-
-## Addendum (2026-12-27) — one copy of the engine's state
-
-`instrumentation.ts` imports the turn orchestrator, so Next gives it its own copy
-of every module it reaches. A turn started from that copy (a wakeup past due at
-boot) was invisible to the routes: a message to the tab started a second program
-in the same session, Stop could not reach it, its cards could not be answered.
-What a module remembers is now pinned on `globalThis` (`processGlobal`).
-`one-per-process.test.ts` fails for a new module-level collection or `let` in a
-reachable module that is neither pinned nor listed there with the reason two
-copies are harmless.
+- **A recurring schedule:** it goes on spending when nobody looks.
+- **The wakeup tool of Claude Code:** it is not offered to the main loop, because its timers would be outside these limits and unknown to the app.

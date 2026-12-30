@@ -145,8 +145,10 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
         public let wakeId: String
         public let startedAt: String?
         public let itemCount: Int?
-        public init(wakeId: String, startedAt: String? = nil, itemCount: Int? = nil) {
-            self.wakeId = wakeId; self.startedAt = startedAt; self.itemCount = itemCount
+        /// Why it woke: each reason once, in the order they came.
+        public let triggers: [String]?
+        public init(wakeId: String, startedAt: String? = nil, itemCount: Int? = nil, triggers: [String]? = nil) {
+            self.wakeId = wakeId; self.startedAt = startedAt; self.itemCount = itemCount; self.triggers = triggers
         }
     }
     /// ADR-0128 §6 — user messages a message wake left unanswered: retried with backoff, then `failed`.
@@ -169,9 +171,10 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
         public let wakeId: String?
         public let at: String?
         public let outcome: String
+        public let triggers: [String]?
         public let error: Failure?
-        public init(wakeId: String? = nil, at: String? = nil, outcome: String, error: Failure? = nil) {
-            self.wakeId = wakeId; self.at = at; self.outcome = outcome; self.error = error
+        public init(wakeId: String? = nil, at: String? = nil, outcome: String, triggers: [String]? = nil, error: Failure? = nil) {
+            self.wakeId = wakeId; self.at = at; self.outcome = outcome; self.triggers = triggers; self.error = error
         }
     }
     public struct Budget: Decodable, Equatable, Sendable {
@@ -182,10 +185,14 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
         public let resetsAt: String?
         /// Server-derived: `ok` | `near` | `reached`.
         public let level: String
+        /// ADR-0151 — of its own spend: wakes the user's messages started, and the rest.
+        public let spentConversationUsd: Double?
+        public let spentWatchingUsd: Double?
         public init(capUsd: Double, spentUsd: Double, spentOwnUsd: Double? = nil, spentTabsUsd: Double? = nil,
-                    resetsAt: String? = nil, level: String) {
+                    resetsAt: String? = nil, level: String, spentConversationUsd: Double? = nil, spentWatchingUsd: Double? = nil) {
             self.capUsd = capUsd; self.spentUsd = spentUsd; self.spentOwnUsd = spentOwnUsd
             self.spentTabsUsd = spentTabsUsd; self.resetsAt = resetsAt; self.level = level
+            self.spentConversationUsd = spentConversationUsd; self.spentWatchingUsd = spentWatchingUsd
         }
     }
     public struct Charter: Decodable, Equatable, Sendable {
@@ -263,13 +270,18 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
     public let messageRetry: MessageRetry?
     /// The voice it speaks to the user in: `marvin` | `neutral` | `ultron`. Absent from an older sidecar.
     public let personality: String?
+    /// ADR-0151 — present only while everything is stopped, also with the supervisor off.
+    public let stop: SupervisorStop?
+    /// What it may do in tabs opened from now on; nil from an engine without it.
+    public let newTabs: SupervisorNewTabs?
 
     public init(projectId: String? = nil, revision: Int, mode: String, autonomy: [String: String] = [:],
                 run: String, pause: Pause? = nil, currentWake: Wake? = nil, queuedEvents: Int = 0,
                 lastWake: LastWake? = nil, health: String = "ok", healthSince: String? = nil,
                 watchedTabs: Int = 0, openEscalations: Int = 0, budget: Budget, charter: Charter? = nil,
                 model: Model? = nil, stats: [String: CategoryStats]? = nil, suggestedBar: Bar? = nil,
-                confirmsEligible: Bool? = nil, messageRetry: MessageRetry? = nil, personality: String? = nil) {
+                confirmsEligible: Bool? = nil, messageRetry: MessageRetry? = nil, personality: String? = nil,
+                stop: SupervisorStop? = nil, newTabs: SupervisorNewTabs? = nil) {
         self.projectId = projectId; self.revision = revision; self.mode = mode; self.autonomy = autonomy
         self.run = run; self.pause = pause; self.currentWake = currentWake; self.queuedEvents = queuedEvents
         self.lastWake = lastWake; self.health = health; self.healthSince = healthSince
@@ -277,6 +289,7 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
         self.charter = charter; self.model = model; self.stats = stats; self.suggestedBar = suggestedBar
         self.confirmsEligible = confirmsEligible; self.messageRetry = messageRetry
         self.personality = personality
+        self.stop = stop; self.newTabs = newTabs
     }
 
     /// The four categories in the order the expanded block lists them.
@@ -317,10 +330,26 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
         public let outward: Bool
         public let destructive: Bool
         public let paths: [String]?
+        /// A list leaves out the end of a long plan; `of` is its real length.
+        public struct Shortened: Decodable, Equatable, Sendable {
+            public let field: String
+            public let shown: Int
+            public let of: Int
+            public init(field: String, shown: Int, of: Int) { self.field = field; self.shown = shown; self.of = of }
+        }
+        public let shortened: Shortened?
+        /// How much of the act `summary` leaves out; nil when it is all there.
+        public struct NotShown: Decodable, Equatable, Sendable {
+            public let lines: Int
+            public let characters: Int
+            public init(lines: Int, characters: Int) { self.lines = lines; self.characters = characters }
+        }
+        public let notShown: NotShown?
         public init(toolName: String, input: SupervisorJSON? = nil, digest: String? = nil, summary: String,
-                    outward: Bool = false, destructive: Bool = false, paths: [String]? = nil) {
+                    outward: Bool = false, destructive: Bool = false, paths: [String]? = nil, shortened: Shortened? = nil,
+                    notShown: NotShown? = nil) {
             self.toolName = toolName; self.input = input; self.digest = digest; self.summary = summary
-            self.outward = outward; self.destructive = destructive; self.paths = paths
+            self.outward = outward; self.destructive = destructive; self.paths = paths; self.shortened = shortened; self.notShown = notShown
         }
     }
     public struct Preview: Decodable, Equatable, Sendable {
@@ -329,16 +358,21 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
         public let added: Int
         public let removed: Int
         public let conflictFiles: [String]
-        public init(verdict: String, behind: Int? = nil, added: Int = 0, removed: Int = 0, conflictFiles: [String] = []) {
+        /// What the look ahead cannot know, in the engine's words.
+        public let mergeNote: String?
+        public init(verdict: String, behind: Int? = nil, added: Int = 0, removed: Int = 0, conflictFiles: [String] = [], mergeNote: String? = nil) {
             self.verdict = verdict; self.behind = behind; self.added = added; self.removed = removed
-            self.conflictFiles = conflictFiles
+            self.conflictFiles = conflictFiles; self.mergeNote = mergeNote
         }
     }
     public struct Question: Decodable, Equatable, Sendable {
         public struct Option: Decodable, Equatable, Sendable {
             public let label: String
             public let description: String?
-            public init(label: String, description: String? = nil) { self.label = label; self.description = description }
+            public let preview: String?
+            public init(label: String, description: String? = nil, preview: String? = nil) {
+                self.label = label; self.description = description; self.preview = preview
+            }
         }
         public let header: String?
         public let question: String
@@ -373,7 +407,13 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
         public let actionId: String
         /// The supervisor's prose, length-capped by the server. Advice, never the headline.
         public let text: String
-        public init(actionId: String, text: String) { self.actionId = actionId; self.text = text }
+        /// The answer the click sends: a question's text, and its label or labels.
+        public let answer: SupervisorJSON?
+        /// Its free text by question, sent beside `answer`.
+        public let other: SupervisorJSON?
+        public init(actionId: String, text: String, answer: SupervisorJSON? = nil, other: SupervisorJSON? = nil) {
+            self.actionId = actionId; self.text = text; self.answer = answer; self.other = other
+        }
     }
     public struct Action: Decodable, Equatable, Sendable, Identifiable {
         public let id: String
@@ -416,16 +456,36 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
             public init(kind: String, ref: String? = nil, at: String? = nil) { self.kind = kind; self.ref = ref; self.at = at }
         }
         public let firstMessage: String
+        public let title: String?
         public let tree: Tree?
         public let posture: Posture?
         public let wider: [String]?
+        /// Why `wider` could not be worked out; an empty `wider` means nothing then. "" when the reason is missing.
+        public let notCompared: String?
         public let requestedBy: RequestedBy?
         /// ADR-0128 §5 — what the tab is delegated at on accept; the edit may only lower it.
         public let delegation: String?
-        public init(firstMessage: String, tree: Tree? = nil, posture: Posture? = nil, wider: [String]? = nil,
-                    requestedBy: RequestedBy? = nil, delegation: String? = nil) {
-            self.firstMessage = firstMessage; self.tree = tree; self.posture = posture; self.wider = wider
-            self.requestedBy = requestedBy; self.delegation = delegation
+        /// How long the supervisor follows it: `scope-met` | `merge-ready`.
+        public let follow: String?
+        public init(firstMessage: String, title: String? = nil, tree: Tree? = nil, posture: Posture? = nil, wider: [String]? = nil,
+                    notCompared: String? = nil, requestedBy: RequestedBy? = nil, delegation: String? = nil, follow: String? = nil) {
+            self.firstMessage = firstMessage; self.title = title; self.tree = tree; self.posture = posture; self.wider = wider
+            self.notCompared = notCompared; self.requestedBy = requestedBy; self.delegation = delegation; self.follow = follow
+        }
+        /// Field by field, so that a field of another shape costs only itself.
+        public init(from decoder: Decoder) throws {
+            let j = try SupervisorJSON(from: decoder)
+            guard let message = j["firstMessage"].text else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "No first message"))
+            }
+            let t = j["tree"], p = j["posture"], by = j["requestedBy"]
+            self.init(firstMessage: message, title: j["title"].words,
+                      tree: t.isNull ? nil : Tree(baseRef: t["baseRef"].words, baseSha: t["baseSha"].words, mode: t["mode"].words),
+                      posture: p.isNull ? nil : Posture(model: p["model"].words, modelLabel: p["modelLabel"].words, effort: p["effort"].words,
+                                                        strategy: p["strategy"].words, mode: p["mode"].words),
+                      wider: j["wider"].isNull ? nil : j["wider"].texts, notCompared: j["notCompared"].text,
+                      requestedBy: by["kind"].words.map { RequestedBy(kind: $0, ref: by["ref"].words, at: by["at"].words) },
+                      delegation: j["delegation"].words, follow: j["follow"]["until"].words)
         }
     }
     public struct PostureChange: Decodable, Equatable, Sendable {
@@ -460,7 +520,7 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
     public let linkedConfirm: LinkedConfirm?
     public let recommendation: Recommendation?
     public let grounds: [SupervisorGround]
-    public let actions: [Action]
+    public internal(set) var actions: [Action]
     public let newTab: NewTab?
     public let postureChange: PostureChange?
     public let guardrail: Guardrail?
@@ -472,6 +532,15 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
     public let state: String
     public let resolvedBy: String?
     public let burstRank: Int?
+    /// Fields this version has no words for. The card shows them as they came.
+    public internal(set) var unread: [SupervisorActPart] = []
+    /// Parts of another shape than the one this version reads, as they came (`SupervisorBroken`).
+    public internal(set) var broken: [SupervisorActPart] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, revision, createdAt, wakeId, sessionId, tabTitle, ledgerId, kind, escalatedBecause, heuristic, rawAct, preview, question, linkedConfirm
+        case recommendation, grounds, actions, newTab, postureChange, guardrail, queue, modeAtCreation, state, resolvedBy, burstRank
+    }
 
     public init(id: String, revision: Int = 1, createdAt: String, wakeId: String? = nil, sessionId: String?,
                 tabTitle: String? = nil, ledgerId: String? = nil, kind: String, escalatedBecause: EscalatedBecause,
@@ -498,9 +567,17 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
     public var strongGroundCount: Int { grounds.filter(\.isStrong).count }
 
     public static func decodeList(_ data: Data) -> [SupervisorInboxItem]? {
+        // A card this version cannot read must neither hide the others nor be hidden itself.
         struct Envelope: Decodable { let items: [SupervisorInboxItem] }
         return (try? JSONDecoder().decode(Envelope.self, from: data))?.items
     }
+
+    /// The card as it is now, from the answer to a click on one that had changed; nil for any other refusal.
+    public static func changed(_ data: Data) -> SupervisorInboxItem? {
+        struct Refusal: Decodable { let code: String; let item: SupervisorInboxItem }
+        return (try? JSONDecoder().decode(Refusal.self, from: data)).flatMap { $0.code == "changed" ? $0.item : nil }
+    }
+    public static let changedNotice = "This card changed, so nothing was done. Read it again before you answer."
 }
 
 // MARK: - GET /api/supervisor/ledger → { entries, hasMore, nextBefore, todayCount }
@@ -510,6 +587,13 @@ public struct SupervisorLedgerEntry: Decodable, Equatable, Sendable, Identifiabl
         public let code: String
         public let text: String
         public init(code: String, text: String) { self.code = code; self.text = text }
+        /// The engine leaves the text out of a line that has none.
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            code = (try? c.decode(String.self, forKey: .code)) ?? "unspecified"
+            text = (try? c.decode(String.self, forKey: .text)) ?? ""
+        }
+        private enum CodingKeys: String, CodingKey { case code, text }
     }
     public struct Pairing: Decodable, Equatable, Sendable {
         public let actualAnswer: [String]?
@@ -527,8 +611,16 @@ public struct SupervisorLedgerEntry: Decodable, Equatable, Sendable, Identifiabl
     public let lineId: String?
     public let at: String
     public let wakeId: String?
-    /// `supervisor` | `user` | `runtime`.
+    /// `supervisor` | `user` | `runtime` (MARVIN itself) | `external` (another program).
     public let actor: String
+    /// `wake` | `verb` | `control` | `inbox` | `message` | …: what sort of line it is.
+    public let kind: String?
+    /// On the line that starts a wake: why it woke.
+    public let triggers: [String]
+    /// What the act was done under, when it was.
+    public let mandateId: String?
+    public let grantId: String?
+    public let category: String?
     public let sessionId: String?
     public let tabTitle: String?
     public let verb: String
@@ -545,7 +637,7 @@ public struct SupervisorLedgerEntry: Decodable, Equatable, Sendable, Identifiabl
     public var id: Int { seq }
 
     private enum CodingKeys: String, CodingKey {
-        case seq, lineId = "id", at, wakeId, actor, sessionId, tabTitle, verb, decision, mode, argDigest,
+        case seq, lineId = "id", at, wakeId, actor, kind, triggers, mandateId, grantId, category, sessionId, tabTitle, verb, decision, mode, argDigest,
              argSummary, reason, grounds, pairing, inboxItemId, costUsd
     }
 
@@ -556,16 +648,22 @@ public struct SupervisorLedgerEntry: Decodable, Equatable, Sendable, Identifiabl
         at = try c.decode(String.self, forKey: .at)
         wakeId = try c.decodeIfPresent(String.self, forKey: .wakeId)
         actor = try c.decodeIfPresent(String.self, forKey: .actor) ?? "supervisor"
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        triggers = try c.decodeIfPresent([String].self, forKey: .triggers) ?? []
+        mandateId = try c.decodeIfPresent(String.self, forKey: .mandateId)
+        grantId = try c.decodeIfPresent(String.self, forKey: .grantId)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         tabTitle = try c.decodeIfPresent(String.self, forKey: .tabTitle)
-        verb = try c.decode(String.self, forKey: .verb)
+        // A line that compares or records something has no verb.
+        verb = try c.decodeIfPresent(String.self, forKey: .verb) ?? ""
         decision = try c.decodeIfPresent(String.self, forKey: .decision)
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         argDigest = try c.decodeIfPresent(String.self, forKey: .argDigest)
         argSummary = try c.decodeIfPresent(String.self, forKey: .argSummary)
         reason = try c.decodeIfPresent(Reason.self, forKey: .reason)
         grounds = (try? c.decodeIfPresent([SupervisorGround].self, forKey: .grounds)) ?? []
-        pairing = try c.decodeIfPresent(Pairing.self, forKey: .pairing)
+        pairing = try? c.decodeIfPresent(Pairing.self, forKey: .pairing)
         inboxItemId = try c.decodeIfPresent(String.self, forKey: .inboxItemId)
         costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd)
     }
@@ -574,7 +672,9 @@ public struct SupervisorLedgerEntry: Decodable, Equatable, Sendable, Identifiabl
                 sessionId: String? = nil, tabTitle: String? = nil, verb: String, decision: String? = nil,
                 mode: String? = nil, argDigest: String? = nil, argSummary: String? = nil, reason: Reason? = nil,
                 grounds: [SupervisorGround] = [], pairing: Pairing? = nil, inboxItemId: String? = nil,
-                costUsd: Double? = nil) {
+                costUsd: Double? = nil, kind: String? = nil, triggers: [String] = [], mandateId: String? = nil,
+                grantId: String? = nil, category: String? = nil) {
+        self.kind = kind; self.triggers = triggers; self.mandateId = mandateId; self.grantId = grantId; self.category = category
         self.seq = seq; self.lineId = lineId; self.at = at; self.wakeId = wakeId; self.actor = actor
         self.sessionId = sessionId; self.tabTitle = tabTitle; self.verb = verb; self.decision = decision
         self.mode = mode; self.argDigest = argDigest; self.argSummary = argSummary; self.reason = reason
@@ -590,6 +690,19 @@ public struct SupervisorLedgerPage: Decodable, Equatable, Sendable {
     public init(entries: [SupervisorLedgerEntry], hasMore: Bool = false, nextBefore: Int? = nil, todayCount: Int = 0) {
         self.entries = entries; self.hasMore = hasMore; self.nextBefore = nextBefore; self.todayCount = todayCount
     }
+    /// One line this version cannot read must not empty the log.
+    public init(from decoder: Decoder) throws {
+        struct Lossy: Decodable {
+            let entry: SupervisorLedgerEntry?
+            init(from decoder: Decoder) throws { entry = try? SupervisorLedgerEntry(from: decoder) }
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try c.decode([Lossy].self, forKey: .entries).compactMap(\.entry)
+        hasMore = (try? c.decode(Bool.self, forKey: .hasMore)) ?? false
+        nextBefore = try? c.decodeIfPresent(Int.self, forKey: .nextBefore)
+        todayCount = (try? c.decode(Int.self, forKey: .todayCount)) ?? 0
+    }
+    private enum CodingKeys: String, CodingKey { case entries, hasMore, nextBefore, todayCount }
 }
 
 // MARK: - The watch row's `supervisor` and each pending confirm's proposal
@@ -640,19 +753,24 @@ public struct SessionSupervisorWire: Decodable, Equatable, Sendable {
 public struct SupervisorProposalWire: Decodable, Equatable, Sendable {
     public let ledgerId: String
     public let actionId: String
+    /// The options by question, in their order, with the free text behind them; each at most `answerCut` long.
     public let answer: [String]?
+    public static let answerCut = 200
+    /// The free text alone, whole, by question.
+    public let other: SupervisorJSON?
     public let grounds: [SupervisorGround]
-    public init(ledgerId: String, actionId: String, answer: [String]? = nil, grounds: [SupervisorGround] = []) {
-        self.ledgerId = ledgerId; self.actionId = actionId; self.answer = answer; self.grounds = grounds
+    public init(ledgerId: String, actionId: String, answer: [String]? = nil, other: SupervisorJSON? = nil, grounds: [SupervisorGround] = []) {
+        self.ledgerId = ledgerId; self.actionId = actionId; self.answer = answer; self.other = other; self.grounds = grounds
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ledgerId = try c.decode(String.self, forKey: .ledgerId)
         actionId = try c.decodeIfPresent(String.self, forKey: .actionId) ?? "answer"
         answer = try c.decodeIfPresent([String].self, forKey: .answer)
+        other = try c.decodeIfPresent(SupervisorJSON.self, forKey: .other)
         grounds = (try? c.decodeIfPresent([SupervisorGround].self, forKey: .grounds)) ?? []
     }
-    private enum CodingKeys: String, CodingKey { case ledgerId, actionId, answer, grounds }
+    private enum CodingKeys: String, CodingKey { case ledgerId, actionId, answer, other, grounds }
 }
 
 // MARK: - The supervisor's own feed events (ids and states only)
@@ -672,6 +790,10 @@ public enum SupervisorFeedEvent: Equatable, Sendable {
     case queue(change: String)
     /// ADR-0134 — the standing merge's authorisation, a hold or the pass's record changed; the app re-reads it.
     case merge(change: String)
+    /// ADR-0151 to ADR-0155 — something on one of the newer pages changed; the app re-reads that page.
+    case page(SupervisorPage)
+    /// ADR-0152 — open cards said again, all in one: the sentence to say.
+    case reminder(text: String)
 
     public static func decode(name: String, data: Data) -> SupervisorFeedEvent? {
         let d = JSONDecoder()
@@ -704,6 +826,13 @@ public enum SupervisorFeedEvent: Equatable, Sendable {
             struct M: Decodable { let change: String }
             guard let m = try? d.decode(M.self, from: data) else { return nil }
             return .merge(change: m.change)
+        case "supervisor.mandates", "supervisor.grants": return .page(.rights)
+        case "supervisor.commands": return .page(.commands)
+        case "supervisor.machine": return .page(.machine)
+        case "supervisor.notes": return .page(.notes)
+        case "supervisor.report": return .page(.report)
+        case "supervisor.reminder":
+            return SupervisorJSON.parse(data)?["text"].words.map { .reminder(text: $0) }
         default:
             return nil
         }

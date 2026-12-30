@@ -91,7 +91,7 @@ final class LSPClient {
     private var stdin: FileHandle?
     private var decoder = LSPMessageFraming.Decoder()
     private var nextId = 1
-    private var openDocs: [String: Int] = [:]   // path → version
+    private var documents = LSPDocuments()
     private var stderrTail = ""
     /// Requests awaiting a reply, by JSON-RPC id. LSP replies arrive out of
     /// order and interleaved with server-initiated traffic, so the id is
@@ -108,16 +108,51 @@ final class LSPClient {
     /// Resolved executable path, or nil when the server is not installed.
     /// The caller surfaces that as a diagnostic — never silence.
     static func resolve(_ spec: LSPServerSpec, root: String) -> String? {
-        ToolLocator.locate(spec.command, workDir: root)
+        ToolLocator.locate(spec.command, in: root, root: root)
+    }
+
+    /// Why this server cannot start here, or nil.
+    static func obstacle(_ spec: LSPServerSpec, root: String) -> String? {
+        guard let exec = resolve(spec, root: root) else {
+            return ProjectPrograms.own(spec.command, in: root) == nil
+                ? "is not installed"
+                : "was not started: only this project brings it. " + ToolLocator.howToAllow
+        }
+        return options(spec, exec: exec, root: root) == nil
+            ? "needs a `typescript` installed outside this project. " + ToolLocator.howToAllow
+            : nil
+    }
+
+    /// Settings that keep a server from running the project's own code, unless
+    /// the user allowed that. Nil when it cannot be kept from it.
+    private static func options(
+        _ spec: LSPServerSpec, exec: String, root: String
+    ) -> [String: Any]? {
+        guard !ProjectPrograms.allowed(root) else { return [:] }
+        switch spec.id {
+        case "typescript-language-server":
+            return ProjectPrograms.typescriptServer(beside: exec, root: root)
+                .map { ["tsserver": ["path": $0], "disableAutomaticTypingAcquisition": true] }
+        case "rust-analyzer":
+            return [
+                "cargo": ["buildScripts": ["enable": false]],
+                "procMacro": ["enable": false],
+                "checkOnSave": false,
+            ]
+        default:
+            return [:]
+        }
     }
 
     func start() -> Bool {
-        guard let exec = Self.resolve(spec, root: root) else { return false }
+        guard let exec = Self.resolve(spec, root: root),
+              let options = Self.options(spec, exec: exec, root: root)
+        else { return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exec)
         p.arguments = spec.args
         p.currentDirectoryURL = URL(fileURLWithPath: root)
-        var env = ProcessInfo.processInfo.environment
+        var env = TerminalEnvironment.withoutSecrets(ProcessInfo.processInfo.environment)
         // A Finder launch inherits the bare launchd PATH; every one of these
         // servers shells out to its own toolchain.
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.cargo/bin:"
@@ -157,7 +192,7 @@ final class LSPClient {
         do { try p.run() } catch { return false }
         process = p
         stdin = inPipe.fileHandleForWriting
-        handshake()
+        handshake(options)
         return true
     }
 
@@ -171,12 +206,13 @@ final class LSPClient {
         isReady = false
     }
 
-    private func handshake() {
+    private func handshake(_ options: [String: Any]) {
         // `processId` lets the server exit on its own if we die without
         // saying so — otherwise a crashed MARVIN leaks a language server.
         request("initialize", [
             "processId": NSNumber(value: ProcessInfo.processInfo.processIdentifier),
             "rootUri": Self.fileURI(root),
+            "initializationOptions": options,
             "workspaceFolders": [
                 ["uri": Self.fileURI(root), "name": (root as NSString).lastPathComponent]
             ],
@@ -199,38 +235,38 @@ final class LSPClient {
 
     // MARK: Document sync
 
-    func didOpen(path: String, text: String) {
-        guard isReady, openDocs[path] == nil else { return }
-        openDocs[path] = 1
-        notify("textDocument/didOpen", [
-            "textDocument": [
-                "uri": Self.fileURI(path),
-                "languageId": spec.languageId,
-                "version": 1,
-                "text": text,
-            ],
-        ])
-    }
+    func didOpen(path: String, text: String) { tell(documents.opened(path, text: text)) }
 
-    func didChange(path: String, text: String) {
-        guard isReady, let version = openDocs[path] else { return }
-        let next = version + 1
-        openDocs[path] = next
-        notify("textDocument/didChange", [
-            "textDocument": ["uri": Self.fileURI(path), "version": next],
-            "contentChanges": [["text": text]],
-        ])
-    }
+    func didChange(path: String, text: String) { tell(documents.changed(path, text: text)) }
 
-    func didClose(path: String) {
-        guard isReady, openDocs[path] != nil else { return }
-        openDocs.removeValue(forKey: path)
-        notify("textDocument/didClose", [
-            "textDocument": ["uri": Self.fileURI(path)],
-        ])
-    }
+    func didClose(path: String) { tell(documents.closed(path)) }
 
-    var openDocumentCount: Int { openDocs.count }
+    var openDocumentCount: Int { documents.count }
+
+    private func tell(_ message: LSPDocuments.Message?) {
+        switch message {
+        case .opened(let path, let version, let text):
+            notify("textDocument/didOpen", [
+                "textDocument": [
+                    "uri": Self.fileURI(path),
+                    "languageId": spec.languageId,
+                    "version": version,
+                    "text": text,
+                ],
+            ])
+        case .changed(let path, let version, let text):
+            notify("textDocument/didChange", [
+                "textDocument": ["uri": Self.fileURI(path), "version": version],
+                "contentChanges": [["text": text]],
+            ])
+        case .closed(let path):
+            notify("textDocument/didClose", [
+                "textDocument": ["uri": Self.fileURI(path)],
+            ])
+        case nil:
+            break
+        }
+    }
 
     // MARK: Transport
 
@@ -340,6 +376,8 @@ final class LSPClient {
                 serverName = info["name"] as? String
             }
             notify("initialized", [:])
+            // Files opened while it was starting.
+            for document in documents.becameReady() { tell(document) }
         }
     }
 

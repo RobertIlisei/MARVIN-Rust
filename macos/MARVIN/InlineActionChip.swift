@@ -100,10 +100,9 @@ struct InlineChipStyle: ButtonStyle {
 
     private var foreground: Color {
         switch role {
-        case .primary: return .accentColor
+        case .primary, .tinted: return MarvinTheme.onWash(tint)
         case .filled: return .white
         case .neutral: return isEnabled ? MarvinTheme.textPrimary : MarvinTheme.textMuted
-        case .tinted(let c): return c
         }
     }
 
@@ -118,8 +117,8 @@ struct InlineChipStyle: ButtonStyle {
             // Darker only: anything lighter would take the text below its ratio.
             return Self.accentFill(darker: pressed ? 0.24 : hovering ? 0.12 : 0)
         case .primary, .tinted:
-            if pressed { return tint.opacity(0.32) }
-            return tint.opacity(hovering ? 0.24 : 0.15)
+            if pressed { return tint.opacity(AccentFill.washPressed) }
+            return tint.opacity(hovering ? AccentFill.washHovered : AccentFill.washAtRest)
         }
     }
 

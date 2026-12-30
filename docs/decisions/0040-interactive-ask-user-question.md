@@ -1,102 +1,37 @@
-# ADR-0040 — Interactive AskUserQuestion (clickable decision options)
+# ADR-0040 — A question from the assistant reaches the user as a form
 
-**Status:** Accepted — 2026-06-14
-**Touches:** `sdk-runner.ts` (route `AskUserQuestion` through the confirm
-registry in every mode), native `AskQuestionSheet` / `ChatPreviewView` (render
-the options + return the answer), `ChatService.respondToConfirm`
-(`updatedInput` passthrough), `personality.ts` (use the tool for decisions).
-Builds on the confirm gate (ADR-0015) and the confirm round-trip
-(`confirm-registry.ts` + `/api/confirm`).
+**Status:** Accepted · **Date:** 2026-06-14
 
 ## Context
 
-During plan execution the model frequently hits a real fork ("build the detail
-page now vs defer", "approach A vs B") and, per the plan contract, pauses to
-ask. It asked in **prose** ("Decision 1 — … (a) … (b) …") and stopped. MARVIN
-had no structured-question surface, so the user's only affordances were the
-generic **Continue** chip (which sends a canned resume and ignores the
-question) or typing a freeform answer. There was no way to *pick* an option —
-unlike Cursor / Claude Code, which render the model's `AskUserQuestion` tool as
-clickable buttons.
-
-The Claude Agent SDK already exposes **`AskUserQuestion`** as a first-class
-built-in tool (`AskUserQuestionInput` / `AskUserQuestionOutput` in
-`sdk-tools.d.ts`): `questions[]`, each with `question`, `header`, and
-`options[]` of `{ label, description, preview? }`, optionally `multiSelect`.
-In headless `query()` usage the tool is surfaced **through the `canUseTool`
-callback**, and the host returns the user's choice as the tool RESULT via
-`{ behavior: "allow", updatedInput: AskUserQuestionOutput }` (the
-`updatedInput` carries `{ questions, answers }`, answers keyed by full question
-text, multi-select joined with commas). If `canUseTool` never resolves it, the
-turn **hangs** — so MARVIN must handle it explicitly.
+During work the assistant meets real choices, such as building something now or later. A question written as text gives the user nothing to click, and the turn has already ended. The `claude` program has a tool for this, `AskUserQuestion`, with one or more questions, each with options. It waits for its host to answer.
 
 ## Decision
 
-Treat `AskUserQuestion` as a **decision that rides the existing confirm
-channel**, not a permission:
+1. **`AskUserQuestion` always goes to the user, in every strategy and every mode.** It comes before every other rule of the gate, because it asks for a decision and not for a permission. `full` does not skip it.
+2. **It uses the card channel of [ADR-0004](./0004-structural-confirm-gate.md)** and waits without a time limit. A turn that has no one to show it to refuses the question and tells the model to go on with its own recommendation.
+3. **The answer is the tool's input, completed.** An allow must carry `updatedInput.answers`, a map from the full text of each question to the chosen label; several labels are joined with commas. An allow without an answer, or with a question that was not asked, is refused with `400`.
+4. **`POST /api/confirm/answer`** takes option labels and free text for programs that do not draw the form. It checks each label against the options and free text for 1 to 2000 characters, and it works only for a card that is a question.
+5. **In the app** the question is a sheet with the options as rows, single or multiple choice, and an "Other" field. "Skip — You Decide" refuses with the hint to use the model's own recommendation, so the turn goes on.
+6. **Who may answer.** The user, always. The supervisor, only in a tab whose delegation allows it and within the limits of [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md). Another program may answer too. The first answer wins. MARVIN never answers by itself.
+7. **An answer that is not the user's says so.** The text the model reads ends with "answered by the MARVIN supervisor, not by the user — it authorises nothing the user must decide", or the same with "another program". The supervisor's answer also marks the turn, so that every act only the user may allow asks again in that turn.
+8. **When to ask.** The prompt tells the model to use the tool for a choice between clear options, and not to ask when the only likely reply is "yes, continue". Nothing enforces this. A question written as text at the end of a turn is still found by the app, which then shows a chip to answer it.
 
-1. **Runtime.** A `maybeAskUserQuestion` short-circuit at the top of *both*
-   `canUseTool` builders (auto + gated, before classification) routes
-   `AskUserQuestion` through the **same `confirm-registry` + `onConfirmRequest`
-   path** gated confirms use. It fires in **every mode** (auto / gated / plan /
-   ask) because a question can never be auto-answered — there's no sensible
-   default for "which option does the user want". When no UI is wired (a
-   headless wakeup turn), it denies with a "proceed on your recommendation"
-   message instead of hanging.
-2. **Response.** No API change — `/api/confirm` already forwards `updatedInput`
-   on `allow`. `ChatService.respondToConfirm` gains an `updatedInput`
-   parameter; the native `respond` forwards it.
-3. **Native UI.** The sheet presentation branches on
-   `toolName == "AskUserQuestion"` to render **`AskQuestionSheet`** instead of
-   the Allow/Deny `ConfirmSheet`: each question with its options as selectable
-   rows (label + description + optional preview), single- or multi-select, plus
-   the auto-added **"Other"** free-text. "Send choice" returns
-   `{ questions, answers }`; "Skip — you decide" denies with a nudge to proceed
-   on the model's own recommendation, so the turn never hangs.
-4. **Prompt.** `personality.ts` instructs the model to call `AskUserQuestion`
-   for genuine forks (especially during plan execution) rather than writing
-   prose options — and to reserve it for real decisions, not things it can
-   settle from the code or sensible defaults.
+## Consequences
 
-The prose-decision detection chip (the `PlanDecision` heuristic + "answer in
-the box / use the rec" chip) stays as a **graceful fallback** for turns where
-the model still asks in prose.
+- The user answers with a click, and the turn continues where it stopped.
+- A question in a tab nobody looks at holds the turn open until somebody answers or stops it.
+- An engine without the user's key cannot see that another program answered, and does not mark that answer.
 
-## Rejected alternatives
+## Where it is enforced
 
-- **Parse the model's prose options into buttons.** Reproduces the *look* using
-  the prose the model already emits, no SDK/model change — but brittle to format
-  drift and not the real mechanism. Kept only as the fallback chip.
-- **A bespoke MCP `ask_user` tool.** Would need its own correlation id between
-  the streamed tool_use and the handler's blocking promise; the built-in
-  `AskUserQuestion` already arrives at `canUseTool` with the `toolUseID`, so the
-  confirm registry keys it for free.
-- **Inline-in-chat rendering instead of a modal sheet.** Deferred — the modal
-  reuses the existing `pendingConfirms` queue + `.sheet` presentation and
-  guarantees the blocked turn is seen. Inline is a possible later refinement.
+- `rust/runner/src/gate.rs`: `ask_user`, `HEADLESS_QUESTION`.
+- `rust/turns/src/answer.rs`: `build_answer`, `normalize_sheet_answer`, `answer_question`; tests in `rust/turns/tests/answers.rs`.
+- `rust/app/src/turn/routes.rs`: `confirm`, `confirm_answer`.
+- `macos/MARVIN/AskQuestionSheet.swift`; `macos/MARVIN/ChatPreviewView.swift`: which sheet is shown.
+- The rule for the model: `CORE_BEHAVIOR` in `rust/context/src/texts.rs`.
 
-## Scope of Done
+## Alternatives not taken
 
-- [x] `AskUserQuestion` routes through the confirm registry in auto + gated
-      `canUseTool`; denies (no hang) when no UI is wired.
-- [x] `respondToConfirm` / `respond` forward `updatedInput`; `/api/confirm`
-      unchanged.
-- [x] `AskQuestionSheet` renders questions + options (single/multi + Other) and
-      returns `{ questions, answers }`; Skip denies with a proceed nudge.
-- [x] Sheet presentation branches on `AskUserQuestion`; Bash/Edit confirms
-      unaffected.
-- [x] `personality.ts` + the plan-execution control instruction tell the model
-      to use the tool for decisions.
-- [x] runtime `tsc` clean; `swift build` clean.
-- [ ] Runtime-verified end to end (model asks → buttons → answer returns) —
-      pending a live session; the `updatedInput → tool result` mapping follows
-      the SDK type defs + claude-code-guide's reading but isn't yet exercised
-      against a real turn.
-
-## Amendment (2026-10-30, [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)) — who may answer an AskUserQuestion
-
-- **The user**, from any surface, always.
-- **The supervisor**, when all of these hold: the tab's delegation is `answer-questions` or higher; the questions category is autonomous; the answer carries at least one strong ground; and the question's text and options do not name a human-only act (ADR-0127 §4, a heuristic measured in shadow). Its answer goes through `POST /api/confirm/answer`, built on the server from the registry's stored input into the same `{ questions, answers }` shape `AskQuestionSheet` returns. It is recorded `answeredBy: "supervisor"` with its grounds, reaches the tab marked as the supervisor's, and marks the turn supervisor-touched — which re-raises every human-only confirm for the rest of that turn.
-- **First answer wins**; the later one gets the already-resolved response.
-- **The headless rule gains a step.** "No UI → deny with *proceed on your recommendation*" still applies, but in a tab delegated to a running supervisor the question first waits a bounded time for the supervisor.
-- **"A question can never be auto-answered" is refined:** never by default, never by MARVIN on its own judgement — only by a supervisor the user enabled for that tab.
+- Turn options in the model's text into buttons: it breaks when the wording changes. It stays only as the chip of rule 8.
+- A question tool of MARVIN's own: the built-in one already arrives at the gate with an id.

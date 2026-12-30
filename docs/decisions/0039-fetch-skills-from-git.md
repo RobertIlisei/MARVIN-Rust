@@ -1,90 +1,39 @@
-# ADR-0039 — Fetch skills from Git repos and marketplaces
+# ADR-0039 — The user can add skills from a Git repository
 
-**Status:** Accepted — 2026-06-11
-**Touches:** new `skill-installer.ts` (runtime), `POST /api/skills/add`
-(+ `/api/skills/marketplace` in phase B), Skills pane "Add from GitHub"
-sheet. Builds on the skills index (ADR-0025) and enablement (ADR-0037).
+**Status:** Accepted · **Date:** 2026-06-11
 
 ## Context
 
-A review of how the Claude ecosystem distributes skills found three
-channels: the official `anthropics/skills` GitHub repo (document/design/meta
-skills only — **no** infra/devops skills), **plugin marketplaces**
-(`/plugin marketplace add <repo>` → `/plugin install <name>`; a marketplace
-is a Git repo with a `.claude-plugin/marketplace.json`), and **drop-in**
-folders (`~/.claude/skills/` or project `.claude/skills/`). Skills are
-*acquired* (fetched from a repo), not generated — authoring is for
-org-specific workflow that doesn't exist generically.
+Good skills are published in Git repositories, some of them as marketplaces with many plugins. Writing one's own is right for the way one team works, not for something that others maintain already.
 
-MARVIN only had two paths: **install** from its pinned bundle (~20 skills;
-it even shallow-clones `anthropics/skills` once at install time) and
-**author** (the generative "Discover" → build a project-local skill). It
-had **no way to fetch an arbitrary existing skill from GitHub or a
-marketplace**. So for, e.g., an Ansible + Azure Pipelines project (no
-official skill exists), MARVIN could only *propose authoring* a project-local
-runbook — never *fetch* a community skill. That's the gap.
+A skill from a stranger is text that steers the model, and it can bring scripts. Fetching one is a decision about trust, so a person makes it.
 
 ## Decision
 
-Add external skill acquisition, mirroring the Claude Code model, in two
-phases.
+1. **Only the user adds a skill,** with "Add a skill from GitHub" in the Skills pane, for all projects (`~/.claude/skills/<name>/`) or for this one (`.marvin/skills/<name>/`). MARVIN's tools for the model have none for it, and the route needs the user's own hand ([ADR-0154](./0154-library-updates-are-found-shown-and-swapped-in-one-step.md), rule 10). The sheet says that a skill can carry scripts and to add only sources one trusts.
+2. **MARVIN clones and copies. It runs nothing from the repository.** The clone is shallow, goes to a temporary folder that is removed afterwards, and ends after 60 seconds.
+3. **These addresses are accepted:** a GitHub repository, a GitHub address with `tree` or `blob`, a branch and a folder, `git@host:`, `https://`, `http://`, `git://`, `file://` and an absolute path. A branch or tag that git could read as an option is refused, and the address is always passed after `--`.
+4. **`POST /api/skills/add` looks for folders with a `SKILL.md`,** three levels deep. One: it is installed. Several: the list comes back and nothing is installed until the user picks. None: an error.
+5. **A repository with `.claude-plugin/marketplace.json` is a marketplace.** Its list of plugins comes back, and the skills of the one the user picks are installed. A plugin can come from a relative folder, `github`, `url` or `git-subdir`. A repository on this machine is used only when the marketplace itself is on this machine. A path must stay inside the clone, with links resolved.
+6. **A package is checked before anything is copied, and one bad package stops them all.** At most 20,000 files and 200 MB; only files, folders and links; links are relative, stay inside the package and make no loops. The folder of the skill itself is not a link. A name that is empty or starts with a dot after cleaning is refused.
+7. **The copy is put in place in one step, and never over something else.** It is made beside the target, then renamed. When a folder of that name is there, also without a skill in it, nothing is installed: the answer is `409` with the code `exists`, and the text points to the update or to deleting the folder first ([ADR-0154](./0154-library-updates-are-found-shown-and-swapped-in-one-step.md), rule 7). A project whose skills folder leads out of the project gets nothing.
+8. **Where it came from is recorded,** so that it can be updated ([ADR-0071](./0071-install-provenance-and-update-path.md)).
 
-### Phase A — Add a skill from a Git repo URL
+An installed skill is then handled like every other one ([ADR-0037](./0037-skill-enablement-active-set.md)).
 
-`POST /api/skills/add` (CSRF-guarded). Given a Git URL and a scope:
+## Consequences
 
-- Shallow-clones the repo to a temp dir (no execution — clone + copy only).
-  Accepts a plain repo URL or a GitHub `tree`/`blob` sub-path URL
-  (`…/tree/<branch>/<path>`), in which case only that sub-path is the skill.
-- **Discovers** every directory containing a valid `SKILL.md` (depth-limited),
-  reading its frontmatter `name` / `description`.
-- If `only` names aren't given and >1 skill is found, returns the candidate
-  list for the user to pick (installs nothing). Exactly one → installs it.
-- **Installs** each chosen skill folder into the target:
-  `~/.claude/skills/<name>/` (`user-global`) or `<workDir>/.marvin/skills/<name>/`
-  (`project-local`). Installed skills then flow through the enablement layer
-  (ADR-0037) like any other.
+- Nobody checks the content of a skill. After the install the model reads it, and what it then runs goes through the gate like any command.
+- A newer version of an installed skill comes only as an update.
+- A private repository works only when git can read it without asking.
 
-Native: an **"Add from GitHub"** sheet in the Skills pane — URL + scope +
-(when multi) a pick-list — that installs and refreshes the pane.
+## Where it is enforced
 
-### Phase B — Marketplaces
+- `rust/settings/src/skill_installer.rs` (with `refuse_existing`), `rust/settings/src/git.rs` (addresses, clone), `rust/settings/src/safety.rs`: `check_package`, `swap_in`.
+- `rust/settings/src/routes.rs`: the route. `macos/MARVIN/SkillsPane.swift`: `addFromGitSheet`.
+- Tests: `rust/settings/tests/install.rs`, `rust/settings/tests/safety.rs`.
 
-`POST /api/skills/marketplace` to add a marketplace repo (read its
-`.claude-plugin/marketplace.json`), list its plugins/skills, and install a
-named one — the `/plugin marketplace add` + `/plugin install` flow, in-pane.
-Covers the official + community marketplaces. Reuses the phase-A clone +
-SKILL.md-discovery core; adds manifest parsing + the plugin directory shape.
+## Alternatives not taken
 
-## Security
-
-Cloning a third-party repo and copying a `SKILL.md` (which can carry
-`allowed-tools` + scripts) is supply-chain-sensitive. Mitigations: clone +
-copy only (never run anything from the repo), validate it IS a SKILL.md
-folder (not arbitrary files), user-initiated only (a pane action, not an
-autonomous MARVIN install — MARVIN may *recommend* a URL in chat, the user
-clicks Add), and a clear "third-party — review the source" note in the sheet.
-This is a sanctioned user action, like `brew install` — not a refusal case.
-
-## Rejected alternatives
-
-- **An MCP tool letting MARVIN auto-install repos.** Too much
-  supply-chain surface for an autonomous loop. Keep installs user-initiated;
-  MARVIN recommends, the user confirms.
-- **Generate-only (status quo).** Authoring can't surface a maintained,
-  versioned community skill — the thing the user actually wanted.
-
-## Scope of Done
-
-- [x] (A) `POST /api/skills/add` clones a repo / sub-path, discovers + validates
-      SKILL.md folders, installs selected to user-global or project-local;
-      multi-skill repos return a pick-list; idempotent. 8 unit tests.
-- [x] (A) Skills-pane "Add from GitHub" sheet (URL + scope + pick-list).
-- [x] (A) Installed skills appear in the pane + flow through ADR-0037 enablement.
-- [x] (B) Marketplace support, unified into the same `POST /api/skills/add`
-      flow: a marketplace URL returns its plugin list; `plugin: <name>`
-      resolves the plugin's `source` (relative / github / url / git-subdir)
-      and installs its skills. (Separate `/marketplace` route folded into
-      `/add` — one "paste any URL" UX.)
-- [x] ADR + unit tests (parse, discover, single/multi/marketplace install);
-      tsc + swift build clean.
+- **A tool with which MARVIN installs from a repository:** foreign instructions would enter without a person looking at the source. MARVIN may name an address; the user adds it.
+- **Only write skills, never fetch them:** a maintained skill would be copied by hand and get old.

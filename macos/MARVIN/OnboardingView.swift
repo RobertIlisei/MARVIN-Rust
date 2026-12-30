@@ -168,7 +168,7 @@ import SwiftUI
                 Text("Connect to Claude")
                     .font(MarvinFont.display.weight(.semibold))
 
-                Text("MARVIN uses your Claude Code login on this Mac (`claude auth login`), or an API key from the [Claude Console](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai) that you paste in Settings ▸ Authentication. Anthropic asks for API keys in apps like MARVIN: [what Anthropic says](https://github.com/RobertIlisei/MARVIN/blob/main/docs/security/credentials.md#using-your-claude-code-login).")
+                Text(LocalizedStringKey("MARVIN uses your Claude Code login on this Mac (`claude auth login`), or an API key from the [Claude Console](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai) that you paste in Settings ▸ Authentication. Anthropic asks for API keys in apps like MARVIN: [what Anthropic says](\(MarvinRepository.document("docs/security/credentials.md"))#using-your-claude-code-login)." as String))
                     .font(MarvinFont.body)
                     .foregroundStyle(MarvinTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -281,7 +281,7 @@ import SwiftUI
         var req = URLRequest(url: ServerConfig.baseURL.appendingPathComponent("api/health"))
         req.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, _) = try await UserKey.send(req)
             // Health shape: { ok, auth: { mode, ...} }
             // mode ∈ "host-credentials" | "api-key" | "oauth" | "none"
             struct H: Decodable {

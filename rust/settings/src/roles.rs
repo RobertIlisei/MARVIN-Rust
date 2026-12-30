@@ -188,7 +188,7 @@ fn write_map(path: PathBuf, field: &str, map: &Map<String, Value>) -> Result<(),
     {
         crate::mkdirs(dir)?;
     }
-    marvin_base::fsx::keep_unreadable(&path, |v| v[field].is_object());
+    marvin_base::fsx::keep_unreadable(&path, |v| v[field].is_object())?;
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -303,7 +303,7 @@ pub fn turn_overrides(background: Option<&str>, advisor: Option<&str>) -> (Value
     (Value::Object(env), settings)
 }
 
-pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub use marvin_base::models::EFFORT_LEVELS;
 pub const EFFORT_ROLES: [&str; 1] = ["supervisor"];
 
 pub fn is_effort_rung(v: &Value) -> bool {
@@ -312,11 +312,7 @@ pub fn is_effort_rung(v: &Value) -> bool {
 
 /// The rungs `model` can run.
 pub fn effort_options(model: Option<&str>) -> Vec<&'static str> {
-    let top = model.is_some_and(|m| m.to_lowercase().contains("opus"));
-    EFFORT_LEVELS
-        .into_iter()
-        .filter(|l| top || !matches!(*l, "xhigh" | "max"))
-        .collect()
+    marvin_base::models::efforts(model.unwrap_or_default())
 }
 
 pub fn efforts_path(ctx: &Ctx) -> PathBuf {

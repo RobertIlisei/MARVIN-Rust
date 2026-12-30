@@ -6,14 +6,16 @@ use std::fs;
 use std::time::Duration;
 
 use marvin_base::projects::slugify_work_dir;
-use marvin_base::{fsx, js, json};
+use marvin_base::{disk, fsx, js, json};
 use marvin_policy::containment::{BRANCH_PREFIX, is_inside_worktree};
 use serde_json::{Map, Value, json};
 
 use crate::git::GitFail;
 use crate::git::{Opts, status_path};
 use crate::lifecycle::flag;
+use crate::merge::unlike;
 use crate::paths::{self, basename, canonical, exists, join, worktrees_dir};
+use crate::seen::{Purpose, Seen};
 use crate::{BoxFuture, Trees, clone, lock};
 use marvin_base::spawn;
 
@@ -26,8 +28,6 @@ pub const ARCHIVE_REF_PREFIX: &str = "refs/marvin/archive/";
 pub const PORT_BLOCK_SIZE: u64 = 10;
 const PORT_FIRST: u64 = 20_000;
 const PORT_END: u64 = 27_000;
-const GB: f64 = 1_073_741_824.0;
-pub const DEFAULT_MIN_FREE_GB: f64 = 10.0;
 /// Some 40,000 records.
 const MAX_REGISTRY: u64 = 16 * 1024 * 1024;
 const CREATING_PREFIX: &str = ".creating-";
@@ -123,6 +123,26 @@ pub fn list_worktrees(work_dir: &str) -> Vec<Record> {
     }
 }
 
+/// The rows a change starts from, with the registry held. A registry that
+/// cannot be read is an error: written over, its trees would be forgotten.
+fn rows_to_change(work_dir: &str) -> Result<Vec<Value>, String> {
+    let path = registry_path(work_dir);
+    let held = fsx::read_to_change(path.as_ref(), |v| v["worktrees"].is_array())?;
+    Ok(held
+        .and_then(|mut v| v["worktrees"].as_array_mut().map(std::mem::take))
+        .unwrap_or_default())
+}
+
+pub(crate) fn records_to_change(work_dir: &str) -> Result<Vec<Record>, String> {
+    let rows = rows_to_change(work_dir)?.into_iter();
+    Ok(rows
+        .filter_map(|w| match w {
+            Value::Object(w) => Some(w),
+            _ => None,
+        })
+        .collect())
+}
+
 pub fn registry_text(records: &[Record]) -> String {
     text_of(records.iter().cloned().map(Value::Object).collect())
 }
@@ -134,10 +154,9 @@ fn text_of(all: Vec<Value>) -> String {
 pub(crate) fn save_worktrees(work_dir: &str, records: &[Record]) -> Result<(), String> {
     fs::create_dir_all(join(work_dir, ".marvin")).map_err(|e| e.to_string())?;
     let path = registry_path(work_dir);
-    fsx::keep_unreadable(path.as_ref(), |v| v["worktrees"].is_array());
-    let held = rows(work_dir);
+    let held = rows_to_change(work_dir)?;
     if held.iter().any(Value::is_null) {
-        return Err(format!("{} holds a null record", registry_path(work_dir)));
+        return Err(format!("{path} holds a null record"));
     }
     // A row that is not a record stays in the file.
     let mut all: Vec<Value> = held.into_iter().filter(|w| !w.is_object()).collect();
@@ -182,17 +201,14 @@ pub fn symlink_exclude_pattern(rel: &str) -> String {
     format!("/{}", rel.trim_matches('/'))
 }
 
-fn free_disk_bytes(dir: &str) -> Option<f64> {
-    let st = nix::sys::statvfs::statvfs(dir).ok()?;
-    Some(st.blocks_available() as f64 * st.fragment_size() as f64)
-}
-
 pub(crate) struct Spec<'a> {
     name: String,
     dir_prefix: &'a str,
     branch_prefix: &'a str,
     min_free_bytes: Option<f64>,
     sparse_exclude: &'a [String],
+    /// The record whose branch gets its checkout back, instead of a new branch.
+    again: Option<&'a Record>,
 }
 
 /// Runs on the new tree before it is recorded; an error takes the tree back.
@@ -203,6 +219,9 @@ pub struct SessionInput<'a> {
     pub session_id: &'a str,
     pub title: Option<&'a str>,
     pub replace: bool,
+    /// The tab's tree as its own record has it: its branch is checked out again
+    /// where it was, and no new one is made.
+    pub again: Option<&'a Value>,
     pub min_free_bytes: Option<f64>,
     pub sparse_exclude: Vec<String>,
     pub prepare: Option<Prepare<'a>>,
@@ -303,7 +322,7 @@ impl Trees {
         f: impl FnOnce(&mut Vec<Record>) -> (R, bool),
     ) -> Result<R, String> {
         self.with_registry(work_dir, || {
-            let mut all = list_worktrees(work_dir);
+            let mut all = records_to_change(work_dir)?;
             let (out, changed) = f(&mut all);
             if changed {
                 save_worktrees(work_dir, &all)?;
@@ -379,32 +398,7 @@ impl Trees {
 
     /// `MARVIN_WORKTREE_MIN_FREE_GB`, then the project's number, then 10 GB.
     pub fn min_free_bytes(&self, project_gb: Option<f64>) -> f64 {
-        if let Some(raw) = self.git().var("MARVIN_WORKTREE_MIN_FREE_GB") {
-            let from_env = js::number(raw);
-            if !js::trim(raw).is_empty() && from_env.is_finite() && from_env >= 0.0 {
-                return from_env * GB;
-            }
-        }
-        match project_gb {
-            Some(gb) if gb.is_finite() && gb >= 0.0 => gb * GB,
-            _ => DEFAULT_MIN_FREE_GB * GB,
-        }
-    }
-
-    fn assert_disk_space(dir: &str, min_bytes: f64) -> Result<(), String> {
-        if min_bytes <= 0.0 {
-            return Ok(());
-        }
-        match free_disk_bytes(dir) {
-            Some(free) if free < min_bytes => Err(format!(
-                "not enough free disk space for a worktree: {:.1} GB free, at least {:.1} GB required \
-                 (lower it with MARVIN_WORKTREE_MIN_FREE_GB, or \"minFreeGb\" in .marvin/worktree.json)",
-                free / GB,
-                min_bytes / GB
-            )),
-            // An unreadable volume is git's to report, with a real error.
-            _ => Ok(()),
-        }
+        disk::min_free_bytes(self.git().var("MARVIN_WORKTREE_MIN_FREE_GB"), project_gb)
     }
 
     async fn assert_sparse_capable_git(&self, work_dir: &str) -> Result<(), String> {
@@ -495,19 +489,23 @@ impl Trees {
         path_existed: bool,
         branch_existed: bool,
     ) {
-        if !path_existed {
-            // What is left of a half-made tree is deleted below.
-            let _ = self
-                .remove_checkout(work_dir, path, &["--force", "--force"])
-                .await;
-            if paths::owned_checkout(work_dir, path) {
-                paths::discard_directory(path);
+        // A stop ends what makes a tree, not what takes it back.
+        crate::stop::cleaning(async {
+            if !path_existed {
+                // What is left of a half-made tree is deleted below.
+                let _ = self
+                    .remove_checkout(work_dir, path, &["--force", "--force"])
+                    .await;
+                if paths::owned_checkout(work_dir, path) {
+                    paths::discard_directory(path);
+                }
             }
-        }
-        self.prune(work_dir).await;
-        if !branch_existed {
-            self.git().ok(work_dir, &["branch", "-D", branch]).await;
-        }
+            self.prune(work_dir).await;
+            if !branch_existed {
+                self.git().ok(work_dir, &["branch", "-D", branch]).await;
+            }
+        })
+        .await;
     }
 
     fn creation_key(work_dir: &str, dir_name: &str) -> String {
@@ -585,18 +583,24 @@ impl Trees {
         prepare: Option<&mut Prepare<'_>>,
         finish: impl FnOnce(&Made) -> Result<Record, String>,
     ) -> Result<Record, String> {
-        let listed = list_worktrees(work_dir);
-        let slug = self
-            .unique_slug(work_dir, &spec.name, &listed, spec.branch_prefix)
-            .await;
         let dir = worktrees_dir(work_dir);
-        let path = join(&dir, &format!("{}{slug}", spec.dir_prefix));
-        let branch = format!("{}{slug}", spec.branch_prefix);
+        let (slug, path, branch) = if let Some(record) = spec.again {
+            let own = |key| text(record, key).to_string();
+            (own("slug"), own("path"), own("branch"))
+        } else {
+            let listed = list_worktrees(work_dir);
+            let slug = self
+                .unique_slug(work_dir, &spec.name, &listed, spec.branch_prefix)
+                .await;
+            let path = join(&dir, &format!("{}{slug}", spec.dir_prefix));
+            let branch = format!("{}{slug}", spec.branch_prefix);
+            (slug, path, branch)
+        };
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let min = spec
             .min_free_bytes
             .unwrap_or_else(|| self.min_free_bytes(None));
-        Self::assert_disk_space(&dir, min)?;
+        disk::assert_room(dir.as_ref(), 0.0, min, "a worktree")?;
         if !spec.sparse_exclude.is_empty() {
             self.assert_sparse_capable_git(work_dir).await?;
         }
@@ -644,12 +648,15 @@ impl Trees {
         let world = self.world();
         self.exclude_worktrees_dir(work_dir).await;
         world.step("before-marker");
-        fs::write(marker, format!("{{\"pid\":{}}}", std::process::id()))
-            .map_err(|e| e.to_string())?;
+        let again = spec.again.is_some();
+        let mark = json!({"pid": std::process::id(), "again": again});
+        fs::write(marker, mark.to_string()).map_err(|e| e.to_string())?;
         world.step("after-marker");
+        let own_ref = format!("refs/heads/{branch}");
+        let from = if again { own_ref.as_str() } else { "HEAD" };
         let base = self
             .git()
-            .run(work_dir, &["rev-parse", "HEAD"])
+            .run(work_dir, &["rev-parse", from])
             .await
             .map_err(|e| e.message)?;
         let base_ref = self
@@ -660,14 +667,24 @@ impl Trees {
         let add = async |flags: &[&str]| -> Result<(), String> {
             let mut args = vec!["worktree", "add", "-q"];
             args.extend_from_slice(flags);
-            args.extend_from_slice(&["-b", branch, path, &base]);
+            if again {
+                args.extend_from_slice(&["--", path, branch]);
+            } else {
+                args.extend_from_slice(&["-b", branch, path, &base]);
+            }
             self.git()
                 .run(work_dir, &args)
                 .await
                 .map(drop)
                 .map_err(|e| e.message)
         };
-        let plan = clone::plan(self, work_dir, &worktrees_dir(work_dir), &base, sparse).await;
+        let plan = if again {
+            // Git still lists the folder that is gone, and would refuse the path.
+            self.prune(work_dir).await;
+            Err("the tab's own branch".into())
+        } else {
+            clone::plan(self, work_dir, &worktrees_dir(work_dir), &base, sparse).await
+        };
         let mut skipped = match &plan {
             Err(why) => Some(why.clone()),
             Ok(_) => None,
@@ -731,6 +748,17 @@ impl Trees {
 
     /// An implementer's tree.
     pub async fn create_worktree(&self, work_dir: &str, task: &str) -> Result<Record, String> {
+        self.create_worktree_for(work_dir, task, "").await
+    }
+
+    /// An implementer's tree, and the tab that asked for it: only that tab
+    /// merges it without the user (ADR-0081).
+    pub async fn create_worktree_for(
+        &self,
+        work_dir: &str,
+        task: &str,
+        session: &str,
+    ) -> Result<Record, String> {
         let _held = self
             .inner
             .locks
@@ -743,12 +771,16 @@ impl Trees {
             branch_prefix: BRANCH_PREFIX,
             min_free_bytes: None,
             sparse_exclude: &[],
+            again: None,
         };
         self.add_atomically(work_dir, spec, None, |made| {
             let mut record = made.record();
             record.insert("createdAt".into(), js::now_iso().into());
             record.insert("task".into(), task.into());
             record.insert("state".into(), "running".into());
+            if !session.is_empty() {
+                record.insert("madeBy".into(), session.into());
+            }
             self.edit(work_dir, |all| {
                 all.retain(|w| !same_tree(w, &made.path, &made.branch));
                 all.push(record.clone());
@@ -785,7 +817,7 @@ impl Trees {
         let _ports = lock(&self.inner.ports);
         let target = canonical(tree_path);
         self.with_registry(work_dir, || {
-            let mut all = list_worktrees(work_dir);
+            let mut all = records_to_change(work_dir).ok()?;
             let idx = all
                 .iter()
                 .position(|w| is_session(w) && canonical(text(w, "path")) == target)?;
@@ -811,6 +843,9 @@ impl Trees {
             .locks
             .hold(&format!("worktree:{}", canonical(work_dir)))
             .await;
+        if let Some(tree) = input.again {
+            return self.check_out_again(work_dir, tree, input).await;
+        }
         let already = self.find_session_worktree(work_dir, input.session_id);
         if let Some(already) = already
             && !input.replace
@@ -836,12 +871,13 @@ impl Trees {
             branch_prefix: SESSION_BRANCH_PREFIX,
             min_free_bytes: input.min_free_bytes,
             sparse_exclude: &input.sparse_exclude,
+            again: None,
         };
         self.add_atomically(work_dir, spec, input.prepare.as_mut(), |made| {
             let _ports = lock(&self.inner.ports);
             self.with_registry(work_dir, || {
                 let mut carried = None;
-                let mut others = list_worktrees(work_dir);
+                let mut others = records_to_change(work_dir)?;
                 others.retain(|w| !same_tree(w, &made.path, &made.branch));
                 for w in &mut others {
                     if !is_session_of(w, session) {
@@ -879,6 +915,75 @@ impl Trees {
             })
         })
         .await
+    }
+
+    /// The checkout of a closed tab, made again on the tab's own branch. The
+    /// record stays closed: the caller opens it.
+    async fn check_out_again(
+        &self,
+        work_dir: &str,
+        tree: &Value,
+        mut input: SessionInput<'_>,
+    ) -> Result<Record, String> {
+        check_rows(work_dir)?;
+        let session = input.session_id;
+        let record = self
+            .find_session_worktree(work_dir, session)
+            .unwrap_or_else(|| {
+                let mut own = Record::new();
+                for key in ["slug", "path", "branch", "base", "baseRef"] {
+                    if let Some(v) = tree.get(key) {
+                        own.insert(key.into(), v.clone());
+                    }
+                }
+                let now: Value = js::now_iso().into();
+                own.insert("createdAt".into(), now.clone());
+                own.insert("task".into(), "(recovered from the session's meta)".into());
+                own.insert("kind".into(), "session".into());
+                own.insert("sessionId".into(), session.into());
+                own.insert("finishedAt".into(), now);
+                own
+            });
+        let path = text(&record, "path");
+        if !paths::owned_checkout(work_dir, path) {
+            return Err(format!("{path} is not in this project's worktrees folder"));
+        }
+        let spec = Spec {
+            name: String::new(),
+            dir_prefix: SESSION_DIR_PREFIX,
+            branch_prefix: SESSION_BRANCH_PREFIX,
+            min_free_bytes: input.min_free_bytes,
+            sparse_exclude: &input.sparse_exclude,
+            again: Some(&record),
+        };
+        self.add_atomically(work_dir, spec, input.prepare.as_mut(), |_| {
+            self.edit(work_dir, |all| {
+                if let Some(now) = all.iter().find(|w| is_session_of(w, session)) {
+                    return (now.clone(), false);
+                }
+                all.push(record.clone());
+                (record.clone(), true)
+            })
+        })
+        .await
+        .map_err(|why| {
+            let branch = text(&record, "branch");
+            format!("the tab's branch {branch} could not be checked out again: {why}")
+        })
+    }
+
+    /// Whether the project has this branch. An error when git cannot say.
+    pub async fn has_branch(&self, work_dir: &str, branch: &str) -> Result<bool, String> {
+        let name = format!("refs/heads/{branch}");
+        let found = self
+            .git()
+            .run(work_dir, &["show-ref", "--verify", "--quiet", &name])
+            .await;
+        match found {
+            Ok(_) => Ok(true),
+            Err(e) if e.code == Some(1) => Ok(false),
+            Err(e) => Err(e.message),
+        }
     }
 
     /// Takes back a tree made for a tab that then failed to open.
@@ -1212,6 +1317,16 @@ impl Trees {
         work_dir: &str,
         slug: &str,
     ) -> Result<(bool, String), String> {
+        self.discard_as_seen(work_dir, slug, None).await
+    }
+
+    /// The same for a card: only what the card was made on is thrown away.
+    pub async fn discard_as_seen(
+        &self,
+        work_dir: &str,
+        slug: &str,
+        seen: Option<&Seen>,
+    ) -> Result<(bool, String), String> {
         let Some(record) = list_worktrees(work_dir)
             .into_iter()
             .find(|w| text(w, "slug") == slug)
@@ -1233,6 +1348,14 @@ impl Trees {
         let (path, branch) = (text(&record, "path"), text(&record, "branch"));
         if paths::foreign_checkout(work_dir, path) {
             return Ok((false, paths::outside_refusal(path)));
+        }
+        if let Some(seen) = seen {
+            let one = [slug.to_string()];
+            let now = self.seen(work_dir, Some(&one), Purpose::Discard).await?;
+            let changes = seen.of(slug).changes(&now);
+            if !changes.is_empty() {
+                return Ok((false, unlike(&changes)));
+            }
         }
         if let Err(kept) = self.remove_checkout(work_dir, path, &["--force"]).await {
             return Ok((false, kept.not_removed(slug)));
@@ -1431,7 +1554,14 @@ impl Trees {
     }
 
     /// Takes back the trees of creations whose process is gone.
-    pub(crate) async fn recover_interrupted(&self, work_dir: &str) {
+    pub async fn recover_interrupted(&self, work_dir: &str) {
+        // One at a time: a second one could take the tree that was made anew
+        // after the first.
+        let _held = self
+            .inner
+            .locks
+            .hold(&format!("worktree-recover:{}", canonical(work_dir)))
+            .await;
         // A registry that cannot be read may be the one that claims a tree.
         if paths::linked_folder(work_dir).is_some() || registry_unreadable(work_dir) {
             return;
@@ -1474,6 +1604,23 @@ impl Trees {
                 continue;
             }
             let path = join(&dir, tree);
+            let again = paths::read_small(&marker, 4096)
+                .and_then(|raw| json::parse(&raw))
+                .is_some_and(|v| v["again"] == true);
+            if again {
+                // No turn has run in it yet. The branch holds the tab's work.
+                let _ = self
+                    .remove_checkout(work_dir, &path, &["--force", "--force"])
+                    .await;
+                if paths::owned_checkout(work_dir, &path) {
+                    paths::discard_directory(&path);
+                }
+                self.prune(work_dir).await;
+                if !exists(&path) {
+                    let _ = fs::remove_file(&marker);
+                }
+                continue;
+            }
             let branch = match tree.strip_prefix(SESSION_DIR_PREFIX) {
                 Some(rest) => format!("{SESSION_BRANCH_PREFIX}{rest}"),
                 None => format!("{BRANCH_PREFIX}{tree}"),

@@ -7,6 +7,7 @@
 // Settings, status, and other panels follow the same Window-scene +
 // openWindow(id:) pattern.
 
+import MARVINLogic
 import SwiftUI
 
 @MainActor struct AboutView: View {
@@ -42,7 +43,7 @@ import SwiftUI
                 }
 
                 MarvinDivider()
-                Link("MARVIN on GitHub", destination: URL(string: "https://github.com/RobertIlisei/MARVIN")!)
+                Link("MARVIN on GitHub", destination: URL(string: MarvinRepository.page)!)
                     .font(MarvinFont.label)
             }
             .padding(MarvinSpace.xxl)

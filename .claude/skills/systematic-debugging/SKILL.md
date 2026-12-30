@@ -217,9 +217,9 @@ places bugs hide:
 - A turn that hangs or a tool call that never resolves: read the session
   transcript (`~/.marvin/sessions/<projectId>/<sessionId>.jsonl`) in order.
   The fault is usually where one component's event meets the next.
-- Confirm-gate timing: the client's `/api/confirm` post against the SDK's
-  `canUseTool` callback, in `sidecar/packages/runtime/src/confirm-registry.ts`.
-- Session resume after a reconnect mid-turn: `turn-registry.ts` and
+- Permission card timing: the app's `/api/confirm` post against the waiting
+  tool call, in `rust/turns/src/confirms.rs`.
+- Session resume after a reconnect mid-turn: `rust/turns/src/registry.rs` and
   [docs/operations/sessions.md](../../../docs/operations/sessions.md).
 - Graph says X, code says Y: one of them is stale. Find which before editing
   either.
@@ -232,14 +232,10 @@ Merges the 4-phase structure and "investigate before fix" philosophy from the
 `systematic-debugging` skill, and the three supporting techniques
 (`root-cause-tracing.md`, `condition-based-waiting.md`, `defense-in-depth.md`),
 from [github.com/obra/superpowers](https://github.com/obra/superpowers)
-(MIT, Copyright (c) 2025 Jesse Vincent), refreshed 2026-11-25 against upstream
-v7.0.2 (first ported 2026-04-19), with the Iron Law, 3-strike rule and
+(MIT, Copyright (c) 2025 Jesse Vincent), v7.0.2, with the Iron Law, 3-strike rule and
 structured report from the `investigate` skill in
 [github.com/garrytan/gstack](https://github.com/garrytan/gstack) (Garry Tan).
-MARVIN's changes: rewritten in a short form; supporting techniques adapted
-(examples made generic, the project-specific session story, the graphviz
-diagrams and the `find-polluter.sh` script dropped; condition-based waiting
-reconciled with MARVIN's background-job and wakeup rules); rationalisation and
-red-flag lists cut to the rows that answer a real excuse; "measure before
-theorising" and the "no code root cause" paragraph added; the false
-project-specific section replaced by a short one that names only what exists.
+MARVIN's changes: a short form with generic examples; condition-based waiting
+reconciled with MARVIN's background-job and wakeup rules; shorter
+rationalisation and red-flag lists; "measure before theorising" and the "no code
+root cause" paragraph added.

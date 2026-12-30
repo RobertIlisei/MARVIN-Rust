@@ -52,6 +52,7 @@ private let statusBarPopoverEdge: Edge = .top
     @State private var costPopoverOpen = false
     @State private var bellPopoverOpen = false
     @State private var contextPopoverOpen = false
+    @State private var contextEstimate: ContextEstimate? = nil
     @State private var activityPopoverOpen = false
     @State private var subagentPopoverOpen = false
     /// Branch quick-pick. Hosted here as well as in the SCM panel
@@ -248,7 +249,7 @@ private let statusBarPopoverEdge: Edge = .top
         Menu {
             Section("Switch project") {
                 if bridge.projects.isEmpty {
-                    Text("(no projects yet)")
+                    Text(ProjectsService.shared.problem == nil ? "(no projects yet)" : "The project list cannot be read")
                         .foregroundStyle(MarvinTheme.textMuted)
                 } else {
                     ForEach(bridge.projects) { project in
@@ -501,10 +502,9 @@ private let statusBarPopoverEdge: Edge = .top
     @ViewBuilder
     private func contextSegment(_ detail: Detail) -> some View {
         if let resident = bridge.residentContextTokens {
-            // Prefer what the SDK reported for the running model over an
-            // estimate derived from the model id (ADR-0087).
-            let window = bridge.reportedContextWindow
-                ?? ContextUsageReader.contextWindow(forModelId: currentModelId)
+            // The same figure as in the panel (ADR-0087).
+            let window = ContextUsageReader.resolveWindow(
+                reported: bridge.reportedContextWindow, server: contextEstimate?.contextWindow, modelId: currentModelId)
             let band = ContextUsageReader.band(forTokens: resident, window: window)
             let billable = bridge.billableThisTurn
             Button {
@@ -532,8 +532,15 @@ private let statusBarPopoverEdge: Edge = .top
                     reportedWindow: bridge.reportedContextWindow,
                     personality: bridge.personality,
                     graphCalls: bridge.sessionGraphCalls,
-                    fileReadCalls: bridge.sessionFileReadCalls
+                    fileReadCalls: bridge.sessionFileReadCalls,
+                    estimate: $contextEstimate
                 )
+            }
+            .task(id: [bridge.projectWorkDir, currentModelId, bridge.personality]) {
+                contextEstimate = nil
+                guard let workDir = bridge.projectWorkDir, !workDir.isEmpty else { return }
+                let read = try? await ContextService.shared.fetch(workDir: workDir, model: currentModelId, personality: bridge.personality)
+                if !Task.isCancelled { contextEstimate = read }
             }
         }
     }
@@ -551,17 +558,15 @@ private let statusBarPopoverEdge: Edge = .top
         }
     }
 
-    /// 2026-05-27 graphify-drift audit — live counter of graph_* MCP
-    /// calls vs Read/Grep/Glob calls in the current SDK session. The
-    /// colour signals when MARVIN is bypassing the graphify protocol.
+    /// How often the code graph was asked in this session, and how often a
+    /// file was read. The colour says when files are read without asking first.
     /// Hidden until at least 5 total tool calls have landed so we don't
     /// distract on idle / trivial turns.
     @ViewBuilder
     private func toolUseSegment(_ detail: Detail) -> some View {
         let counts = ToolUseCounts(
             graphCalls: bridge.sessionGraphCalls,
-            fileReadCalls: bridge.sessionFileReadCalls,
-            graphSummaryCalls: bridge.sessionGraphSummaryCalls
+            fileReadCalls: bridge.sessionFileReadCalls
         )
         let band = ToolUseCounter.band(counts)
         if band != .idle {
@@ -595,7 +600,7 @@ private let statusBarPopoverEdge: Edge = .top
                          ? (s.running > 0 ? "agents \(s.dispatched) · \(s.running) running" : "agents \(s.dispatched)")
                          : (s.running > 0 ? "\(s.dispatched)·\(s.running)" : "\(s.dispatched)"))
                 }
-                .foregroundStyle(s.running > 0 ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(MarvinTheme.textMuted))
+                .foregroundStyle(s.running > 0 ? AnyShapeStyle(MarvinTheme.accentText) : AnyShapeStyle(MarvinTheme.textMuted))
                 .statusSegmentHitArea()
             }
             .buttonStyle(.plain)
@@ -615,9 +620,7 @@ private let statusBarPopoverEdge: Edge = .top
     }
 
     private func toolUseHover(band: ToolUseBand, counts: ToolUseCounts) -> String {
-        var text = StatusBarText.graphReadsHelp(graph: counts.graphCalls, reads: counts.fileReadCalls, hint: band.hint)
-        text += "\nGraph summaries: \(counts.graphSummaryCalls) · graphify-first protocol, golden rule 7"
-        return text
+        StatusBarText.graphReadsHelp(graph: counts.graphCalls, reads: counts.fileReadCalls, hint: band.hint)
     }
 
     private func hoverText(resident: Int, billable: Int?, band: ContextBand) -> String {
@@ -915,7 +918,7 @@ private let statusBarPopoverEdge: Edge = .top
             }
             MarvinDivider()
             VStack(spacing: MarvinSpace.xs) {
-                line("Running now", summary.running, tint: summary.running > 0 ? Color.accentColor : nil)
+                line("Running now", summary.running, tint: summary.running > 0 ? MarvinTheme.accentText : nil)
                 line("In the background", summary.background)
                 line("Completed", summary.completed)
                 if summary.failed > 0 {

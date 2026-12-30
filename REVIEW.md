@@ -1,21 +1,8 @@
 # MARVIN review rules
 
-> **Note on naming.** This file is the *rules* doc — the rubric review
-> tools follow when checking a diff. *Review reports* (point-in-time
-> audits of the whole codebase) live under
-> [`docs/reviews/`](./docs/reviews/) and are dated. The audit on
-> 2026-04-26 (finding #25) flagged the `REVIEW.md` name as colliding
-> with the report genre; the rename to `REVIEW_RULES.md` was attempted
-> and reverted because the cherry-picked `pr-review` skill at
-> `.claude/skills/pr-review/SKILL.md` reads this file by hard-coded
-> name and lives in a path Cowork's sandbox treats as read-only. This
-> header + the `docs/reviews/` convention is the in-place
-> disambiguation. If MARVIN ever owns the skill bundle, the rename can
-> land cleanly.
-
-Read by the Claude Code managed code-review service and by any local
-code-review plugin that honours `REVIEW.md`. Also used by the cherry-picked
-`pr-review` skill under `.claude/skills/pr-review/`.
+The rules a review of a MARVIN change follows. The `pr-review` skill in
+`.claude/skills/pr-review/` reads this file by name, and so does Claude Code's
+review.
 
 These rules narrow review scope to **MARVIN-specific structural concerns**.
 For general project context see [AGENTS.md](./AGENTS.md).
@@ -28,10 +15,10 @@ Reserve 🔴 Important for findings that:
   assistant, no multi-agent), 4 (separate workspace), 5 (no truncation),
   6 (no hardcoded project knowledge), 7 (graphify first).
 - Bypass the structural confirm gate in
-  `sidecar/packages/runtime/src/sdk-runner.ts` — adding a path that runs tools
-  without `canUseTool`, weakening `classifyToolCall()`, or
-  introducing a hardcoded "bypass" flag.
-- Touch credential-handling code (`sidecar/packages/runtime/src/auth.ts`,
+  `rust/runner/src/gate.rs` — adding a path that runs tools without it,
+  weakening the classification in `rust/policy/src/gate.rs` and
+  `rust/policy/src/policy.rs`, or introducing a hardcoded "bypass" flag.
+- Touch credential-handling code (`rust/settings/src/auth.rs`,
   `~/.claude/` readers) and leak tokens into logs, transcripts, or the
   cost ledger.
 - Widen access to `.env*` / secret files. The tool policy does not
@@ -40,15 +27,13 @@ Reserve 🔴 Important for findings that:
   [docs/security/data-flow.md](./docs/security/data-flow.md)).
 - Break the per-project isolation contract — MARVIN source referencing
   a specific user project's service names, paths, or framework.
-- Change a public API shape in `sidecar/src/app/api/` without
-  updating [docs/reference/api.md](./docs/reference/api.md).
+- Change a route or its shape (`rust/app/src/routes.rs`,
+  `rust/app/src/turn/`) without updating [docs/reference/api.md](./docs/reference/api.md).
 
 ## What Nit means here
 
-Style, naming, formatting, minor refactor suggestions, missing
-`aria-label`s, unused imports, dead code. TypeScript strict-mode
-compliance is already checked via `pnpm -r typecheck`; don't
-double-flag.
+Style, naming, minor refactor suggestions, missing accessibility labels,
+dead code.
 
 ## Cap the nits
 
@@ -59,68 +44,50 @@ important signal.
 
 ## Do not report
 
-- **Anything `pnpm -r typecheck` already catches.** Type errors, missing
-  properties, null deref. We rely on TypeScript strict mode
-  (`noUncheckedIndexedAccess: true`) — duplicate coverage is noise.
-- **Anything `pnpm lint` already catches.** Biome (`biome.json`) enforces
-  the lint surface. If a concern is encoded as a Biome rule, rely on
-  that — don't flag it manually.
-- **Formatting.** Biome's formatter is intentionally disabled
-  (`formatter.enabled: false`) while we settle conventions. Don't flag
-  whitespace or quote style.
-- **Missing tests on surfaces with no harness.** Vitest covers the
-  sidecar packages and many routes; a missing test there *is* in
-  scope. SwiftUI views and turns against a real model have no harness,
-  so "add a test for this" is noise there. See
+- **Anything the tools already catch:** the compiler, `cargo fmt`, `cargo
+  clippy` (warnings are errors) and the Swift build.
+- **Missing tests on surfaces with no harness.** The engine's crates and
+  `macos/MARVINLogic/` are covered, so a missing test there *is* in scope.
+  SwiftUI views and turns against a real model have no unit harness. See
   [docs/development/testing.md](./docs/development/testing.md).
 - **`graphify-out/*`.** Generated and git-ignored. It should not be in a
   diff at all.
-- **`.claude/skills/` contents.** Only the 5 MARVIN-adopted skills are
-  vendored (upstream skills are fetched on demand by `install-skills.sh`, not
-  committed). Flagging their internal style is out of scope.
+- **The style of `.claude/skills/` contents.** They are adapted from other
+  projects.
 
 ## Always check
 
-- **New API routes have an entry in** [`docs/reference/api.md`](./docs/reference/api.md).
-  Each route ships with its request/response shapes and (where applicable)
-  SSE event table. A new route without a doc entry is a missed ADR-style
-  obligation. Quick sanity: `find sidecar/src/app/api -name route.ts | wc -l`
-  should match the number of `### \`(GET|POST|...)` headers in api.md.
-- **New MCP servers** (`marvin-*` alongside `marvin-graph`) have an
-  entry in
-  [`docs/reference/mcp-servers.md`](./docs/reference/mcp-servers.md)
-  and an updated "prefer `marvin-*`" note in
-  [`sidecar/packages/runtime/src/personality.ts`](./sidecar/packages/runtime/src/personality.ts).
+- **New routes have an entry in** [`docs/reference/api.md`](./docs/reference/api.md),
+  with request and response shapes and, where it applies, the event table.
+- **New tool servers** (`marvin-*`) have an entry in
+  [`docs/reference/mcp-servers.md`](./docs/reference/mcp-servers.md).
 - **Tool policy changes** (auto-allow regex additions, confirm/hard-deny
-  list edits) have an ADR under `docs/decisions/`. Policy changes move
-  silently otherwise and are a security boundary.
+  list edits) have an ADR under `docs/decisions/`. The policy is a security
+  boundary.
 - **Ignore / deny / secret lists** (dir names, path segments, filename
   patterns for secrets) live exclusively in
-  [`sidecar/packages/tools/src/fs-constants.ts`](./sidecar/packages/tools/src/fs-constants.ts).
-  A new inline `IGNORE = new Set(...)` or re-declared deny pattern in a
-  route or component is a drift bug waiting to happen — both write
-  channels (LLM + user-initiated) must share the same source. See
+  [`rust/policy/src/fs_constants.rs`](./rust/policy/src/fs_constants.rs).
+  A second list somewhere else will drift: what the assistant writes and what
+  the user writes must share one source. See
   [ADR-0008](./docs/decisions/0008-user-initiated-write-channel.md).
-- **New `/api/files/write/*` routes** must pair `checkFsPath` with
-  `fsWritePolicy` and must honour `X-Marvin-Confirmed` for the
+- **New `/api/files/write/*` routes** must pair the path check
+  (`rust/files/src/fs_sandbox.rs`) with the write policy
+  (`rust/policy/src/fs_write_policy.rs`) and must honour `X-Marvin-Confirmed` for the
   `confirm` policy class. Any route that writes without the sandbox,
   or classifies without the policy, or skips the token check on
   `confirm`, is a 🔴 Important finding. See
   [ADR-0008](./docs/decisions/0008-user-initiated-write-channel.md).
-- **New `/api/git/*` routes** must (a) anchor `cwd` through
-  `checkFsPath`, (b) classify via `gitWritePolicy` before any
-  `runGit` call, (c) honour `X-Marvin-Confirmed` on `confirm` class,
+- **New `/api/git/*` routes** must (a) check `cwd` as above, (b) classify
+  via `rust/policy/src/git_write_policy.rs` before any git call, (c) honour `X-Marvin-Confirmed` on `confirm` class,
   (d) whitelist every user-supplied ref / path / remote via
-  `argv-guards` before appending to argv, and (e) pass commit
+  `rust/policy/src/argv_guards.rs` before appending to argv, and (e) pass commit
   messages to `git` via stdin (`-F -`), never argv. A route missing
   any of these is a 🔴 Important finding. See
   [ADR-0012](./docs/decisions/0012-source-control-mutation-channel.md).
-- **No `exec` / `spawn({ shell: true })` / string-concatenated
-  git commands** anywhere under `sidecar/packages/git/` or
-  `sidecar/src/app/api/git/`. Every git invocation goes through
-  [`runGit`](./sidecar/packages/git/src/exec.ts), which uses `execFile`
-  with a validated argv. Finding a direct `child_process.exec` or
-  `spawn("sh", ["-c", …])` in a git path is a 🔴 Important finding.
+- **Programs start through `marvin_base::spawn` only**, with an argument list,
+  never a command string built from user input. Git goes through
+  [`rust/policy/src/exec.rs`](./rust/policy/src/exec.rs). A shell string or a
+  direct `Command` in a git path is a 🔴 Important finding.
 - **Remote-op routes inherit credentials, never handle them.**
   `/api/git/push`, `/pull`, `/fetch` must not write to `child.stdin`,
   must not prompt for credentials in the UI, must not store tokens
@@ -148,30 +115,25 @@ important signal.
   families, `NODE_OPTIONS`, `PYTHONPATH`, `GIT_SSH_COMMAND` and friends — and
   MARVIN's own `CLAUDE_*` / `MARVIN_*` / `ANTHROPIC_*` prefixes, and (c) is
   applied so that MARVIN-owned values still win if that list is ever wrong.
-  Caught exactly this way on the `env` map's own pre-landing review; see
+  See
   [ADR-0110](./docs/decisions/0110-worktrees-isolate-the-filesystem-not-the-machine.md).
-- **A declared record that nothing writes.** A new event added to
-  `SessionTurn`, `ProjectEvent`, or any persisted union must have a writer in
-  the same change, and a test that round-trips it. `confirm.decision` was
-  declared when the confirm gate shipped and had **zero** records across every
-  transcript of a real project — so the transcripts could say a question had
-  been asked and not whether it was ever answered. A half-written pair is
-  worse than no pair: it reads as an answer.
+- **A declared record that nothing writes.** A new event in a transcript, a
+  ledger or a feed needs its writer in the same change and a test that reads it
+  back. A half-written pair reads as an answer that does not exist.
 - **Isolation claims are scoped to what they isolate.** A change that says
-  "sessions are isolated" must say by what mechanism and therefore what it
-  does NOT cover. A git worktree isolates the working tree and the branch;
-  the Docker daemon, host ports, databases, global caches and anything keyed
-  on `$HOME` stay shared. Shipping the claim without the boundary is how three
-  tabs came to share one database container.
-- **Hardcoded model identifiers** (`claude-opus-4-7` in UI strings or
-  headers). Must read from `executorModel` / `advisorModel` state, not
-  inline literals.
-- **Log lines emitted by `sidecar/src/app/api/` routes** don't include
-  full request bodies, user messages, API keys, or tokens. Session
-  transcripts go to `~/.marvin/sessions/*.jsonl` by design; random
-  `console.log` is not that channel.
+  "sessions are isolated" must say by what mechanism, and so what it does NOT
+  cover. A git worktree isolates the working tree and the branch. The Docker
+  daemon, host ports, databases, global caches and anything under `$HOME` stay
+  shared.
+- **Hardcoded model names** in the interface or in requests. They come from the
+  tab's choice or from `rust/settings/src/models.rs`.
+- **Log lines** do not include request bodies, user messages, API keys or
+  tokens. Session transcripts are the one place for conversation content.
+- **Unsaved editor text is never dropped without asking** when a change touches
+  tabs, renames, the project switch or quitting. See
+  [DESIGN.md](./DESIGN.md#unsaved-text).
 - **Grep-and-pray file sweeps** (MARVIN reading many files to answer a
-  structural question). These are a Golden Rule 7 violation — graph
+  structural question). These are a Golden Rule 7 violation — the graph
   should have been queried first. Flag the pattern, not individual
   file reads.
 

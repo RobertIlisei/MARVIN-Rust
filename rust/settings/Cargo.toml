@@ -10,12 +10,16 @@ publish.workspace = true
 marvin-base = { path = "../base" }
 # MIT/Apache-2.0: the folder sandbox the Honeycomb test route checks with.
 marvin-files = { path = "../files" }
+marvin-policy = { path = "../policy" }
 # MIT/Apache-2.0: the original's regular expressions.
 regex = "1"
 # MIT/Apache-2.0: JSON, keys in the order written.
 # MIT/Apache-2.0: telling valid JSON apart from damaged.
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# Apache-2.0 WITH LLVM-exception, Apache-2.0 or MIT: two folders exchanged in
+# one step, which `std` has no call for.
+rustix = { version = "1", features = ["fs"] }
 # MIT/Apache-2.0: the content hash of an installed skill or plugin.
 sha2 = "0.10"
 # MIT/Apache-2.0: the folders repositories are cloned into.

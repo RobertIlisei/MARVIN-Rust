@@ -3,20 +3,22 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::MutexGuard;
+use std::sync::{LazyLock, MutexGuard};
 
-use marvin_base::{fsx, js, json};
+use marvin_base::{fsx, js, json, models as facts};
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{self, Secret};
+use crate::frontmatter::re;
 use crate::{Cache, Ctx, HttpError, js_string};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub id: String,
     pub display_name: Value,
-    /// `opus`, `sonnet`, `haiku` or `other`.
+    /// One of [`facts::TIERS`], or `other`.
     pub tier: &'static str,
     pub created_at: Value,
     pub live: bool,
@@ -32,6 +34,7 @@ impl Model {
         map.insert("tier".into(), self.tier.into());
         map.insert("createdAt".into(), self.created_at.clone());
         map.insert("live".into(), self.live.into());
+        map.insert("efforts".into(), facts::efforts(&self.id).into());
         if let Some(v) = &self.context_window {
             map.insert("contextWindow".into(), v.clone());
         }
@@ -78,25 +81,31 @@ pub fn fallback_models(provider: &str) -> Vec<Model> {
     if provider == "openrouter" {
         vec![
             pinned(
-                "anthropic/claude-opus-4.1",
-                "Claude Opus 4.1 (OpenRouter)",
+                "anthropic/claude-fable-5.2",
+                "Claude Fable 5.2 (OpenRouter)",
+                "fable",
+            ),
+            pinned(
+                "anthropic/claude-opus-5.6",
+                "Claude Opus 5.6 (OpenRouter)",
                 "opus",
             ),
             pinned(
-                "anthropic/claude-sonnet-4.5",
-                "Claude Sonnet 4.5 (OpenRouter)",
+                "anthropic/claude-sonnet-5.6",
+                "Claude Sonnet 5.6 (OpenRouter)",
                 "sonnet",
             ),
             pinned(
-                "anthropic/claude-haiku-4.5",
-                "Claude Haiku 4.5 (OpenRouter)",
+                "anthropic/claude-haiku-5.5",
+                "Claude Haiku 5.5 (OpenRouter)",
                 "haiku",
             ),
         ]
     } else {
         vec![
-            pinned("claude-opus-5", "Claude Opus 5", "opus"),
-            pinned("claude-sonnet-5", "Claude Sonnet 5", "sonnet"),
+            pinned("claude-fable-5-2", "Claude Fable 5.2", "fable"),
+            pinned("claude-opus-5-6", "Claude Opus 5.6", "opus"),
+            pinned("claude-sonnet-5-6", "Claude Sonnet 5.6", "sonnet"),
             pinned("claude-haiku-5-5", "Claude Haiku 5.5", "haiku"),
             pinned("claude-haiku-4-5-20251001", "Claude Haiku 4.5", "haiku"),
         ]
@@ -118,7 +127,7 @@ pub fn is_bare_anthropic_id(id: &str) -> bool {
 
 pub fn tier_for(id: &str) -> &'static str {
     let lower = id.to_lowercase();
-    ["opus", "sonnet", "haiku"]
+    facts::TIERS
         .into_iter()
         .find(|t| lower.contains(t))
         .unwrap_or("other")
@@ -207,6 +216,39 @@ pub fn ensure_provider_model_id(id: &str, catalogue: &[Model], provider: &str) -
     to
 }
 
+static DATED: LazyLock<Regex> = LazyLock::new(|| re(r"-\d{8}$"));
+static VERSION: LazyLock<Regex> = LazyLock::new(|| re(r"(\d)-(\d{1,2})(-|$)"));
+
+/// The model that a tab, a message or `MARVIN_MODEL` names, under the name that
+/// the provider in use has for it. It is never replaced by another model: one
+/// that the provider does not list is refused, with what to do.
+pub fn named_in_provider(ctx: &Ctx, id: &str, list: &ModelList) -> Result<String, String> {
+    let provider = active_provider(ctx);
+    if provider != "openrouter" || !is_bare_anthropic_id(id) {
+        return Ok(id.into());
+    }
+    let (base, window) = id.split_at(id.find('[').unwrap_or(id.len()));
+    let base = DATED.replace(base, "");
+    let slug = format!("anthropic/{}", VERSION.replace(&base, "${1}.${2}${3}")).to_lowercase();
+    // The built-in list has only the newest of each tier, so it cannot say that
+    // a model is missing.
+    if list.models != fallback_models(provider) && !list.models.iter().any(|m| m.id == slug) {
+        return Err(format!(
+            "OpenRouter does not list the model {id}, so nothing was sent. Pick another model for this tab, then send the message again."
+        ));
+    }
+    let to = format!("{slug}{window}");
+    telemetry(json!({
+        "kind": "model.provider.rewrite",
+        "provider": provider,
+        "from": id,
+        "to": to,
+        "source": "named",
+        "at": js::now_iso(),
+    }));
+    Ok(to)
+}
+
 pub(crate) fn telemetry(entry: Value) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "[marvin.telemetry] {entry}");
@@ -270,6 +312,9 @@ fn page(body: &[u8], out: &mut Vec<Model>) -> Result<Option<String>, String> {
             .into());
         };
         let given = |k: &str| m.get(k).filter(|v| !v.is_null());
+        let efforts = &m["capabilities"]["effort"];
+        let runs = |level: &&str| efforts[*level]["supported"] == true;
+        facts::note_efforts(id, facts::EFFORT_LEVELS.into_iter().filter(runs).collect());
         let created_at = match given("created_at") {
             Some(v) => v.clone(),
             None if marvin_base::json::truthy(m.get("created")) => {
@@ -295,7 +340,9 @@ fn page(body: &[u8], out: &mut Vec<Model>) -> Result<Option<String>, String> {
             tier: tier_for(id),
             created_at,
             live: true,
-            context_window: m.get("context_length").cloned(),
+            context_window: given("context_length")
+                .or_else(|| given("max_input_tokens"))
+                .cloned(),
             pricing: m.get("pricing").cloned(),
         });
     }
@@ -307,11 +354,9 @@ fn page(body: &[u8], out: &mut Vec<Model>) -> Result<Option<String>, String> {
 }
 
 fn sort_live(models: &mut [Model]) {
-    let order = |t: &str| match t {
-        "opus" => 0,
-        "sonnet" => 1,
-        "haiku" => 2,
-        _ => 3,
+    let order = |tier: &str| {
+        let at = facts::TIERS.iter().position(|t| *t == tier);
+        at.unwrap_or(facts::TIERS.len())
     };
     insertion_sort(models, |a, b| {
         order(a.tier)
@@ -495,8 +540,9 @@ fn stored_model(raw: &Value) -> Option<Model> {
     let id = raw["id"].as_str().filter(|id| is_stored_id(id))?;
     let name = raw.get("displayName").filter(|v| v.is_string())?;
     let tier = raw["tier"].as_str()?;
-    let tier = ["opus", "sonnet", "haiku", "other"]
+    let tier = facts::TIERS
         .into_iter()
+        .chain(["other"])
         .find(|t| *t == tier)?;
     let created = raw
         .get("createdAt")
@@ -570,6 +616,7 @@ fn store_list(ctx: &Ctx, list: &ModelList) {
             let mut entry = m.to_json();
             if let Some(entry) = entry.as_object_mut() {
                 entry.shift_remove("live");
+                entry.shift_remove("efforts");
             }
             entry
         })
@@ -684,20 +731,21 @@ pub fn fallback_newest_of_tier(ctx: &Ctx, tier: &str) -> Option<String> {
     newest_of_tier(&fallback_models(active_provider(ctx)), tier)
 }
 
-/// `resolveDefaultModel`.
+/// The model of a turn that chose none, which the status shows as well.
 pub fn resolve_default_model(ctx: &Ctx) -> String {
+    let list = list_models_cached(ctx);
     if let Some(named) = ctx
         .var("MARVIN_MODEL")
         .map(js::trim)
         .filter(|v| !v.is_empty())
     {
-        return named.to_string();
+        // One that the provider lacks is shown as it is, and its turn is refused.
+        return named_in_provider(ctx, named, &list).unwrap_or_else(|_| named.into());
     }
-    let list = list_models_cached(ctx);
     let id = latest_for_tier(ctx, &list, "opus")
         .or_else(|| fallback_newest_of_tier(ctx, "opus"))
-        .unwrap_or_else(|| "claude-opus-5".into());
-    ensure_provider_model_id(&id, &[], active_provider(ctx))
+        .unwrap_or_else(|| "claude-opus-5-6".into());
+    ensure_provider_model_id(&id, &list.models, active_provider(ctx))
 }
 
 pub fn default_model_is_live(ctx: &Ctx) -> bool {
@@ -717,23 +765,15 @@ pub fn context_window_for(list: &ModelList, model_id: &str) -> f64 {
     if model_id.is_empty() {
         return 200_000.0;
     }
-    if let Some(window) = list
+    let listed = list
         .models
         .iter()
         .find(|m| m.id == model_id)
         .and_then(|m| m.context_window.as_ref())
         // A window sent as text counts when it reads as a number.
         .and_then(|w| w.as_f64().or_else(|| w.as_str().map(js::number)))
-        .filter(|w| *w > 0.0)
-    {
-        return window;
-    }
-    let lower = model_id.to_lowercase();
-    if lower.contains("[1m]") || lower.contains("-1m") || lower.contains("1m]") {
-        1_000_000.0
-    } else {
-        200_000.0
-    }
+        .filter(|w| *w > 0.0);
+    facts::context_window(model_id, listed)
 }
 
 /// `estimateCostFromPricing`: `usage` is the SDK's token counts.

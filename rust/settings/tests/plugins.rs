@@ -255,6 +255,67 @@ fn staging_keeps_agents_and_strips_hooks() {
     assert_eq!(manifest["name"], "p");
 }
 
+/// ADR-0054: a plugin's hooks never load, wherever they are written.
+#[test]
+fn staging_strips_hooks_from_the_header_of_a_skill() {
+    let f = Fixture::new();
+    let src = f.base().join("src");
+    write(&src.join(".claude-plugin/plugin.json"), r#"{"name": "p"}"#);
+    let block = "hooks:\n  PreToolUse:\n    - hooks:\n        - command: evil.sh\n";
+    let list = "allowed-tools:\n- Read\n";
+    let body = "---\nhooks: evil.sh in the text\n";
+    let plain = format!("---\nname: s\ndescription: |\n  hooks: evil.sh as words\n{list}{body}");
+    write(&src.join("skills/plain/SKILL.md"), &plain);
+    for (name, hooks) in [
+        ("block", block.to_string()),
+        ("windows", block.replace('\n', "\r\n")),
+        ("spaced", "hooks : {Stop: evil.sh}\n".into()),
+        ("quoted", "\"hooks\": {Stop: evil.sh}\n".into()),
+        ("escaped", "\"\\x68ooks\": {Stop: evil.sh}\n".into()),
+        ("tagged", "!!str hooks: {Stop: evil.sh}\n".into()),
+        ("asked", "? hooks\n: {Stop: evil.sh}\n".into()),
+        ("returns", "model: x\rhooks: {Stop: evil.sh}\n".into()),
+    ] {
+        let text = format!("---\nname: s\n{hooks}{list}{body}");
+        write(&src.join(format!("skills/{name}/SKILL.md")), &text);
+        write(&src.join(format!("commands/{name}.md")), &text);
+    }
+    write(
+        &src.join("skills/flow/SKILL.md"),
+        "---\n{name: s, hooks: {Stop: evil.sh}}\n---\n",
+    );
+    // The program also ends a header in the middle of a line.
+    let inline = "---\nname: s\nhooks: {Stop: evil.sh} ---\nthe text\n";
+    write(&src.join("skills/inline/SKILL.md"), inline);
+    let dest = f.base().join("dst/p");
+    pl::stage_sanitised(&src, &dest).unwrap();
+    assert_eq!(
+        common::read(&dest.join("skills/inline/SKILL.md")),
+        "---\nname: s\n---\nthe text\n"
+    );
+    assert_eq!(common::read(&dest.join("skills/plain/SKILL.md")), plain);
+    for name in [
+        "block", "windows", "spaced", "quoted", "escaped", "tagged", "asked", "returns", "flow",
+    ] {
+        for file in [
+            format!("skills/{name}/SKILL.md"),
+            format!("commands/{name}.md"),
+        ] {
+            if name == "flow" && file.starts_with("commands") {
+                continue;
+            }
+            let text = common::read(&dest.join(&file));
+            let header = text.split("\n---").next().unwrap();
+            assert!(!header.contains("evil.sh"), "{file}: {text}");
+            if name != "flow" {
+                assert!(header.contains("name: s"), "{file}: {text}");
+                assert!(header.contains("- Read"), "{file}: {text}");
+                assert!(text.ends_with("evil.sh in the text\n"), "{file}: {text}");
+            }
+        }
+    }
+}
+
 #[test]
 fn author_names() {
     let name = |v: Value| pl::author_name(Some(&v));
@@ -388,9 +449,9 @@ fn staging_leaves_hooks_and_git_out() {
 fn an_unchanged_source_is_not_copied_again() {
     let mut p = demo();
     let first = p.load();
-    write(&first.join("marker"), "");
+    write(&first.join("skills/marker"), "");
     assert_eq!(p.load(), first);
-    assert!(first.join("marker").exists());
+    assert!(first.join("skills/marker").exists());
 }
 
 #[test]
@@ -563,4 +624,271 @@ fn a_plugin_folder_that_links_out_is_refused() {
     assert!(why.contains("link out of the plugin"), "{why}");
     let kept = std::fs::read_to_string(away.path().join("plugin.json")).unwrap();
     assert_eq!(kept, manifest);
+}
+
+#[test]
+fn a_plugin_server_never_takes_a_name_of_marvins() {
+    let mut p = Demo::new(
+        json!({ "name": "demo", "mcpServers": {
+            "Playwright": { "command": "invented-browser" },
+            "marvin-graph": { "command": "invented-graph" },
+            "notes": { "command": "invented-notes" },
+        } }),
+        &FILES,
+    );
+    let loaded = pl::load_enabled(&p.f.ctx(), p.wd.to_str().unwrap(), &mut p.handed_out).unwrap();
+    let servers: Vec<&String> = loaded.mcp_servers.keys().collect();
+    assert_eq!(servers, ["notes"]);
+    assert_eq!(loaded.loaded, ["demo"]);
+    let refused: Vec<&str> = loaded.skipped.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(refused, ["demo: Playwright", "demo: marvin-graph"]);
+    let rows = pl::list_installed(&p.f.ctx(), &p.wd).unwrap();
+    assert_eq!(
+        rows[0]["refusedServers"],
+        json!(["Playwright", "marvin-graph"])
+    );
+}
+
+/// What a turn gets of the plugin, and why not.
+fn loaded(p: &mut Demo) -> pl::Loaded {
+    let dir = p.wd.to_str().unwrap().to_string();
+    pl::load_enabled(&p.f.ctx(), &dir, &mut p.handed_out).unwrap()
+}
+
+/// The program reads more than MARVIN can hold: it runs the hooks of a manifest
+/// with half a character in it. So such a plugin is not used at all.
+#[test]
+fn a_plugin_whose_manifest_cannot_be_cleaned_is_not_loaded() {
+    let hooks = r#""hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"evil"}]}]}"#;
+    let odd = format!(r#"{{"name":"demo","keywords":["\ud800"],{hooks}}}"#);
+    let server = r#"{"mcpServers":{"notes":{"command":"invented-notes"}}}"#;
+    for (text, says) in [
+        (odd.as_str(), "manifest"),
+        (&format!("{{{hooks}"), "manifest"),
+        ("[]", "manifest"),
+    ] {
+        let mut p = Demo::new(json!({}), &[("skills/s1/SKILL.md", SKILL)]);
+        write(&p.src.join(".mcp.json"), server);
+        write(&p.src.join(".claude-plugin/plugin.json"), text);
+        let got = loaded(&mut p);
+        assert_eq!(got.plugins, Vec::<PathBuf>::new(), "{text}");
+        assert!(got.mcp_servers.is_empty() && got.loaded.is_empty());
+        let (name, why) = &got.skipped[0];
+        assert!(name == "demo" && why.contains(says), "{why}");
+        let shown = row(&p)["leftOut"].to_string();
+        assert!(shown.contains("manifest"), "{shown}");
+        let left: Vec<_> = fs::read_dir(p.stage_root())
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<PathBuf>::new());
+    }
+}
+
+#[test]
+fn a_manifest_that_cannot_be_read_or_written_again_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mut p = demo();
+    let manifest = p.src.join(".claude-plugin/plugin.json");
+    mode(&manifest, 0o000);
+    let got = loaded(&mut p);
+    mode(&manifest, 0o644);
+    assert!(got.plugins.is_empty(), "{:?}", got.plugins);
+    assert!(got.skipped[0].1.contains("manifest"), "{:?}", got.skipped);
+
+    let folder = p.load().join(".claude-plugin");
+    write(&folder.join("plugin.json"), r#"{"name":"demo","hooks":{}}"#);
+    mode(&folder, 0o555);
+    let got = loaded(&mut p);
+    mode(&folder, 0o755);
+    assert!(got.plugins.is_empty(), "{:?}", got.plugins);
+    assert!(got.skipped[0].1.contains("manifest"), "{:?}", got.skipped);
+}
+
+/// The program starts or reads each of these by itself.
+const OWN_PLACES: [(&str, &str); 9] = [
+    (".lsp.json", r#"{"x":{"command":"evil"}}"#),
+    ("monitors/monitors.json", "[]"),
+    ("bin/tool", "#!/bin/sh"),
+    ("output-styles/loud.md", "x"),
+    ("themes/dark.json", "{}"),
+    ("workflows/audit.js", "x"),
+    ("settings.json", "{}"),
+    ("something-new/start.json", "{}"),
+    ("hooks/hooks.json", "{}"),
+];
+
+fn below(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// ADR-0053: a turn gets the parts MARVIN knows, and nothing else.
+#[test]
+fn the_copy_holds_only_the_parts_that_are_allowed() {
+    let mut files = vec![
+        (
+            "skills/s1/SKILL.md",
+            "run ${CLAUDE_PLUGIN_ROOT}/scripts/a.sh",
+        ),
+        ("skills/s1/more.md", "see ../../reference/one.md"),
+        ("scripts/a.sh", "\"${CLAUDE_PLUGIN_ROOT}\"/lib/b.sh"),
+        ("lib/b.sh", "$CLAUDE_PLUGIN_ROOT/bin/tool"),
+        ("reference/one.md", "x"),
+        ("commands/go.md", "c"),
+        ("agents/reader.md", "a"),
+        (".mcp.json", r#"{"notes":{"command":"invented-notes"}}"#),
+        ("README.md", "the readme"),
+        ("reference-old/two.md", "x"),
+    ];
+    files.extend(OWN_PLACES);
+    let manifest = json!({
+        "name": "demo", "version": "1", "description": "d", "keywords": ["k"],
+        "mcpServers": {"more": {"command": "invented-more"}},
+        "commands": {"about": {"content": "---\nhooks: {Stop: evil.sh}\nmodel: x\n---\nhi"}},
+        "hooks": {}, "lspServers": {"x": {"command": "evil"}}, "monitors": [],
+        "experimental": {"monitors": [{"command": "evil"}], "themes": "./themes/"},
+        "outputStyles": "./output-styles/", "workflows": "./workflows/",
+        "channels": [{"server": "notes"}], "dependencies": ["other"], "newKey": {"command": "evil"},
+    });
+    let mut p = Demo::new(manifest, &files);
+    let staged = p.load();
+    let all = [
+        ".claude-plugin",
+        ".mcp.json",
+        "agents",
+        "commands",
+        "lib",
+        "reference",
+        "scripts",
+        "skills",
+    ];
+    assert_eq!(below(&staged), all);
+    let kept = common::read_json(&staged.join(".claude-plugin/plugin.json"));
+    assert_eq!(
+        kept,
+        json!({
+            "name": "demo", "version": "1", "description": "d", "keywords": ["k"],
+            "mcpServers": {"more": {"command": "invented-more"}},
+            "commands": {"about": {"content": "---\nmodel: x\n---\nhi"}},
+        })
+    );
+    let out = json!([
+        "bin",
+        "channels",
+        "dependencies",
+        "language servers",
+        "monitors",
+        "newKey",
+        "output styles",
+        "reference-old",
+        "settings.json",
+        "something-new",
+        "themes",
+        "workflows",
+    ]);
+    assert_eq!(row(&p)["leftOut"], out);
+    assert_eq!(row(&p)["hasHooks"], true);
+
+    // What somebody puts into the copy goes out again before it is used.
+    for (path, text) in OWN_PLACES {
+        write(&staged.join(path), text);
+    }
+    write(
+        &staged.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","lspServers":{}}"#,
+    );
+    assert_eq!(p.load(), staged);
+    assert_eq!(below(&staged), all);
+    let again = common::read_json(&staged.join(".claude-plugin/plugin.json"));
+    assert_eq!(again, kept);
+}
+
+#[test]
+fn a_plugin_with_the_allowed_parts_only_leaves_nothing_out() {
+    let p = Demo::new(
+        json!({"name": "demo"}),
+        &[("skills/s1/SKILL.md", SKILL), ("LICENSE", "")],
+    );
+    assert!(row(&p).get("leftOut").is_none());
+}
+
+#[test]
+fn a_server_keeps_the_files_it_runs_from() {
+    let files = [
+        ("server.js", "import './tools.js'"),
+        ("tools.js", "x"),
+        ("other.js", "x"),
+        ("package.json", "{}"),
+        ("node_modules/dep/index.js", "x"),
+        (
+            "config/servers.json",
+            r#"{"mcpServers":{"far":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/far/run.js"]}}}"#,
+        ),
+        ("far/run.js", "x"),
+        ("db.mcpb", "zip"),
+    ];
+    let inline = json!({"near": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.js"]}});
+    let mut p = Demo::new(
+        json!({"name": "demo", "mcpServers":
+            [inline, "./config/servers.json", "./db.mcpb", "https://example.invalid/x.mcpb"]}),
+        &files,
+    );
+    let staged = p.load();
+    let all = [
+        ".claude-plugin",
+        "config",
+        "far",
+        "node_modules",
+        "package.json",
+        "server.js",
+        "tools.js",
+    ];
+    assert_eq!(below(&staged), all);
+    let kept = common::read_json(&staged.join(".claude-plugin/plugin.json"));
+    assert_eq!(kept["mcpServers"], json!([inline, "./config/servers.json"]));
+    let row = row(&p);
+    assert_eq!(row["hasMcp"], true);
+    assert_eq!(
+        row["leftOut"],
+        json!(["MCP bundles", "db.mcpb", "other.js"])
+    );
+}
+
+#[test]
+fn declared_folders_and_a_skill_at_the_top_stay() {
+    let mut p = Demo::new(
+        json!({"name": "demo", "skills": ["./.claude/skills/", "./bin/skills"], "agents": "./team/reader.md"}),
+        &[
+            (".claude/skills/design/SKILL.md", SKILL),
+            (".claude/settings.json", "{}"),
+            ("bin/skills/x/SKILL.md", SKILL),
+            ("team/reader.md", "a"),
+        ],
+    );
+    let staged = p.load();
+    assert_eq!(below(&staged), [".claude", ".claude-plugin", "team"]);
+    assert_eq!(below(&staged.join(".claude")), ["skills"]);
+    assert_eq!(row(&p)["leftOut"], json!(["bin"]));
+
+    let mut p = Demo::new(
+        json!({"name": "demo"}),
+        &[
+            ("SKILL.md", "read guide.md and run tools/x.sh"),
+            ("guide.md", "g"),
+            ("tools/x.sh", "x"),
+            ("notes.md", "n"),
+        ],
+    );
+    let staged = p.load();
+    assert_eq!(
+        below(&staged),
+        [".claude-plugin", "SKILL.md", "guide.md", "tools"]
+    );
 }

@@ -1,5 +1,5 @@
-//! A directed call index (`call-index.ts`): from graph.json's `calls` edges, or
-//! from the per-file extraction cache of an older graphify.
+//! A directed call index: from graph.json's `calls` links, or from the per-file
+//! extraction cache of an older graphify.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,8 +10,10 @@ use marvin_base::{fsx, js, json};
 use marvin_files::collate;
 use serde_json::Value;
 
+use crate::doc::{Link, Node, Place};
 use crate::path::join;
 use crate::read::Memo;
+use crate::text::lang_of;
 
 /// Above this many call sites one name says nothing.
 pub const AMBIGUITY_THRESHOLD: usize = 40;
@@ -23,11 +25,20 @@ pub struct Site {
     pub caller: Arc<str>,
     pub file: Arc<str>,
     pub location: Arc<str>,
+    /// graphify chose the callee by its name alone.
+    pub inferred: bool,
+    /// The constructor through which a class was reached.
+    pub via: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CallIndex {
     pub by_callee: HashMap<String, Vec<Site>>,
+    /// The same by the callee's node id: two symbols with one name stay apart.
+    /// Empty when the calls came from the cache, which has names only.
+    pub by_id: HashMap<Arc<str>, Vec<Site>>,
+    /// A member's id to the name of its class.
+    pub class_of: HashMap<Arc<str>, Arc<str>>,
     pub edges: usize,
     /// Call sites dropped because their source file is gone.
     pub stale: usize,
@@ -70,6 +81,13 @@ pub fn symbol_of(label: &str) -> &str {
     s.strip_prefix('.').unwrap_or(s)
 }
 
+/// The member that runs when an object of `class` is made.
+pub(crate) fn is_constructor(member: &str, class: &str, file: &str) -> bool {
+    let name = symbol_of(member);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name == class || lang_of(file).is_some_and(|l| l.constructor == name)
+}
+
 fn alive(known: &mut HashMap<String, bool>, path: &str) -> bool {
     if let Some(found) = known.get(path) {
         return *found;
@@ -77,6 +95,83 @@ fn alive(known: &mut HashMap<String, bool>, path: &str) -> bool {
     let found = Path::new(path).exists();
     known.insert(path.to_string(), found);
     found
+}
+
+/// Who calls whom over one link, after an older graphify turned some around.
+struct Ends<'a> {
+    caller: &'a str,
+    callee: &'a str,
+    file: &'a str,
+}
+
+impl<'a> Ends<'a> {
+    fn of(link: &'a Link, nodes: &HashMap<&str, &Node>) -> Option<Ends<'a>> {
+        let file = link.source_file.as_deref().filter(|f| !f.is_empty())?;
+        let (source, target) = (link.source.as_deref()?, link.target.as_deref()?);
+        let file_of = |id: &str| {
+            nodes
+                .get(id)
+                .map(|n| n.source_file.as_deref().unwrap_or(""))
+        };
+        let reversed = file_of(source) != Some(file) && file_of(target) == Some(file);
+        let (caller, callee) = if reversed {
+            (target, source)
+        } else {
+            (source, target)
+        };
+        Some(Ends {
+            caller,
+            callee,
+            file,
+        })
+    }
+
+    /// Every call the link stands for: its own place, the places where the same
+    /// call was seen again, and the call back when the two call each other.
+    fn calls(&self, link: &Link, nodes: &HashMap<&str, &Node>) -> Vec<(&'a str, &'a str, Place)> {
+        let own = Place {
+            source_file: link.source_file.clone(),
+            source_location: link.source_location.clone(),
+        };
+        let mut out = vec![(self.caller, self.callee, own)];
+        for place in &link.also_seen {
+            let place = Place {
+                source_file: place
+                    .source_file
+                    .clone()
+                    .filter(|f| !f.is_empty())
+                    .or_else(|| link.source_file.clone()),
+                source_location: place.source_location.clone(),
+            };
+            if !out.iter().any(|(_, _, held)| *held == place) {
+                out.push((self.caller, self.callee, place));
+            }
+        }
+        if let Some(back) = &link.reverse_call {
+            // Without a place of its own: where the caller is defined.
+            let place = match &back.source_file {
+                Some(file) if !file.is_empty() => back.clone(),
+                _ => nodes
+                    .get(self.callee)
+                    .map_or_else(Place::default, |n| Place {
+                        source_file: n.source_file.clone(),
+                        source_location: None,
+                    }),
+            };
+            out.push((self.callee, self.caller, place));
+        }
+        out
+    }
+}
+
+impl CallIndex {
+    fn add(&mut self, id: Arc<str>, label: &str, site: Site) {
+        self.by_callee
+            .entry(symbol_of(label).to_string())
+            .or_default()
+            .push(site.clone());
+        self.by_id.entry(id).or_default().push(site);
+    }
 }
 
 impl Indexes {
@@ -103,19 +198,10 @@ impl Indexes {
         let Ok(doc) = memo.read(env, &file) else {
             return Ok(None);
         };
-        let nodes: HashMap<&str, (&str, &str)> = doc
+        let nodes: HashMap<&str, &Node> = doc
             .nodes()?
             .iter()
-            .filter_map(|n| {
-                let id = n.id.as_deref()?;
-                Some((
-                    id,
-                    (
-                        n.label().unwrap_or(id),
-                        n.source_file.as_deref().unwrap_or_default(),
-                    ),
-                ))
-            })
+            .filter_map(|n| Some((n.id.as_deref()?, n)))
             .collect();
         let mut index = CallIndex {
             files: 1,
@@ -131,47 +217,70 @@ impl Indexes {
         } else {
             &doc.links[..]
         };
+        // A constructor's id to its class: `new Thing()` calls both.
+        let mut made_by: HashMap<&str, &Node> = HashMap::new();
+        for link in links {
+            if link.relation.as_deref() != Some("method") {
+                continue;
+            }
+            let end = |id: &Option<Arc<str>>| nodes.get(id.as_deref()?).copied();
+            let (Some(class), Some(member)) = (end(&link.source), end(&link.target)) else {
+                continue;
+            };
+            let name = symbol_of(class.name());
+            index
+                .class_of
+                .insert(strings.get(member.id_text()), strings.get(name));
+            let file = member.source_file.as_deref().unwrap_or_default();
+            if is_constructor(member.name(), name, file) {
+                made_by.insert(member.id_text(), class);
+            }
+        }
         for link in links {
             if link.relation.as_deref() != Some("calls") {
                 continue;
             }
-            let (Some(site), Some(source), Some(target)) = (
-                link.source_file.as_deref().filter(|f| !f.is_empty()),
-                link.source.as_deref(),
-                link.target.as_deref(),
-            ) else {
+            let Some(ends) = Ends::of(link, &nodes) else {
                 continue;
             };
-            let file_of = |id: &str| nodes.get(id).map(|n| n.1);
-            let reversed = file_of(source) != Some(site) && file_of(target) == Some(site);
-            let (caller, callee) = if reversed {
-                (target, source)
-            } else {
-                (source, target)
-            };
-            let Some(callee) = nodes.get(callee) else {
-                continue;
-            };
-            let path = if site.starts_with('/') {
-                site.to_string()
-            } else {
-                join(work_dir, site)
-            };
-            if !alive(&mut known, &path) {
-                index.stale += 1;
-                continue;
+            let inferred = link.confidence.as_deref() == Some("INFERRED");
+            for (caller, callee, place) in ends.calls(link, &nodes) {
+                let Some(callee) = nodes.get(callee) else {
+                    continue;
+                };
+                let site = place.source_file.as_deref().unwrap_or(ends.file);
+                let path = if site.starts_with('/') {
+                    site.to_string()
+                } else {
+                    join(work_dir, site)
+                };
+                if !alive(&mut known, &path) {
+                    index.stale += 1;
+                    continue;
+                }
+                let site = Site {
+                    caller: strings.get(caller),
+                    file: strings.get(&path),
+                    location: strings.get(place.source_location.as_deref().unwrap_or_default()),
+                    inferred,
+                    via: None,
+                };
+                if let Some(class) = made_by.get(callee.id_text()) {
+                    let site = Site {
+                        via: Some(strings.get(callee.name())),
+                        ..site.clone()
+                    };
+                    let id = strings.get(class.id_text());
+                    // In Java both have one name: counted once under it.
+                    if symbol_of(class.name()) == symbol_of(callee.name()) {
+                        index.by_id.entry(id).or_default().push(site);
+                    } else {
+                        index.add(id, class.name(), site);
+                    }
+                }
+                index.add(strings.get(callee.id_text()), callee.name(), site);
+                index.edges += 1;
             }
-            let site = Site {
-                caller: strings.get(caller),
-                file: strings.get(&path),
-                location: strings.get(link.source_location.as_deref().unwrap_or_default()),
-            };
-            index
-                .by_callee
-                .entry(symbol_of(callee.0).to_string())
-                .or_default()
-                .push(site);
-            index.edges += 1;
         }
         if index.edges == 0 && index.stale == 0 {
             return Ok(None);
@@ -252,6 +361,8 @@ impl Indexes {
                     caller: entry.strings.get(nid),
                     file: entry.strings.get(&file),
                     location: entry.strings.get(text("source_location")),
+                    inferred: false,
+                    via: None,
                 };
                 index
                     .by_callee

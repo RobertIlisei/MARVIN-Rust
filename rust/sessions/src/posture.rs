@@ -17,11 +17,13 @@ pub const MODE_ORDER: [&str; 3] = ["ask", "plan", "agent"];
 pub const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The settable fields, in the order a patch is read.
 const PATCH_KEYS: [&str; 4] = ["model", "thinkingMode", "permissionStrategy", "mode"];
-const TIER_ORDER: [&str; 3] = ["haiku", "sonnet", "opus"];
+/// Cheapest first.
+const TIER_ORDER: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Patch {
+    /// The tab's own model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,6 +32,17 @@ pub struct Patch {
     pub permission_strategy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// The advisor's model, for the turn that runs on it in Plan. This and the
+    /// rest only a message sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_model: Option<String>,
+    /// Empty: no advisor chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_thinking_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_enabled: Option<bool>,
 }
 
 impl Patch {
@@ -103,6 +116,7 @@ pub fn validate_posture_patch(input: &Value) -> Result<Patch, String> {
         thinking_mode: listed("thinkingMode", &EFFORT_ORDER)?,
         permission_strategy: listed("permissionStrategy", &STRATEGY_ORDER)?,
         mode: listed("mode", &MODE_ORDER)?,
+        ..Patch::default()
     };
     if patch == Patch::default() {
         return Err("set at least one of model, thinkingMode, permissionStrategy, mode".into());
@@ -163,9 +177,24 @@ fn by_order(order: &[&str], from: Option<&Value>, to: &str) -> Direction {
     }
 }
 
+/// Who gets the text a model reads: the first part of an id, and Anthropic for
+/// its own names without one. Any other bare id does not say it.
+fn vendor(id: &str) -> Option<String> {
+    let id = id.to_ascii_lowercase();
+    match id.split_once('/') {
+        Some((vendor, _)) => Some(vendor.into()),
+        None => id.starts_with("claude-").then(|| "anthropic".into()),
+    }
+}
+
 fn model_direction(from: Option<&Value>, to: Option<&Value>, lookup: &ModelLookup) -> Direction {
     if json::strict_eq(from, to) {
         return Direction::Same;
+    }
+    // Another vendor would read the project's text, at whatever price.
+    let sent_to = |v: Option<&Value>| v.and_then(Value::as_str).and_then(vendor);
+    if sent_to(from).is_none() || sent_to(from) != sent_to(to) {
+        return Direction::Widen;
     }
     let of = |v: Option<&Value>| v.and_then(Value::as_str).and_then(lookup);
     let (a, b) = (of(from), of(to));
@@ -196,6 +225,43 @@ fn present<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get(key)
 }
 
+/// A model that is chosen: one sent empty is not.
+fn chosen<'a>(posture: &'a Value, key: &str) -> Option<&'a str> {
+    let model = posture.get(key).and_then(Value::as_str);
+    model.filter(|m| !m.is_empty())
+}
+
+/// The model the tab runs on outside Plan. `model` is the one its turn ran
+/// with, which in Plan is the advisor's; then only `executorModel` says it, and
+/// without that nobody knows.
+pub fn own_model(posture: &Value) -> Option<&str> {
+    chosen(posture, "executorModel").or_else(|| {
+        let model = chosen(posture, "model")?;
+        let advisors = posture["mode"] == "plan" && chosen(posture, "advisorModel") == Some(model);
+        (!advisors).then_some(model)
+    })
+}
+
+/// The posture with a change made to it. A tab that leaves Plan is back on its
+/// own model, or on none, which is the default, when that was not recorded.
+pub fn patched(posture: &Value, patch: &Patch) -> Value {
+    let mut next = json::spread(posture);
+    for (key, value) in patch.entries() {
+        next.insert(key.into(), value.into());
+    }
+    let own = patch.model.as_deref().or_else(|| own_model(posture));
+    let leaves = |mode: &str| posture["mode"] == "plan" && mode != "plan";
+    if patch.mode.as_deref().is_some_and(leaves) && next.contains_key("model") {
+        next.insert("model".into(), own.unwrap_or_default().into());
+    }
+    // Without an advisor the two are the same.
+    let apart = next.contains_key("executorModel") || chosen(posture, "advisorModel").is_some();
+    if let Some(own) = own.filter(|_| apart) {
+        next.insert("executorModel".into(), own.into());
+    }
+    Value::Object(next)
+}
+
 /// Agent to Plan or Ask narrows. Between those two the next turn's model
 /// decides: Plan runs the advisor, Ask the executor.
 fn mode_direction(from: &Value, to: &str, lookup: &ModelLookup) -> Direction {
@@ -213,7 +279,11 @@ fn mode_direction(from: &Value, to: &str, lookup: &ModelLookup) -> Direction {
         .filter(|v| !v.is_null())
         .or(model);
     if name == Some("plan") {
-        model_direction(plan, model, lookup)
+        match model_direction(plan, model, lookup) {
+            // Back to what the tab has is no wider.
+            Direction::Widen if chosen(from, "executorModel").is_some() => Direction::Same,
+            direction => direction,
+        }
     } else {
         model_direction(model, plan, lookup)
     }
@@ -274,9 +344,43 @@ pub fn classify_posture_change(
         push("thinkingMode", was, to, direction);
     }
     if let Some(to) = &patch.model {
-        let was = of("model");
+        let was = own_model(from).map(Value::from).or_else(|| of("model"));
         let direction = model_direction(was.as_ref(), Some(&Value::from(to.as_str())), lookup);
         push("model", was, to, direction);
+    }
+    let advisor = chosen(from, "advisorModel").map(Value::from);
+    if let Some(to) = &patch.turn_model {
+        let was = advisor.clone().filter(|_| from["mode"] == "plan");
+        let was = was.or_else(|| of("model"));
+        let direction = model_direction(was.as_ref(), Some(&Value::from(to.as_str())), lookup);
+        push("model", was, to, direction);
+    }
+    if let Some(to) = &patch.advisor_model {
+        // None chosen is the newest Opus, so it has no price to compare with.
+        let was = advisor;
+        let next = (!to.is_empty()).then(|| Value::from(to.as_str()));
+        let direction = model_direction(was.as_ref(), next.as_ref(), lookup);
+        push("advisorModel", was, to, direction);
+    }
+    if let Some(to) = &patch.advisor_thinking_mode {
+        // Unset, the advisor thinks as hard as the assistant.
+        let rung = |key: &str| {
+            let level = of(key)?;
+            EFFORT_ORDER.contains(&level.as_str()?).then_some(level)
+        };
+        let was = rung("advisorThinkingMode").or_else(|| rung("thinkingMode"));
+        let direction = by_order(&EFFORT_ORDER, was.as_ref(), to);
+        push("advisorThinkingMode", was, to, direction);
+    }
+    if let Some(to) = patch.playwright_enabled {
+        let was = from["playwrightEnabled"] == true;
+        let direction = match (was, to) {
+            (false, true) => Direction::Widen,
+            (true, false) => Direction::Narrow,
+            _ => Direction::Same,
+        };
+        let to = if to { "true" } else { "false" };
+        push("playwrightEnabled", Some(was.into()), to, direction);
     }
     out
 }
@@ -356,15 +460,48 @@ impl LiveNarrowings {
 pub enum Actor {
     User,
     Supervisor,
+    /// The supervisor under a mandate of the user, which covers these fields
+    /// and nothing else (ADR-0151).
+    Mandated(&'static [&'static str]),
+    /// Another program of this machine, on an engine that knows the user's
+    /// requests by their key.
+    External,
 }
 
 impl Actor {
     pub fn as_str(self) -> &'static str {
         match self {
             Actor::User => "user",
-            Actor::Supervisor => "supervisor",
+            Actor::Supervisor | Actor::Mandated(_) => "supervisor",
+            Actor::External => "external",
         }
     }
+
+    fn may_widen(self, field: &str) -> bool {
+        match self {
+            Actor::User => true,
+            Actor::Supervisor | Actor::External => false,
+            Actor::Mandated(fields) => fields.contains(&field),
+        }
+    }
+}
+
+/// What of a change is wider and not this actor's to do.
+pub fn widening(changes: &[FieldChange], actor: Actor) -> Option<String> {
+    let what: Vec<String> = changes
+        .iter()
+        .filter(|c| c.direction == Direction::Widen && !actor.may_widen(c.field))
+        .map(FieldChange::text)
+        .collect();
+    (!what.is_empty()).then(|| what.join("; "))
+}
+
+/// The answer to another program that asks for it.
+pub fn external_refusal(what: &str) -> String {
+    format!(
+        "only the user can widen a posture, in the MARVIN app; this request did not \
+         come from it (ADR-0108): {what}"
+    )
 }
 
 /// The ledger line a supervisor's act asks for.
@@ -436,15 +573,17 @@ fn apply_held(
     };
     let posture = record.get("posture").cloned().unwrap_or_default();
     let changes = classify_posture_change(&posture, patch, lookup);
-    let widening: Vec<String> = changes
-        .iter()
-        .filter(|c| c.direction == Direction::Widen)
-        .map(FieldChange::text)
-        .collect();
-    let supervisor = actor == Actor::Supervisor;
+    let supervisor = actor.as_str() == "supervisor";
     // Widening is the user's act.
-    if !widening.is_empty() && supervisor {
-        let what = widening.join("; ");
+    if let Some(what) = widening(&changes, actor) {
+        if actor == Actor::External {
+            return Ok(Outcome::Refused {
+                status: 403,
+                error: external_refusal(&what),
+                changes,
+                ledger: None,
+            });
+        }
         return Ok(Outcome::Refused {
             status: 409,
             error: format!(
@@ -488,7 +627,13 @@ fn apply_held(
         }
         let at = before.iter().position(|(k, _)| k == c.field);
         match (supervisor, at) {
-            (true, None) => before.push((c.field.into(), posture.get(c.field).cloned())),
+            (true, None) => {
+                let was = match c.field {
+                    "model" => c.from.clone(),
+                    field => posture.get(field).cloned(),
+                };
+                before.push((c.field.into(), was));
+            }
             (false, Some(at)) => {
                 before.remove(at);
             }
@@ -506,12 +651,8 @@ fn apply_held(
                 .collect(),
         )
     });
-    let mut next_posture = json::spread(&posture);
-    for (key, value) in patch.entries() {
-        next_posture.insert(key.into(), value.into());
-    }
     let stored = [
-        ("posture", Some(Value::Object(next_posture))),
+        ("posture", Some(patched(&posture, patch))),
         ("postureRevision", Some(revision.clone())),
         ("postureSource", Some(actor.as_str().into())),
         ("postureSetAt", Some(js::iso(now_ms).into())),
@@ -536,7 +677,12 @@ fn apply_held(
     let ledger = supervisor.then(|| LedgerNote {
         decision: "act",
         reason: format!(
-            "narrowed: {}",
+            "{}: {}",
+            if actor == Actor::Supervisor {
+                "narrowed"
+            } else {
+                "changed"
+            },
             changes
                 .iter()
                 .map(FieldChange::text)

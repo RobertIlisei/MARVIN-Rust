@@ -69,12 +69,12 @@ fn rules() -> [Rule; 10] {
     };
     [
         rule(
-            js_re!(r"\bglab\s+mr\s+(create|new)\b"),
+            js_re!(r"\bglab\s+mr\s+(create|new|for)\b"),
             OpensRequest,
             "glab mr create",
         ),
         rule(
-            js_re!(r"\bgh\s+pr\s+create\b"),
+            js_re!(r"\bgh\s+pr\s+(create|new)\b"),
             OpensRequest,
             "gh pr create",
         ),

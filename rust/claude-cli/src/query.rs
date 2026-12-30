@@ -26,6 +26,9 @@ use crate::options::{Options, StderrSink};
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// SIGTERM to SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(5);
+/// The two for an emergency stop.
+const HURRIED_EXIT: Duration = Duration::from_millis(500);
+const HURRIED_KILL: Duration = Duration::from_millis(1_500);
 /// How long stderr may stay open after the exit (a grandchild can hold it).
 const STDERR_DRAIN: Duration = Duration::from_millis(200);
 /// Longest wait for `idle` after a result, when the program reports its state.
@@ -99,6 +102,7 @@ struct Shared {
     ready: watch::Sender<Option<Result<Value, Error>>>,
     /// Ask the supervisor to stop the child.
     shutdown: watch::Sender<bool>,
+    hurry: watch::Sender<bool>,
     /// Set when the program is told to terminate.
     terminated: AtomicBool,
     aborted: AtomicBool,
@@ -109,6 +113,8 @@ struct Shared {
     /// The program will ask the host something, so stdin must stay open.
     bidirectional: bool,
     hold_prompt: bool,
+    /// A hook of this run is to stop what it cannot judge.
+    fails_closed: bool,
     ceiling_ms: i64,
     /// Bytes of output the caller has not taken yet.
     queued: AtomicUsize,
@@ -327,6 +333,14 @@ impl Handle {
         self.0.aborted.store(true, Ordering::SeqCst);
         self.close();
     }
+
+    /// Like [`Handle::abort`], for an emergency stop: a program that does not
+    /// end by itself is killed within two seconds, also when an ordinary close
+    /// is already waiting for it.
+    pub fn abort_now(&self) {
+        self.0.hurry.send_replace(true);
+        self.abort();
+    }
 }
 
 /// A running program. Dropping it closes the run.
@@ -376,6 +390,7 @@ impl Query {
         let mut callbacks = HashMap::new();
         let mut wire_hooks = Map::new();
         let mut next_hook = 0;
+        let mut fails_closed = false;
         for (event, matchers) in std::mem::take(&mut options.hooks) {
             if matchers.is_empty() {
                 continue;
@@ -401,6 +416,10 @@ impl Query {
                     if let Some(t) = m.timeout {
                         o.insert("timeout".into(), t.into());
                     }
+                    if m.block_on_failure {
+                        fails_closed = true;
+                        o.insert("onFailure".into(), "block".into());
+                    }
                     Value::Object(o)
                 })
                 .collect();
@@ -425,6 +444,7 @@ impl Query {
             run_ended: watch::Sender::new(false),
             ready: watch::Sender::new(None),
             shutdown: watch::Sender::new(false),
+            hurry: watch::Sender::new(false),
             terminated: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -434,7 +454,8 @@ impl Query {
             bidirectional: wire_hooks.is_some()
                 || options.can_use_tool.is_some()
                 || !options.sdk_mcp_servers.is_empty(),
-            hold_prompt: !options.mcp_servers.is_empty(),
+            hold_prompt: fails_closed || !options.mcp_servers.is_empty(),
+            fails_closed,
             ceiling_ms,
             queued: AtomicUsize::new(0),
             unwritten: AtomicUsize::new(0),
@@ -508,27 +529,23 @@ impl Query {
 
 async fn finish_initialize(shared: Arc<Shared>, rx: oneshot::Receiver<Result<Value, Error>>) {
     let mut answer = rx.await.unwrap_or(Err(Error::Closed));
-    if let Ok(response) = &answer
-        && shared.hold_prompt
-        && !response
-            .get("mcp_servers_applied")
-            .is_some_and(Value::is_boolean)
-    {
-        answer = Err(Error::Control(
-            "This Claude Code is too old to read MCP servers over stdin, so the session was ended and no further prompt was sent.".into(),
-        ));
-        shared.close_with(&answer);
+    let refusal = answer.as_ref().ok().and_then(|response| {
+        let says = |key: &str| response.get(key).and_then(Value::as_bool);
+        if !shared.options.mcp_servers.is_empty() && says("mcp_servers_applied").is_none() {
+            return Some("This Claude Code is too old to read MCP servers over stdin, so the session was ended and no further prompt was sent.");
+        }
+        let blocks = says("hook_on_failure_supported") == Some(true);
+        (shared.fails_closed && (!blocks || says("hooks_applied") == Some(false))).then_some(
+            "This Claude Code would run a tool call whose hook failed, so the session was ended and no prompt was sent.",
+        )
+    });
+    if let Some(refusal) = refusal {
+        answer = Err(Error::Control(refusal.into()));
+        // Also when the program ends without a fault of its own.
+        lock(&shared.state).broken = Some(refusal.into());
+        shared.shutdown.send_replace(true);
     }
     shared.ready.send_replace(Some(answer));
-}
-
-impl Shared {
-    fn close_with(&self, answer: &Result<Value, Error>) {
-        if let Err(e) = answer {
-            lock(&self.state).last_error_result = Some(e.to_string());
-        }
-        self.shutdown.send_replace(true);
-    }
 }
 
 async fn write_stdin(
@@ -585,6 +602,25 @@ async fn until_true(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
+/// Waits for the child as long as `usual`, or `hurried` once it must be quick.
+/// Nothing: it still runs.
+async fn ends_within(
+    child: &mut Child,
+    shared: &Shared,
+    usual: Duration,
+    hurried: Duration,
+) -> Option<Option<ExitStatus>> {
+    let mut hurry = shared.hurry.subscribe();
+    tokio::select! {
+        s = child.wait() => Some(s.ok()),
+        () = tokio::time::sleep(usual) => None,
+        () = async {
+            until_true(&mut hurry).await;
+            tokio::time::sleep(hurried).await;
+        } => None,
+    }
+}
+
 /// Owns the child. Only this task signals it, and never after it was reaped, so
 /// the process id cannot name another process.
 async fn supervise(
@@ -597,15 +633,15 @@ async fn supervise(
         s = child.wait() => s.ok(),
         () = until_true(&mut stop) => {
             let _ = shared.writer.send(Write::End);
-            if let Ok(s) = timeout(EXIT_GRACE, child.wait()).await {
-                s.ok()
+            if let Some(s) = ends_within(&mut child, &shared, EXIT_GRACE, HURRIED_EXIT).await {
+                s
             } else {
                 if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()).and_then(rustix::process::Pid::from_raw) {
                     shared.terminated.store(true, Ordering::SeqCst);
                     let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
                 }
-                if let Ok(s) = timeout(KILL_GRACE, child.wait()).await {
-                    s.ok()
+                if let Some(s) = ends_within(&mut child, &shared, KILL_GRACE, HURRIED_KILL).await {
+                    s
                 } else {
                     let _ = child.start_kill();
                     child.wait().await.ok()

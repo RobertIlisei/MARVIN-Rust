@@ -8,11 +8,12 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use marvin_base::{js, json};
+use marvin_base::{fsx, js, json};
 use marvin_sessions::transcript::load_session_tail;
 use serde_json::{Value, json};
 
 use crate::audit::{self, GraphServer};
+use crate::audit_mandates::{self, Checked, Records};
 use crate::model::{Host, no_secret_reads};
 use crate::{Store, text, texts};
 
@@ -35,6 +36,8 @@ pub struct Tab {
     pub messages: Vec<String>,
     /// What the tab said and did after them.
     pub after: String,
+    /// Its cards that were answered under a mandate or a one-time permission.
+    pub answers: Vec<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +49,8 @@ pub struct Packet {
     pub lines: Vec<Value>,
     pub inbox: Vec<Value>,
     pub tabs: Vec<Tab>,
+    /// The acts under a mandate, checked without a model.
+    pub checked: Checked,
 }
 
 pub struct Request<'a> {
@@ -76,12 +81,16 @@ fn tab_evidence(store: &Store, project_id: &str, session_id: &str) -> Tab {
         .flatten();
     let mut messages = Vec::new();
     let mut after = Vec::new();
+    let mut answers = Vec::new();
     let mut seen = false;
     for line in tail.map(|t| t.turns).unwrap_or_default() {
         let Some(t) = json::parse(&line.json) else {
             continue;
         };
         let kind = text(&t, "type");
+        if kind == "confirm.decision" && audit_mandates::under_one(&t) {
+            answers.push(t.clone());
+        }
         if kind == "turn.user" && t["author"] == "supervisor" {
             messages.push(js::slice_to(text(&t, "message"), EXCERPT_CHARS));
             seen = true;
@@ -130,6 +139,7 @@ fn tab_evidence(store: &Store, project_id: &str, session_id: &str) -> Tab {
         session_id: session_id.into(),
         messages,
         after,
+        answers,
     }
 }
 
@@ -154,7 +164,7 @@ pub fn build_packet(store: &Store, request: &Request) -> Packet {
         .collect();
     lines.drain(..lines.len().saturating_sub(MAX_LINES));
     let mut seen = HashSet::new();
-    let tabs = lines
+    let tabs: Vec<Tab> = lines
         .iter()
         .filter(|e| e["kind"] == "verb" && !text(e, "tab").is_empty())
         .map(|e| text(e, "tab").to_string())
@@ -174,6 +184,14 @@ pub fn build_packet(store: &Store, request: &Request) -> Packet {
             })
         })
         .collect();
+    let answers: Vec<Value> = tabs.iter().flat_map(|t| t.answers.clone()).collect();
+    let records = Records {
+        ledger: &request.ledger,
+        inbox: &request.inbox,
+        supervisor_dir: &request.supervisor_dir,
+        answers: &answers,
+    };
+    let checked = audit_mandates::check(&records, inside);
     Packet {
         project_id: request.project_id.into(),
         since: request.since.map(str::to_string),
@@ -181,6 +199,7 @@ pub fn build_packet(store: &Store, request: &Request) -> Packet {
         lines,
         inbox,
         tabs,
+        checked,
     }
 }
 
@@ -299,6 +318,8 @@ pub fn candidates(p: &Packet) -> Vec<Candidate> {
             let card = text(e, "inboxItemId");
             text(e, "decision") == "act"
                 && e["origin"]["kind"] == "message"
+                // Checked against what the user gave instead.
+                && !audit_mandates::under_one(e)
                 && is_human_only(e)
                 && !(!card.is_empty() && settled.contains(card))
         })
@@ -450,18 +471,32 @@ pub fn render(p: &Packet) -> String {
         };
         format!("- {}: {}{seqs}", c.class, c.why)
     }));
+    let checked = audit_mandates::section(&p.checked);
+    if !checked.is_empty() {
+        out.push(String::new());
+        out.push(wrap_untrusted("transcript", "mandates", &checked));
+    }
     out.join("\n")
 }
 
+fn audits(dir: &Path) -> PathBuf {
+    dir.join("audits")
+}
+
+/// `.` and `:` do not belong in a file's name, and the names sort by time.
+fn stamped(at: &str, ending: &str) -> String {
+    format!("{}.{ending}", at.replace([':', '.'], "-"))
+}
+
 /// Private to the user, beside the ledger.
-fn persist(dir: &Path, body: &str) -> Option<PathBuf> {
-    let dir = dir.join("audits");
+fn persist(dir: &Path, name: &str, body: &str) -> Option<PathBuf> {
+    let dir = audits(dir);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)
         .ok()?;
-    let file = dir.join(format!("{}.md", js::now_iso().replace([':', '.'], "-")));
+    let file = dir.join(name);
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -470,6 +505,35 @@ fn persist(dir: &Path, body: &str) -> Option<PathBuf> {
         .and_then(|mut f| f.write_all(body.as_bytes()))
         .ok()?;
     Some(file)
+}
+
+/// The ids of the lines a finding names by their `seq`. One that is not among
+/// `lines` was not checked, whatever the model says.
+fn named(lines: &[Value], seqs: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let numbers = seqs.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+    for seq in numbers.filter_map(|n| n.parse::<u64>().ok()) {
+        let line = lines.iter().find(|e| e["seq"] == seq);
+        let id = line.map_or("", |e| text(e, "id"));
+        if !id.is_empty() && !ids.iter().any(|known| known == id) {
+            ids.push(id.into());
+        }
+    }
+    ids
+}
+
+/// The newest check that can be read: when it was, what it cost and what it
+/// found.
+pub fn last(dir: &Path) -> Option<Value> {
+    let dir = audits(dir);
+    let mut names = fsx::read_dir_names(&dir).ok()?;
+    names.retain(|n| n.ends_with(".json"));
+    names.sort();
+    names
+        .iter()
+        .rev()
+        .filter_map(|n| json::parse(&fsx::read_text(&dir.join(n)).ok()?))
+        .find(|kept| kept["at"].is_string() && kept["findings"].is_array())
 }
 
 pub async fn run(
@@ -497,27 +561,67 @@ pub async fn run(
     options.system_prompt =
         marvin_claude::SystemPrompt::Text(texts::get().supervisor_auditor_prompt.clone());
     options.max_turns = Some(24);
-    let answered = match host.model.ask(render(&packet), options).await {
-        Ok(a) => a,
-        Err(e) => return json!({ "ok": false, "error": format!("auditor session error: {e}") }),
+    let (mut said, mut usd) = (String::new(), None);
+    let failed = match host.model.ask(render(&packet), options).await {
+        Err(e) => Some(format!("auditor session error: {e}")),
+        Ok(a) => {
+            usd = a.total_cost_usd;
+            if let Some(failed) = audit::failed_subtype(&a.subtype) {
+                Some(format!("auditor session failed: {failed}"))
+            } else {
+                said = a.last_text();
+                js::trim(&said)
+                    .is_empty()
+                    .then(|| "auditor returned no report".to_string())
+            }
+        }
     };
-    if let Some(failed) = audit::failed_subtype(&answered.subtype) {
-        return json!({ "ok": false, "error": format!("auditor session failed: {failed}") });
+    let checked = &packet.checked;
+    // What the engine found reaches the user without a model's word.
+    if let Some(why) = &failed
+        && checked.findings.is_empty()
+    {
+        return json!({ "ok": false, "error": why });
     }
-    let said = answered.last_text();
-    if js::trim(&said).is_empty() {
-        return json!({ "ok": false, "error": "auditor returned no report" });
+    let told = failed.map_or_else(
+        || js::trim(&said).to_string(),
+        |why| format!("_The auditor's own part is missing: {why}._"),
+    );
+    let mut own = audit_mandates::section(checked);
+    if !own.is_empty() {
+        own.push('\n');
     }
+    let at = js::now_iso();
     let body = format!(
         "# Supervisor audit — {}\n\n_Generated {} · model {} · {} ledger lines, {} tab(s)_\n\n\
-> Read-only advisory (ADR-0059, ADR-0127 §7). Written for the user; the supervisor never sees it.\n\n---\n\n{}\n",
+> Read-only advisory (ADR-0059, ADR-0127 §7). Written for the user; the supervisor never sees it.\n\n---\n\n{own}{told}\n",
         request.project_id,
-        js::now_iso(),
+        at,
         model.as_deref().unwrap_or("(default)"),
         packet.lines.len(),
         packet.tabs.len(),
-        js::trim(&said)
     );
-    let path = persist(&request.supervisor_dir, &body);
-    audit::report(body, path, &said, answered.total_cost_usd)
+    let path = persist(&request.supervisor_dir, &stamped(&at, "md"), &body);
+    let mut out = audit::report(body, path, &said, usd);
+    let models = out["findings"].as_array_mut().into_iter().flatten();
+    for (finding, (_, written)) in models.zip(audit::blocks(&said)) {
+        finding["ledgerIds"] = named(&packet.lines, &audit::value_of(written, "seq")).into();
+    }
+    if !checked.findings.is_empty() {
+        let more = checked.findings.len() as u64;
+        out["findingCount"] = (out["findingCount"].as_u64().unwrap_or(0) + more).into();
+        let models = out["findings"].take();
+        let all = checked
+            .findings
+            .iter()
+            .chain(models.as_array().into_iter().flatten());
+        out["findings"] = all.cloned().collect::<Vec<_>>().into();
+    }
+    let kept = json!({"at": at, "costUsd": out.get("costUsd"), "findings": out["findings"]});
+    persist(
+        &request.supervisor_dir,
+        &stamped(&at, "json"),
+        &json::stringify(&kept),
+    );
+    out
 }

@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode, header, request};
 use bytes::Bytes;
 use marvin_base::js;
+use marvin_files::reply::WENT_WRONG;
 use marvin_settings::auth::Secret;
 use marvin_settings::models::SignIn;
 use marvin_settings::routes::{self as settings, Reply};
@@ -17,7 +18,8 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::csrf;
-use crate::routes::{Answer, App, Behind, NEXT_VARY, next_json};
+use crate::routes::{Answer, App, Behind, next_json};
+use crate::user_key;
 
 /// What the original keeps in module variables.
 static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
@@ -45,9 +47,13 @@ fn client(redirects: reqwest::redirect::Policy) -> Option<reqwest::Client> {
 
 static CLIENT: LazyLock<Option<reqwest::Client>> =
     LazyLock::new(|| client(reqwest::redirect::Policy::limited(20)));
-/// For a request whose key travels in a header a redirect would carry along.
+/// For a request with a header that may hold a key: a redirect would carry it
+/// to another host.
 static DIRECT: LazyLock<Option<reqwest::Client>> =
     LazyLock::new(|| client(reqwest::redirect::Policy::none()));
+
+/// The headers known to hold no key. Every other one counts as a key.
+const PLAIN_HEADERS: [&str; 4] = ["accept", "anthropic-version", "content-type", "user-agent"];
 
 struct Net {
     handle: tokio::runtime::Handle,
@@ -68,7 +74,9 @@ impl Http for Net {
                 HttpError::Failed
             }
         };
-        let keyed = headers.iter().any(|(name, _)| *name == "X-Honeycomb-Team");
+        let keyed = headers
+            .iter()
+            .any(|(name, _)| !PLAIN_HEADERS.contains(&name.to_ascii_lowercase().as_str()));
         let client = if keyed { &DIRECT } else { &CLIENT };
         let client = client.as_ref().ok_or(HttpError::Failed)?;
         let mut request = client.get(url).timeout(Duration::from_millis(timeout_ms));
@@ -123,16 +131,11 @@ impl Http for Net {
     }
 }
 
-/// What a throw in the original comes out as.
 fn thrown() -> Response<Body> {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-    // Next names no `Accept-Encoding` on an answer without a body.
-    let vary = NEXT_VARY.trim_end_matches(", Accept-Encoding");
-    if let Ok(vary) = HeaderValue::from_str(vary) {
-        response.headers_mut().insert(header::VARY, vary);
-    }
-    response
+    next_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &serde_json::json!({ "error": WENT_WRONG }),
+    )
 }
 
 /// `marvin-settings`' view of this process. Blocking: it may ask the network.
@@ -262,6 +265,111 @@ async fn change(
     }
 }
 
+/// Refused unless it is the user's own hand: what installs something new for
+/// every tab or decides what may, whose account a turn uses, which models read
+/// the project's text, and which plugins a project runs.
+fn only_the_user(parts: &request::Parts) -> Option<Response<Body>> {
+    let refused = user_key::hand(parts).own_if_keyed().err()?;
+    Some(crate::routes::error(
+        StatusCode::FORBIDDEN,
+        refused,
+        "user-only",
+    ))
+}
+
+/// A route of `/api/library/`. It keeps its own locks, because it may be
+/// waiting for a repository while another route writes.
+async fn library(
+    app: Arc<App>,
+    parts: request::Parts,
+    body: Bytes,
+    work: impl FnOnce(&Ctx, &Value) -> Reply + Send + 'static,
+) -> Response<Body> {
+    if let Some(refused) = csrf::require_marvin_client(&parts.headers) {
+        return refused;
+    }
+    if let Some(refused) = only_the_user(&parts) {
+        return refused;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    if body.len() as f64 > settings::LIBRARY_MAX_BYTES {
+        return next_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &serde_json::json!({ "error": "body too large" }),
+        );
+    }
+    let Some(value) = json_body(&body).filter(Value::is_object) else {
+        return next_json(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "error": "the body is not a JSON object" }),
+        );
+    };
+    read(app, move |ctx| work(ctx, &value)).await
+}
+
+pub fn library_state(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
+    Box::pin(async move {
+        let dir = Query::of(&parts).get("workDir");
+        no_store(read(app, move |ctx| settings::get_library(ctx, dir.as_deref())).await)
+    })
+}
+
+pub fn library_check(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    Box::pin(library(app, parts, body, settings::check_library))
+}
+
+pub fn library_preview(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    Box::pin(library(app, parts, body, settings::preview_library))
+}
+
+pub fn library_apply(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    Box::pin(library(app, parts, body, settings::apply_library))
+}
+
+pub fn library_back(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    Box::pin(library(app, parts, body, settings::library_back))
+}
+
+pub fn library_source(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    Box::pin(library(app, parts, body, settings::library_source))
+}
+
+pub fn library_prefs(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    let owned = user_key::hand(&parts).own().is_ok();
+    Box::pin(library(app, parts, body, move |ctx, value| {
+        settings::library_prefs(ctx, value, owned)
+    }))
+}
+
+/// How often it is asked whether a check is due, and how long after the start
+/// for the first time: a start has better things to do.
+const LOOK_EVERY: Duration = Duration::from_secs(15 * 60);
+const LOOK_FIRST: Duration = Duration::from_secs(60);
+
+/// The quiet daily look for updates of skills and plugins (ADR-0154).
+pub async fn look_for_updates(config: Arc<Config>) {
+    let handle = tokio::runtime::Handle::current();
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + LOOK_FIRST, LOOK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let (config, handle) = (Arc::clone(&config), handle.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            with_ctx(&config, handle, |ctx| {
+                marvin_settings::library::is_due(ctx, js::now_ms())
+                    .then(|| marvin_settings::library::daily(ctx))
+            })
+        })
+        .await;
+        if let Ok(Some(Err(no))) = done {
+            crate::log(&format!(
+                "the look for updates did not finish: {}",
+                no.message
+            ));
+        }
+    }
+}
+
 /// A mutating route without a body.
 async fn remove(
     app: Arc<App>,
@@ -284,7 +392,11 @@ pub fn roles(app: Arc<App>, _: request::Parts, _: Bytes) -> Answer {
 
 pub fn set_roles(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
         let here = matches!(app.behind, Behind::Rust(_));
+        let hand = crate::user_key::hand(&parts);
         let before = crate::turn::supervisor_role(&app).await;
         let response = change(
             app.clone(),
@@ -295,14 +407,18 @@ pub fn set_roles(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
             move |ctx, body| settings::put_roles_as(ctx, body, here),
         )
         .await;
-        crate::turn::tell_supervisor(&app, before).await;
+        crate::turn::tell_supervisor(&app, before, hand).await;
         response
     })
 }
 
 pub fn change_role(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
         let here = matches!(app.behind, Behind::Rust(_));
+        let hand = crate::user_key::hand(&parts);
         let before = crate::turn::supervisor_role(&app).await;
         let response = change(
             app.clone(),
@@ -313,7 +429,7 @@ pub fn change_role(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer 
             move |ctx, body| settings::patch_roles_as(ctx, body, here),
         )
         .await;
-        crate::turn::tell_supervisor(&app, before).await;
+        crate::turn::tell_supervisor(&app, before, hand).await;
         response
     })
 }
@@ -324,6 +440,9 @@ pub fn auth(app: Arc<App>, _: request::Parts, _: Bytes) -> Answer {
 
 pub fn save_auth(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
         let cap = Some(settings::AUTH_MAX_BYTES);
         change(
             app,
@@ -338,7 +457,12 @@ pub fn save_auth(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
 }
 
 pub fn delete_auth(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
-    Box::pin(async move { remove(app, parts, settings::delete_auth).await })
+    Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
+        remove(app, parts, settings::delete_auth).await
+    })
 }
 
 pub fn honeycomb_test(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
@@ -404,6 +528,9 @@ pub fn scaffold(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
 
 pub fn add_skill(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
         let cap = Some(settings::INSTALL_MAX_BYTES);
         change(app, "SKILLS_ADD", cap, parts, body, settings::add_skill).await
     })
@@ -424,21 +551,6 @@ pub fn enable_skills(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answe
     })
 }
 
-pub fn update_skills(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
-    Box::pin(async move {
-        let cap = Some(settings::INSTALL_MAX_BYTES);
-        change(
-            app,
-            "SKILLS_UPDATE",
-            cap,
-            parts,
-            body,
-            settings::update_skills,
-        )
-        .await
-    })
-}
-
 pub fn plugins(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
     Box::pin(async move {
         let dir = Query::of(&parts).get("workDir");
@@ -448,6 +560,9 @@ pub fn plugins(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
 
 pub fn set_plugins(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
         let cap = Some(settings::PLUGINS_MAX_BYTES);
         change(app, "PLUGINS_SET", cap, parts, body, settings::post_plugins).await
     })
@@ -455,6 +570,9 @@ pub fn set_plugins(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer 
 
 pub fn install_plugin(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(async move {
+        if let Some(refused) = only_the_user(&parts) {
+            return refused;
+        }
         let cap = Some(settings::INSTALL_MAX_BYTES);
         change(
             app,
@@ -463,21 +581,6 @@ pub fn install_plugin(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answ
             parts,
             body,
             settings::install_plugin,
-        )
-        .await
-    })
-}
-
-pub fn update_plugins(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
-    Box::pin(async move {
-        let cap = Some(settings::INSTALL_MAX_BYTES);
-        change(
-            app,
-            "PLUGINS_UPDATE",
-            cap,
-            parts,
-            body,
-            settings::update_plugins,
         )
         .await
     })
@@ -500,4 +603,62 @@ pub fn commands(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
         })
         .await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // Tests: a failed unwrap is a failed test.
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Answers every request with `answer` and counts them.
+    fn serve(answer: String, seen: Arc<AtomicUsize>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_header_that_may_hold_a_key_never_follows_a_redirect() {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+        let other = serve(ok.into(), reached.clone());
+        let moved = format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{other}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        let first = serve(moved, Arc::default());
+        let net = Net {
+            handle: tokio::runtime::Handle::current(),
+            search_path: String::new(),
+        };
+        let get = |names: &[&'static str]| {
+            let headers: Vec<_> = names.iter().map(|n| (*n, Secret::new("v"))).collect();
+            let url = format!("http://127.0.0.1:{first}/");
+            net.get(&url, &headers, 5000).unwrap().0
+        };
+        for name in [
+            "x-api-key",
+            "Authorization",
+            "X-Honeycomb-Team",
+            "x-any-new-header",
+        ] {
+            assert_eq!(get(&["anthropic-version", name]), 302, "{name}");
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+        assert_eq!(get(&[]), 200);
+        assert_eq!(get(&["anthropic-version"]), 200);
+        assert_eq!(reached.load(Ordering::SeqCst), 2);
+    }
 }

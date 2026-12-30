@@ -59,14 +59,19 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
-    /// `(blocked, reason)`; project skills only.
+    /// `(blocked, reason)`. A skill of the user's is never blocked.
     pub load_issue: Option<(bool, String)>,
     pub source: Option<Value>,
 }
 
+fn has_header(text: &str) -> bool {
+    text.strip_prefix("---\n")
+        .is_some_and(|rest| rest.contains("\n---"))
+}
+
 /// What the skill loader will make of a project's skill file.
 fn classify(dir_name: &str, text: &str) -> (String, Option<(bool, String)>) {
-    if !text.starts_with("---\n") || !text[4..].contains("\n---") {
+    if !has_header(text) {
         let reason = "no YAML frontmatter — the skill loader skips this file, so MARVIN \
                       cannot invoke it. Add `---` / `name:` / `description:` / `---` at the top.";
         return (String::new(), Some((true, reason.into())));
@@ -91,6 +96,28 @@ fn classify(dir_name: &str, text: &str) -> (String, Option<(bool, String)>) {
             )
         });
     (description, issue)
+}
+
+/// What the user should know about a skill of their own. The program loads one
+/// without a header or a description too, and takes its first line for it.
+fn note_on(text: &str) -> Option<(bool, String)> {
+    let what = if !has_header(text) {
+        "no YAML frontmatter at its top"
+    } else if frontmatter::parse(text)
+        .description
+        .is_none_or(|d| d.is_empty())
+    {
+        "no `description:` in its frontmatter"
+    } else {
+        return None;
+    };
+    Some((
+        false,
+        format!(
+            "SKILL.md has {what}, so MARVIN sees only its first line and may not know when to \
+             use the skill. Add `---` / `name:` / `description:` / `---` at the top."
+        ),
+    ))
 }
 
 /// `listProjectSkills`, in folder order.
@@ -126,13 +153,14 @@ fn list_user_global(ctx: &Ctx) -> Vec<Skill> {
         .filter(|n| !n.starts_with('.'))
         .filter_map(|name| {
             let path = dir.join(&name).join("SKILL.md");
-            let fm = frontmatter::parse(&read_skill_md(&path)?);
+            let text = read_skill_md(&path)?;
+            let fm = frontmatter::parse(&text);
             Some(Skill {
-                name: fm.name.unwrap_or(name),
+                name: fm.name.filter(|n| !n.is_empty()).unwrap_or(name),
                 description: fm.description.unwrap_or_default(),
                 source: source_of(&path),
                 path,
-                load_issue: None,
+                load_issue: note_on(&text),
             })
         })
         .collect();
@@ -150,7 +178,11 @@ pub struct Suggestion {
 
 /// `applySuggestionRules`.
 pub fn suggestions(tags: &[String]) -> Vec<Suggestion> {
-    let has = |t: &str| tags.iter().any(|x| x == t);
+    // `framework:react@19` is `framework:react`.
+    let has = |t: &str| {
+        let bare = |x: &String| x.split('@').next() == Some(t);
+        tags.iter().any(bare)
+    };
     let mut out: Vec<Suggestion> = Vec::new();
     for &(tag, also, name, verb, rationale) in SUGGESTION_RULES {
         if out.iter().any(|s| s.name == name) || !has(tag) || also.is_some_and(|a| !has(a)) {
@@ -340,7 +372,12 @@ pub fn set_enabled(work_dir: &Path, enabled: &[String], now: &str) -> Result<(),
     names.sort_by(|a, b| js::cmp_utf16(a, b));
     names.dedup();
     // Everything else in the file is the project's own: a toggle keeps it.
-    let mut payload = match fsx::read_text(&path).ok().map(|t| parse_stored(&t)) {
+    let text = match fsx::read_text(&path) {
+        Ok(text) => Some(text),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
+        Err(why) => return Err(WriteError::Failed(fsx::cannot_be_read(&path, &why))),
+    };
+    let mut payload = match text.map(|t| parse_stored(&t)) {
         Some(Stored::Unholdable) => {
             let message = format!("{}: {}", show(&path), crate::UNHOLDABLE);
             return Err(WriteError::Failed(message));
@@ -392,6 +429,21 @@ pub fn select_active(index: &Index, explicit: Option<&[String]>) -> Vec<String> 
     let mut out: Vec<String> = set.into_iter().collect();
     out.sort_by(|a, b| js::cmp_utf16(a, b));
     out
+}
+
+/// The project's skill files that the program skips, so that nobody can run
+/// them, unless the user has a skill of the same name.
+pub fn blocked(ctx: &Ctx, work_dir: &Path) -> Vec<String> {
+    let Ok(index) = build_index(ctx, work_dir) else {
+        return Vec::new();
+    };
+    let installed = |name: &str| index.user_global.iter().any(|s| s.name == name);
+    index
+        .project_local
+        .iter()
+        .filter(|s| s.load_issue.as_ref().is_some_and(|i| i.0) && !installed(&s.name))
+        .map(|s| s.name.clone())
+        .collect()
 }
 
 /// `computeActiveSkills`: the active names, whether chosen, and the index.

@@ -141,6 +141,16 @@ impl Project {
         write(&file, &json!({"version": 1, "rules": rows}).to_string());
     }
 
+    /// The user lets one of MARVIN's rules give way.
+    pub fn gives_way(&self, id: &str) {
+        let twice = marvin_practice::sets::Change {
+            brake: Some("twice"),
+            ..Default::default()
+        };
+        let project = marvin_base::projects::slugify_work_dir(&self.cwd());
+        self.rules.change(&project, id, &twice).unwrap().unwrap();
+    }
+
     pub fn counter(&self, id: &str, name: &str) -> u64 {
         let text = fs::read_to_string(self.data.join("practice/rules.json")).unwrap();
         let file: Value = serde_json::from_str(&text).unwrap();
@@ -210,6 +220,69 @@ impl Project {
     /// The call as an allowed one, past the rules.
     pub async fn allowed(&self, ctx: &mut DesignCtx, tool: &str, input: Value) -> Vec<Effect> {
         record_allowed_tool(ctx, &self.marks, tool, &input).await
+    }
+
+    /// A skill as it ends: it is asked for, runs, and `ok` says how that went.
+    pub async fn skill(&self, ctx: &mut DesignCtx, name: &str, ok: bool) -> Vec<Effect> {
+        let input = json!({"skill": name});
+        let mut effects = self.pre(ctx, "Skill", input.clone()).await.effects;
+        effects.extend(self.after(ctx, "Skill", input, ok).await);
+        effects
+    }
+
+    /// What is looked at once the last call has run.
+    pub async fn after(
+        &self,
+        ctx: &mut DesignCtx,
+        tool: &str,
+        input: Value,
+        ok: bool,
+    ) -> Vec<Effect> {
+        let event = if ok {
+            "PostToolUse"
+        } else {
+            "PostToolUseFailure"
+        };
+        let event = json!({"hook_event_name": event, "tool_name": tool,
+            "tool_input": input, "tool_use_id": "tu-1"});
+        after_call(ctx, &self.marks, &event).await
+    }
+
+    /// A command with what goes on around it: the rules, the command itself,
+    /// and what is looked at afterwards.
+    pub async fn ran(
+        &self,
+        ctx: &mut DesignCtx,
+        command: &str,
+        meta: Option<Value>,
+    ) -> Vec<Effect> {
+        let input = json!({"command": command});
+        let said = self.pre_with(ctx, "Bash", input.clone(), meta, &[]).await;
+        assert_eq!(said.deny, None, "{command}");
+        let run = Command::new("/bin/sh")
+            .args(["-c", command])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "t")))
+            .envs(
+                ["AUTHOR", "COMMITTER"]
+                    .map(|who| (format!("GIT_{who}_EMAIL"), "t@example.invalid")),
+            )
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        let mut effects = said.effects;
+        effects.extend(self.after(ctx, "Bash", input, run.status.success()).await);
+        effects
+    }
+
+    pub fn head(&self) -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
     pub async fn read(&self, ctx: &mut DesignCtx, rel: &str) -> Said {

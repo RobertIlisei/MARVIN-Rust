@@ -12,8 +12,8 @@ Walks markdown and Asciidoc-like text files (docs/, ADRs, top-level READMEs,
   - Community detection via graphify.cluster (same algorithm as the code graph)
 
 Writes to <workDir>/graphify-out/knowledge/graph.json in the same node-link
-JSON shape graphify itself produces, so MARVIN's read-graph.ts can parse it
-without a separate codec.
+JSON shape graphify itself produces, so MARVIN reads both the same way. A
+heading carries its line (`source_location`, "L12").
 
 Honours <workDir>/.graphifyignore (the same file the code graph respects).
 
@@ -118,7 +118,10 @@ def parse_markdown(path: Path, root: Path):
     parent_stack = [(0, file_id)]
     seen_anchors = set()
     heading_ids_by_slug = {}
+    line, counted = 1, 0
     for m in HEADING_RE.finditer(raw):
+        line += raw.count("\n", counted, m.start())
+        counted = m.start()
         level = len(m.group(1))
         text = m.group(2).strip()
         if not text:
@@ -138,6 +141,7 @@ def parse_markdown(path: Path, root: Path):
                 "label": text,
                 "kind": "heading",
                 "source_file": rel,
+                "source_location": f"L{line}",
             }
         )
         while parent_stack and parent_stack[-1][0] >= level:

@@ -1,9 +1,11 @@
 // PracticeService — ADR-0105.
-// Reads and mutates the practice loop over the sidecar's /api/practice
+// Reads and mutates the practice loop over the engine's /api/practice
 // routes. @MainActor singleton, mirroring BacklogService conventions
-// (x-marvin-client header, JSON, no-store).
+// (x-marvin-client header, JSON, no-store). Every change is signed with the
+// user's key: only the user's own hand changes a rule (ADR-0158).
 
 import Foundation
+import MARVINLogic
 
 struct PracticeSessionEntry: Codable, Equatable {
     let count: Int
@@ -46,6 +48,21 @@ struct PracticeFinding: Codable, Identifiable, Equatable {
     let unit: String
     /// False for report-only kinds — no rule can be made from them.
     let template: Bool
+    /// The finding as a plain sentence, and what can be done about one that no
+    /// rule can change.
+    var say: String?
+    var advice: String?
+    var aboutMarvin: Bool?
+    /// Where a rule from it can work, and which of these is recommended.
+    var places: [String]?
+    var recommended: String?
+    /// What the rule would tell the assistant, and how firm it would be. Without
+    /// both, nobody can accept it (`PracticeConsent.Offer`).
+    var ruleText: String?
+    var tier: String?
+
+    /// The main line: a sentence, or the id when the engine has none.
+    var title: String { say ?? id }
 
     var isSuccess: Bool { polarity == "success" }
     var latestDetail: String {
@@ -81,6 +98,13 @@ struct PracticeRule: Codable, Identifiable, Equatable {
     /// Phase 6 — confirmed here and in other projects.
     let suggestGlobal: Bool?
     let confirmedIn: Int?
+    var say: String?
+    /// When it acts, as a sentence.
+    var whenText: String?
+    /// always | twice
+    var brake: String?
+    /// The project file that holds this rule's line.
+    var inFile: String?
 
     var isGlobal: Bool { scope.projectId == nil }
     var isBuiltin: Bool { builtin ?? false }
@@ -160,6 +184,81 @@ struct PracticeStarterRule: Codable, Identifiable, Equatable {
     var id: String { ruleId }
 }
 
+struct PracticeChoice: Codable, Equatable {
+    /// blank | template | own
+    let set: String
+    let from: String
+    let chosen: Bool
+}
+
+/// One of MARVIN's working rules as it works in this project (ADR-0158).
+struct PracticeWorkingRule: Codable, Identifiable, Equatable {
+    let id: String
+    let say: String?
+    let on: Bool
+    let tier: String
+    let builtTier: String
+    /// When it gives way, if it does not always stop: once | twice | session | "".
+    let passes: String
+    let canAlways: Bool
+    let brake: String?
+    let message: String?
+    let fired: Double
+    let bypasses: Double
+
+    var title: String { say ?? id }
+}
+
+struct PracticeKept: Codable, Equatable {
+    let file: String
+    let at: String
+}
+
+struct PracticeSwitch: Codable, Equatable {
+    let on: [String]
+    let off: [String]
+    let changed: [String]
+    let ownRules: Bool
+    let endsReview: Bool
+    let warning: String?
+}
+
+struct PracticeTryExample: Codable, Equatable {
+    let sessionId: String
+    let at: String
+    let tool: String
+    let what: String
+}
+
+struct PracticeTry: Codable, Equatable {
+    let days: Int
+    let watched: Bool
+    let fired: Int
+    let sessions: Int
+    let read: Int
+    let inWindow: Int
+    let complete: Bool
+    let estimate: Bool
+    let examples: [PracticeTryExample]
+
+    var text: String {
+        PracticeTryWords.text(watched: watched, fired: fired, sessions: sessions, read: read,
+                              inWindow: inWindow, days: days, complete: complete, estimate: estimate)
+    }
+}
+
+/// The project's instruction file as it is and as it would be.
+struct PracticeLine: Codable, Equatable {
+    let file: String
+    let path: String
+    let exists: Bool
+    let mtime: Double?
+    let line: String
+    let already: Bool
+    let before: String
+    let after: String
+}
+
 struct PracticeView: Codable, Equatable {
     let projectId: String
     let config: PracticeConfig
@@ -169,6 +268,41 @@ struct PracticeView: Codable, Equatable {
     let rules: [PracticeRule]
     let runs: [PracticeRun]
     let lastRun: PracticeRun?
+    var choice: PracticeChoice?
+    /// Nobody chose yet and this is the first project.
+    var ask: Bool?
+    var working: [PracticeWorkingRule]?
+    /// The damaged rules file that was kept, and why the present one cannot
+    /// be used, in the system's words.
+    var rulesKept: PracticeKept?
+    var rulesUnreadable: String?
+    var setsDamaged: Bool?
+    /// Findings left out because the rule they are about is off here.
+    var offFindings: Int?
+    /// Records of the lists above that could not be read.
+    var unreadable: Int?
+}
+
+extension PracticeView {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var left = 0
+        func list<T: Decodable>(_ type: T.Type, _ key: CodingKeys) throws -> [T] {
+            let read = try c.decode(ReadableList<T>.self, forKey: key)
+            left += read.left
+            return read.items
+        }
+        self.init(projectId: try c.decode(String.self, forKey: .projectId), config: try c.decode(PracticeConfig.self, forKey: .config),
+                  sessionsSeen: try c.decode(Int.self, forKey: .sessionsSeen), starters: try list(PracticeStarterRule.self, .starters),
+                  findings: try list(PracticeFinding.self, .findings), rules: try list(PracticeRule.self, .rules),
+                  runs: try list(PracticeRun.self, .runs), lastRun: try? c.decodeIfPresent(PracticeRun.self, forKey: .lastRun),
+                  choice: try c.decodeIfPresent(PracticeChoice.self, forKey: .choice), ask: try c.decodeIfPresent(Bool.self, forKey: .ask),
+                  working: c.contains(.working) ? try list(PracticeWorkingRule.self, .working) : nil,
+                  rulesKept: try? c.decodeIfPresent(PracticeKept.self, forKey: .rulesKept),
+                  rulesUnreadable: try c.decodeIfPresent(String.self, forKey: .rulesUnreadable),
+                  setsDamaged: try c.decodeIfPresent(Bool.self, forKey: .setsDamaged), offFindings: try c.decodeIfPresent(Int.self, forKey: .offFindings))
+        unreadable = left
+    }
 }
 
 @MainActor
@@ -176,13 +310,9 @@ final class PracticeService {
     static let shared = PracticeService()
 
     private let baseURL = ServerConfig.baseURL
-    private let session: URLSession
-    private init() {
-        let config = URLSessionConfiguration.default
-        // A backtest over a few hundred transcripts is I/O bound; give it room.
-        config.timeoutIntervalForRequest = 120
-        self.session = URLSession(configuration: config)
-    }
+    /// A backtest over a few hundred transcripts is I/O bound; give it room.
+    private let session = UserKey.makeSession { $0.timeoutIntervalForRequest = 120 }
+    private init() {}
 
     private struct RunResponse: Decodable { let run: PracticeRun; let view: PracticeView }
     private struct MutationResponse: Decodable { let ok: Bool; let error: String?; let view: PracticeView? }
@@ -193,7 +323,7 @@ final class PracticeService {
         comps.queryItems = [URLQueryItem(name: "projectId", value: projectId)]
         var req = URLRequest(url: comps.url!)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         try Self.check(response, data)
         return try JSONDecoder().decode(PracticeView.self, from: data)
     }
@@ -203,11 +333,9 @@ final class PracticeService {
         return try JSONDecoder().decode(RunResponse.self, from: data).view
     }
 
-    func approve(projectId: String, id: String, tier: String?, global: Bool, message: String? = nil) async throws -> PracticeView {
-        var body: [String: Any] = ["projectId": projectId, "id": id, "action": "approve", "global": global]
-        if let tier { body["tier"] = tier }
-        if let message { body["message"] = message }
-        return try await mutate("api/practice/findings", body)
+    func approve(projectId: String, id: String, tier: String?, global: Bool, shown: String, message: String? = nil) async throws -> PracticeView {
+        try await mutate("api/practice/findings",
+                         PracticeConsent.approval(projectId: projectId, id: id, tier: tier, global: global, shown: shown, message: message))
     }
 
     func dismiss(projectId: String, id: String, reason: String) async throws -> PracticeView {
@@ -234,13 +362,63 @@ final class PracticeService {
         try await mutate("api/practice/findings", ["projectId": projectId, "id": id, "action": "escalate"])
     }
 
-    func updateRule(projectId: String, id: String, tier: String? = nil, status: String? = nil, global: Bool? = nil, message: String? = nil) async throws -> PracticeView {
-        var body: [String: Any] = ["projectId": projectId, "id": id]
+    func updateRule(projectId: String, id: String, tier: String? = nil, status: String? = nil, global: Bool? = nil, message: String? = nil, brake: String? = nil, confirmed: Bool = false) async throws -> PracticeView {
+        var body: [String: Any] = ["projectId": projectId, "id": id, "confirm": confirmed]
         if let tier { body["tier"] = tier }
         if let status { body["status"] = status }
         if let global { body["global"] = global }
         if let message { body["message"] = message }
+        if let brake { body["brake"] = brake }
         return try await mutate("api/practice/rules", body)
+    }
+
+    // MARK: Working rules (ADR-0156, ADR-0158)
+
+    private struct SwitchResponse: Decodable { let preview: PracticeSwitch }
+    private struct WarningResponse: Decodable { let warning: String? }
+
+    /// What a switch of the rule set would change.
+    func previewSet(projectId: String, set: String, from: String?, forNew: Bool) async throws -> PracticeSwitch {
+        var body: [String: Any] = ["projectId": projectId, "set": set, "default": forNew, "dryRun": true]
+        if let from { body["from"] = from }
+        return try JSONDecoder().decode(SwitchResponse.self, from: try await post("api/practice/set", body)).preview
+    }
+
+    /// `confirmed` is the user's yes to losing the review before a commit.
+    func chooseSet(projectId: String, set: String, from: String?, forNew: Bool, confirmed: Bool) async throws -> PracticeView {
+        var body: [String: Any] = ["projectId": projectId, "set": set, "default": forNew, "confirm": confirmed]
+        if let from { body["from"] = from }
+        return try await mutate("api/practice/set", body)
+    }
+
+    /// What to ask before a change of one of MARVIN's rules that makes the
+    /// review before a commit weaker; nil when it does not.
+    func warning(projectId: String, change: [String: Any]) async throws -> String? {
+        let data = try await post("api/practice/set", ["projectId": projectId, "change": change, "dryRun": true])
+        return try JSONDecoder().decode(WarningResponse.self, from: data).warning
+    }
+
+    func changeWorking(projectId: String, change: [String: Any], confirmed: Bool) async throws -> PracticeView {
+        try await mutate("api/practice/set", ["projectId": projectId, "change": change, "confirm": confirmed])
+    }
+
+    func createOwn(projectId: String, own: [String: Any]) async throws -> PracticeView {
+        try await mutate("api/practice/rules", ["projectId": projectId, "own": own])
+    }
+
+    /// Cancelling the task ends the read in the engine too.
+    func tryRule(projectId: String, own: [String: Any]? = nil, findingId: String? = nil) async throws -> PracticeTry {
+        var body: [String: Any] = ["projectId": projectId]
+        if let own { body["own"] = own }
+        if let findingId { body["id"] = findingId }
+        return try JSONDecoder().decode(PracticeTry.self, from: try await post("api/practice/try", body))
+    }
+
+    /// The project's file with and without the line. Nothing is written here.
+    func projectLine(projectId: String, text: String, file: String?, remove: Bool) async throws -> PracticeLine {
+        var body: [String: Any] = ["projectId": projectId, "text": text, "remove": remove]
+        if let file { body["file"] = file }
+        return try JSONDecoder().decode(PracticeLine.self, from: try await post("api/practice/project-line", body))
     }
 
     private struct FitResponse: Decodable { let fit: PracticeFit }
@@ -291,7 +469,9 @@ final class PracticeService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await session.data(for: req)
+        // A run over a few hundred transcripts takes its time.
+        req.timeoutInterval = 120
+        let (data, response) = try await UserKey.send(req)
         try Self.check(response, data)
         return data
     }
@@ -299,6 +479,7 @@ final class PracticeService {
     private static func check(_ response: URLResponse, _ data: Data) throws {
         guard let http = response as? HTTPURLResponse else { throw PracticeError.server("bad response") }
         guard (200..<300).contains(http.statusCode) else {
+            if let question = PracticeConsent.question(status: http.statusCode, body: data) { throw PracticeError.asks(question) }
             let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             throw PracticeError.server(body?["error"] as? String ?? "HTTP \(http.statusCode)")
         }
@@ -307,9 +488,11 @@ final class PracticeService {
 
 enum PracticeError: LocalizedError {
     case server(String)
+    /// Not done yet: it needs the user's yes to this.
+    case asks(String)
     var errorDescription: String? {
         switch self {
-        case .server(let message): return message
+        case .server(let message), .asks(let message): return message
         }
     }
 }

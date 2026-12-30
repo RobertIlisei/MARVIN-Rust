@@ -1,7 +1,9 @@
-//! The guard of `graphify update` (`stale-guard.ts`): a refused shrink is seen,
-//! retried once when source files are gone, and told to the next graph answer.
+//! The guard of `graphify update`: a refused shrink is seen, retried once when
+//! source files are gone, and told to the next graph answer. Also what the
+//! graph cannot know yet: source files changed after it was built.
 
 use marvin_base::spawn::StartAsync as _;
+use std::collections::HashSet;
 use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -15,6 +17,7 @@ use crate::exec::{self, Run};
 use crate::gate::Running;
 use crate::graphify::MISSING_HINT;
 use crate::path::join;
+use crate::text::{self, Place};
 use crate::{Graph, set_background_priority};
 
 /// Output kept per run: the refusal is printed once, near the end.
@@ -146,6 +149,94 @@ pub async fn deleted_sources(env: &[(String, String)], work_dir: &str) -> Vec<St
         }
     }
     gone
+}
+
+const EDITED_SHOWN: usize = 5;
+
+/// Says which source files of `tree` changed after the graph of `graph_root`
+/// was written; nothing when it is up to date or that cannot be told.
+pub async fn edited_note(env: &[(String, String)], graph_root: &str, tree: &str) -> Option<String> {
+    let written = std::fs::metadata(join(graph_root, "graphify-out/graph.json"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    // A new checkout gives every file a new time: only what differs from the
+    // commit the graph was built from can be unknown to it.
+    let changed = match built_commit(graph_root) {
+        Some(commit) => {
+            let args = [
+                "diff",
+                "--name-only",
+                "--relative",
+                "-z",
+                &commit,
+                "--",
+                ".",
+            ]
+            .map(String::from);
+            let run = Run {
+                cwd: Some(tree),
+                timeout: Duration::from_secs(10),
+                max_buffer: 16 * 1024 * 1024,
+                ..Run::new("git", &args, env)
+            };
+            match exec::run(run).await {
+                Ok(out) => Some(
+                    out.stdout
+                        .split('\0')
+                        .map(str::to_string)
+                        .collect::<HashSet<_>>(),
+                ),
+                // The commit is gone from the history: the times alone.
+                Err(_) => None,
+            }
+        }
+        None => None,
+    };
+    let args = ["ls-files", "-z", "-o", "--exclude-standard"].map(String::from);
+    let new: HashSet<String> = match &changed {
+        None => HashSet::new(),
+        Some(_) => exec::run(Run {
+            cwd: Some(tree),
+            timeout: Duration::from_secs(10),
+            max_buffer: 16 * 1024 * 1024,
+            ..Run::new("git", &args, env)
+        })
+        .await
+        .map(|out| out.stdout.split('\0').map(str::to_string).collect())
+        .unwrap_or_default(),
+    };
+    let files = text::files(env, tree).await;
+    let real_tree = std::fs::canonicalize(tree).ok()?;
+    let mut edited: Vec<&str> = files
+        .iter()
+        .filter(|f| {
+            changed
+                .as_ref()
+                .is_none_or(|c| c.contains(*f) || new.contains(*f))
+        })
+        .filter(|f| is_source(f))
+        .filter(|f| match text::place(&real_tree, f) {
+            Place::Here(_, meta) => meta.modified().map_or(true, |at| at > written),
+            // The graph still lists its symbols.
+            Place::Gone => true,
+            Place::Elsewhere => false,
+        })
+        .map(String::as_str)
+        .collect();
+    if edited.is_empty() {
+        return None;
+    }
+    edited.sort_unstable();
+    let shown = edited[..edited.len().min(EDITED_SHOWN)].join(", ");
+    let more = if edited.len() > EDITED_SHOWN {
+        format!(" and {} more", edited.len() - EDITED_SHOWN)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "(the graph is older than {} changed source file(s): {shown}{more}; symbols added, moved or removed there may be missing or at another line)",
+        edited.len()
+    ))
 }
 
 fn note_text(kind: Refusal, deleted: bool) -> &'static str {

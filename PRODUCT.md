@@ -6,7 +6,7 @@
 
 ios
 
-MARVIN is a native macOS 14+ app (SwiftUI, STTextView, SwiftTreeSitter). `ios` is recorded because Impeccable's schema has no macOS value and the user chose Apple HIG only, with no Android guidance. Impeccable's `ios.md` is written for iPhone, so the block below overrides it wherever they differ. The sidecar is API-only (ADR-0075), so web guidance (CSS, live mode) does not apply.
+MARVIN is a native macOS 14+ app (SwiftUI, STTextView, SwiftTreeSitter). `ios` is recorded because the schema of the Impeccable design skill has no macOS value; MARVIN follows Apple's Human Interface Guidelines. Impeccable's `ios.md` is written for iPhone, so the block below overrides it wherever they differ. There is no web interface, so web guidance (CSS, live mode) does not apply.
 
 ### macOS translation
 
@@ -26,20 +26,20 @@ A working software developer on macOS who pair-programs with one AI assistant on
 
 ## Product Purpose
 
-MARVIN (Moderately Advanced Robotic Virtual Intelligence Network) is a pair-programming AI assistant delivered as a native macOS IDE shell: file tree, editor, chat, source control, terminal, diff and change review, and a live view of the project's knowledge graph. It reads the codebase, proposes a plan, executes with explicit confirmation, verifies against a stated Definition of Done, and commits. Success is work that ships without the user losing track of what the assistant did or why.
+MARVIN (Moderately Advanced Robotic Virtual Intelligence Network) is a pair-programming AI assistant delivered as a native macOS IDE shell: file tree, editor, chat, source control, terminal, diff and change review, and a live view of the project's knowledge graph. It reads the codebase, proposes a plan, executes under the permissions the user chose, verifies against a stated Definition of Done, and commits. Success is work that ships without the user losing track of what the assistant did or why.
 
 ## Positioning
 
-One assistant with enforced discipline, not an agent team. The knowledge graph is consulted before files are read. A deterministic tool gate enforces the rules (allow, confirm, deny) instead of politely requesting them in the prompt. It is local-first with no backend: credentials stay on the machine and inference goes straight to Anthropic or OpenRouter. A neighbouring IDE agent could not truthfully copy the gate plus the nightly Practice loop, which turns repeat failures into approved rules and measures whether they held.
+One assistant with enforced discipline, not an agent team. The knowledge graph is consulted before files are read. A deterministic tool gate enforces the rules (allow, confirm, deny) instead of politely requesting them in the prompt. It is local-first with no backend: credentials stay on the machine and inference goes straight to Anthropic or OpenRouter. The Practice loop turns repeat failures into rules the user approves and measures whether they held.
 
 ## Operating Context
 
-- A SwiftUI app (`macos/`) talks over loopback (`localhost:3030`) to a bundled Next.js sidecar (`sidecar/`) that runs the Claude Agent SDK, tool policy, git and file APIs, and session storage.
+- A SwiftUI app (`macos/`) talks over `localhost:3030` to its engine (`rust/`), which runs the `claude` program, the tool policy, the git and file routes, and session storage.
 - Work is organised as several chat tabs at once. Each new tab gets its own git worktree and branch (or is a shared-checkout tab by choice), and the Sessions pane shows what needs the user, what is working, and what is ready to integrate.
 - Three modes: Ask (read-only), Agent (full autonomy), Plan (a plan the user approves before execution).
 - The left pane has seven panes: Files, Search, Source Control, Sessions, Skills, Plugins and Practice. They share one control vocabulary (ADR-0114).
 - Decisions reach the user as native option buttons, and permission confirms arrive as cards in the tray.
-- Distribution is Homebrew cask `marvin-ai`, ad-hoc signed with a one-time Gatekeeper step, with minisign-signed release zips.
+- There is no release yet. The app is built from source and signed ad hoc.
 
 ## Capabilities and Constraints
 

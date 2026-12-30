@@ -56,20 +56,17 @@ final class FilesService {
     static let shared = FilesService()
 
     private let baseURL = ServerConfig.baseURL
-    private let session: URLSession
-
-    private init() {
-        let config = URLSessionConfiguration.default
+    private let session = UserKey.makeSession { config in
         // File reads are quick (single-shot JSON, not SSE). A 30s
         // ceiling is generous for a tree walk on a large repo and
         // tight enough to fail fast when the sidecar is wedged. The
         // ChatService SSE path uses 0 (disabled) because turns are
-        // long-lived; the request shapes diverge enough that
-        // reusing one URLSessionConfiguration would muddle both.
+        // long-lived, so the two do not share a session.
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        self.session = URLSession(configuration: config)
     }
+
+    private init() {}
 
     // MARK: - File tree
 
@@ -228,7 +225,7 @@ final class FilesService {
             req.setValue(confirmToken, forHTTPHeaderField: "X-Marvin-Confirmed")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else {
             throw FilesServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -499,9 +496,8 @@ final class FilesService {
     /// Shared POST helper for remote ops (fetch / pull / push). Handles
     /// the needs-confirm envelope and surfaces the `note` field from
     /// successful responses. Remote ops time out generously (90 s);
-    /// the session config's 30 s request timeout would cut them short
-    /// so we build a dedicated URLSession per call instead of relying
-    /// on the shared one. The 409/needs-confirm shape is identical to
+    /// this service's own session would cut them short, so they go over
+    /// the app's shared one with the request's own limit. The 409/needs-confirm shape is identical to
     /// postMutation so we reuse the same decode logic.
     private func postRemote(
         path: String,
@@ -520,11 +516,7 @@ final class FilesService {
         req.timeoutInterval = 100
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 100
-        config.timeoutIntervalForResource = 120
-        let longSession = URLSession(configuration: config)
-        let (data, response) = try await longSession.data(for: req)
+        let (data, response) = try await UserKey.send(req)
         guard let http = response as? HTTPURLResponse else {
             throw FilesServiceError.transport(underlying: URLError(.badServerResponse))
         }
@@ -577,7 +569,7 @@ final class FilesService {
             "op": opAny,
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else {
             throw FilesServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -616,7 +608,7 @@ final class FilesService {
             req.setValue(confirmToken, forHTTPHeaderField: "X-Marvin-Confirmed")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else {
             throw FilesServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -884,11 +876,7 @@ final class FilesService {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         req.timeoutInterval = 180
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 180
-        config.timeoutIntervalForResource = 240
-        let (data, response) = try await URLSession(configuration: config)
-            .data(for: req)
+        let (data, response) = try await UserKey.send(req)
         guard let http = response as? HTTPURLResponse else {
             throw FilesServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -953,19 +941,10 @@ final class FilesService {
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         if let timeout { req.timeoutInterval = timeout }
-        let client: URLSession
-        if let timeout {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = timeout
-            config.timeoutIntervalForResource = timeout + 60
-            client = URLSession(configuration: config)
-        } else {
-            client = session
-        }
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await client.data(for: req)
+            (data, response) = try await UserKey.send(req, over: timeout == nil ? session : UserKey.session)
         } catch {
             throw FilesServiceError.transport(underlying: error)
         }
@@ -1004,7 +983,7 @@ final class FilesService {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await UserKey.send(req, over: session)
         } catch {
             throw FilesServiceError.transport(underlying: error)
         }

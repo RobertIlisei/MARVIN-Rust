@@ -18,7 +18,7 @@
 import MARVINLogic
 import SwiftUI
 
-private struct AuthConfigStatus: Decodable {
+struct AuthConfigStatus: Decodable {
     let config: ConfigBody
     let effective: EffectiveBody
 
@@ -154,7 +154,7 @@ private struct AuthConfigStatus: Decodable {
         } header: {
             Text("API key")
         } footer: {
-            Text("An API key comes from the [Claude Console](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai) and is billed for use. Your Claude Code login (`claude auth login`) counts towards your Claude plan; Anthropic asks for API keys in apps like MARVIN. [What Anthropic says](https://github.com/RobertIlisei/MARVIN/blob/main/docs/security/credentials.md#using-your-claude-code-login)")
+            Text(LocalizedStringKey("An API key comes from the [Claude Console](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai) and is billed for use. Your Claude Code login (`claude auth login`) counts towards your Claude plan; Anthropic asks for API keys in apps like MARVIN. [What Anthropic says](\(MarvinRepository.document("docs/security/credentials.md"))#using-your-claude-code-login)" as String))
                 .font(MarvinFont.detail)
                 .foregroundStyle(MarvinTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -214,7 +214,7 @@ private struct AuthConfigStatus: Decodable {
         do {
             var req = URLRequest(url: endpoint())
             req.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, _) = try await UserKey.send(req)
             let next = try JSONDecoder().decode(AuthConfigStatus.self, from: data)
             await MainActor.run {
                 self.status = next
@@ -249,7 +249,7 @@ private struct AuthConfigStatus: Decodable {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
                 await MainActor.run { self.lastError = Self.refusal(data, status: http.statusCode) }
                 return
@@ -278,7 +278,7 @@ private struct AuthConfigStatus: Decodable {
         req.httpMethod = "DELETE"
         req.setValue("1", forHTTPHeaderField: "X-Marvin-Client")
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
                 await MainActor.run { self.lastError = Self.refusal(data, status: http.statusCode) }
                 return

@@ -408,6 +408,11 @@ fn item(id: Option<&str>, title: &str, body: &str, status: Status) -> BacklogIte
         claimed_by: String::new(),
         claimed_branch: String::new(),
         claimed_at: String::new(),
+        claimed_via: String::new(),
+        claimed_ledger: String::new(),
+        proposed: String::new(),
+        ready: false,
+        ready_reason: String::new(),
         created: "2026-08-06T00:00:00.000Z".into(),
         updated: "2026-08-06T00:00:00.000Z".into(),
     }

@@ -8,7 +8,7 @@ What MARVIN writes, and where.
 - **The project**, `<workDir>/.marvin/` and `<workDir>/graphify-out/`. State about one project, kept next to its code.
 - **App preferences**, the macOS `UserDefaults` domain `net.marvin.macos`.
 
-Logs go to `~/Library/Logs/MARVIN/`: `sidecar.log` and `exceptions.log`.
+Logs go to `~/Library/Logs/MARVIN/`: the engine's log and `exceptions.log`.
 
 ## Data directory
 
@@ -18,14 +18,20 @@ Logs go to `~/Library/Logs/MARVIN/`: `sidecar.log` and `exceptions.log`.
 ├── active-project.json        the last opened project
 ├── cost-tracker.json          spend ledger
 ├── auth-config.json           optional (0600): credentials set in Settings
-├── honeycomb.json             optional: global Honeycomb config
+├── honeycomb.json             optional: Honeycomb config for all projects
 ├── role-models.json           model per role
 ├── role-efforts.json          effort per role
 ├── plugin-sources.json        where installed plugins came from
+├── library/                   updates of skills and plugins (ADR-0154):
+│                              state.json, fetched copies, the last two versions
+├── machine.json               optional: the limits of the Mac (ADR-0152)
+├── reminders.json             optional: when what waits is said again, and the quiet hours (ADR-0152)
 ├── sandbox.json               optional: the shell command sandbox setting (ADR-0150)
 ├── background-jobs.json       running background jobs, reconciled at start
-├── memory-state.json          sidecar memory readings
-├── core-skills/               MARVIN's own skills, rewritten by the app
+├── memory-state.json          the engine's memory readings
+├── model-list.json            the last model list
+├── engine.lock                held while an engine uses this folder
+├── core-skills/               MARVIN's own skills, written again when a turn starts
 ├── sessions/<projectId>/
 │   ├── <sessionId>.jsonl            transcript, one event per line
 │   ├── <sessionId>.meta.json        tree, posture, last turn outcome
@@ -36,13 +42,14 @@ Logs go to `~/Library/Logs/MARVIN/`: `sidecar.log` and `exceptions.log`.
 ├── wakeups/<projectId>.json             pending self-scheduled wakeups
 ├── checkpoints/<projectId>/<sessionId>/ agent-edit checkpoints
 ├── tool-output/<sessionId>/             full copies of trimmed tool output
-├── practice/                            practice loop: config, rules, per-project ledgers
-├── supervisor/                          supervisor token, per-project ledger, inbox and messages
-├── merge-scratch/<projectId>/           temporary worktrees for supervisor merges
-└── heap/                                heap snapshots, only if enabled
+├── practice/                            practice: config, rules, rule sets, counts, per-project ledgers
+├── supervisor/token                     the token of the supervisor's routes
+├── supervisor/<projectId>/              state, ledger, inbox, messages, queue, standing merge, notes, mandates, named commands and their runs, reminders, sites for a web helper, daily reports
+├── web-helper/                          the empty folder a web helper runs in (ADR-0155)
+└── merge-scratch/<projectId>/           temporary worktrees for supervisor merges
 ```
 
-Not everything exists on every install. The global Honeycomb file is read from `~/.marvin/honeycomb.json` even when `MARVIN_DATA_DIR` points elsewhere.
+Not everything exists on every install. The engine creates the folder with mode `0700`.
 
 ### `projects.json`
 
@@ -60,11 +67,11 @@ Not everything exists on every install. The global Honeycomb file is read from `
 }
 ```
 
-Written by [`projects.ts`](../../sidecar/packages/runtime/src/projects.ts) through [`/api/projects`](./api.md). The `id` is derived from `workDir`.
+Written by [`projects.rs`](../../rust/base/src/projects.rs) through [`/api/projects`](./api.md). The `id` is derived from `workDir`.
 
 ### `cost-tracker.json`
 
-One entry per turn, with `at`, `projectId`, `costUsd` and token counts. [`cost-tracker.ts`](../../sidecar/packages/runtime/src/cost-tracker.ts) sums them for `/api/cost`. Deleting the file resets the totals.
+One entry per turn, with `at`, `projectId`, `costUsd` and token counts. [`cost.rs`](../../rust/sessions/src/cost.rs) sums them for `/api/cost`. Deleting the file resets the totals.
 
 ### Session transcripts
 
@@ -90,6 +97,7 @@ Transcripts are not deleted or rotated automatically. See [Sessions](../operatio
 ├── session-notes.md       notes saved from the scope-met chip
 ├── advisor-caveats.md     advisor conditions
 ├── notices.json           project notices
+├── status-page.json       optional: the sections of the status page (ADR-0155)
 ├── skills.json            skill settings for this project
 ├── skills/                project skills
 ├── skills.md              skill audit record
@@ -125,7 +133,6 @@ The main keys. Read one with `defaults read net.marvin.macos <key>`.
 | `marvin.newTabsIsolated` | new tabs get their own worktree (default on) |
 | `marvin.playwrightEnabled` | browser MCP server (default off) |
 | `marvin.theme` | `light`, `dark`, unset to follow the system |
-| `marvin.autoStartSidecar` | start the sidecar with the app (default on) |
 | `marvin.wordWrap`, `marvin.autoSave`, `marvin.indentSize` | editor |
 | `marvin.panes` | which panes are shown |
 | `marvin.onboarding.completed` | first-run flag |
@@ -134,7 +141,7 @@ The main keys. Read one with `defaults read net.marvin.macos <key>`.
 | `marvin.openTabs.<projectId>`, `marvin.selectedFile.<projectId>`, `marvin.recentFiles.<projectId>` | editor tabs and files |
 | `marvin.previewUrl.<projectId>` | preview pane URL |
 
-Other keys store window sizes, pane splits and list filters. Login-at-startup is a macOS login item, not a key.
+Other keys store whether the engine starts with the app (on by default), window sizes, pane splits and list filters. Login-at-startup is a macOS login item, not a key.
 
 ## Resetting
 

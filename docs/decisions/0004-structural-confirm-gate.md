@@ -1,107 +1,48 @@
-# ADR-0004 — Structural confirm gate via Agent SDK
+# ADR-0004 — Every tool call passes one gate before it runs
 
-**Status:** Accepted
-**Date:** 2026-04-17 (Phase 2+3 closeout)
-**Deciders:** @robertilisei, MARVIN
+**Status:** Accepted · **Date:** 2026-04-17
 
 ## Context
 
-MARVIN's original runtime spawned the Claude CLI as a child process: `claude -p --dangerously-skip-permissions --output-format stream-json`. This was the fastest path to a working chat stream, but the `--dangerously-skip-permissions` flag is what it says on the tin — every tool call runs unattended.
+MARVIN edits files and runs commands on the user's machine. A review that happens after the call has run, or in the window that shows it, cannot undo anything. The decision has to be made before the tool runs, for each call, and it must be able to wait for a person.
 
-Shipping an end-user pair-programming tool with no way to review an Edit before it lands was a non-starter for:
-
-- Any session working in sensitive code (auth, billing, migrations).
-- Users who wanted the Claude Code confirm experience but in a browser.
-- The "I can catch MARVIN taking a wrong turn" contract in [ADR-0001](./0001-single-assistant.md).
-
-The CLI exposes a `--permission-mode` flag, but the granularity was limited — it's an all-or-nothing pre-flight, not a per-tool gate that can distinguish auto-allow / confirm / hard-deny. And it couldn't pause mid-turn waiting for a browser user to click allow.
-
-Anthropic's Agent SDK exposes a programmatic `query()` function with a `canUseTool` callback: a per-tool-call hook that can return `{ behavior: "allow" | "deny", message?: string }` async. This is exactly the shape MARVIN needed.
+The `claude` program asks its host before it runs a tool. The engine is that host, so it can answer allow or deny, or hold the question open until the user has answered a card.
 
 ## Decision
 
-**Migrate MARVIN's runtime from the raw CLI spawn to `@anthropic-ai/claude-agent-sdk`'s `query()`**, and implement the confirm gate as a `canUseTool` callback.
-
-Implementation:
-
-- [`packages/runtime/src/sdk-runner.ts`](../../sidecar/packages/runtime/src/sdk-runner.ts) owns the `runAgent()` entrypoint. It calls `query({ canUseTool, ... })` with the callback installed.
-- [`packages/runtime/src/confirm-registry.ts`](../../sidecar/packages/runtime/src/confirm-registry.ts) holds an in-process map from `(turnId, toolUseId)` → pending promise resolver. When `canUseTool` fires and the policy returns `confirm`, we register a resolver and emit a `confirm.request` SSE event to the browser.
-- `/api/confirm` (POST) accepts `{ turnId, toolCallId, decision, denyMessage? }`, looks up the resolver, and resolves the promise — which unblocks the SDK's waiting `canUseTool`.
-- The browser renders an inline `<ConfirmPrompt>` in the tool-call card. For `Edit` / `Write` it shows a Monaco diff; for `Bash` it shows a `$ <command>` block.
-
-The **auto vs gated** mode ([see confirm-gate.md](../concepts/confirm-gate.md)) is implemented as two code paths:
-
-- **Auto**: SDK runs with `permissionMode: "bypassPermissions"`, no `canUseTool` callback. Everything runs.
-- **Gated**: `canUseTool` installed. Policy decides auto-allow / confirm / hard-deny.
-
-Hard-deny patterns are enforced in both modes — they short-circuit the callback and return `{ behavior: "deny", message }` without emitting a `confirm.request` event.
+1. **One gate answers every permission question.** The engine starts the `claude` program with permission mode `default` in every posture, so the program always asks. There is one place in the engine that can allow a call, and a call that does not reach it is refused.
+2. **The gate runs in every posture.** The permission strategy decides what happens to a call that needs consent, never whether the call is classified. The strategies are in [ADR-0015](./0015-auto-mode-policy-floor-and-audit-log.md) and [ADR-0115](./0115-full-auto-is-the-third-posture.md); the mode (Ask, Agent, Plan) is separate, see [ADR-0036](./0036-ask-agent-plan-modes.md).
+3. **Three classes.** `auto` runs. `confirm` raises a card in `gated` and runs with an audit line in `auto` and `full`. `deny` is refused in every strategy, with no card.
+4. **Classes of the built-in tools.** `Read`, `Grep` and `Glob` are `auto`. `Edit`, `Write`, `NotebookEdit`, `Bash`, `WebFetch`, `WebSearch` and a subagent dispatch (`Agent`, `Task`) are `confirm`, with these exceptions: a `Bash` command proven to only read this project's files is `auto`, a dispatch of a sanctioned subagent type is `auto`, and the refusals in ADR-0015 come first. MCP tools have their own rules, see [ADR-0117](./0117-mcp-trust-by-provenance.md) and [ADR-0045](./0045-playwright-mcp-gated.md).
+5. **Other built-in tools of the `claude` program.** `Monitor` and `PowerShell` are judged as `Bash`. `Workflow`, `RemoteTrigger`, `CronCreate`, `CronDelete`, `PushNotification`, `Artifact`, `ClaudeDesign`, `SendUserFile`, `SendFeedback`, `ShareOnboardingGuide`, `SavePlugin`, `PublishPlugin`, `SendToProject`, `CodeHost` and `McpEvents` are `confirm` in the main loop and refused to a subagent and in a read-only turn. `ScheduleWakeup`, `EnterWorktree`, `ExitWorktree`, `ListAgents` and `Yield` are not offered to the main loop. A call that comes all the same is refused in every posture and mode, with no card, and the refusal says what to do instead. A list names the tools that only read, plan, track or talk to the user or to the subagents of the turn; they are `auto`, and `SendMessage` is one of them within [ADR-0118](./0118-one-prompt-per-session-and-settings-isolation.md). **A tool that is on no list asks in every posture,** is refused to a subagent, in a read-only turn and without a window, and is recorded as `gate.unknown_tool` with its name. When the program names such a tool as it starts, the engine logs it once per name and program version (`program.unknown_tool`).
+6. **It fails closed.** A call without an id, an input a rule cannot read, a session tree that cannot be read, a fault inside the gate, and a call that arrives after its turn has ended are refused. A command that costs the classifier more than its work budget is refused, never allowed.
+7. **In-process tools are checked again when they run.** A MARVIN tool other than a listed read runs only if it redeems a one-time grant for exactly the tool and the input that the gate allowed.
+8. **The posture can narrow while a turn runs, never widen.** A change to a stricter strategy or mode applies to the next call of a running turn.
+9. **A card is one question.** It is keyed by turn and tool call and waits in the engine. It carries the tool, the input and the reason. When several rules ask about one call, the user sees one card with all reasons, and in `gated` no second card follows.
+10. **Answers.** `POST /api/confirm` takes `turnId`, `toolUseId`, `decision` (`allow` or `deny`) and optionally `message` and `updatedInput`. The first answer wins. An input edited in the card is judged again: the edit is consent to what was asked, never to a refusal. The end or the stop of a turn denies its open cards. A window that attaches later still gets the open cards.
+11. **Who answered is recorded.** Each decision is written to the transcript as `confirm.decision` with `answeredBy` `user`, `supervisor` or `external`. When the app has given the engine the user's key, a request without that key is `external`: it cannot change the input of a card, and cannot allow a card that only the user may allow unless the user has set a switch for that. See [ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md).
+12. **Only the ordinary `gated` card has a time limit** (ADR-0015). Every other card waits for a person.
 
 ## Consequences
 
-**Positive:**
+- A refused tool never runs. There is no moment in which the call runs before the user can say no.
+- The gate reads what a call says. It is not a sandbox: a script that is already on disk can do more than its command line shows. The optional sandbox is [ADR-0150](./0150-an-opt-in-sandbox-for-the-shell-commands.md).
+- Cards live in the memory of the engine. When the engine stops, open cards are gone with the turn.
+- An engine started without the user's key cannot tell the user from another program on the machine and records every answer as `user`.
+- Another program of the same user that reaches the port can allow an ordinary `gated` card as it stands. The answer is recorded as `external`.
+- A new built-in tool of the `claude` program is allowed until the gate is taught about it.
 
-- The gate is **structural**, not advisory. The Agent SDK cannot execute the tool until the promise resolves. There is no race window where the tool runs before the browser can say no.
-- Per-tool granularity. Reads auto-allow, Edits confirm, `rm -rf` hard-denies — in a single pass, no flag juggling.
-- Hard-deny list is enforced even in `auto` mode. "Dangerously skip permissions" becomes "skip permissions *except the obviously-destructive ones*" which is the right default for a dev tool.
-- Async-friendly. Browser can disconnect and reconnect; the promise stays parked in `confirm-registry` until resolved or aborted.
-- Composes with MARVIN's existing SSE turn stream — the confirm flow is just another event type on the same stream.
+## Where it is enforced
 
-**Negative:**
+- `rust/runner/src/gate.rs`: `Gate`, `live`, `ladder`, `ask_once`, `ask_gated`, `refused_edit`; tests in `rust/runner/tests/gate.rs` and `rust/runner/tests/ungated.rs`.
+- `rust/policy/src/gate.rs`: `classify_tool_call`, and `rust/policy/src/policy.rs`: `tool_policy`.
+- `rust/policy/src/work.rs`: the work budget; `rust/policy/tests/work_budget.rs`.
+- `rust/turns/src/confirms.rs`: the open cards; `rust/turns/src/answer.rs`: answers and their record; `rust/app/src/turn/routes.rs`: `confirm`, `confirm_answer`.
+- `rust/app/src/user_key.rs`: whose request it is.
+- `macos/MARVIN/ConfirmSheet.swift`: the cards in the app.
 
-- Heavier runtime dependency. `@anthropic-ai/claude-agent-sdk` is a bigger surface than the CLI binary. Must stay current with SDK releases.
-- Slightly more state to manage. The confirm registry adds a new source of in-flight state that has to be cleaned up on abort / timeout / server restart.
-- Debugging shifted — stack traces now pass through the SDK's internals rather than a clean child-process boundary. Mitigated by: SDK throws typed errors, which get surfaced via `turn.error` SSE events.
-- Locked in to the SDK's tool-use shape. If Anthropic evolves the SDK in a breaking way, MARVIN's runtime needs to move with it.
+## Alternatives not taken
 
-## Alternatives considered
-
-### Keep the CLI spawn, add a pre-flight filter on the client
-
-*What it is:* The CLI still runs `--dangerously-skip-permissions`, but the browser previews each tool call before relaying it.
-
-*Why plausible:* Simplest diff from the original runtime.
-
-*Why rejected:* Not structural. The CLI *already ran* the tool by the time the client sees it in the stream. At best the client could hide the result; the side effect on disk has happened.
-
-### Keep the CLI spawn, use `--permission-mode ask`
-
-*What it is:* Use the CLI's native per-tool ask mode.
-
-*Why plausible:* No SDK dependency.
-
-*Why rejected:*
-
-- Ask mode in the CLI is designed for a human at a terminal, not a browser with an SSE round-trip. Blocking on stdin doesn't translate cleanly.
-- Limited policy granularity. We wanted auto-allow for `Read`/`Grep`/etc. and hard-deny for `rm -rf`, not a uniform "prompt for everything."
-
-### Fork the CLI to expose the gate
-
-*What it is:* Fork `@anthropic-ai/claude-code` and add a custom permission handler.
-
-*Why plausible:* Full control over the flow.
-
-*Why rejected:* The Agent SDK already exposes this via `canUseTool`. Forking would duplicate the maintenance burden and diverge us from upstream.
-
-### Run tools ourselves; use the CLI only for the model call
-
-*What it is:* Intercept tool-use requests, execute them in MARVIN's own code.
-
-*Why plausible:* Maximum control.
-
-*Why rejected:* The SDK's built-in tool implementations (Edit, Read, Write, Grep, etc.) are battle-tested and get updates. Re-implementing them would cost weeks and introduce subtle divergences.
-
-## Verification
-
-- SSE trace from a gated turn: `turn.started` → `cli.event`(tool_use) → `confirm.request` → (wait) → POST `/api/confirm` → `cli.event`(tool_result) → `turn.completed`.
-- Manual hard-deny test: `rm -rf /tmp/test` triggers the pattern, `canUseTool` returns deny without emitting `confirm.request`, the SDK's tool_result records the denial, MARVIN's next response acknowledges it and finds an alternative path.
-- Browser disconnect mid-confirm: user can reopen the tab, the `<ConfirmPrompt>` still renders (because the JSONL transcript replay re-creates it), and clicking allow/deny still resolves the original pending promise via `confirm-registry`.
-
-See PLAN.md's "2026-04-17 (pre-dawn — Phase 2 + 3 closeout)" changelog entry for the shipping details.
-
-## Related
-
-- [Confirm gate — narrative](../concepts/confirm-gate.md)
-- [Tool policy reference](../security/tool-policy.md)
-- [`sdk-runner.ts`](../../sidecar/packages/runtime/src/sdk-runner.ts)
-- [`confirm-registry.ts`](../../sidecar/packages/runtime/src/confirm-registry.ts)
-- [`@anthropic-ai/claude-agent-sdk` docs](https://docs.claude.com/en/api/agent-sdk/overview)
+- Run the `claude` program with permissions skipped and filter in the window: the tool has already run when the window sees it.
+- Let the `claude` program prompt by itself: it asks a person at a terminal, and has no class between "ask for everything" and "ask for nothing".
+- Run the tools in the engine: a second copy of tools that Claude Code maintains.

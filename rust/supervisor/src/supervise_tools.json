@@ -248,7 +248,7 @@
     "message": {
      "type": "string",
      "minLength": 1,
-     "maxLength": 4000
+     "maxLength": 16000
     },
     "kind": {
      "type": "string",
@@ -597,7 +597,7 @@
     "text": {
      "type": "string",
      "minLength": 1,
-     "maxLength": 4000
+     "maxLength": 16000
     },
     "grounds": {
      "maxItems": 10,
@@ -644,6 +644,63 @@
   }
  },
  {
+  "name": "approve_plan",
+  "description": "Approve the plan a delegated tab in plan mode presented, so that it starts on it. Read the plan first (`read`, `what: plan`) and cite `grounds`. Only a mandate of the user lets it through; without one the plan goes to their inbox.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "marvinSessionId": {
+     "type": "string",
+     "minLength": 1
+    },
+    "recommendation": {
+     "type": "string",
+     "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
+    }
+   },
+   "required": [
+    "marvinSessionId"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  },
+  "_meta": {
+   "anthropic/alwaysLoad": true
+  }
+ },
+ {
   "name": "new_session",
   "description": "Propose opening ONE new tab, only when the user asked you for one: cite the id of their message as `requestId`. Give the `firstMessage`, an optional `title` and `posture`. The tab always gets a fresh worktree. The user confirms it from the inbox; you never open a tab yourself, and one request is one tab. The tab is followed for the user: `follow: \"merge-ready\"` only when they asked for the merge too, otherwise until its scope is met.",
   "inputSchema": {
@@ -658,7 +715,7 @@
     "firstMessage": {
      "type": "string",
      "minLength": 1,
-     "maxLength": 4000
+     "maxLength": 16000
     },
     "title": {
      "type": "string",
@@ -776,7 +833,7 @@
        "brief": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 4000
+        "maxLength": 16000
        },
        "posture": {
         "type": "object",
@@ -844,6 +901,36 @@
     "recommendation": {
      "type": "string",
      "maxLength": 500
+    },
+    "grounds": {
+     "maxItems": 10,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "plan",
+         "dod",
+         "adr",
+         "memory",
+         "charter",
+         "file",
+         "message"
+        ]
+       },
+       "ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "required": [
+       "kind",
+       "ref"
+      ]
+     }
     }
    },
    "required": [
@@ -1024,7 +1111,7 @@
     "text": {
      "type": "string",
      "minLength": 1,
-     "maxLength": 4000
+     "maxLength": 16000
     },
     "items": {
      "maxItems": 10,

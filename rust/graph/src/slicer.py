@@ -36,18 +36,31 @@ for l in links:
         continue
     sn, tn = byid.get(s), byid.get(t)
     reversed_ = (sn or {}).get("source_file") != site and (tn or {}).get("source_file") == site
-    callee = byid.get(s if reversed_ else t)
-    if not callee:
+    def wanted(callee):
+        cl = (callee or {}).get("label")
+        return bool(callee) and sym(cl if isinstance(cl, str) else callee["id"]).rsplit(".", 1)[-1].lstrip(".") in names
+    # Two that call each other share one link: either may be the changed one.
+    back = l.get("reverse_call")
+    if not wanted(byid.get(s if reversed_ else t)) and not (back and wanted(byid.get(t if reversed_ else s))):
         continue
-    cl = callee.get("label")
-    if sym(cl if isinstance(cl, str) else callee["id"]) not in names:
-        continue
-    out_links.append({"source": s, "target": t, "relation": "calls", "source_file": site,
-                      "source_location": l.get("source_location", "")})
+    out_links.append({k: l[k] for k in ("source", "target", "relation", "confidence", "source_file",
+                                        "source_location", "also_seen", "reverse_call") if k in l})
     for i in (s, t):
         if i in byid:
             keep.setdefault(i, byid[i])
-fields = ("id", "label", "source_file", "file_type", "community", "community_name")
+for l in links:
+    if l.get("relation") == "method" and l.get("target") in keep and l.get("source") in byid:
+        keep.setdefault(l["source"], byid[l["source"]])
+        out_links.append({"source": l["source"], "target": l["target"], "relation": "method"})
+# How many definitions share a changed name: more than one, and text proves nothing.
+defined = {}
+for n in nodes:
+    sf, label = n.get("source_file"), n.get("label")
+    if isinstance(sf, str) and sf and isinstance(label, str) and (n.get("file_type") or "code") == "code" and label != os.path.basename(sf):
+        name = sym(label).rsplit(".", 1)[-1]
+        if name in names:
+            defined[name] = defined.get(name, 0) + 1
+fields = ("id", "label", "source_file", "source_location", "file_type", "community", "community_name")
 slim = [{k: n[k] for k in fields if k in n} for n in keep.values()]
-json.dump({"nodes": slim, "links": out_links, "god_ids": god_ids,
+json.dump({"nodes": slim, "links": out_links, "god_ids": god_ids, "defined": defined,
            "total_nodes": len(nodes)}, open(out_path, "w"))

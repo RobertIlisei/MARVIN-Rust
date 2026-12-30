@@ -74,20 +74,19 @@ final class ChatService {
     private let streamSession: URLSession
 
     private init() {
-        let config = URLSessionConfiguration.default
         // SSE turns are long-lived — a 60s default is too short for
         // a chat turn that runs a Bash + Edit + Read sequence.
         // Disable the per-resource timeout entirely and rely on
         // /api/chat/cancel + connection reset for termination.
-        config.timeoutIntervalForRequest = 0
-        config.timeoutIntervalForResource = 0
-        // Pin to the loopback route. The Phase 1 NSAllowsLocalNetworking
-        // ATS exception in Info.plist is what makes this allowed at
-        // all; a non-loopback baseURL would need additional plumbing.
-        self.session = URLSession(configuration: config)
-        let streamConfig = config.copy() as! URLSessionConfiguration
-        streamConfig.httpMaximumConnectionsPerHost = 16
-        self.streamSession = URLSession(configuration: streamConfig)
+        let unlimited: (URLSessionConfiguration) -> Void = {
+            $0.timeoutIntervalForRequest = 0
+            $0.timeoutIntervalForResource = 0
+        }
+        session = UserKey.makeSession(unlimited)
+        streamSession = UserKey.makeSession {
+            unlimited($0)
+            $0.httpMaximumConnectionsPerHost = 16
+        }
     }
 
     /// POST /api/chat/cancel — abort an in-flight turn on the
@@ -101,9 +100,9 @@ final class ChatService {
     /// session (Claude Code-style mid-turn steering). Same body as a normal
     /// turn POST; the sidecar answers `202 { injected: true }` when the live
     /// turn took it, or `202 { queued: true }` when it had to queue it behind
-    /// the turn (a machine turn, or the input channel already closed).
-    /// Returns true for injected, false for queued. Anything else throws.
-    func injectMessage(request: ChatRequest) async throws -> Bool {
+    /// the turn (a machine turn, or the input channel already closed), or a
+    /// `200` stream when that turn made way or was over. Anything else throws.
+    func injectMessage(request: ChatRequest) async throws -> SteeredMessage.Answer {
         let url = baseURL.appendingPathComponent("api/chat")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -111,15 +110,22 @@ final class ChatService {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONEncoder().encode(request)
-        let (data, response) = try await session.data(for: req)
+        // The user's own words and posture: signed, so the engine takes them as theirs.
+        let (bytes, response) = try await UserKey.session.bytes(for: UserKey.signed(req))
+        // A started turn's stream is left to the caller's attach; the engine
+        // runs the turn to its end without this reader.
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(underlying: URLError(.badServerResponse))
         }
-        guard http.statusCode == 202 else {
-            throw ChatServiceError.httpStatus(http.statusCode, body: String(data: data, encoding: .utf8))
+        var body = Data()
+        if http.statusCode != 200 {
+            for try await byte in bytes.prefix(4096) { body.append(byte) }
         }
-        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        return body?["injected"] as? Bool == true
+        guard let answer = SteeredMessage.answer(status: http.statusCode, body: body) else {
+            throw ChatServiceError.httpStatus(http.statusCode, body: String(data: body, encoding: .utf8))
+        }
+        return answer
     }
 
     /// `source` names the affordance that asked, and is logged by the
@@ -136,7 +142,7 @@ final class ChatService {
         req.httpBody = try JSONSerialization.data(
             withJSONObject: ["marvinSessionId": marvinSessionId, "source": source]
         )
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -200,7 +206,8 @@ final class ChatService {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await session.data(for: req)
+        // The user's own answer: signed, so the engine records it as theirs.
+        let (data, response) = try await UserKey.send(req)
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -234,7 +241,7 @@ final class ChatService {
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -277,7 +284,7 @@ final class ChatService {
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -358,7 +365,7 @@ final class ChatService {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
 
-        let (bytes, response) = try await streamSession.bytes(for: req)
+        let (bytes, response) = try await streamSession.bytes(for: UserKey.signed(req))
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -462,7 +469,7 @@ final class ChatService {
         req.httpMethod = "GET"
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (bytes, response) = try await streamSession.bytes(for: req)
+        let (bytes, response) = try await streamSession.bytes(for: UserKey.signed(req))
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ChatServiceError.transport(underlying: URLError(.badServerResponse))
         }
@@ -502,7 +509,7 @@ final class ChatService {
         guard let composed = comps.url else { return nil }
         var req = URLRequest(url: composed)
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await session.data(for: req),
+        guard let (data, response) = try? await UserKey.send(req, over: session),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
         else { return nil }
         guard let rows = SessionWatchRowWire.decodeSnapshot(data) else { return nil }
@@ -524,7 +531,7 @@ final class ChatService {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
 
-        let (bytes, response) = try await streamSession.bytes(for: req)
+        let (bytes, response) = try await streamSession.bytes(for: UserKey.signed(req))
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)
@@ -609,7 +616,8 @@ final class ChatService {
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONEncoder().encode(request)
 
-        let (bytes, response) = try await streamSession.bytes(for: req)
+        // Without the key the engine keeps these as another program's words.
+        let (bytes, response) = try await UserKey.streamSession.bytes(for: UserKey.signed(req))
         guard let http = response as? HTTPURLResponse else {
             throw ChatServiceError.transport(
                 underlying: URLError(.badServerResponse)

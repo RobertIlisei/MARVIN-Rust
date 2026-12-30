@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use engine_world::*;
 use marvin_supervisor::Loop;
+use marvin_turns::answer::Hand;
 use marvin_turns::registry::Event;
 use serde_json::{Value, json};
 
@@ -42,7 +43,9 @@ fn approve(w: &World, entries: &[Value]) {
 }
 
 fn cap(w: &World, n: u64) {
-    w.supervisor.set_user_cap(PROJECT, Some(&json!(n))).unwrap();
+    w.supervisor
+        .set_user_cap(PROJECT, Some(&json!(n)), Hand::User)
+        .unwrap();
 }
 
 fn queue(w: &World) -> Value {
@@ -300,6 +303,63 @@ async fn a_tab_opened_by_hand_counts_against_the_default_cap() {
     assert_eq!(open(&w).await, ["A"]);
 }
 
+/// Nobody can tell whether it is open, so it takes a place under the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tab_whose_record_cannot_be_read_counts_against_the_cap() {
+    let w = world();
+    by_hand(&w, "by-hand", false);
+    let file = w.engine.data.session_meta_file(PROJECT, "by-hand").unwrap();
+    std::fs::write(&file, "{").unwrap();
+    approve(&w, &[proposal("A", json!({}))]);
+    assert!(open(&w).await.is_empty());
+    assert_eq!(entry(&w, "A")["blocked"]["code"], "cap");
+    // Untouched for longer than an open tab may be: it holds nothing up.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(open(&w).await, ["A"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tabs_that_cannot_be_listed_are_not_no_tabs() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    by_hand(&w, "by-hand", false);
+    approve(&w, &[proposal("A", json!({}))]);
+    let dir = w.engine.data.sessions_dir(PROJECT).unwrap();
+    let mode = |bits| std::fs::Permissions::from_mode(bits);
+    std::fs::set_permissions(&dir, mode(0o000)).unwrap();
+    let opened = open(&w).await;
+    std::fs::set_permissions(&dir, mode(0o755)).unwrap();
+    assert!(opened.is_empty());
+    let blocked = entry(&w, "A")["blocked"].clone();
+    assert_eq!(blocked["code"], "cap");
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read"),
+        "{blocked}"
+    );
+}
+
+/// A guard that is there and cannot be read is not "no guard".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guard_that_cannot_be_read_holds_the_queue() {
+    let w = world();
+    approve(&w, &[proposal("A", json!({}))]);
+    w.guard("exit 0");
+    let mut held = queue(&w);
+    held["guard"]["approvedAt"] = "yesterday".into();
+    std::fs::write(queue_file(&w), held.to_string()).unwrap();
+    assert!(open(&w).await.is_empty());
+    assert_eq!(metas(&w), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_supervisor_lowers_the_cap_and_restores_it_and_never_raises_it() {
     let w = world();
@@ -434,6 +494,7 @@ async fn an_opening_a_crash_interrupted_is_held_for_the_user() {
         (&a["status"], &a["blocked"]["code"]),
         (&json!("failed"), &json!("interrupted"))
     );
+    assert_eq!(w.actors("queue.refused"), ["runtime"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

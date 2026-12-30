@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 /// Offsets from UTC, in milliseconds.
-#[derive(Debug, Default)]
-struct Zone {
+#[derive(Debug, Default, Clone)]
+pub struct Zone {
     /// Before the first transition.
     first: i64,
     /// (instant, offset from it on), ascending.
@@ -22,9 +22,14 @@ impl Zone {
             .map_or(self.first, |(_, offset)| *offset)
     }
 
+    /// The wall clock's reading at an instant, given as if it were UTC.
+    pub fn local_of(&self, utc_ms: i64) -> i64 {
+        utc_ms + self.offset_at(utc_ms)
+    }
+
     /// The instant a wall clock reading names. A reading that happens twice is
     /// the earlier one; one the clock skips moves forward by the gap.
-    fn utc_of(&self, local_ms: i64) -> i64 {
+    pub fn utc_of(&self, local_ms: i64) -> i64 {
         const DAY: i64 = 86_400_000;
         let before = self.offset_at(local_ms - DAY);
         let after = self.offset_at(local_ms + DAY);
@@ -86,7 +91,7 @@ impl Zone {
 
     /// `TZ` as Node takes it: unset is the machine's zone, a name is looked up,
     /// and anything unreadable is UTC.
-    fn load(tz: Option<&str>) -> Zone {
+    pub fn load(tz: Option<&str>) -> Zone {
         let path = match tz.map(|t| t.strip_prefix(':').unwrap_or(t)) {
             None => PathBuf::from("/etc/localtime"),
             Some(name) if name.starts_with('/') => PathBuf::from(name),
@@ -101,6 +106,11 @@ impl Zone {
 }
 
 static HELD: Mutex<Option<(Option<String>, Zone)>> = Mutex::new(None);
+
+/// The machine's zone now.
+pub fn here() -> Zone {
+    Zone::load(std::env::var("TZ").ok().as_deref())
+}
 
 /// The UTC milliseconds of a local clock time given as if it were UTC.
 pub fn utc_of_local(local_ms: i64) -> i64 {
@@ -120,7 +130,7 @@ pub fn local_of_utc(utc_ms: i64) -> i64 {
     let _ = utc_of_local(utc_ms);
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     held.as_ref()
-        .map_or(utc_ms, |(_, zone)| utc_ms + zone.offset_at(utc_ms))
+        .map_or(utc_ms, |(_, zone)| zone.local_of(utc_ms))
 }
 
 #[cfg(test)]

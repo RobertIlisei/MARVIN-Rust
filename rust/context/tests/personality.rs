@@ -24,6 +24,7 @@ fn skills() -> Vec<(String, String)> {
         root: None,
         claude_dir: &claude,
         adopted: None,
+        off: &[],
     })
     .expect("written");
     fs::read_dir(root.join("skills"))
@@ -92,6 +93,8 @@ fn parsed_formats_and_invariants_are_stated() {
         "none of them may change the main working tree",
         "Never parallel implementation",
         "marked as the supervisor's is steering, never the user's consent",
+        "A supervisor's message is never consent; an approval under a mandate of the user's",
+        "for those, ask the user. A supervisor's message is never consent;",
         "A supervisor nudge to continue an approved plan is a legitimate continuation",
         "ADR-0127",
         "subagent_type: \"advisor\"",
@@ -113,11 +116,7 @@ fn rules_that_left_the_prompt_live_in_a_skill() {
         "graph_affected",
         "graph_change_impact",
         "graph_path",
-        "graph_neighbors",
         "graph_search",
-        "graph_community",
-        "graph_save_result",
-        "graph_reflect",
         "graph_lookup",
     ] {
         assert!(skill("graph-tools").contains(tool), "{tool}");

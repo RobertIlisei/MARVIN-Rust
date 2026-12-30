@@ -100,6 +100,8 @@ pub struct Scope<'a> {
     pub work_dir: &'a str,
     pub project: &'a str,
     pub session: &'a str,
+    /// The folder of MARVIN's own skills the turn loads.
+    pub skills: Option<&'a str>,
 }
 
 pub struct Paths {
@@ -162,7 +164,7 @@ pub fn paths(data: &DataDir, home: &str, scope: &Scope, extra: &[String]) -> Pat
     if fs::symlink_metadata(&pointer).is_ok_and(|m| m.is_file()) {
         deny_write.push(pointer);
     }
-    let mut allow_read = vec![joined(&data_dir, "core-skills")];
+    let mut allow_read: Vec<String> = scope.skills.map(real).into_iter().collect();
     if !scope.session.is_empty() {
         allow_read.push(joined(&data_dir, &format!("tool-output/{}", scope.session)));
     }

@@ -1,1 +1,0 @@
-{"error":"needs-confirm","severity":"warn","reason":"uncommitted changes will carry over to `nope`; git refuses the switch itself if any would be overwritten","op":{"kind":"branch-switch","name":"nope","workingTreeClean":false,"detach":false}}

@@ -10,7 +10,8 @@ only what a Claude Code session uses.
   `/graphify explain "Node"`, and `/graphify . --update` after code changes —
   the same operations as the `graphify` CLI commands in `AGENTS.md`.
 - **Repo slash commands** (`.claude/commands/`): `/graph-refresh` rebuilds the
-  code and knowledge graphs; `/rebuild-app` bundles and installs MARVIN.app.
+  code and document graphs; `/rebuild-app` builds MARVIN.app;
+  `/memory-compact` distils a project's memory into single facts.
 - **Hooks and permissions**: `.claude/hooks/validate-bash.sh` runs before Bash
   (denies `--no-verify`, force-push to main, `reset --hard origin/*`, gpgsign
   bypass); shared permissions in `.claude/settings.json`, personal overrides in

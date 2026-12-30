@@ -533,3 +533,37 @@ fn a_long_project_id_is_stored_and_listed() {
     );
     assert_eq!(list_session_metas(&e.data(), &project).unwrap().len(), 1);
 }
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_never_replaced() {
+    let env = env();
+    let tree = json!({"mode": "worktree", "path": "/w/t"});
+    write_session_meta(&env.data(), &env.meta("p", "s1", json!({"tree": tree}))).unwrap();
+    let file = env.data().session_meta_file("p", "s1").unwrap();
+    let data = env.data();
+    unreadable(&file, || {
+        let start = session_meta_to_start(&data, "p", "s1").unwrap_err();
+        assert!(
+            start.to_string().contains("s1.meta.json cannot be read"),
+            "{start}"
+        );
+        let seed = env.seed("/w", json!({"mode": "shared"}));
+        assert!(upsert_session_meta(&data, "p", "s1", seed, &[], NOW).is_err());
+        assert!(write_session_meta(&data, &env.meta("p", "s1", json!({}))).is_err());
+    });
+    let held = session_meta_to_start(&data, "p", "s1").unwrap().unwrap();
+    assert_eq!(held["tree"], tree);
+    assert_eq!(session_meta_to_start(&data, "p", "none").unwrap(), None);
+}

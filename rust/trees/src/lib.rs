@@ -21,7 +21,10 @@ pub mod paths;
 pub mod rewind;
 pub mod rewind_git;
 pub mod routes;
+pub mod seen;
 pub mod setup;
+mod shell_merge;
+pub mod stop;
 pub mod worktrees;
 
 use std::collections::{HashMap, HashSet};
@@ -80,12 +83,14 @@ pub trait World: Send + Sync {
     }
     /// The skills gate forgets the runs since `since` (ADR-0138).
     fn forget_skill_runs(&self, _project: &str, _session: &str, _since: &str) {}
-    /// Starts a turn in a tab, for "Sync with target".
+    /// Starts a turn in a tab, for "Sync with target". `external`: another
+    /// program asked for it, not the user.
     fn resume_session<'a>(
         &'a self,
         _project: &'a str,
         _session: &'a str,
         _prompt: &'a str,
+        _external: bool,
     ) -> BoxFuture<'a, Result<(), Refused>> {
         ready(Err(Refused {
             status: 409,

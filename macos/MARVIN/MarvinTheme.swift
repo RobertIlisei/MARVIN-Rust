@@ -61,6 +61,24 @@ enum MarvinTheme {
     static let info = adaptive(UIPalette.info)
     static let plan = adaptive(UIPalette.plan)
 
+    /// A colour as words on a wash of itself (a chip): the same hue, moved until
+    /// it reads at 4.5:1. Made on each draw, not stored: the accent can change
+    /// while the app runs.
+    static func onWash(_ color: Color) -> Color { Color(nsColor: onWash(NSColor(color))) }
+    static func onWash(_ color: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            var hex: String?
+            appearance.performAsCurrentDrawingAppearance { hex = color.hex }
+            guard let hex else { return color }
+            return NSColor(hex: AccentFill.onWash(hex, dark: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua))
+        }
+    }
+
+    /// The accent as words, with or without a wash. A symbol, a fill and a ring
+    /// take `Color.accentColor`.
+    static var accentText: Color { Color(nsColor: accentTextNSColor) }
+    static var accentTextNSColor: NSColor { onWash(NSColor.controlAccentColor) }
+
     /// Selection / hover fill on rows. Pressed is `rowSelected`.
     static let rowSelected = adaptive(UIPalette.rowSelected)
     static let rowHover = adaptive(UIPalette.rowHover)
@@ -162,6 +180,11 @@ private extension NSColor {
         let g = CGFloat((v >> 8) & 0xFF) / 255
         let b = CGFloat(v & 0xFF) / 255
         self.init(srgbRed: r, green: g, blue: b, alpha: 1)
+    }
+
+    var hex: String? {
+        guard let c = usingColorSpace(.sRGB) else { return nil }
+        return String(format: "%02X%02X%02X", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
     }
 }
 

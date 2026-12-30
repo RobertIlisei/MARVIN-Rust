@@ -10,7 +10,9 @@ use axum::http::{HeaderValue, Response, StatusCode, header, request};
 use bytes::Bytes;
 use marvin_base::paths::DataDir;
 use marvin_base::paths::is_safe_project_dir;
+use marvin_base::projects::{NO_CONVERSATION, UNKNOWN_PROJECT};
 use marvin_base::{js, json};
+use marvin_files::reply::WENT_WRONG;
 use marvin_sessions::cost::{Filter, open_router_poll_due};
 use marvin_sessions::transcript::{self, Line, ToolCounts, Unreadable};
 use marvin_sessions::{jsonx, listing, meta};
@@ -65,6 +67,10 @@ fn refusal(status: StatusCode, message: &str) -> Response<Body> {
     answer(status, json::stringify(&json!({ "error": message })), false)
 }
 
+fn unreadable(why: &Unreadable) -> Response<Body> {
+    refusal(StatusCode::INTERNAL_SERVER_ERROR, &why.to_string())
+}
+
 fn query(parts: &request::Parts, key: &str) -> Option<String> {
     let raw = parts.uri.query().unwrap_or_default();
     form_urlencoded::parse(raw.as_bytes())
@@ -93,11 +99,7 @@ fn serve(
         match done {
             Ok((Some(response), _)) => response,
             Ok((None, parts)) => app.original(route, parts, body).await,
-            Err(_) => {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                response
-            }
+            Err(_) => refusal(StatusCode::INTERNAL_SERVER_ERROR, WENT_WRONG),
         }
     })
 }
@@ -116,7 +118,10 @@ pub fn list(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
         if !is_safe_project_dir(&project) {
             return Some(refusal(StatusCode::BAD_REQUEST, "invalid projectId"));
         }
-        let all = listing::list_session_summaries(&data(app), &project).ok()?;
+        let all = match listing::list_session_summaries(&data(app), &project) {
+            Ok(all) => all,
+            Err(why) => return Some(unreadable(&why)),
+        };
         let rows: Vec<String> = all.iter().map(|s| s.to_json()).collect();
         let body = format!(
             "{{\"projectId\":{},\"sessions\":[{}]}}",
@@ -169,7 +174,7 @@ fn record(
 }
 
 fn not_found() -> Response<Body> {
-    refusal(StatusCode::NOT_FOUND, "Session not found")
+    refusal(StatusCode::NOT_FOUND, NO_CONVERSATION)
 }
 
 fn detail_of(
@@ -211,7 +216,7 @@ pub fn detail(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
             return Some(not_found());
         }
         let tail = tail_of(query(parts, "tail").as_deref());
-        detail_of(&data(app), &project, session, tail).ok()?
+        detail_of(&data(app), &project, session, tail).unwrap_or_else(|why| Some(unreadable(&why)))
     })
 }
 
@@ -226,7 +231,10 @@ pub fn session_meta(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer
                 "projectId and sessionId are required",
             ));
         };
-        let record = meta::read_session_meta(&data(app), &project, &session).ok()?;
+        let record = match meta::read_session_meta(&data(app), &project, &session) {
+            Ok(record) => record,
+            Err(why) => return Some(unreadable(&why)),
+        };
         Some(fresh(&json!({ "meta": record })))
     })
 }
@@ -247,7 +255,10 @@ pub fn cost(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
             project_id: project.as_deref(),
             session_id: session.as_deref(),
         };
-        let summary = app.cost.summarize(&data, filter, js::now_ms()).ok()?;
+        let summary = match app.cost.summarize(&data, filter, js::now_ms()) {
+            Ok(summary) => summary,
+            Err(why) => return Some(unreadable(&why)),
+        };
         Some(fresh(&summary))
     })
 }
@@ -283,14 +294,17 @@ pub fn notices(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
             });
         }
         let project = trimmed(parts, "projectId").unwrap_or_default();
-        let found = marvin_files::projects::get_project(&data, &Value::from(project)).ok()?;
+        let found = match marvin_files::projects::get_project(&data, &Value::from(project)) {
+            Ok(found) => found,
+            Err(why) => return Some(refusal(StatusCode::INTERNAL_SERVER_ERROR, &why.0)),
+        };
         let work_dir = found
             .as_ref()
             .and_then(|p| p.get("workDir"))
             .and_then(Value::as_str)
             .filter(|w| !w.is_empty());
         let Some(work_dir) = work_dir else {
-            return Some(refusal(StatusCode::NOT_FOUND, "unknown project"));
+            return Some(refusal(StatusCode::NOT_FOUND, UNKNOWN_PROJECT));
         };
         let live = marvin_files::notices::read_notices(work_dir, js::now_ms());
         let live = serde_json::to_value(live).ok()?;

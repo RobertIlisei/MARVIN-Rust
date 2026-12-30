@@ -1,7 +1,7 @@
 [
  {
   "name": "remember",
-  "description": "Record a DURABLE FACT to project memory — an invariant, gotcha, hard constraint, or external fact the next session can't re-derive from ADRs, git, or the changelog. Writes one small file under .marvin/memory/ and a one-line index entry. Use the SAME `name` to update/supersede an existing fact. Do NOT use this for what you implemented this turn, decisions (→ ADR), or test/commit status (→ git) — those are rejected.",
+  "description": "Record a DURABLE FACT to project memory — an invariant, gotcha, hard constraint, or external fact the next session can't re-derive from ADRs, git, or the changelog. Writes one small file under .marvin/memory/ and a one-line index entry. Name the file or the identifier it is about: the fact is then shown when that file is touched or a failure names it. Use the SAME `name` to update/supersede an existing fact. Do NOT use this for what you implemented this turn, decisions (→ ADR), or test/commit status (→ git) — those are rejected.",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -21,15 +21,33 @@
      "type": "string"
     },
     "type": {
-     "description": "user | feedback | project | reference | practice. Default project. `practice` = how to work in this project (\"tried X, it was wrong, do Y\"); it requires a body citing what happened.",
+     "description": "user | feedback | project | reference | practice. Default project. `practice` = how to work in this project (\"tried X, it was wrong, do Y\"); it requires a body citing what happened. `tried` = an approach that was tried, named after the approach; needs outcome, tried_for and a body saying what happened.",
      "type": "string",
      "enum": [
       "user",
       "feedback",
       "project",
       "reference",
-      "practice"
+      "practice",
+      "tried"
      ]
+    },
+    "outcome": {
+     "description": "Only for type `tried`: how it ended.",
+     "type": "string",
+     "enum": [
+      "worked",
+      "did-not-work",
+      "partly"
+     ]
+    },
+    "tried_for": {
+     "description": "Only for type `tried`: what it was meant to achieve (≤200 chars).",
+     "type": "string"
+    },
+    "source": {
+     "description": "Where it comes from, one line: a commit, a file, a decision record or an address.",
+     "type": "string"
     }
    },
    "required": [
@@ -40,7 +58,7 @@
  },
  {
   "name": "recall",
-  "description": "Search project memory (the durable facts under .marvin/memory/) for a topic. Use it on Intake / before assuming an invariant. Returns matching facts with their hooks and file paths; Read the file for full detail.",
+  "description": "Search project memory (the durable facts under .marvin/memory/) for a topic. Use it on Intake / before assuming an invariant. Returns matching facts, the best first, with their hooks, dates and file paths, and says which ones to check again; Read the file for full detail.",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

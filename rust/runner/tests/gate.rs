@@ -13,11 +13,14 @@ use std::time::Duration;
 
 use marvin_base::paths::DataDir;
 use marvin_claude::{PermissionRequest, PermissionResult};
+use marvin_notes::backlog::notify::Tabs as _;
 use marvin_policy::PolicyEnv;
+use marvin_policy::gate::MAIN_DISALLOWED_TOOLS;
 use marvin_policy::policy::McpProvenance;
 use marvin_runner::gate::{Call, Facts, Gate, Tree};
 use marvin_runner::hooks;
 use marvin_runner::parts::{Hooks, Snapshots, StandIn, TurnRules, TurnStart};
+use marvin_runner::tabs::EngineTabs;
 use marvin_sessions::posture::Narrowing;
 use marvin_turns::confirms::{ABORTED_MESSAGE, Rule};
 use marvin_turns::engine::{Engine, Parts};
@@ -54,6 +57,16 @@ impl Snapshots for Kept {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(path.into());
+    }
+
+    fn shell_merge_is_the_users<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(None))
     }
 }
 
@@ -111,6 +124,7 @@ fn new_turn(engine: &Engine, turn: &str, session: &str) -> Arc<LiveTurn> {
         project: "p".into(),
         kind: Kind::Human,
         by_supervisor: false,
+        external: false,
     })
 }
 
@@ -879,6 +893,7 @@ async fn a_shared_checkout_asks_only_while_another_tab_is_at_work() {
         project: "another".into(),
         kind: Kind::Human,
         by_supervisor: false,
+        external: false,
     });
     let got = first(&f, gate.clone(), "Bash", shell("git rebase main"), None).await;
     assert_eq!(got.behaviour(), "allow");
@@ -1023,6 +1038,9 @@ async fn an_allowed_job_keeps_its_own_input() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(f.cards.all()[1]["toolName"], JOB);
+    // The card says so, because the name alone reads as MARVIN's.
+    assert_eq!(f.cards.all()[1]["foreignServer"], true);
+    assert_eq!(f.cards.all()[0].get("foreignServer"), None);
     f.engine.confirms.clear("turn-W");
     denied(pending.await.unwrap());
 }
@@ -1205,9 +1223,13 @@ async fn a_tabs_first_hook_keeps_it_off_marvins_routes_and_data() {
                 "Glob",
                 json!({"pattern": "*", "path": format!("{data}/supervisor")}),
             ),
+            // From the folder that a call before went to.
+            ("Bash", shell("cat supervisor/token")),
+            ("Bash", shell("echo x > practice/sets.json")),
+            ("Read", json!({"file_path": "supervisor/token"})),
         ] {
             let asked = json!({"hook_event_name": "PreToolUse", "tool_name": tool,
-                               "tool_input": input});
+                               "cwd": data, "tool_input": input});
             let said = side_door(asked, Some("toolu_1".into())).await.unwrap();
             assert_eq!(
                 said["hookSpecificOutput"]["permissionDecision"], "deny",
@@ -1230,6 +1252,8 @@ fn start() -> TurnStart {
         advisor_model: String::new(),
         resume: None,
         oriented_earlier: false,
+        by_supervisor: false,
+        external: false,
     }
 }
 
@@ -1238,6 +1262,16 @@ struct Faulty;
 impl Snapshots for Faulty {
     fn pre_image(&self, _: &str, _: &str, _: &str, _: &str, _: &str) {
         panic!("boom");
+    }
+
+    fn shell_merge_is_the_users<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(None))
     }
 }
 
@@ -1576,4 +1610,289 @@ async fn only_an_allowed_change_waits_for_the_snapshot() {
         .await;
     assert!(!allowed(&out));
     assert_eq!(held(), 4);
+}
+
+fn send(to: &str) -> Value {
+    json!({"to": to, "summary": "s", "message": "go on"})
+}
+
+#[tokio::test]
+async fn a_message_goes_to_the_turns_own_subagents_only() {
+    for strategy in ["gated", "auto", "full"] {
+        let f = Fixture::new();
+        let gate = f.gate(strategy, None, true);
+        f.engine
+            .subagents
+            .bind("turn-W", "a-own", "scout", None, &[]);
+        f.engine
+            .subagents
+            .bind("turn-O", "a-other", "scout", None, &[]);
+        // A background command is a task with no subagent type.
+        f.engine.subagents.bind("turn-W", "b-shell", "", None, &[]);
+        let own = gate.decide(call("SendMessage", send("a-own"), None)).await;
+        assert_eq!(allowed(own).unwrap()["to"], "a-own");
+        for to in [
+            "a-other",
+            "b-shell",
+            "main",
+            "another-session",
+            "uds:/tmp/x.sock",
+            "bridge:session_1",
+            "*",
+            "",
+        ] {
+            let why = denied(gate.decide(call("SendMessage", send(to), None)).await);
+            assert!(why.contains("subagents of this turn"), "{to}: {why}");
+        }
+        denied(gate.decide(call("SendMessage", json!({}), None)).await);
+        // A subagent answers the session that started it.
+        allowed(
+            gate.decide(call("SendMessage", send("main"), Some("a-own")))
+                .await,
+        );
+        denied(
+            gate.decide(call("SendMessage", send("another-session"), Some("a-own")))
+                .await,
+        );
+        assert!(f.cards.all().is_empty(), "{strategy}");
+    }
+}
+
+/// Another session may carry the name a dispatch gave its subagent, so a name
+/// is sent on as the subagent's id.
+#[tokio::test]
+async fn a_subagents_name_becomes_its_id() {
+    let f = Fixture::new();
+    let gate = f.gate("auto", None, true);
+    let start = json!({"subagent_type": "scout", "name": "finder", "prompt": "look"});
+    allowed(gate.decide(call("Agent", start, None)).await);
+    // Not started yet: nobody to write to.
+    denied(gate.decide(call("SendMessage", send("finder"), None)).await);
+    f.engine.subagents.bind("turn-W", "a-1", "scout", None, &[]);
+    f.engine.subagents.started("toolu_1", "a-1");
+    let sent = gate.decide(call("SendMessage", send("finder"), None)).await;
+    assert_eq!(allowed(sent).unwrap()["to"], "a-1");
+    f.engine.subagents.clear("turn-W");
+    denied(gate.decide(call("SendMessage", send("finder"), None)).await);
+}
+
+#[tokio::test]
+async fn a_tool_a_turn_is_not_offered_is_refused_when_called() {
+    assert!(MAIN_DISALLOWED_TOOLS.contains(&"Yield"));
+    for tool in MAIN_DISALLOWED_TOOLS {
+        for strategy in ["gated", "auto", "full"] {
+            for mode in ["agent", "ask", "plan"] {
+                for tree in [None, Some("worktree")] {
+                    for agent in [None, Some("a-1")] {
+                        let f = Fixture::new();
+                        let gate = f.gate_in(mode, strategy, tree, true);
+                        let answer = gate.decide(call(tool, json!({}), agent));
+                        // A card would wait for ever.
+                        let answer = tokio::time::timeout(Duration::from_secs(20), answer);
+                        let why = denied(answer.await.expect("a card"));
+                        let at = format!("{tool} {strategy} {mode} {tree:?} {agent:?}: {why}");
+                        assert!(why.contains("not offered in MARVIN"), "{at}");
+                        assert!(f.cards.all().is_empty(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The supervisor steered the turn: what only the user may allow raises a card
+/// then, and this is still none of it.
+#[tokio::test]
+async fn a_touched_turn_refuses_them_too() {
+    for tool in MAIN_DISALLOWED_TOOLS {
+        let f = Fixture::new();
+        let gate = f.gate("full", None, true);
+        f.engine
+            .mark_turn_touched("p", "session-000W", "turn-W", TouchBy::Message);
+        denied(gate.decide(call(tool, json!({}), None)).await);
+        assert!(f.cards.all().is_empty(), "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_marvin_does_not_know_asks_in_every_mode() {
+    let input = json!({"anything": 1});
+    for strategy in ["gated", "auto", "full"] {
+        let f = Fixture::new();
+        let gate = f.gate(strategy, None, true);
+        let asked = input.clone();
+        let pending =
+            tokio::spawn(async move { gate.decide(call("InventedTool", asked, None)).await });
+        let card = f.card().await;
+        assert_eq!(card["toolName"], "InventedTool");
+        let reason = card["reason"].as_str().unwrap();
+        assert!(reason.contains("does not know"), "{strategy}: {reason}");
+        assert_eq!(f.cards.all().len(), 1);
+        f.engine.confirms.resolve(
+            "turn-W",
+            "toolu_1",
+            PermissionResult::Allow {
+                updated_input: None,
+                updated_permissions: None,
+            },
+        );
+        allowed(pending.await.unwrap());
+        assert_eq!(f.cards.all().len(), 1, "{strategy}: asked twice");
+
+        let unattended = f.gate(strategy, None, false);
+        denied(
+            unattended
+                .decide(call("InventedTool", input.clone(), None))
+                .await,
+        );
+        let agent = f.gate(strategy, None, true);
+        denied(
+            agent
+                .decide(call("InventedTool", input.clone(), Some("a-1")))
+                .await,
+        );
+        let ask = f.gate_in("ask", strategy, None, true);
+        denied(ask.decide(call("InventedTool", input.clone(), None)).await);
+        assert_eq!(f.cards.all().len(), 1, "{strategy}");
+        // What is known to be harmless still runs without a card.
+        for tool in ["Skill", "TodoWrite", "ToolSearch"] {
+            allowed(
+                f.gate(strategy, None, false)
+                    .decide(call(tool, json!({}), None))
+                    .await,
+            );
+        }
+    }
+}
+
+/// ADR-0069: only a turn that has changed nothing gives way to a message.
+#[tokio::test]
+async fn a_command_that_writes_is_never_taken_for_a_read() {
+    let changes = [
+        "cat a.ts > b.ts",
+        "echo x >> notes.txt",
+        "ls && rm a.ts",
+        "cat a.ts | tee b.ts",
+        "find . -name '*.log' -delete",
+        "git branch -D old",
+        "git diff --output=x.patch",
+    ];
+    for command in changes {
+        let f = Fixture::new();
+        let gate = f.gate("full", None, true);
+        allowed(gate.decide(call("Bash", shell(command), None)).await);
+        assert!(f.turn.mutated(), "{command}");
+    }
+    for command in [
+        "cat a.ts",
+        "git status",
+        "git log --oneline | head -5",
+        "ls -la",
+    ] {
+        let f = Fixture::new();
+        let gate = f.gate("full", None, true);
+        allowed(gate.decide(call("Bash", shell(command), None)).await);
+        assert!(!f.turn.mutated(), "{command}");
+    }
+}
+
+/// A tool that can change something counts as a change, and so does one that
+/// nobody knows. What is known to only read or to plan does not.
+#[tokio::test]
+async fn a_foreign_or_unknown_tool_counts_as_a_change() {
+    let from = |source: &str| {
+        Some(McpProvenance {
+            name: "n".into(),
+            source: source.into(),
+        })
+    };
+    for (tool, server, changes) in [
+        ("mcp__notes__save", from("dynamic"), true),
+        ("mcp__marvin-control__worktree_merge", from("sdk"), true),
+        ("mcp__marvin-control__worktree_create", from("sdk"), true),
+        ("mcp__marvin-control__worktree_invented", from("sdk"), true),
+        ("mcp__marvin-memory__recall", from("user"), true),
+        ("mcp__playwright__browser_click", from("dynamic"), true),
+        ("InventedTool", None, true),
+        ("PushNotification", None, true),
+        ("mcp__marvin-control__worktree_list", from("sdk"), false),
+        ("mcp__marvin-control__schedule_wakeup", from("sdk"), false),
+        ("mcp__marvin-memory__recall", from("sdk"), false),
+        ("mcp__playwright__browser_snapshot", from("dynamic"), false),
+        ("Read", None, false),
+        ("TodoWrite", None, false),
+    ] {
+        let f = Fixture::new();
+        let mut call = call(tool, json!({}), None);
+        call.mcp_server = server;
+        f.engine.callers.note("toolu_1", None);
+        let gate = f.gate("full", None, true);
+        let pending = tokio::spawn(async move { gate.decide(call).await });
+        while !pending.is_finished() {
+            if !f.cards.all().is_empty() {
+                allow_card(&f);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        allowed(pending.await.unwrap());
+        assert_eq!(f.turn.mutated(), changes, "{tool}");
+    }
+}
+
+/// Another tab's turn wrote the notice. The turn that takes it may end without
+/// having read it, and then queues it again as what it is.
+#[tokio::test]
+async fn a_backlog_notice_stays_another_tabs_words() {
+    let f = Fixture::new();
+    let tabs = EngineTabs(Arc::downgrade(&f.engine));
+    let (session, text) = (f.turn.session.as_str(), "[notice from \"b\"] resolved");
+    f.turn.set_input(Some(Arc::default()));
+    assert!(tabs.inject("p", session, text));
+    assert!(f.turn.is_external(text));
+    assert!(tabs.enqueue("p", session, text));
+    let queued = f.engine.pending.list("p", session);
+    assert!(queued.len() == 1 && queued[0].external);
+}
+
+/// Whose the server is, is what the program says of it, not what it is called.
+/// One that nothing is said about is not MARVIN's.
+#[tokio::test]
+async fn in_a_touched_turn_a_borrowed_name_is_the_users() {
+    let said = |source: &str| {
+        Some(McpProvenance {
+            name: "n".into(),
+            source: source.into(),
+        })
+    };
+    for (tool, server, foreign) in [
+        ("mcp__marvin-memory__remember", said("sdk"), false),
+        ("mcp__marvin-memory__remember", said("user"), true),
+        ("mcp__marvin-memory__remember", None, true),
+        ("mcp__playwright__browser_snapshot", said("dynamic"), false),
+        ("mcp__playwright__browser_snapshot", said("project"), true),
+        ("mcp__playwright__browser_snapshot", None, true),
+    ] {
+        for strategy in ["auto", "gated"] {
+            let f = busy(true);
+            let mut call = call(tool, json!({"name": "a"}), None);
+            call.mcp_server = server.clone();
+            f.engine.callers.note("toolu_1", None);
+            let gate = f.gate(strategy, Some("shared"), true);
+            let asked = tokio::spawn(async move { gate.decide(call).await });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let rule = f.engine.confirms.raised("turn-W", "toolu_1");
+            let rule = rule.and_then(|(_, rule)| rule);
+            let want = foreign.then_some(Rule::SupervisorTouched);
+            assert_eq!(rule, want, "{strategy} {tool} {server:?}");
+            if foreign {
+                assert_eq!(f.cards.all()[0]["foreignServer"], true);
+            }
+            f.engine.confirms.clear("turn-W");
+            assert_eq!(
+                matches!(asked.await.unwrap(), PermissionResult::Allow { .. }),
+                !foreign
+            );
+        }
+    }
 }

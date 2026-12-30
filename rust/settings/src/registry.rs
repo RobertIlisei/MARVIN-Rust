@@ -39,6 +39,51 @@ pub fn read(ctx: &Ctx) -> Result<Value, String> {
     }
 }
 
+/// How often a change starts again because another program wrote in between.
+const TRIES: usize = 20;
+
+/// Change the registry as another program may be doing at the same time. The
+/// file is read again right before the rename and right after it; whenever it
+/// is not what this change was made from, the change is made again from what
+/// is there. `edit` answers nothing when there is nothing left to do.
+pub fn change(
+    ctx: &Ctx,
+    mut edit: impl FnMut(&Value) -> Result<Option<Value>, String>,
+) -> Result<(), String> {
+    change_between(ctx, &mut edit, &mut || ())
+}
+
+/// `between` runs after a change was made and before it is written: a test
+/// lets the other program write there.
+#[doc(hidden)]
+pub fn change_between(
+    ctx: &Ctx,
+    edit: &mut dyn FnMut(&Value) -> Result<Option<Value>, String>,
+    between: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let path = path(ctx);
+    for _ in 0..TRIES {
+        let seen = fs::read(&path).ok();
+        let file = read(ctx)?;
+        let Some(next) = edit(&file)? else {
+            return Ok(());
+        };
+        between();
+        if fs::read(&path).ok() != seen {
+            continue;
+        }
+        write_json_atomic(&path, &next)
+            .map_err(|_| format!("{} can't be written; nothing was changed.", show(&path)))?;
+        if read(ctx).is_ok_and(|now| now == next) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{} is being changed by another program; try again.",
+        show(&path)
+    ))
+}
+
 /// `file.plugins`, empty when the file cannot be used.
 pub fn plugins(ctx: &Ctx) -> Map<String, Value> {
     read(ctx)

@@ -27,6 +27,16 @@ public struct MachineMessage: Equatable, Sendable {
     private static let wakeupPrefix = "[scheduled wakeup"
     private static let bareJob = "A background job you started earlier"
 
+    /// By who wrote it, as the engine says. Without an author it is the user's, or comes from a transcript that does
+    /// not name one yet: then its own form decides.
+    public static func of(_ text: String, author: String?) -> MachineMessage? {
+        guard let author else { return classify(text) }
+        if author == "runtime", let known = classify(text) { return known }
+        let detail = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let first = detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? "No text"
+        return MachineMessage(label: ["runtime": "system", "external": "another program"][author] ?? "not from you", headline: first, detail: detail)
+    }
+
     public static func classify(_ text: String) -> MachineMessage? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix(wakeupPrefix) {

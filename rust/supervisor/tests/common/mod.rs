@@ -1,9 +1,10 @@
 //! A made-up world for the verbs and the cards: tabs, pending cards and
 //! worktrees are what the test says they are, and an act is only written down.
-//! `examples/difftest.rs` uses the same one.
 
 #![allow(clippy::unwrap_used)]
 #![allow(dead_code)]
+
+pub mod scenes;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,8 @@ use marvin_base::paths::DataDir;
 use marvin_followups::Followups;
 use marvin_followups::clock::Clock;
 use marvin_sessions::posture::{ModelCost, Patch};
-use marvin_supervisor::perform::{Act, Done, Perform, Performed};
+use marvin_supervisor::perform::{Act, Done, Perform, Performed, Under};
+use marvin_supervisor::policy::Said;
 use marvin_supervisor::verbs::{
     Answered, Confirmed, Context, Deps, Outgoing, Pending, Verbs, WakeCount,
 };
@@ -122,23 +124,39 @@ impl Deps for Fake {
                     Rule::SessionWorktree,
                     Rule::Gated,
                     Rule::SupervisorTouched,
+                    Rule::Discard,
+                    Rule::WorktreeMerge,
+                    Rule::UnknownTool,
                 ]
                 .into_iter()
                 .find(|x| x.as_str() == r)
                 .unwrap()
             }),
             input: p["input"].clone(),
-            user_only: false,
+            // As the engine marks it.
+            user_only: p["foreign"] == true,
+            foreign: p["foreign"] == true,
         })
     }
     fn transcript_tail(&self, session: &str) -> String {
         owned(&self.scene.of("transcripts", session)).unwrap_or_default()
     }
-    fn brief(&self, session: &str) -> Option<String> {
-        owned(&self.scene.of("briefs", session))
+    fn brief(&self, session: &str) -> Option<Said> {
+        // The words alone, or with whose they are.
+        let brief = self.scene.of("briefs", session);
+        let text = owned(&brief).or_else(|| owned(&brief["text"]))?;
+        let external = brief["author"] == "external";
+        Some(Said {
+            at: String::new(),
+            text,
+            external,
+        })
     }
     fn tab_started_at(&self, session: &str) -> Option<i64> {
         self.scene.of("started", session).as_i64()
+    }
+    fn last_message(&self, session: &str) -> String {
+        owned(&self.scene.of("lastMessage", session)).unwrap_or_default()
     }
     fn plan_text(&self, session: &str) -> String {
         owned(&self.scene.of("plans", session)).unwrap_or_default()
@@ -178,14 +196,22 @@ impl Deps for Fake {
         let preview = self.scene.at("preview");
         Box::pin(async move { preview })
     }
+    fn seen(&self, _: Value) -> BoxFuture<'_, Value> {
+        Box::pin(async { Value::Null })
+    }
     fn sweep(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
         self.scene.did(json!({"sweep": true}));
         let all = self.scene.at("sweep").as_array().cloned();
         Box::pin(async move { Ok(all.unwrap_or_default()) })
     }
-    fn user_request(&self, id: &str) -> Option<(String, String)> {
+    fn message(&self, id: &str) -> Option<Said> {
         let m = self.supervisor.get_user_message(PROJECT, id)?;
-        Some((owned(&m["at"])?, owned(&m["text"])?))
+        let external = m["author"] == "external";
+        Some(Said {
+            at: owned(&m["at"])?,
+            text: owned(&m["text"])?,
+            external,
+        })
     }
     fn new_tab_base(&self) -> BoxFuture<'_, Option<Value>> {
         let base = self.scene.at("base");
@@ -255,6 +281,15 @@ impl Deps for Fake {
         );
         Ok(())
     }
+    fn perform(&self, act: Act, under: Under) -> BoxFuture<'_, Performed> {
+        Box::pin(async move {
+            let done = Perform::perform(self, act).await?;
+            if let Some(last) = self.scene.performed.lock().unwrap().last_mut() {
+                last["mandate"] = under.mandate.into();
+            }
+            Ok(done)
+        })
+    }
 }
 
 impl Perform for Fake {
@@ -271,6 +306,7 @@ impl Perform for Fake {
                 turn,
                 tool_use,
                 allow,
+                ..
             } => json!({"confirm": {"turnId": turn, "toolUseId": tool_use, "allow": allow}}),
             Act::Posture { session, patch } => {
                 json!({"posture": {"session": session, "patch": patch}})
@@ -288,15 +324,22 @@ impl Perform for Fake {
             Act::ApproveEntries(entries) => json!({"entries": entries.len()}),
             Act::ApproveGuard(command) => json!({"guard": command}),
             Act::ApproveMerge(_) => json!({"merge": true}),
+            Act::GiveMandate { .. } => json!({"mandate": true}),
+            Act::GiveGrant { .. } => json!({"grant": true}),
+            Act::GiveCommand { .. } => json!({"command": true}),
+            Act::ApprovePlan { session, .. } => json!({"plan": session}),
             Act::Cancel(session) => json!({"cancel": session}),
             Act::Worktrees {
                 op,
                 slugs,
                 push,
                 open_merge_request,
+                ..
             } => json!({"worktrees": {"op": op, "slugs": slugs, "push": push,
                 "mr": open_merge_request}}),
-            Act::Close { session, worktree } => {
+            Act::Close {
+                session, worktree, ..
+            } => {
                 json!({"close": {"session": session, "worktree": worktree}})
             }
             Act::OpenTab(tab) => json!({"openTab": {"first": tab.first_message,

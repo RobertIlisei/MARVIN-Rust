@@ -63,7 +63,7 @@ import SwiftUI
             .background(
                 Capsule().fill(mode == .worktree ? Color.accentColor.opacity(0.14) : MarvinTheme.elevated)
             )
-            .foregroundStyle(mode == .worktree ? Color.accentColor : MarvinTheme.textMuted)
+            .foregroundStyle(mode == .worktree ? MarvinTheme.onWash(.accentColor) : MarvinTheme.textMuted)
             .frame(minHeight: MarvinIcon.hitMinimum)
             .contentShape(Rectangle())
         }
@@ -182,7 +182,7 @@ import SwiftUI
                     .buttonStyle(.link)
                     .font(MarvinFont.detail)
                 Text("·").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
-                Link("Learn More", destination: URL(string: "https://github.com/robertilisei/marvin/blob/main/docs/guides/worktrees.md")!)
+                Link("Learn More", destination: URL(string: MarvinRepository.document("docs/guides/worktrees.md"))!)
                     .font(MarvinFont.detail)
                 Spacer(minLength: 0)
             }

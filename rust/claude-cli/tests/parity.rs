@@ -144,6 +144,7 @@ fn options(spec: &Value, cwd: &Path, capture: &Path) -> Options {
                 hooks: (0..m["count"].as_u64().unwrap_or(0))
                     .map(|_| hook(|_, _| async { Ok(json!({})) }))
                     .collect(),
+                block_on_failure: false,
             })
             .collect();
         o.hooks.push((event.clone(), matchers));

@@ -1,43 +1,36 @@
 # ADR-0137 — The backlog is checked when a tab closes its scope
 
-- **Status:** Accepted (2026-11-24); part 3 below is decided and not built
-- **Amends:** [ADR-0113](./0113-the-backlog-is-the-shared-task-list.md) (claims), [ADR-0105](./0105-practice-loop.md)'s turn-close hook
-- **Related:** [ADR-0044](./0044-project-backlog.md), [ADR-0047](./0047-backlog-capture-at-discovery.md)
+**Status:** Accepted; the state "done, waiting to merge" is not built · **Date:** 2026-11-24
 
 ## Context
 
-The owner's idea, 2026-11-24: when MARVIN finishes a piece of work it should look at the backlog and see whether that work is in it, and whether the item can be closed.
+A tab claims a backlog item ([ADR-0113](./0113-the-backlog-is-the-shared-task-list.md)), does the work, says scope met, and the item stays `doing` for ever. Or the work finishes an open item that nobody claimed, and the next tab does it again.
 
-Two things already go wrong without it. A tab claims an item (`doing`, ADR-0113), does the work, says scope met, and the item stays `doing` for ever: a backlog audit on a real project found items long finished and never closed. And work that plainly finished an open item nobody had claimed does not close it, so the same follow-up is filed again by the next tab that notices it.
-
-The opposite failure is worse: an item closed because the work "looked related". A closed item that is not finished disappears from every list.
+The opposite mistake is worse. An item that is closed because the work looked related disappears from every list although it is not finished.
 
 ## Decision
 
-**At a scope-met close the turn-close hook reads the project's backlog and does two things, neither of which closes an item.**
+When a turn ends with the scope-met text, MARVIN reads the project's backlog. **It never closes an item itself.** The model does that with evidence, or the user does.
 
-1. **Claimed items are a gate.** If the session still holds `doing` items when it claims scope met, the close is blocked with their ids: resolve each with the evidence (the commit, the test) or release it to open with what remains. Machine turns included; ADR-0104's brake (two blocks, then the close is let through and logged).
-2. **Unclaimed look-alikes are a suggestion.** Open items nobody holds whose text names a file this turn edited are listed, at most three, once per turn, with the instruction to read them and resolve only what the work really finished. The match is the file path as the item wrote it; title similarity is not used, because at a close it would offer every item about the same screen.
-3. **An item resolved from a branch that has not merged is "done, waiting to merge", not done** (decided, not built). The tab's work can still fail its merge or be discarded. This needs a recorded resolving branch on the item and a derived state at read time, the way ADR-0103 derives a worktree's; it changes the item format and the backlog panel, and is left for its own change.
+1. **Claimed items hold up the close.** While this session still holds items with the status `doing`, the close is refused and the items are named. The model resolves each one with its evidence, or sets it back to `open` with a note on what remains. This also holds for a turn that a machine started. After 2 refusals in a turn the close passes and `backlog.close.bypass` is recorded.
+2. **Open items that name an edited file are suggested.** When no claim holds up the close, MARVIN lists at most 3 open items that nobody holds and whose title or text names a file this turn edited. This happens once per turn. The message says to read them and to resolve only what the work really finished. Doing nothing is a complete answer. The path must be written with its folder; a similar title is not enough.
+3. **Not built: "done, waiting to merge".** An item resolved on a branch that is not merged is `done` at once, although the branch can still be thrown away. It would need the branch on the item and a state derived from git.
 
-The hook never calls `backlog_resolve`. The model does, with evidence, or the user does.
-
-## Alternatives considered
-
-- **Resolve matching items automatically.** The failure this ADR exists to avoid.
-- **Match on title similarity** (`backlogSimilarity`, used for duplicates at add time). Good between two items; too loose between an item and "what this turn touched".
-- **Check at every turn end.** A tab ends many turns waiting on a job; the claim is only contradicted when it says it is done.
+A turn that does not claim scope met is left alone. A backlog that cannot be read never holds up a close. `MARVIN_DESIGN_HOOKS=measure` in the engine's environment only records what would happen.
 
 ## Consequences
 
-- A tab cannot leave a claim behind silently. The cost is one continuation at the close when it tried to.
-- The suggestion can be wrong (a file many items mention). It says so, appears once, and leaving the item alone is a complete answer.
-- `backlog.close.block` / `.bypass` / `.suggest` telemetry says how often each fires.
+- A tab cannot leave a claim behind without a word. The price is one more step at the close.
+- A suggestion can be wrong, when many items name the same file.
+- The check has no row in the Practice pane.
 
-## Scope of Done
+## Where it is enforced
 
-- A scope-met close with a claimed `doing` item is blocked twice and names the item; the third attempt passes: test `the Stop hook blocks twice on claimed items…`.
-- A close with no claim and an open item naming an edited file gets one suggestion that tells the model to leave the item unless the work finished it.
-- A turn that does not claim scope met is never touched; a backlog read failure never blocks a close.
-- `backlogCloseCandidates` picks only this session's `doing` items and only open, unclaimed, path-matching items: test `candidates: …`.
-- Part 3 is listed in the roadmap as not built.
+- `rust/hooks/src/turn_close.rs`: `backlog_close_candidates`, `decide_backlog_close`, `RELATED_AT_CLOSE_MAX`; the texts in `rust/hooks/src/texts.rs`; `rust/runner/src/design.rs` calls it, after the check of the plan and before the check of the skills.
+- Tests in `rust/hooks/tests/close.rs`: `the_backlog_at_the_close`, `which_items_are_candidates`, `claimed_items_block_twice_even_on_a_machine_turn`.
+
+## Alternatives not taken
+
+- Close matching items automatically: this is the mistake to avoid.
+- Match on similar titles: good between two items, too loose between an item and a day's work.
+- Check at the end of every turn: a tab ends many turns waiting for a job, and only the claim to be done can be contradicted.

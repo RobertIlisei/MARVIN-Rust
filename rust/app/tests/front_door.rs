@@ -3,7 +3,7 @@
 
 mod guard;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -120,10 +120,24 @@ fn pid(id: u32) -> Pid {
 /// Ports are picked by asking for a free one and letting it go, so another
 /// test can take one first. The engine then refuses to start; try again.
 async fn start(world: &World, extra: &[(&str, &str)]) -> Door {
+    start_as(world, extra, None).await
+}
+
+/// The same, with the key an app hands over.
+async fn start_as(world: &World, extra: &[(&str, &str)], key: Option<&str>) -> Door {
     for _ in 0..5 {
         let (port, original) = (free_port(), free_port());
+        let mut command = command(world, port, original, extra);
+        if key.is_some() {
+            command.arg("--user-key-stdin").stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().unwrap();
+        if let Some(key) = key {
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(format!("{key}\n").as_bytes()).unwrap();
+        }
         let mut door = Door {
-            child: command(world, port, original, extra).spawn().unwrap(),
+            child,
             url: format!("http://127.0.0.1:{port}"),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
         };
@@ -362,6 +376,7 @@ async fn proxies_methods_headers_status_and_big_bodies() {
             .client
             .request(method.parse().unwrap(), door.at("/echo?q=%C3%BC&q=2"))
             .header("x-test", "kept")
+            .header("x-marvin-user-key", "ab".repeat(32))
             .body(body.clone())
             .send()
             .await
@@ -369,6 +384,7 @@ async fn proxies_methods_headers_status_and_big_bodies() {
         assert_eq!(response.status(), 418);
         assert_eq!(response.headers()["x-echo-method"], method);
         assert_eq!(response.headers()["x-echo-header"], "kept");
+        assert_eq!(response.headers()["x-echo-key"], "none", "{method}");
         assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
         assert!(response.bytes().await.unwrap() == body, "{method} body");
     }
@@ -552,6 +568,50 @@ async fn turns_are_refused_unless_allowed() {
     assert_eq!(door.get("/seen").await["seen"], json!(["POST /api/chat"]));
 }
 
+/// The original knows of no key and would record every answer and every
+/// supervisor setting as the user's, so those of another program stop here.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_key_the_original_takes_answers_and_settings_from_the_user_only() {
+    const KEY: &str = "5e1f0c7a9b3d4826a1c0e2f4968b7d3051627384a9bacbdcedfe0f1a2b3c4d5e";
+    let paths = [
+        "/api/confirm",
+        "/api/confirm/answer",
+        "/api/%63onfirm",
+        "/api//confirm/",
+        "/api/supervisor",
+        "/api/supervisor/inbox",
+        "/api/supervisor/anything",
+    ];
+    let world = world();
+    let allow = [("MARVIN_RUST_ALLOW_TURNS", "1")];
+    let door = start_as(&world, &allow, Some(KEY)).await;
+    for path in paths {
+        let sent = door.client.post(door.at(path)).body("{}");
+        let answer = sent.send().await.unwrap();
+        assert_eq!(answer.status(), 403, "{path}");
+        let body: Value = answer.json().await.unwrap();
+        assert_eq!(body["code"], "user-only", "{path}");
+    }
+    assert_eq!(door.get("/seen").await["seen"], json!([]));
+    for path in paths {
+        let sent = door.client.post(door.at(path)).body("{}");
+        let sent = sent.header("x-marvin-user-key", KEY);
+        assert_eq!(sent.send().await.unwrap().status(), 200, "{path}");
+    }
+    // Reading, and a message, are open as before.
+    for sent in [
+        door.client.get(door.at("/api/supervisor/inbox")),
+        door.client.post(door.at("/api/chat")).body("{}"),
+    ] {
+        assert_eq!(sent.send().await.unwrap().status(), 200);
+    }
+    drop(door);
+
+    let door = start(&world, &allow).await;
+    let sent = door.client.post(door.at("/api/confirm")).body("{}");
+    assert_eq!(sent.send().await.unwrap().status(), 200, "without a key");
+}
+
 #[test]
 fn does_not_start_over_a_pending_wakeup_unless_turns_are_allowed() {
     let world = world();
@@ -602,7 +662,11 @@ async fn an_unsafe_session_id_is_refused_by_the_ported_routes() {
         let answer = door.get(&format!("/api/sessions?projectId={bad}")).await;
         assert_eq!(answer, json!({"error": "invalid projectId"}), "{bad}");
         let answer = door.get(&format!("/api/sessions/s?projectId={bad}")).await;
-        assert_eq!(answer, json!({"error": "Session not found"}), "{bad}");
+        assert_eq!(
+            answer,
+            json!({"error": marvin_base::projects::NO_CONVERSATION}),
+            "{bad}"
+        );
     }
     assert_eq!(door.get("/api/_rust/status").await["original"], 0);
 }

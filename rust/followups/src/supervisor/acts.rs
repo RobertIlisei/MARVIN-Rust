@@ -3,6 +3,7 @@
 
 use marvin_base::js;
 use marvin_hooks::matching_boundary;
+use marvin_policy::mcp_words::mcp_tool_words;
 use marvin_policy::metered_ci::classify_metered_ci_risk;
 use marvin_policy::policy::{PLAYWRIGHT_SERVER_KEY, is_trusted_mcp_name};
 use marvin_policy::shared_tree::classify_shared_tree_risk;
@@ -202,14 +203,17 @@ fn normal(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// `foreign`: the server of an MCP tool is not MARVIN's, whatever it is called.
 pub fn classify_human_only_act(
     tool: &str,
     input: &Value,
     cwd: &str,
     tree_mode: Option<&str>,
+    foreign: bool,
 ) -> Option<HumanOnlyAct> {
     if tool.starts_with("mcp__") {
         return match tool {
+            _ if foreign => act("external-mcp", mcp_tool_words(tool, input, true)),
             "mcp__marvin-control__worktree_merge" => act("integration", "merge a worktree branch"),
             "mcp__marvin-control__worktree_remove" => act("discard", "remove a worktree"),
             _ if is_trusted_mcp_name(tool)
@@ -217,10 +221,7 @@ pub fn classify_human_only_act(
             {
                 None
             }
-            _ => act(
-                "external-mcp",
-                format!("{tool} (a server MARVIN did not register)"),
-            ),
+            _ => act("external-mcp", mcp_tool_words(tool, input, true)),
         };
     }
     if matches!(tool, "Edit" | "Write" | "NotebookEdit" | "MultiEdit") {

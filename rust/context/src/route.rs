@@ -8,7 +8,7 @@ use marvin_files::reply::Reply;
 use marvin_settings::models::{ModelList, context_window_for};
 use serde_json::{Value, json};
 
-use crate::personality::{Personality, system_prompt};
+use crate::personality::{Personality, system_prompt_without};
 use crate::project::{ContextOptions, approx_tokens, project_context};
 
 /// What the program's own tools take, as a fixed figure.
@@ -36,11 +36,16 @@ pub async fn context(ctx: &Ctx, models: &ModelList, query: &str) -> Reply {
     let work_dir = match validate_project_cwd(ctx, Some(work_dir)) {
         Ok(Ok(dir)) => dir,
         Ok(Err((status, why))) => return Reply::error(status, why),
-        Err(_) => return Reply::thrown(),
+        Err(why) => return *Box::<Reply>::from(why),
     };
+    let project = marvin_base::projects::slugify_work_dir(&work_dir);
+    let off = marvin_practice::Rules::new(&ctx.data_dir.0).off(&project);
+    let off: Vec<String> = off.into_iter().map(Into::into).collect();
+    let prompt = system_prompt_without(personality, &off);
     let options = ContextOptions {
         first_message: true,
         env: ctx.env.clone(),
+        off,
     };
     let found = project_context(Path::new(&work_dir), options).await;
     let sections: Vec<Value> = found
@@ -52,7 +57,7 @@ pub async fn context(ctx: &Ctx, models: &ModelList, query: &str) -> Reply {
         "model": model,
         "contextWindow": context_window_for(models, model.unwrap_or_default()),
         "estimate": {
-            "systemPrompt": approx_tokens(&system_prompt(personality)),
+            "systemPrompt": approx_tokens(&prompt),
             "tools": TOOLS_ESTIMATE,
             "projectContext": {"total": approx_tokens(&found.text), "sections": sections},
         },

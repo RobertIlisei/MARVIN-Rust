@@ -9,6 +9,7 @@
 
 import Foundation
 import AppKit
+import MARVINLogic
 
 @MainActor
 final class BranchService {
@@ -74,7 +75,7 @@ final class BranchService {
         do {
             var req = URLRequest(url: url)
             req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             guard let http = resp as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)

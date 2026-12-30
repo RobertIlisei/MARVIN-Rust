@@ -182,6 +182,15 @@ final class SessionRegistry {
     func noteSelection(from previous: String?, to next: String?) {
         if let previous { markReviewed(previous) }
         if let next { markReviewed(next) }
+        dropClosedTabs(onScreen: next)
+    }
+
+    /// Tabs whose session another client closed read as history.
+    private func dropClosedTabs(onScreen: String?) {
+        let gone = Set(SessionFleet.closedTabs(openTabs: openTabs, onScreen: onScreen) { ledger[$0] })
+        guard !gone.isEmpty else { return }
+        openTabs.removeAll { gone.contains($0) }
+        persistOpenTabs()
     }
 
     /// Confirms and questions waiting on the user, across every session.
@@ -380,6 +389,7 @@ final class SessionRegistry {
                 self.ledger.markClosed(id)
             }
             self.snapshotSeen.formUnion(listed)
+            self.dropClosedTabs(onScreen: MarvinBridge.shared.activeMarvinSessionId)
             self.dismissedCutOffs = SessionRestartTrace.stillAcknowledged(self.dismissedCutOffs, interrupted: self.interruptedTabIds)
             // ADR-0108 — a tab restored from disk has no local posture, but
             // the sidecar recorded one on its last turn. Seed from that so a
@@ -500,7 +510,7 @@ final class SessionRegistry {
     }
 
     func noteLocalConfirm(id: String, turnId: String, toolUseId: String, toolName: String) {
-        ledger.apply(.confirmPending(sessionId: id, turnId: turnId, toolUseId: toolUseId, toolName: toolName))
+        ledger.apply(.confirmPending(sessionId: id, card: .init(turnId: turnId, toolUseId: toolUseId, toolName: toolName)))
     }
 
     func noteLocalConfirmResolved(id: String, turnId: String, toolUseId: String) {

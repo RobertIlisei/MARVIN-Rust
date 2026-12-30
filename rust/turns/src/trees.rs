@@ -22,17 +22,33 @@ fn user_settings() -> Option<PathBuf> {
     Some(dir.join("settings.json"))
 }
 
+/// Which tree a tab gets.
+enum Want<'a> {
+    New,
+    /// A new one in place of a closed tab's: that branch is merged or gone.
+    Fresh,
+    /// The closed tab's own branch, whose checkout is gone.
+    Own(&'a Value),
+}
+
 /// A prepared tree for the tab, and the telemetry of the chat route.
 async fn cut(
     trees: &Trees,
     work_dir: &str,
     session: &str,
     title: Option<&str>,
-    replace: bool,
+    want: Want<'_>,
 ) -> Result<NewTree, String> {
-    let made = trees
-        .create_prepared_session_worktree(work_dir, session, title, replace)
-        .await?;
+    let replace = matches!(want, Want::Fresh);
+    let made = if let Want::Own(tree) = want {
+        trees
+            .check_out_prepared_again(work_dir, session, tree)
+            .await?
+    } else {
+        trees
+            .create_prepared_session_worktree(work_dir, session, title, replace)
+            .await?
+    };
     let record = &made.record;
     let report = &made.setup;
     let mut tree = json!({"mode": "worktree"});
@@ -69,6 +85,7 @@ async fn cut(
         cwd: text(record, "path").to_string(),
         tree,
         setup: (!replace).then_some(setup),
+        fresh: replace,
     })
 }
 
@@ -79,7 +96,7 @@ impl crate::host::Trees for Trees {
         session: &'a str,
         title: Option<&'a str>,
     ) -> BoxFuture<'a, Result<NewTree, String>> {
-        Box::pin(cut(self, work_dir, session, title, false))
+        Box::pin(cut(self, work_dir, session, title, Want::New))
     }
 
     fn reopen<'a>(
@@ -91,17 +108,27 @@ impl crate::host::Trees for Trees {
     ) -> BoxFuture<'a, Result<Option<NewTree>, String>> {
         Box::pin(async move {
             let all = self.reconcile(work_dir, js::now_ms()).await?;
-            let merged = all.iter().any(|w| {
-                text(w, "kind") == "session"
-                    && text(w, "sessionId") == session
-                    && text(w, "state") == "merged"
-            });
+            let record = all
+                .iter()
+                .find(|w| text(w, "kind") == "session" && text(w, "sessionId") == session);
+            let merged = record.is_some_and(|w| text(w, "state") == "merged");
             let present = tree["path"].as_str().is_some_and(|p| Path::new(p).exists());
-            if merged || !present {
-                return cut(self, work_dir, session, title, true).await.map(Some);
+            // The registry follows a branch that was renamed.
+            let branch = record.map_or_else(
+                || tree["branch"].as_str().unwrap_or_default(),
+                |w| text(w, "branch"),
+            );
+            if merged || (!present && !self.has_branch(work_dir, branch).await?) {
+                let fresh = cut(self, work_dir, session, title, Want::Fresh).await?;
+                return Ok(Some(fresh));
             }
+            let again = if present {
+                None
+            } else {
+                Some(cut(self, work_dir, session, title, Want::Own(tree)).await?)
+            };
             self.reopen_session_record(work_dir, session)?;
-            Ok(None)
+            Ok(again)
         })
     }
 

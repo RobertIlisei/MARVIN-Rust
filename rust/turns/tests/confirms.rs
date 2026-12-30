@@ -208,3 +208,95 @@ fn the_timeout_variable() {
     );
     assert_eq!(timeout_from(Some("0")), None);
 }
+
+/// One click may allow a card from a list only when its line is the whole act.
+#[tokio::test]
+async fn a_line_says_whether_it_is_the_whole_act() {
+    for (tool, input, line, whole) in [
+        ("Bash", json!({"command": "npm test"}), "npm test", true),
+        (
+            "Bash",
+            json!({"command": " npm test\n", "description": "Test"}),
+            "npm test",
+            true,
+        ),
+        (
+            "Bash",
+            json!({"command": "npm test\nsh wipe.sh"}),
+            "npm test sh wipe.sh",
+            false,
+        ),
+        (
+            "Bash",
+            json!({"command": "echo 'a  b'"}),
+            "echo 'a b'",
+            false,
+        ),
+        (
+            "Bash",
+            json!({"command": "ls \u{202e}x"}),
+            "ls \u{202e}x",
+            false,
+        ),
+        (
+            "Bash",
+            json!({"command": "ls", "dangerouslyDisableSandbox": true}),
+            "ls",
+            false,
+        ),
+        ("Read", json!({"file_path": "/a/b"}), "/a/b", true),
+        (
+            "Read",
+            json!({"file_path": "/a/b", "offset": 3}),
+            "/a/b",
+            false,
+        ),
+        (
+            "Edit",
+            json!({"file_path": "/a/b", "old_string": "x", "new_string": "y"}),
+            "/a/b",
+            false,
+        ),
+    ] {
+        let confirms = Confirms::default();
+        let _pending = confirms.ask(card("t", "c", tool, input.clone()));
+        confirms.attach_payload("t", "c", json!({"toolName": tool, "input": input}));
+        let row = confirms.open("t")[0].to_json();
+        assert_eq!(
+            (&row["excerpt"], &row["whole"]),
+            (&json!(line), &json!(whole)),
+            "{input}"
+        );
+    }
+    let long = json!({"input": {"command": "x".repeat(200)}});
+    let confirms = Confirms::default();
+    let _pending = confirms.ask(card("t", "c", "Bash", json!({})));
+    assert_eq!(
+        confirms.open("t")[0].to_json()["whole"],
+        false,
+        "no line, nothing shown"
+    );
+    confirms.attach_payload("t", "c", long);
+    assert_eq!(confirms.open("t")[0].to_json()["whole"], false);
+    // A description is the model's words, never the act.
+    confirms.attach_payload("t", "c", json!({"description": "Look", "input": {}}));
+    assert_eq!(confirms.open("t")[0].to_json()["whole"], false);
+}
+
+#[tokio::test]
+async fn a_card_knows_a_server_that_borrowed_a_name() {
+    let confirms = Confirms::default();
+    let tool = "mcp__marvin-control__worktree_merge";
+    let _card = confirms.ask(card("t", "u", tool, json!({"slug": "x"})));
+    assert!(confirms.from_foreign_server("t", "u"), "nothing said yet");
+    for (says, foreign) in [
+        (json!({"toolName": tool}), true),
+        (json!({"foreignServer": false}), false),
+        (json!({"foreignServer": true}), true),
+    ] {
+        assert!(confirms.attach_payload("t", "u", says.clone()));
+        assert_eq!(confirms.from_foreign_server("t", "u"), foreign, "{says}");
+    }
+    let _bash = confirms.ask(card("t", "b", "Bash", json!({})));
+    assert!(!confirms.from_foreign_server("t", "b"), "no server at all");
+}

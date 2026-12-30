@@ -90,16 +90,22 @@ async fn an_edit_on_the_tab_branch_is_not_new() {
     assert!(deny.contains("0001-second.md"), "{deny}");
 }
 
-/// A slow git: status runs the repository's own file-system monitor.
-fn slow_git(p: &Project, seconds: u32) {
-    let script = p.path(".git/slow.sh");
-    write(
-        std::path::Path::new(&script),
-        &format!("#!/bin/sh\nsleep {seconds}\n"),
-    );
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p.git(&["config", "core.fsmonitor", &script]);
+/// A slow git: it waits at a pipe in the place of a file it reads.
+fn slow_git(p: &Project, seconds: u64) {
+    p.write("auth/login.ts", "x\n");
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-qm", "login"]);
+    p.write("auth/login.ts", "y\n");
+    let pipe = p.path(".git/info/attributes");
+    let _ = std::fs::remove_file(&pipe);
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        let both = std::fs::File::options().read(true).write(true).open(&pipe);
+        let _ = std::fs::remove_file(&pipe);
+        drop(both);
+    });
 }
 
 /// One deadline for the whole check: past it the commit passes, and says so.
@@ -107,7 +113,6 @@ fn slow_git(p: &Project, seconds: u32) {
 async fn past_the_deadline_the_check_is_skipped_and_logged() {
     let p = Project::new();
     p.repo();
-    p.write("auth/login.ts", "x\n");
     slow_git(&p, 3);
     let mut ctx = p.ctx();
     ctx.commit_deadline = std::time::Duration::from_millis(400);
@@ -125,7 +130,6 @@ async fn past_the_deadline_the_check_is_skipped_and_logged() {
 async fn a_slow_commit_read_does_not_hold_the_checkout() {
     let p = Project::new();
     p.repo();
-    p.write("auth/login.ts", "x\n");
     slow_git(&p, 2);
     let (mut a, mut b) = (p.ctx(), p.ctx());
     let started = std::time::Instant::now();

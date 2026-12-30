@@ -7,6 +7,7 @@ use marvin_sessions::close::{self, Close, CloseAction, Tree};
 use marvin_sessions::meta;
 use marvin_trees::Trees;
 use marvin_trees::rewind::Tab;
+use marvin_trees::seen::Seen;
 use marvin_trees::setup::{Prepared, read_setup_config};
 use marvin_trees::worktrees::{Record, symlink_exclude_pattern};
 use serde_json::{Map, Value, json};
@@ -39,6 +40,8 @@ struct Closing {
     trees: Trees,
     work_dir: String,
     now_ms: i64,
+    /// What the card of this close was made on.
+    seen: Option<Seen>,
     runtime: Handle,
 }
 
@@ -102,9 +105,10 @@ impl close::Trees for Closing {
     }
 
     fn merge(&mut self, tree: &Tree) -> Result<String, String> {
+        let seen = self.seen.as_ref();
         let out = self
             .runtime
-            .block_on(self.trees.merge_worktree(&self.work_dir, &tree.slug));
+            .block_on(self.trees.merge_as_seen(&self.work_dir, &tree.slug, seen));
         if out.ok {
             Ok(out.message)
         } else {
@@ -113,10 +117,11 @@ impl close::Trees for Closing {
     }
 
     fn discard(&mut self, tree: &Tree) -> Result<String, String> {
-        match self
-            .runtime
-            .block_on(self.trees.discard_worktree(&self.work_dir, &tree.slug))
-        {
+        let seen = self.seen.as_ref();
+        let out =
+            self.runtime
+                .block_on(self.trees.discard_as_seen(&self.work_dir, &tree.slug, seen));
+        match out {
             Ok((true, message)) => Ok(message),
             Ok((false, message)) | Err(message) => Err(message),
         }
@@ -198,9 +203,16 @@ impl Followups {
             };
             let work_dir = self.work_dir(&project)?;
             let commit_first = json::truthy(body.get("commitFirst"));
-            Ok((project, session, action, commit_first, work_dir))
+            let seen = match body.get("seen").filter(|s| !s.is_null()) {
+                None => None,
+                Some(raw) => match Seen::read(raw) {
+                    Some(seen) => Some(seen),
+                    None => return stop(Reply::error(400, "seen cannot be read")),
+                },
+            };
+            Ok((project, session, action, commit_first, seen, work_dir))
         })();
-        let (project, session, action, commit_first, work_dir) = match step {
+        let (project, session, action, commit_first, seen, work_dir) = match step {
             Ok(found) => found,
             Err(reply) => return *reply,
         };
@@ -214,6 +226,7 @@ impl Followups {
             trees: self.trees.clone(),
             work_dir: work_dir.clone(),
             now_ms,
+            seen,
             runtime: Handle::current(),
         };
         let data = self.data.clone();
@@ -377,7 +390,10 @@ impl Followups {
         let next =
             meta::update_session_meta(&self.data, project, session, &patch, self.clock.now_ms());
         let Ok(Some(next)) = next else {
-            return stop(Reply::error(500, "could not write meta"));
+            return stop(Reply::error(
+                500,
+                "The tab's record could not be written, so nothing was changed.",
+            ));
         };
         if switched {
             self.announce(

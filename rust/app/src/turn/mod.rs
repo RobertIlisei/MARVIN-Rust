@@ -37,6 +37,8 @@ use marvin_policy::PolicyEnv;
 use marvin_practice_loop::Store;
 use marvin_runner::AgentRunner;
 use marvin_runner::design::Design;
+use marvin_runner::options;
+use marvin_sessions::context_load::Contexts;
 use marvin_sessions::keep_awake::{KeepAwake, Settings};
 use marvin_sessions::recovery::mark_interrupted_at_boot;
 use marvin_trees::Trees;
@@ -243,6 +245,16 @@ const ROUTES: &[(Method, &str, Handler)] = &[
     ),
     (
         Method::GET,
+        "/api/supervisor/notes",
+        handler!(supervisor::notes_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/notes",
+        handler!(supervisor::notes_post),
+    ),
+    (
+        Method::GET,
         "/api/supervisor/inbox",
         handler!(supervisor::inbox_get),
     ),
@@ -273,6 +285,26 @@ const ROUTES: &[(Method, &str, Handler)] = &[
     ),
     (
         Method::GET,
+        "/api/supervisor/pull",
+        handler!(supervisor::pull_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/pull",
+        handler!(supervisor::pull_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/templates",
+        handler!(supervisor::templates_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/templates",
+        handler!(supervisor::templates_post),
+    ),
+    (
+        Method::GET,
         "/api/supervisor/merge",
         handler!(supervisor::merge_get),
     ),
@@ -280,6 +312,86 @@ const ROUTES: &[(Method, &str, Handler)] = &[
         Method::POST,
         "/api/supervisor/merge",
         handler!(supervisor::merge_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/decided",
+        handler!(supervisor::decided_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/decided",
+        handler!(supervisor::decided_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/commands",
+        handler!(supervisor::commands_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/commands",
+        handler!(supervisor::commands_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/web",
+        handler!(supervisor::web_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/web",
+        handler!(supervisor::web_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/report",
+        handler!(supervisor::report_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/report",
+        handler!(supervisor::report_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/reminders",
+        handler!(supervisor::reminders_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/reminders",
+        handler!(supervisor::reminders_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/machine",
+        handler!(supervisor::machine_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/machine",
+        handler!(supervisor::machine_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/grants",
+        handler!(supervisor::grants_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/grants",
+        handler!(supervisor::grants_post),
+    ),
+    (
+        Method::GET,
+        "/api/supervisor/mandates",
+        handler!(supervisor::mandates_get),
+    ),
+    (
+        Method::POST,
+        "/api/supervisor/mandates",
+        handler!(supervisor::mandates_post),
     ),
     (
         Method::GET,
@@ -300,6 +412,21 @@ const ROUTES: &[(Method, &str, Handler)] = &[
         Method::POST,
         "/api/practice/rules",
         handler!(practice::post_rules),
+    ),
+    (
+        Method::POST,
+        "/api/practice/set",
+        handler!(practice::post_set),
+    ),
+    (
+        Method::POST,
+        "/api/practice/try",
+        handler!(practice::post_try),
+    ),
+    (
+        Method::POST,
+        "/api/practice/project-line",
+        handler!(practice::post_line),
     ),
     (
         Method::POST,
@@ -525,6 +652,9 @@ impl TurnService {
         let mut engine = Engine::new(data.clone(), policy, parts, Some(keep_awake));
         engine.confirm_timeout =
             confirms::timeout_from(variable("MARVIN_CONFIRM_TIMEOUT_MS").as_deref());
+        engine.contexts = Mutex::new(Contexts::new(options::auto_compact_window(
+            variable("MARVIN_AUTO_COMPACT_WINDOW").as_deref(),
+        )));
         engine.locks = locks;
         let engine = Arc::new(engine);
         let _ = engine_slot.set(Arc::downgrade(&engine));
@@ -576,8 +706,16 @@ impl TurnService {
             tokio::spawn(trees::sweep(service.trees.clone(), work_dirs));
             service.engine.start_messages_left_by_restart().await;
             tokio::spawn(practice::nightly(&service));
+            // The separate app only reads the shared skills and plugins.
+            if !service.config.app || service.config.replaces {
+                tokio::spawn(crate::settings::look_for_updates(service.config.clone()));
+            }
             if let Err(e) = service.followups.start().await {
                 crate::log(&format!("the follow-ups did not start: {e}"));
+            }
+            // A supervisor that is on goes on without a window being opened.
+            if !service.supervisor.enabled_projects().is_empty() {
+                service.ensure_supervisor();
             }
         } else if let Err(e) = service.followups.supervisor.boot(&service.followups.ledger) {
             crate::log(&format!("no capability token, rewind is refused: {e}"));

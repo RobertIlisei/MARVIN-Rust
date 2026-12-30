@@ -1,6 +1,5 @@
-//! Keeping graphs fresh: the project's code and knowledge graphs
-//! (`watchdog.ts`, `knowledge-watchdog.ts`) and a tab worktree's own
-//! (`worktree-graph.ts`). Every run passes the one gate.
+//! Keeping graphs fresh: the project's code and knowledge graphs and a tab
+//! worktree's own. Every run passes the one gate.
 
 use marvin_base::spawn::StartAsync as _;
 use std::fs;
@@ -9,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use marvin_base::{fsx, js, sha1};
+use marvin_base::{disk, fsx, js, sha1};
 
 use crate::exec::{self, Run};
 use crate::gate::{self, Outcome, Running};
@@ -19,6 +18,56 @@ use crate::stale::Update;
 use crate::{Graph, lock, set_background_priority};
 
 const FLOOR_MS: i64 = 10 * 60 * 1000;
+/// The knowledge graph takes a second to build and no model.
+const KNOWLEDGE_FLOOR_MS: i64 = 60 * 1000;
+
+/// What `scripts/build-knowledge-graph.py` reads, and the endings it takes.
+const DOCUMENTS: &[&str] = &[
+    "CLAUDE.md",
+    "AGENTS.md",
+    "README.md",
+    "docs",
+    ".marvin/memory.md",
+    ".marvin/memory",
+    ".marvin/backlog",
+    ".marvin/plans",
+    ".graphifyignore",
+];
+const DOCUMENT_ENDINGS: &[&str] = &["md", "markdown", "mdx", "rst", "adoc", "txt"];
+
+/// Changes with every document: names, sizes and times.
+fn documents_fingerprint(work_dir: &str) -> String {
+    let mut lines = Vec::new();
+    let mut open: Vec<std::path::PathBuf> = DOCUMENTS
+        .iter()
+        .map(|d| Path::new(work_dir).join(d))
+        .collect();
+    while let Some(path) = open.pop() {
+        // A link to a folder may lead back here.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let entries = fs::read_dir(&path).into_iter().flatten().flatten();
+            open.extend(entries.map(|e| e.path()));
+            continue;
+        }
+        let read = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| DOCUMENT_ENDINGS.contains(&e.to_ascii_lowercase().as_str()));
+        if read || path.ends_with(".graphifyignore") {
+            lines.push(format!(
+                "{}:{}:{}",
+                path.display(),
+                meta.len(),
+                fsx::mtime_ms(&meta)
+            ));
+        }
+    }
+    lines.sort_unstable();
+    sha1::hex(lines.join("\n").as_bytes())
+}
 
 /// How long after a run of `last_run_ms`: ten times it, never under the floor.
 pub fn refresh_interval_ms(last_run_ms: i64, floor_ms: i64) -> i64 {
@@ -108,10 +157,20 @@ fn has_graph(dir: &str) -> bool {
     Path::new(&join(dir, "graphify-out/graph.json")).exists()
 }
 
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+}
+
+/// A graph of the tab's own: what lies behind a link is somebody else's.
+fn has_own_graph(tree: &str) -> bool {
+    let out = Path::new(tree).join("graphify-out");
+    has_graph(tree) && !is_link(&out) && !is_link(&out.join("graph.json"))
+}
+
 pub fn resolve_graph_root(work_dir: &str, cwd: Option<&str>) -> GraphRoot {
     let worktree = worktree_of(work_dir, cwd);
     let (root, note) = match &worktree {
-        Some(tree) if has_graph(tree) => (tree.clone(), None),
+        Some(tree) if has_own_graph(tree) => (tree.clone(), None),
         Some(_) => (work_dir.to_string(), Some(WORKTREE_FALLBACK_NOTE)),
         None => (work_dir.to_string(), None),
     };
@@ -122,9 +181,13 @@ pub fn resolve_graph_root(work_dir: &str, cwd: Option<&str>) -> GraphRoot {
     }
 }
 
-/// Copy what is not there yet.
+/// Copy what is not there yet. A link is left out: it leads somewhere else.
 fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::metadata(from)?.is_dir() {
+    let kind = fs::symlink_metadata(from)?;
+    if kind.is_symlink() {
+        return Ok(());
+    }
+    if kind.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
@@ -135,6 +198,73 @@ fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// The links in a copy that was just made, taken out again.
+fn drop_links(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            fs::remove_file(entry.path())?;
+        } else if kind.is_dir() {
+            drop_links(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// A copy that shares its blocks with what it is a copy of.
+#[cfg(target_os = "macos")]
+fn clones(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let volume = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    volume(from) == volume(to)
+        && nix::sys::statfs::statfs(to).is_ok_and(|s| s.filesystem_type_name() == "apfs")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clones(_: &Path, _: &Path) -> bool {
+    false
+}
+
+fn size_of(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| size_of(&e.path()))
+            .sum(),
+        Ok(m) if m.is_file() => m.len(),
+        _ => 0,
+    }
+}
+
+/// The parts of a graph a tab starts from. `graph.json` is last: until it is
+/// there, the tab has no graph and is seeded again.
+const SEEDED: [&str; 3] = ["cache", "manifest.json", "graph.json"];
+/// What the project's graph was built from, for graphify to keep to: code only,
+/// patterns that are left out, whether `.gitignore` counts. Without it an update
+/// takes in every document. It names no program.
+const BUILD_CONFIG: &str = ".graphify_build.json";
+
+/// Copies it into a tab's `graphify-out` that has none. The project's is a file
+/// of the repository, so a link or anything large is left alone.
+fn copy_build_config(from: &Path, to: &Path) -> io::Result<()> {
+    let (source, place) = (from.join(BUILD_CONFIG), to.join(BUILD_CONFIG));
+    if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_file())
+        || fs::symlink_metadata(&place).is_ok()
+    {
+        return Ok(());
+    }
+    match fsx::read_small(&source, 64 * 1024) {
+        Some(text) => fsx::write_atomic(&place, text).map_err(io::Error::other),
+        None => Ok(()),
+    }
+}
+
+/// Where they are put together, inside the tab's `graphify-out`.
+const SEEDING: &str = ".seeding";
 
 impl Graph {
     /// A copy-on-write clone on APFS: nine tabs held 13.5 GB of one cache.
@@ -149,6 +279,8 @@ impl Graph {
             if cloned.is_ok() {
                 return Ok(());
             }
+            // Half a file would be taken for a whole one below.
+            let _ = fs::remove_file(to).or_else(|_| fs::remove_dir_all(to));
         }
         copy_missing(Path::new(from), Path::new(to))
     }
@@ -160,17 +292,92 @@ impl Graph {
         if !has_graph(work_dir) {
             return Ok(false);
         }
-        if has_graph(worktree) {
+        // One at a time, so that each one's room is measured after the last.
+        let _one = self.seeding.lock().await;
+        self.unlink_shared(worktree)
+            .await
+            .map_err(io::Error::other)?;
+        if has_own_graph(worktree) {
             return Ok(true);
         }
-        fs::create_dir_all(&to)?;
-        for name in ["graph.json", "manifest.json", "cache"] {
-            let source = join(&from, name);
-            if Path::new(&source).exists() {
-                self.clone_or_copy(&source, &join(&to, name)).await?;
+        let (from, to) = (Path::new(&from), Path::new(&to));
+        self.assert_room(work_dir, worktree, from)?;
+        fs::create_dir_all(to)?;
+        let staging = to.join(SEEDING);
+        if staging.exists() {
+            fs::remove_dir_all(&staging)?;
+        }
+        fs::create_dir(&staging)?;
+        let done = self.seed_through(from, to, &staging).await;
+        let _ = fs::remove_dir_all(&staging);
+        done.map(|()| true)
+    }
+
+    /// Copies each part beside its place and then moves it there.
+    async fn seed_through(&self, from: &Path, to: &Path, staging: &Path) -> io::Result<()> {
+        copy_build_config(from, to)?;
+        for name in SEEDED {
+            // `graph.json` may be a link in the project; a folder may not.
+            let source = match fs::canonicalize(from.join(name)) {
+                Ok(real) if real.is_file() || !is_link(&from.join(name)) => real,
+                _ => continue,
+            };
+            let (copy, place) = (staging.join(name), to.join(name));
+            self.clone_or_copy(&source.to_string_lossy(), &copy.to_string_lossy())
+                .await?;
+            if !copy.is_dir() {
+                fs::rename(&copy, &place)?;
+                continue;
+            }
+            drop_links(&copy)?;
+            if place.exists() {
+                copy_missing(&copy, &place)?;
+            } else {
+                fs::rename(&copy, &place)?;
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// ADR-0122: no copy is made under the disk floor.
+    fn assert_room(&self, work_dir: &str, worktree: &str, from: &Path) -> io::Result<()> {
+        let min = disk::min_free_bytes(
+            var(&self.env, "MARVIN_WORKTREE_MIN_FREE_GB"),
+            disk::project_min_free_gb(Path::new(work_dir)),
+        );
+        let tree = Path::new(worktree);
+        #[allow(clippy::cast_precision_loss)]
+        let needed = if min <= 0.0 || clones(from, tree) {
+            0.0
+        } else {
+            SEEDED.iter().map(|n| size_of(&from.join(n))).sum::<u64>() as f64
+        };
+        disk::assert_room(tree, needed, min, "the tab's own graph").map_err(io::Error::other)
+    }
+
+    /// Takes away a link where the tab's graph belongs, and never what it leads
+    /// to. An error says why one had to stay: then nothing may be written there.
+    async fn unlink_shared(&self, worktree: &str) -> Result<(), &'static str> {
+        let out = Path::new(worktree).join("graphify-out");
+        let links: Vec<std::path::PathBuf> = if is_link(&out) {
+            vec![out]
+        } else {
+            let inside = fs::read_dir(&out).into_iter().flatten().flatten();
+            inside.map(|e| e.path()).filter(|p| is_link(p)).collect()
+        };
+        for link in links {
+            let path = link.to_string_lossy();
+            let tracked = ["-C", worktree, "ls-files", "--", &path];
+            match self.git(&tracked, 4000, 1024 * 1024).await {
+                None => return Err("the graph is a link, and git did not say whose it is"),
+                Some(listed) if !js::trim(&listed).is_empty() => {
+                    return Err("the graph is a link that the repository tracks");
+                }
+                Some(_) => fs::remove_file(&link)
+                    .map_err(|_| "the graph is a link that could not be removed")?,
+            }
+        }
+        Ok(())
     }
 
     async fn git(&self, args: &[&str], timeout: u64, max_buffer: usize) -> Option<String> {
@@ -286,8 +493,7 @@ impl Graph {
                     state.head = None;
                     state.fingerprint = None;
                 }
-                Some(ms) if key.starts_with("code:") => state.last_run_ms = ms,
-                Some(_) => {}
+                Some(ms) => state.last_run_ms = ms,
             }
         });
     }
@@ -448,8 +654,13 @@ impl Graph {
         options: Options<'_>,
     ) -> Refreshed {
         let key = format!("knowledge:{work_dir}");
-        let floor = interval(&self.env, "GRAPHIFY_REFRESH_MIN_INTERVAL_MS", FLOOR_MS);
+        let floor = interval(
+            &self.env,
+            "GRAPHIFY_REFRESH_MIN_INTERVAL_MS",
+            KNOWLEDGE_FLOOR_MS,
+        );
         let state = self.watched(&key);
+        let floor = refresh_interval_ms(state.last_run_ms, floor);
         if !options.force {
             if state.running {
                 return no("already running");
@@ -467,11 +678,19 @@ impl Graph {
             }
             return no("builder script not found");
         };
-        let head = self.git_head(work_dir).await.filter(|h| !h.is_empty());
-        if !options.force && head.is_some() && head == self.watched(&key).head {
-            return no("head unchanged");
+        let dir = work_dir.to_string();
+        let fingerprint = tokio::task::spawn_blocking(move || documents_fingerprint(&dir))
+            .await
+            .ok();
+        if !options.force && fingerprint.is_some() && fingerprint == self.watched(&key).fingerprint
+        {
+            return no("documents unchanged");
         }
-        self.trigger(&key, head.as_deref());
+        self.trigger(&key, None);
+        lock(&self.watched)
+            .entry(key.clone())
+            .or_default()
+            .fingerprint = fingerprint;
         let python = graphify::python(&self.graphify_bin().await);
         let graph = self.clone();
         let dir = work_dir.to_string();
@@ -483,7 +702,7 @@ impl Graph {
         Refreshed {
             triggered: true,
             reason: options.source(),
-            head,
+            head: None,
             seeded: None,
         }
     }
@@ -508,8 +727,11 @@ impl Graph {
             "GRAPHIFY_WORKTREE_REFRESH_MIN_INTERVAL_MS",
             60 * 1000,
         );
+        if let Err(why) = self.unlink_shared(&worktree).await {
+            return no(why);
+        }
         let state = self.watched(&key);
-        let had = has_graph(&worktree);
+        let had = has_own_graph(&worktree);
         if !options.force && had && js::now_ms() - state.last_trigger_at < floor {
             return no("debounced");
         }
@@ -523,14 +745,27 @@ impl Graph {
         }
         let mut seeded = false;
         if !had {
-            seeded = self
-                .seed_worktree_graph(work_dir, &worktree)
-                .await
-                .unwrap_or(false);
+            seeded = match self.seed_worktree_graph(work_dir, &worktree).await {
+                Ok(seeded) => seeded,
+                Err(why) => {
+                    if self.warn_once(&format!("seed:{worktree}")) {
+                        eprintln!("[graphify-worktree] {worktree} gets no graph of its own: {why}");
+                    }
+                    return no(&why.to_string());
+                }
+            };
             if !seeded {
                 return no("no project graph to seed from");
             }
             self.exclude_graph_out(&worktree).await;
+        } else if let Err(why) = copy_build_config(
+            &Path::new(work_dir).join("graphify-out"),
+            &Path::new(&worktree).join("graphify-out"),
+        ) {
+            // The update would take in every document.
+            return no(&format!(
+                "the graph's build settings could not be copied: {why}"
+            ));
         }
         {
             let mut watched = lock(&self.watched);

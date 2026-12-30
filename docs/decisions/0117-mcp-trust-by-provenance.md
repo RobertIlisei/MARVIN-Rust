@@ -1,84 +1,40 @@
-# ADR-0117 — An in-process MCP server is trusted by the SDK's word, not by its name
+# ADR-0117 — An MCP server is trusted for where it comes from, not for its name
 
-- **Status:** Accepted — implemented 2026-09-21
-- **Date:** 2026-09-21
-- **Related:** [ADR-0053](./0053-plugins-as-local-plugin-loader.md) (plugin MCP tools confirm by default), [ADR-0045](./0045-playwright-mcp-gated.md) (the Playwright ladder), [ADR-0089](./0089-obsidian-trust-with-a-consent-exception.md) (a trusted server can still hold a tool that confirms), [ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md) (the subagent read-only invariant), [ADR-0073](./0073-agent-sdk-0-3-upgrade.md) (the 0.3.278 addendum that surfaced the field)
+**Status:** Accepted · **Date:** 2026-09-21
 
 ## Context
 
-`mcpToolPolicy` blanket-allows MARVIN's five in-process servers —
-`marvin-graph`, `-memory`, `-backlog`, `-control`, `-obsidian` — by matching
-the tool name prefix `mcp__marvin-*__`. Everything else under `mcp__*` goes
-through a ladder: Playwright's, or `confirm` for any unknown server (ADR-0053).
-
-The name is a convention. It holds because of how MARVIN is configured today,
-not because anything guarantees it: a tool name is `mcp__<server key>__<tool>`,
-and the key is whatever the configuration that defined the server chose.
-
-Agent SDK 0.3.278 gives `canUseTool` a second field for MCP calls:
-`mcpServer: { name, source }`. `source` says where the server's definition
-came from — `sdk` for an in-process server the host registered, otherwise a
-configuration scope (`plugin`, `user`, `project`, `local`, `dynamic`,
-`managed`, …). The SDK's own documentation: *"only the host can register one,
-so a configured server of the same name never reads `sdk`. Key trust on
-`source`, not on the name or the tool-name prefix."* Verified live on a real
-turn: a call to MARVIN's graph server arrives as
-`{ name: "marvin-graph", source: "sdk" }`.
-
-**What this is not.** It does not close a hole anyone can reach today. MARVIN
-runs the SDK without `settingSources`, so no `.mcp.json` or settings-file
-server loads, and a plugin's MCP tools are namespaced `mcp__plugin_<plugin>_…`
-by the CLI, so a plugin cannot mint an `mcp__marvin-graph__` name. The value is
-that the allow no longer depends on either of those staying true.
+MARVIN's own MCP servers run inside the engine and do not ask before each call. A tool call carries only a name such as `mcp__marvin-memory__remember`. A plugin or a settings file could bring a server with the same name, and a rule that looks at the name would trust it. The `claude` program says with each permission question where a server was configured, so the gate can ask for the origin.
 
 ## Decision
 
-1. `mcpToolPolicy(name, provenance?)` keeps the blanket allow (`null`) for a
-   MARVIN-prefixed tool unless the SDK reports **a source other than `sdk`**;
-   then it returns `confirm`. `source` is an open set: an unknown value is
-   untrusted, never read as `sdk`.
-2. **Missing provenance keeps the name-based allow — deliberately not
-   fail-closed.** The main loop's calls carry the field (verified live). A
-   subagent's could not be shown to: a probe dispatching a subagent that
-   called an in-process tool never reached `canUseTool` at all, so the field's
-   presence on that path is unobserved. Subagents made 382 MARVIN-MCP calls
-   through the gate in the sidecar log (302 of them `graph_search`), and the
-   subagent invariant turns a `confirm` into a deny — failing closed would
-   have hard-denied every scout's graph tools on a guess. Every missing
-   provenance on a MARVIN name logs `gate.mcp_provenance_missing` with its
-   `agentID`, so the log will say whether the fallback is ever used; when it
-   has shown none, tighten this to fail closed.
-3. Both `canUseTool` closures pass `mcpServer` through `classifyToolCall`. A
-   refused twin logs `gate.mcp_provenance` telemetry and gets its own reason
-   string naming the reported source.
-4. Unchanged: the Playwright ladder (keyed on name — MARVIN configures that
-   server itself, and its tools confirm or deny on their own merits), the
-   plugin default of `confirm`, `obsidian_init`'s confirm, and the subagent
-   invariant, which turns any `confirm` from an `agentID` call into a deny.
+1. **Trust needs a name and an origin.** The names are `marvin-graph`, `marvin-memory`, `marvin-backlog`, `marvin-control` and `marvin-obsidian`. The origin must be `sdk`, which is how the program reports a server that its host serves itself. Then the call is `auto`.
+2. **A server with one of these names and any other origin is `confirm`.** So is one whose origin cannot be read. `gate.mcp_provenance` is recorded.
+3. **When the program does not say the origin at all, the name decides**, and `gate.mcp_provenance_missing` is recorded. Refusing would stop every MARVIN tool if the program ever left the field out.
+4. **Every other MCP server is `confirm`**, plugins included ([ADR-0053](./0053-plugins-as-local-plugin-loader.md)). The Playwright server has its own table in [ADR-0045](./0045-playwright-mcp-gated.md), and it counts only for the server that MARVIN starts: one of that name from a settings file or a plugin is `confirm` as a whole.
+5. **Trust has exceptions:**
+   - `obsidian_init` is `confirm`, because it writes outside the project ([ADR-0089](./0089-obsidian-trust-with-a-consent-exception.md));
+   - `worktree_remove` with `force` asks in `gated` and `auto`, because it discards work;
+   - a subagent may not use `schedule_wakeup`, `run_background_job`, `cancel_wakeup`, `cancel_background_job`, `worktree_create`, `worktree_merge`, `worktree_sweep`, `worktree_remove`, `remember`, `backlog_add`, `backlog_resolve`, `backlog_update` or `backlog_claim`;
+   - a control tool that the gate does not know is refused to a subagent and in a read-only turn.
+6. **`marvin-supervise` is refused in every turn this gate classifies.** These are the supervisor's tools, and a tab has no use for them ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)).
+7. **`confirm` means here what it means everywhere:** a card in `gated`, a run without a card in `auto` and `full`, and a refusal for a subagent and in a read-only turn.
+8. **Who may answer a card of an MCP tool is stricter than whether there is one.** The gate writes on the card whether the server is MARVIN's (`foreignServer`), from the origin. A server with a borrowed name counts as foreign, the Playwright name included, and so does one whose origin the program does not say. Only the user allows such a card: not the supervisor, not a mandate, not another program ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)). In a turn the supervisor touched, such a call always asks. Point 3 stays as it is for the question whether a call needs a card at all.
 
 ## Consequences
 
-- The allow rests on a fact only the host can make true instead of on a
-  naming convention plus two configuration choices.
-- If a future CLI stopped sending `mcpServer`, nothing breaks and the
-  `gate.mcp_provenance_missing` count rises — the protection degrades to what
-  it was before this ADR, visibly, rather than taking scouts down.
-- The protection is only as strong as the reported source: a spoofed name
-  that also arrived *without* provenance would still be allowed. That is the
-  gap point 2 leaves open until the log shows the field is always present.
-- The policy now has a second input. Every existing test that exercised a
-  MARVIN tool passes the provenance the live SDK sends.
+- A plugin cannot take MARVIN's trust by taking its name.
+- In `auto` and `full` a foreign server runs without a question. The origin decides about a card, and only `gated` shows one. For a subagent and in Ask and Plan turns the call is refused.
+- Without the origin field the check falls back to the name. The record shows that this happened; nothing alerts the user.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `mcpToolPolicy` keys the in-process allow on `source === "sdk"`;
-      `isTrustedMcpName` and `McpProvenance` exported from `@marvin/tools/policy`
-- [x] `classifyToolCall` takes `mcpServer`; both `canUseTool` closures pass it
-- [x] Tests: sdk source allows; seven non-sdk sources confirm; missing
-      provenance allows (main loop and subagent); a plugin-sourced MARVIN
-      name from a subagent is denied; Playwright and plugin ladders unchanged
-- [x] Live: `mcpServer` observed on a real 0.3.278 main-loop turn before the
-      gate depended on it
-- [ ] Not done: the field's presence on subagent calls — read it off
-      `gate.mcp_provenance_missing` after real sessions, then decide on
-      fail-closed
+- `rust/policy/src/policy.rs`: `mcp_tool_policy`, `is_trusted_mcp_name`, `TRUSTED_MCP_CONFIRM_EXCEPTIONS`, `marvin_tool_refusal`, `discards_work`.
+- `rust/policy/src/gate.rs`: `classify_tool_call`, the two records.
+- `rust/runner/src/gate.rs`: the origin as the program reports it, and what the card says of it (`rust/policy/src/mcp_words.rs`: `from_own_server`).
+- Tests: `rust/policy/tests/marvin_tools.rs`, `rust/policy/tests/originals.rs`, `rust/runner/tests/gate.rs`.
+
+## Alternatives not taken
+
+- Names only: any plugin can choose a name.
+- Refuse when the origin is missing: one change in the program would stop every MARVIN tool.

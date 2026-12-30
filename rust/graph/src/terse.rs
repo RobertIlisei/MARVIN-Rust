@@ -1,5 +1,5 @@
-//! Answers for a graph too large to parse here, from graphify's terse lookups
-//! (`terse-cli.ts`), each in its own short-lived process.
+//! Answers for a graph too large to parse here, from graphify's terse lookups,
+//! each in its own short-lived process.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -11,10 +11,12 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::Graph;
+use crate::callers;
 use crate::exec::{self, Kind, Run};
 use crate::graphify::MISSING_HINT;
 use crate::impact::{ExternalCaller, Impact, lines_in_order, sorted_files};
 use crate::path::relative;
+use crate::text::{self, is_test_path};
 
 pub const TERSE_TIMEOUT: Duration = Duration::from_secs(30);
 const TERSE_MAX_BUFFER: usize = 8 * 1024 * 1024;
@@ -25,6 +27,7 @@ pub const IMPACT_MAX_FILES: usize = 30;
 pub const IMPACT_MAX_SYMBOLS: usize = 80;
 pub const IMPACT_DEADLINE: Duration = Duration::from_secs(75);
 const CALLERS_PER_SYMBOL: usize = 40;
+const MENTIONS_SHOWN: usize = 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct TerseRun {
@@ -67,6 +70,17 @@ impl Graph {
                     stderr: f.out.stderr,
                 }
             }
+        }
+    }
+}
+
+impl TerseRun {
+    /// `file:name` when an ambiguous name has only one definition with a place.
+    pub fn only_definition(&self) -> Option<String> {
+        let amb = parse_ambiguity(said(self))?;
+        match located(&amb)[..] {
+            [file] => Some(format!("{file}:{}", amb.name)),
+            _ => None,
         }
     }
 }
@@ -202,6 +216,23 @@ pub struct AffectedRequest<'a> {
     pub symbol: &'a str,
     pub depth: i64,
     pub limit: usize,
+    /// Only the calls that tests make.
+    pub tests: bool,
+    /// The checkout whose text is searched, and its files.
+    pub text_root: &'a str,
+    pub text_files: &'a [String],
+}
+
+/// The candidates graphify can point to: an import of the name from elsewhere
+/// is listed as `(unknown)`.
+fn located(amb: &Ambiguity) -> Vec<&str> {
+    amb.candidates
+        .iter()
+        .filter_map(|c| c.split_whitespace().next())
+        .filter_map(|place| place.rsplit_once(':'))
+        .filter(|(_, line)| line.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(file, _)| file)
+        .collect()
 }
 
 impl Graph {
@@ -218,8 +249,16 @@ impl Graph {
             a.graph_path,
         ]
         .map(String::from);
-        let run = self.run_terse(&args, a.root).await;
+        let mut run = self.run_terse(&args, a.root).await;
         let tag = fallback_tag(a.mb, self.inproc_max_mb());
+        // One real definition and an import of its name: asked again by file.
+        if run.code == Some(3)
+            && let Some(place) = run.only_definition()
+        {
+            let mut again = args.clone();
+            again[1] = place;
+            run = self.run_terse(&again, a.root).await;
+        }
 
         if run.code == Some(3)
             && let Some(amb) = parse_ambiguity(said(&run))
@@ -254,13 +293,19 @@ impl Graph {
             return (failure_text("graphify callers", &run), true);
         }
 
-        let (rows, cross_check) = parse_callers(&run.stdout);
+        let (mut rows, cross_check) = parse_callers(&run.stdout);
+        if a.tests {
+            rows.retain(|r| is_test_path(&r.file));
+        }
+        let (beside, more) = self.beside(&a, name, &rows).await;
         if rows.is_empty() {
             let check = cross_check.map_or(String::new(), |c| format!(" ({c})"));
-            let text = format!(
-                "{tag}\nNo callers of '{name}' in the graph{check}. Either it is genuinely uncalled (dead code, an entry point, reflection) or the call is one the graph has no edge for."
-            );
-            return (text, false);
+            let first = if more {
+                format!("The graph has no callers of '{name}'{check}.")
+            } else {
+                format!("No callers of '{name}' found in the graph{check}.")
+            };
+            return (format!("{tag}\n{first}\n{beside}"), false);
         }
 
         let mut merged: Vec<(&Row, Vec<&str>, usize)> = Vec::new();
@@ -309,9 +354,65 @@ impl Graph {
             out.push(String::new());
             out.push(format!("Cross-check: {check}"));
         }
+        out.push(beside);
         out.push(String::new());
         out.push(tag);
         (out.join("\n"), false)
+    }
+}
+
+impl Graph {
+    /// The call lines of the text search that `rows` do not hold, and whether
+    /// there are any.
+    async fn beside(&self, a: &AffectedRequest<'_>, name: &str, rows: &[Row]) -> (String, bool) {
+        let name = callers::asked(name).name;
+        if !text::searchable(&name) || a.text_files.is_empty() {
+            return (
+                "The text was not searched: calls the graph has no link for are not shown.".into(),
+                false,
+            );
+        }
+        let (root, files, asked) = (a.text_root.to_string(), a.text_files.to_vec(), name.clone());
+        let scan =
+            tokio::task::spawn_blocking(move || text::search(&root, &files, &[&asked], None))
+                .await
+                .unwrap_or_default();
+        let known = rows
+            .iter()
+            .filter_map(|r| Some((r.file.as_str(), crate::doc::line_of(&r.line)?)));
+        let mut files: Vec<(&str, Vec<String>)> = Vec::new();
+        let found = scan.names.get(&name).map(|n| n.unknown_calls(known));
+        for hit in found.unwrap_or_default() {
+            if a.tests && !hit.test {
+                continue;
+            }
+            let line = format!("L{}", hit.line);
+            match files.last_mut() {
+                Some((file, lines)) if *file == hit.file => lines.push(line),
+                _ => files.push((&hit.file, vec![line])),
+            }
+        }
+        if files.is_empty() {
+            return (
+                format!(
+                    "The text search of {} source file(s) found no other call line. That does not prove there is none: a call by reflection, from a generated name or from outside this project is not seen.",
+                    scan.files
+                ),
+                false,
+            );
+        }
+        let total: usize = files.iter().map(|(_, lines)| lines.len()).sum();
+        let mut out = vec![format!(
+            "Also mentioned here — {total} call line(s) from the text search of {} source file(s), not confirmed by the graph:",
+            scan.files
+        )];
+        for (file, lines) in files.iter().take(MENTIONS_SHOWN) {
+            out.push(format!("  - {file}:{}", lines.join(",")));
+        }
+        if files.len() > MENTIONS_SHOWN {
+            out.push(format!("  … {} more file(s)", files.len() - MENTIONS_SHOWN));
+        }
+        (out.join("\n"), true)
     }
 }
 
@@ -590,6 +691,9 @@ impl Graph {
             internal_sites: internal,
             communities: Vec::new(),
             god_nodes,
+            mentioned: Vec::new(),
+            shared_names: Vec::new(),
+            searched: 0,
             fallback: Some((
                 format!(
                     "graph.json is {mb} MB, over the {} MB in-process limit; answered from graphify outline / callers / god-nodes",

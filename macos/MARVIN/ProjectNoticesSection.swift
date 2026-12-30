@@ -101,6 +101,7 @@ import SwiftUI
                 message: "Every tab in this project carries this in its next turns, and so does a tab opened later. It is information about the environment, never your consent and never a change of scope.")
             TextEditor(text: $text)
                 .font(MarvinFont.label)
+                .hidesIdleScroller()
                 .frame(height: 100)
                 .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).stroke(MarvinTheme.border, lineWidth: 1))
                 .accessibilityLabel("Notice text")

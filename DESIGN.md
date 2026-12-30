@@ -116,7 +116,7 @@ components:
 
 # Design System: MARVIN (native macOS app)
 
-> **Provenance.** The type, colour, hit-size and sheet values are the standard of ADR-0149: they live in `macos/MARVINLogic/UIStandard.swift` and tests hold them. The rest was read from the Swift sources under `macos/MARVIN/` (cited as `file:line`), so a line number can have moved. The December 2026 overhaul was checked with offscreen renders, light and dark, not by driving the app: hover, focus and VoiceOver were read from code. Open points are listed under **Observed inconsistencies** and in [the audit](docs/design/ui-audit-2026-12-27.md).
+> **Where the values come from.** The type, colour, hit-size and sheet values are the standard of [ADR-0149](docs/decisions/0149-ui-standard.md): they live in `macos/MARVINLogic/UIStandard.swift` and tests hold them. The rest describes the Swift sources under `macos/MARVIN/`.
 >
 > Hex values in the frontmatter are the *dark / light* pair from `MarvinTheme.swift` (one key per appearance, because the format holds one value per key). Component tokens use the dark values; the light counterpart is the matching `-light` color.
 
@@ -124,9 +124,9 @@ components:
 
 **Creative North Star: "The Quiet Instrument"**
 
-MARVIN's shell is a dense, flat tool that recedes so the work (code, a plan, a diff, a confirm) leads. The source states the principle itself: regions are "separated by hairline borders, not by fill contrast" (`MarvinTheme.swift:12-16`), and the palette is two close greys sampled from Antigravity/VS Code chrome (sidebar `#181818`, editor `#1F1F1F`, `MarvinTheme.swift:12-13`). An earlier, darker cut was rejected for over-separating ("very dark and weird", `MarvinTheme.swift:14-16`).
+MARVIN's shell is a dense, flat tool that recedes so the work (code, a plan, a diff, a confirm) leads. The source states the principle itself: regions are "separated by hairline borders, not by fill contrast" (`MarvinTheme.swift`), and the palette is two close greys sampled from Antigravity/VS Code chrome (sidebar `#181818`, editor `#1F1F1F`, `MarvinTheme.swift`). A darker sidebar separates too much.
 
-On top of that flat shell sit native macOS controls (system `Toggle`/`Button`/`Picker`, `.controlSize(.small)` 90 times), the system accent color, SF Pro for interface text, SF Mono for anything code-like, and SF Symbols for icons. The one hand-built control vocabulary is the left-pane set from ADR-0114 (`PaneHeader`, `PaneSectionHeader`, `paneRow`, `InlineChipStyle`, `paneIconButton`, `PaneNoticeStrip`, `PaneEmptyView`). Chrome type is small (9–12 pt); the chat transcript and editor carry the larger sizes.
+On top of that flat shell sit native macOS controls (system `Toggle`/`Button`/`Picker`), the system accent color, SF Pro for interface text, SF Mono for anything code-like, and SF Symbols for icons. The one hand-built control vocabulary is the left-pane set from ADR-0114 (`PaneHeader`, `PaneSectionHeader`, `paneRow`, `InlineChipStyle`, `paneIconButton`, `PaneNoticeStrip`, `PaneEmptyView`). Chrome type is small (11–12 pt); the chat transcript and editor carry the larger sizes.
 
 Brand commitments that constrain the look (from PRODUCT.md): the user remains overwatch, so status, confirms and review state must stay legible at a glance; the app stays native and keyboard-first; the assistant is called "marvin" in the transcript gutter.
 
@@ -148,17 +148,17 @@ values are data in `macos/MARVINLogic/UIStandard.swift` (`UIPalette`);
 - **Chrome** `background` (rail, sidebar, strips), **content** `panel` (editor, chat, viewers), **inset** `elevated` (code blocks, the composer, cards, floating panels).
 - **Hairline** `border` separates regions and is deliberately faint. A control with no fill of its own is edged with `controlBorder` (3:1 on chrome and content).
 - **Primary text** `textPrimary` (at least 7.9:1 on every surface).
-- **Secondary text** `textMuted` (at least 5.1:1 on every surface). There is no third grey for words: a third one cannot reach 4.5:1. Do not use `.secondary` or `.tertiary`, whose light values measured 3.8:1 and 1.9:1.
+- **Secondary text** `textMuted` (at least 5.1:1 on every surface). There is no third grey for words: a third one cannot reach 4.5:1. Do not use `.secondary` or `.tertiary`, whose light values are 3.8:1 and 1.9:1.
 - **Disabled** `textDisabled` for disabled controls and decorative glyphs only, never for a sentence.
 
 ### State
 `success`, `warning`, `danger`, `info`, `plan` are each at least 5.0:1 as text on every surface in both appearances, so the same token serves a word, a glyph and, at low opacity, a fill. The system `.red` / `.orange` / `.green` are not used for text (light values 1.8 to 3.6:1). Every state also has a glyph or a word; colour is never the only cue.
 
 ### Accent
-The system accent (`Color.accentColor`) is the one chromatic brand colour: the primary chip, the active rail bar, selection and focus. It is the user's choice, so it is not used for small text on a tinted row.
+The system accent (`Color.accentColor`) is the one chromatic brand colour: the primary chip, the active rail bar, selection and focus. It is the user's choice, so as words it goes through `MarvinTheme.onWash` in a chip and is `MarvinTheme.accentText` elsewhere: the same hue, lighter in the dark appearance and darker in the light one until it reads at 4.5:1 on its own wash, on every surface (`AccentFill`; the default blue becomes `#75B7FF` and `#0052AB`).
 
 ### Git, syntax and file types
-Git colours live in `GitStatusPalette` (at least 4.5:1 on every surface; the dark deleted value is `#FF8571`, was `#D95440` at 3.0:1 on a selected row). Syntax and file-type colours are their own palettes and are not tokens.
+Git colours live in `GitStatusPalette` (at least 4.5:1 on every surface). Syntax and file-type colours are their own palettes and are not tokens.
 
 ### Tints
 A semantic fill is the state colour at low opacity: 0.08 for a strip or card, 0.14 to 0.18 for a badge, 0.15 / 0.24 / 0.32 for a chip at rest, hover and press.
@@ -198,8 +198,8 @@ The pane header is 38 pt. Rows are padded 3 by 10. Transcript rows have a 56 pt
 role gutter for non-user messages.
 
 **Spacing** is `MarvinSpace`: 2, 4, 6, 8, 12, 16, 24, and 20 for a sheet's
-padding. New code takes a step from the scale; older one-off values move when
-their view is touched.
+padding. New code takes a step from the scale; a one-off value moves when its
+view is touched.
 
 **Sheets and popovers** use `SheetKit.swift`: `MarvinSheetHeader` (15 pt title,
 12 pt explanation), `MarvinSheetFooter` (note on the left; Cancel, then the
@@ -245,11 +245,10 @@ vendored Symbols theme.
 ## Components
 
 ### Buttons and chips
-- **Chip** (`InlineChipStyle`, `InlineActionChip.swift:46-121`): the one way an inline action reads as an action. Radius 5, 0.5 pt stroke, label medium 11, padding 8×4 (compact 7×3), `lineLimit(1)` and `fixedSize` so it clips rather than wraps.
-- **Roles**: `filled` (a library detail's one main button), `primary` (accent text, accent-tinted fill 0.15/0.24/0.32, at most one per group), `neutral` (inset fill, hairline stroke, primary text; hover → row-hover, pressed → row-selected), `tinted(Color)` (reserved for a decision pair whose colour is the cue, such as the confirm card's Deny / Allow; a row's Merge, Sync, Stop and Resume are `neutral`, and a row's one call to action is `primary`, 2026-10-30, critique U22). The primary of a group is the safe, common action: Merge all is primary, Prepare MR… (spends CI minutes) is neutral.
-- **Icon button** (`paneIconButton`, `PaneControls.swift:19-48`): size + 10 square, never under 22 pt, muted glyph at medium weight, radius 5, hover → row-hover, pressed → row-selected, 0.94 scale.
-- **Enable toggle** (`PaneEnableToggle`, `:59-71`): a real `Toggle` with `.switch` style and `.mini` size, used at the right edge of a Skills or Plugins row. Chosen over a tinted glyph because enabling a plugin loads MCP servers.
-- Native styles also appear throughout: `buttonStyle` `.plain` 74×, `.borderless` 36×, `.borderedProminent` 25×, `.bordered` 15×, `.link` 6×.
+- **Chip** (`InlineChipStyle`, `InlineActionChip.swift`): the one way an inline action reads as an action. Radius 5, 0.5 pt stroke, label medium 11, padding 8×4 (compact 7×3), `lineLimit(1)` and `fixedSize` so it clips rather than wraps.
+- **Roles**: `filled` (a library detail's one main button), `primary` (accent text through `onWash`, accent-tinted fill 0.15/0.24/0.32, at most one per group), `neutral` (inset fill, hairline stroke, primary text; hover → row-hover, pressed → row-selected), `tinted(Color)` (reserved for a decision pair whose colour is the cue, such as the confirm card's Deny / Allow; a row's Merge, Sync, Stop and Resume are `neutral`, and a row's one call to action is `primary`). The primary of a group is the safe, common action: Merge all is primary, Prepare MR… (spends CI minutes) is neutral.
+- **Icon button** (`paneIconButton`, `PaneControls.swift`): size + 10 square, never under 22 pt, muted glyph at medium weight, radius 5, hover → row-hover, pressed → row-selected, 0.94 scale.
+- **Enable toggle** (`PaneEnableToggle`): a real `Toggle` with `.switch` style and `.mini` size, used at the right edge of a Skills or Plugins row. Chosen over a tinted glyph because enabling a plugin loads MCP servers.
 
 ### Left-pane rows and headers
 - **Pane header** (`PaneHeader.swift`): 38 pt, optional 11 pt medium symbol, uppercase 11 semibold title, optional 11 pt muted subtitle (middle truncation), trailing actions keep their size while the title yields.
@@ -270,33 +269,34 @@ added to the layout, not to the pane.
 - **Marks** differ by shape and words, then colour: not loaded, update failed, loaded with a warning, update available (`LibraryMark`).
 
 ### Navigation
-- **Activity rail** (`LeftPane.swift:363-424`): 44 pt wide, 34 pt tall buttons, 15 pt medium SF Symbol; muted at rest, primary on hover/selected; selected shows `row-selected` fill and a 2 pt accent leading bar. A custom AppKit hit layer supplies the tooltip, because SwiftUI `.help` "never surfaced" there (comments on `ActivityBarButton` / `TooltipHitLayer` in `LeftPane.swift`; `HoverTooltip.swift`).
-- **Dividers**: `MarvinDivider` (`MarvinTheme.swift:113-117`), a `Divider()` overlaid with the hairline color so it stays orientation-aware.
+- **Activity rail** (`LeftPane.swift`): 44 pt wide, 34 pt tall buttons, 15 pt medium SF Symbol; muted at rest, primary on hover/selected; selected shows `row-selected` fill and a 2 pt accent leading bar. A custom AppKit hit layer supplies the tooltip, because SwiftUI `.help` "never surfaced" there (comments on `ActivityBarButton` / `TooltipHitLayer` in `LeftPane.swift`; `HoverTooltip.swift`).
+- **Dividers**: `MarvinDivider` (`MarvinTheme.swift`), a `Divider()` overlaid with the hairline color so it stays orientation-aware.
 
 ### Chat transcript
-- **User message**: right-aligned bubble, inset fill, 1 pt hairline stroke, radius 12, padding 12×8, tracked uppercase mono "you" label in the accent at 0.8 opacity. Neutral rather than accent-tinted because background-job reports arrive as user messages and rendered as "a large navy block" (`ChatMessageRow.swift:113-124`).
+- **User message**: right-aligned bubble, inset fill, 1 pt hairline stroke, radius 12, padding 12×8, tracked uppercase mono "you" label in the accent at 0.8 opacity. Neutral rather than accent-tinted because background-job reports arrive as user messages and would fill the chat with colour.
 - **Assistant / system / result**: no bubble; a 56 pt mono role gutter colored by role (assistant → primary, system → muted, result → muted at 0.7).
-- **Tool call block** (`ChatMessageRow.swift:338+`): radius 6 container on the inset fill with a hairline (`danger` 0.4 stroke only when the call failed), a name badge led by a kind glyph (`terminal`, `doc.text.magnifyingglass`, `pencil`, `globe`), glyph and name in the kind's tint on `tint.opacity(0.15)` (the block itself stays neutral), input/output in mono 11, errors in `danger`. Tool-kind hues are teal (execute), blue (read), indigo (write) and purple (web); `other` stays neutral grey. Light and dark use per-scheme hexes (light 0B6B7D / 0A4FB8 / 4338B8 / 7B2FB0; dark 4FC9DD / 6AAEFF / A3A1F9 / CB94F4), each ≥ 4.5:1 for the label on its 0.15 fill. Never green, orange or red, which are left to the outcome (Outcome Color Rule; critique U10, 2026-10-30, tint restored 2026-10-31).
-- **Confirm card** (`ConfirmSheet.swift:390+`): in the tray above the input (ADR-0112), shield glyph in `warning` (`plan` for plan approval), mono tool badge on a tint of it, `Deny` (small) and `Allow` (small, `.borderedProminent`).
+- **Tool call block** (`ChatMessageRow.swift`): radius 6 container on the inset fill with a hairline (`danger` 0.4 stroke only when the call failed), a name badge led by a kind glyph (`terminal`, `doc.text.magnifyingglass`, `pencil`, `globe`), glyph and name in the kind's tint on `tint.opacity(0.15)` (the block itself stays neutral), input/output in mono 11, errors in `danger`. Tool-kind hues are teal (execute), blue (read), indigo (write) and purple (web); `other` stays neutral grey. Light and dark use per-scheme hexes (light 0B6B7D / 0A4FB8 / 4338B8 / 7B2FB0; dark 4FC9DD / 6AAEFF / A3A1F9 / CB94F4), each ≥ 4.5:1 for the label on its 0.15 fill. Never green, orange or red, which are left to the outcome (Outcome Color Rule).
+- **Confirm card** (`ConfirmSheet.swift`): in the tray above the input (ADR-0112), shield glyph in `warning` (`plan` for plan approval), mono tool badge on a tint of it, `Deny` (small) and `Allow` (small, `.borderedProminent`).
+- **Exact act** (`ExactAct.swift`): the one box for a text the user says yes to. Parts with a muted title, mono for code; hidden characters as bold marks on a `warning` tint at 0.28 with `textPrimary`, folds in muted italic; "… 40 more lines" where it is cut, one *Show All* link. While it is cut, *Read All of It First…* stands in the consent button's place. No `.textSelection`; Copy is in the menu. The git confirm sheet lists its files in it, one whole path a line.
 
-### Chat pane chrome, composer and row actions (critique P2 pass, 2026-10-30)
-- **Two bars above the transcript, not three** (U8): the tab strip, then one header holding project, tree chip, the posture pill and history. When the pane is too narrow for all four, the pill drops to a second line of the same bar (`ViewThatFits`); there is no separate posture bar or divider.
-- **The composer's send row** (U11): mode, effort, advisor effort, paperclip, then the turn's state, then Stop and Send or Queue. State text yields first (`layoutPriority(-1)`); Stop All is an icon (it is the rarer, wider act); the attachments strip takes no height until something is attached. A borderless `Menu` draws an icon plus its FIRST `Text` only, so a menu label carries one `Text`.
-- **A row offers two actions and a "…"** (U13, U14): Backlog rows keep Promote to plan and Done, with Details, Export to issue and Dismiss in the menu, so Done and Dismiss are never adjacent. Severity is a glyph, a colour and a word.
+### Chat pane chrome, composer and row actions
+- **Two bars above the transcript, not three**: the tab strip, then one header holding project, tree chip, the posture pill and history. When the pane is too narrow for all four, the pill drops to a second line of the same bar (`ViewThatFits`); there is no separate posture bar or divider.
+- **The composer's send row**: mode, effort, advisor effort, paperclip, then the turn's state, then Stop and Send or Queue. State text yields first (`layoutPriority(-1)`); Stop All is an icon (it is the rarer, wider act); the attachments strip takes no height until something is attached. A borderless `Menu` draws an icon plus its FIRST `Text` only, so a menu label carries one `Text`.
+- **A row offers two actions and a "…"**: Backlog rows keep Promote to plan and Done, with Details, Export to issue and Dismiss in the menu, so Done and Dismiss are never adjacent. Severity is a glyph, a colour and a word.
 
-### Empty states, the plan strip and the file header (critique P2 pass, 2026-10-30)
-- **An empty state names its way out** (U18): "No project open" carries an "Open Project…" chip in every pane (`PaneEmptyState.offersOpenProject`, set by `noProject`; ⌘O is the same command). Other empty states stay chip-less unless the pane passes an action.
-- **The plan strip says what it counts** (U20): "0 of 3 steps", because the count is of top-level steps and the ticks beneath are sub-tasks. A finished step is dimmed, not struck through (the tick already says done); the step in progress is the one at full weight.
-- **A file's header shows its path relative to the project** (U21), with the absolute path in the tooltip.
-- **Resize grips can be stepped** (audit C16): the composer's and the plan strip's grips are VoiceOver-adjustable (24 pt a step). Other pointer-only grips are listed in the critique report as not done.
+### Empty states, the plan strip and the file header
+- **An empty state names its way out**: "No project open" carries an "Open Project…" chip in every pane (`PaneEmptyState.offersOpenProject`, set by `noProject`; ⌘O is the same command). Other empty states stay chip-less unless the pane passes an action.
+- **The plan strip says what it counts**: "0 of 3 steps", because the count is of top-level steps and the ticks beneath are sub-tasks. A finished step is dimmed, not struck through (the tick already says done); the step in progress is the one at full weight.
+- **A file's header shows its path relative to the project**, with the absolute path in the tooltip.
+- **Resize grips can be stepped**: the composer's and the plan strip's grips are VoiceOver-adjustable (24 pt a step).
 
 ### Diff rows
-- **One vocabulary for both diff surfaces** (`DiffRows.swift`, critique U16, 2026-10-30): the Source Control diff sheet and Review Changes draw a line with the same `DiffLineRow`: a wash of the adaptive git colour (`GitDecorationColor` at 0.14) behind **primary** text, a +/− sign in the git colour, an optional 40 pt number gutter, SF Mono 12, long lines wrapping. The text is never tinted, so contrast does not depend on a hue; the sign carries the meaning without colour. Hunk bars are `DiffHunkBar` (`@@` header in 11 pt mono on chrome, actions optional). The sheet parses `git diff` text with `UnifiedDiff` (MARVINLogic), replaces git's `diff --git` / `index` / `---` / `+++` lines with one summary strip (new / deleted / renamed / mode, +N −M), and falls back to the raw text, with a line saying so, when the text is not one file's diff.
-- **Accept and Reject do not weigh the same** (critique U17): Reject restores the baseline on disk, Accept only stops a change counting as pending. Review-wide and file-level: Accept is bordered-prominent, Reject plain and one gap away. Per hunk: Accept bordered, Reject borderless secondary.
+- **One vocabulary for both diff surfaces** (`DiffRows.swift`): the Source Control diff sheet and Review Changes draw a line with the same `DiffLineRow`: a wash of the adaptive git colour (`GitDecorationColor` at 0.14) behind **primary** text, a +/− sign in the git colour, an optional 40 pt number gutter, SF Mono 12, long lines wrapping. The text is never tinted, so contrast does not depend on a hue; the sign carries the meaning without colour. Hunk bars are `DiffHunkBar` (`@@` header in 11 pt mono on chrome, actions optional). The sheet parses `git diff` text with `UnifiedDiff` (MARVINLogic), replaces git's `diff --git` / `index` / `---` / `+++` lines with one summary strip (new / deleted / renamed / mode, +N −M), and falls back to the raw text, with a line saying so, when the text is not one file's diff.
+- **Accept and Reject do not weigh the same**: Reject restores the baseline on disk, Accept only stops a change counting as pending. Review-wide and file-level: Accept is bordered-prominent, Reject plain and one gap away. Per hunk: Accept bordered, Reject borderless secondary.
 
 ### Editor and markdown
-- Editable STTextView with a line-number ruler and tree-sitter highlighting (`FileViewerView.swift:341+`), SF Mono 12; inline hex-color swatches drawn as an attribute, not inserted text (`ColorSwatchAttachment.swift:12-20`); diagnostics underline in a dotted line using the git deleted/modified RGB (`FileViewerView.swift:876-877`).
-- `MarkdownView` renders prose through `NSTextView` (`RichText`), tables, code blocks and quotes; heading sizes are relative to the body size (`MarkdownView.swift:246-249`).
+- Editable STTextView with a line-number ruler and tree-sitter highlighting (`FileViewerView.swift`), SF Mono 12; inline hex-color swatches drawn as an attribute, not inserted text (`ColorSwatchAttachment.swift`); diagnostics underline in a dotted line using the git deleted/modified RGB (`FileViewerView.swift`).
+- `MarkdownView` renders prose through `NSTextView` (`RichText`), tables, code blocks and quotes; heading sizes are relative to the body size (`MarkdownView.swift`).
 
 ## Do's and Don'ts
 
@@ -308,23 +308,55 @@ added to the layout, not to the pane.
 - **Do** give every status color a glyph, and keep at most one accent-filled chip per group.
 - **Do** keep a pane's intrinsic width at zero (`minWidth: 0`, `Spacer(minLength: 0)`, clip) because all seven panes stay mounted.
 - **Do** honor Reduce Motion by dropping scale effects (already done in chip and icon button).
-- **Do** give a neutral chip its own stroke and not the hairline: the hairline is 1.25:1, so it was the only cue that the chip is a button and could not carry it. The stroke is `controlBorder`, and `textMuted` under Increase Contrast (`InlineActionChip.swift`, audit L15).
-- **Do** mark an editor-gutter change by shape as well as hue: added is a solid 3 pt strip, modified is the same strip hatched 2 pt on / 2 pt off, removed is a triangular pip (`DiffGutterBar.swift`, audit K6, 2026-10-30). A status colour that reaches high pressure also gets a glyph: `ctx` swaps its gauge for a warning triangle at high and critical (`ContextBand.needsWarningGlyph`, audit W8).
-- **Do** keep Return off a confirm: a tool confirm's Allow is ⌘⏎ and Deny is one click, so a stray Return never consents (ADR-0112 amendment, audit C8/C9, 2026-10-30).
+- **Do** give a neutral chip its own stroke and not the hairline: the hairline is 1.25:1 and cannot show that the chip is a button. The stroke is `controlBorder`, and `textMuted` under Increase Contrast (`InlineActionChip.swift`).
+- **Do** mark an editor-gutter change by shape as well as hue: added is a solid 3 pt strip, modified is the same strip hatched 2 pt on / 2 pt off, removed is a triangular pip (`DiffGutterBar.swift`). A status colour that reaches high pressure also gets a glyph: `ctx` swaps its gauge for a warning triangle at high and critical (`ContextBand.needsWarningGlyph`).
+- **Do** keep Return off a confirm: a tool confirm's Allow is ⌘⏎ and Deny is one click, so a stray Return never consents (ADR-0112).
+- **Do** draw every act a button allows with `ExactAct`, and hold the button while any of it is cut (`docs/design/supervisor-screens.md`, "The rule for a yes"). No `lineLimit` or truncation on it.
 - **Do** set machine-flavored text (tool names, paths, counts) in SF Mono.
 
 ### Don't:
-- **Don't** make a primary action look like text: a plain tinted button strips every control cue (`InlineActionChip.swift:4-10`).
-- **Don't** add a height transition inside a pane slot, or `.textSelection` on a `ScrollView`-rooted left-pane view: both have crashed or oscillated layout (`PaneNoticeStrip.swift:11-16`, ADR-0062).
-- **Don't** make a pane header `.focusable()`: macOS draws a focus ring around the whole pane (`PaneHeader.swift:18-19`).
-- **Don't** tint the user bubble with the accent: injected background-job reports are user messages (`ChatMessageRow.swift:113-116`).
-- **Don't** use a bare `Spacer()` in a header row; it contributes intrinsic width (`PaneHeader.swift:14-16`).
+- **Don't** make a primary action look like text: a plain tinted button strips every control cue (`InlineActionChip.swift`).
+- **Don't** add a height transition inside a pane slot, or `.textSelection` on a `ScrollView`-rooted left-pane view: both have crashed or oscillated layout (`PaneNoticeStrip.swift`, ADR-0062).
+- **Don't** make a pane header `.focusable()`: macOS draws a focus ring around the whole pane (`PaneHeader.swift`).
+- **Don't** tint the user bubble with the accent: injected background-job reports are user messages (`ChatMessageRow.swift`).
+- **Don't** use a bare `Spacer()` in a header row; it contributes intrinsic width (`PaneHeader.swift`).
 - **Don't** introduce shadows or materials without a reason; shadows belong to floating panels only.
 - **Don't** set words in `.secondary`, `.tertiary`, `.caption` or a system state colour. Mark a real exception with `// ui-standard:allow <reason>` on the line (for example a native `List` row whose selection recolours `.secondary`).
 - **Don't** ship an icon-only button without both `.help` and `.accessibilityLabel`.
+- **Don't** show an error as a raw dump. Say what happened and how to recover, in one sentence (`ErrorText.plain`), with Retry where a retry can help.
+- **Don't** set an explanation of danger or consent in monospace. It is prose.
+
+## Words
+
+Title Case for buttons and menu items, sentence case for everything else. One
+act has one name everywhere:
+
+| Use | For |
+|---|---|
+| Retry | Doing a failed thing again |
+| Refresh | Reading the same thing again |
+| Reload from Disk | Replacing the editor's text with the file's |
+| Discard Branch… | Dropping a tab's branch and work |
+| Open Diff | Showing a change |
+| Show Log | Showing a log |
+| Clear Filters | Removing every filter |
+| Disable Supervisor… | Ending the supervisor for a project |
+| Stop | Ending a turn |
+| Kill | Ending a process |
+
+## Unsaved text
+
+Text a person typed is never dropped without asking.
+
+- Buffers live at app scope (`FileViewerModel.shared`), not in a view, so closing a pane cannot lose them. What happens to them is decided in `MARVINLogic` (`UnsavedText.swift`, `EditorBuffer.swift`), where it is tested.
+- Quitting, switching the project and Close All ask once: Save All, Cancel, Discard Changes.
+- Renaming a file takes its unsaved text along. Moving a file to the Trash keeps its tab when it has unsaved text.
+- A file that was deleted on disk is written back only from the button that says so, and never over a file that exists again.
+- A crash, a forced quit or a kill is not covered.
 
 ## Known gaps
 
-The ranked list is [`docs/design/ui-audit-2026-12-27.md`](docs/design/ui-audit-2026-12-27.md);
-every surface is listed in [`docs/design/screen-inventory.md`](docs/design/screen-inventory.md).
+- Hover, focus rings and VoiceOver need a check in the running app; the snapshot harness cannot show them.
+
+Every surface is listed in [`docs/design/screen-inventory.md`](docs/design/screen-inventory.md).
 Per-pane structure is [`docs/design/pane-standard.md`](docs/design/pane-standard.md).

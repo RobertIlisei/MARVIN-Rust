@@ -1,8 +1,7 @@
 //! `marvin-bench`: runs scenarios on two engines and compares what they left.
 //!
-//!   marvin-bench prepare                 copy the built original into the fixture
 //!   marvin-bench run <n|group|all>       each scenario on two engines, then compare
-//!       --engine <spec.json>             the first engine (default: the original)
+//!       --engine <spec.json>             the first engine (default: the one built here)
 //!       --against <spec.json>            the second (default: the first again)
 //!       --part 2/3                       the second third of the list
 //!       --show <folder>                  write both observations there
@@ -61,10 +60,10 @@ impl Options {
     }
 }
 
-fn engines(fixture: &Fixture, options: &Options) -> Result<(Engine, Engine), String> {
+fn engines(options: &Options) -> Result<(Engine, Engine), String> {
     let first = match options.get("engine") {
         Some(path) => Engine::from_file(Path::new(path))?,
-        None => Engine::original(fixture)?,
+        None => Engine::built()?,
     };
     let second = match options.get("against") {
         Some(path) => Engine::from_file(Path::new(path))?,
@@ -114,7 +113,7 @@ async fn run_all(fixture: &Fixture, options: &Options) -> Result<bool, String> {
     if chosen.is_empty() {
         return Err(format!("no scenario matches {what}"));
     }
-    let (first, second) = engines(fixture, options)?;
+    let (first, second) = engines(options)?;
     let mut table = Vec::new();
     let mut good = true;
     let all = Instant::now();
@@ -126,15 +125,10 @@ async fn run_all(fixture: &Fixture, options: &Options) -> Result<bool, String> {
             match twice(fixture, scenario, &first, &second, options).await {
                 Ok(None) => ("equal", String::new()),
                 Ok(Some(detail)) => ("DIFF", detail),
-                Err(detail) => match scenario.known_fail() {
-                    Some(why) if detail.contains("expected") => {
-                        ("KNOWN", format!("fails as known: {why}"))
-                    }
-                    _ => ("ERROR", detail),
-                },
+                Err(detail) => ("ERROR", detail),
             }
         };
-        good &= matches!(verdict, "equal" | "SKIP" | "KNOWN");
+        good &= matches!(verdict, "equal" | "SKIP");
         let row = format!(
             "{:>3}  {:<36} {verdict:<6} {:>5.1} s",
             scenario.id(),
@@ -151,13 +145,12 @@ async fn run_all(fixture: &Fixture, options: &Options) -> Result<bool, String> {
     }
     let count = |v: &str| table.iter().filter(|t| t.0 == v).count();
     println!(
-        "\n{} scenarios, {} equal, {} different, {} failed, {} skipped, {} known failures, {:.0} s ({} against {})",
+        "\n{} scenarios, {} equal, {} different, {} failed, {} skipped, {:.0} s ({} against {})",
         table.len(),
         count("equal"),
         count("DIFF"),
         count("ERROR"),
         count("SKIP"),
-        count("KNOWN"),
         all.elapsed().as_secs_f32(),
         first.name,
         second.name
@@ -192,19 +185,9 @@ async fn twice(
 async fn command(options: Options) -> Result<bool, String> {
     let fixture = Fixture::new()?;
     match options.positional.first().map(String::as_str) {
-        Some("prepare") => {
-            let repo = std::env::var("MARVIN_BENCH_ORIGINAL").map_or_else(
-                |_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-                PathBuf::from,
-            );
-            let repo = repo.canonicalize().map_err(|e| e.to_string())?;
-            engine::prepare(&fixture, &repo)?;
-            println!("the original is ready in {}", fixture.root.display());
-            Ok(true)
-        }
         Some("run") => run_all(&fixture, &options).await,
         Some("faults") => {
-            let (first, _) = engines(&fixture, &options)?;
+            let (first, _) = engines(&options)?;
             faults::prove(&fixture, &scenario::all(&folder())?, &first).await
         }
         Some("list") => {
@@ -220,7 +203,7 @@ async fn command(options: Options) -> Result<bool, String> {
             Ok(true)
         }
         Some("clean") => fixture.remove().map(|()| true),
-        _ => Err("use: prepare | run <what> | faults | list | clean".into()),
+        _ => Err("use: run <what> | faults | list | clean".into()),
     }
 }
 

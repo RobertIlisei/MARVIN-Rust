@@ -41,7 +41,11 @@ enum LayoutOscillationProbe {
 
     private static var tracks: [String: Track] = [:]
 
+    /// Hears every size as it is reported (`LiveCheckPace`).
+    static var watch: ((String, CGSize) -> Void)?
+
     static func record(_ label: String, size: CGSize) {
+        watch?(label, size)
         let now = Date().timeIntervalSinceReferenceDate
         var t = tracks[label] ?? Track()
         if now < t.mutedUntil { return }

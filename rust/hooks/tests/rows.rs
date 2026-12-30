@@ -56,7 +56,8 @@ async fn a_row_decides_tier_state_and_message() {
     ));
     let mut ctx = p.ctx();
     let said = p.read(&mut ctx, "src/a.ts").await;
-    assert_eq!(said.deny.as_deref(), Some("Ask the graph first. Always."));
+    let deny = said.deny.unwrap();
+    assert!(deny.starts_with("Ask the graph first. Always.\n"), "{deny}");
 }
 
 #[tokio::test]
@@ -103,20 +104,6 @@ async fn an_exact_re_run_of_a_failed_command_is_told_once() {
     assert!(retry(&first) && first.context.unwrap().contains("already failed once"));
     assert!(!retry(&p.bash(&mut ctx, "npm test").await));
     assert!(!retry(&p.bash(&mut ctx, "npm run other").await));
-}
-
-#[tokio::test]
-async fn a_refusal_counts_as_a_failure() {
-    let p = Project::new();
-    p.repo();
-    p.write(".env", "x\n");
-    p.git(&["add", "-A"]);
-    let mut ctx = p.ctx();
-    let command = "git commit -m x";
-    let first = p.bash(&mut ctx, command).await.deny.unwrap();
-    let second = p.bash(&mut ctx, command).await.deny.unwrap();
-    assert!(second.starts_with("[command retry — advisory]"), "{second}");
-    assert!(second.ends_with(&first));
 }
 
 #[test]

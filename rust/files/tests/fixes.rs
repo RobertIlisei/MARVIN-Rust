@@ -398,3 +398,35 @@ fn the_registry_is_replaced_in_one_step_and_a_dead_lock_is_taken_over() {
     names.sort();
     assert_eq!(names, ["active-project.json", "projects.json"]);
 }
+
+/// ADR-0012: the screens show the change itself, and no program which the
+/// repository names runs for it.
+#[tokio::test]
+async fn a_look_at_the_changes_runs_no_program_of_the_repository() {
+    let r = repo();
+    let ran = Path::new(&r.root).join(".git/ran");
+    let program = put(
+        &r.root,
+        ".git/program",
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", ran.display()),
+    );
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, mode).unwrap();
+    put(&r.root, ".git/info/attributes", "* filter=f diff=d\n");
+    for name in ["filter.f.clean", "diff.d.textconv", "diff.external"] {
+        r.git(&["config", name, &program]);
+    }
+    r.change();
+    let query = |mode: &str| r.query(&format!("&path=ab&mode={mode}"));
+    for mode in ["working", "head"] {
+        let diff = body(&routes::diff(r.env.arc(), query(mode)).await);
+        assert!(
+            diff["diff"].as_str().unwrap().contains("\n-a0\n+a1\n"),
+            "{diff}"
+        );
+    }
+    let status = body(&routes::status(r.env.arc(), r.query(""), None).await);
+    assert!(status.to_string().contains("\"ab\""), "{status}");
+    routes::log(r.env.arc(), r.query("&path=ab")).await;
+    assert!(!ran.exists());
+}

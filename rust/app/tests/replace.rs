@@ -21,9 +21,9 @@ const SHARED: [&str; 6] = [
     "/api/skills/park",
     "/api/skills/scaffold",
     "/api/skills/add",
-    "/api/skills/update",
+    "/api/library/apply",
     "/api/plugins/install",
-    "/api/plugins/update",
+    "/api/library/source",
 ];
 
 struct World {
@@ -303,7 +303,7 @@ async fn a_turn_in_the_bundle_gets_the_adopted_skills() {
 
 /// What the script puts beside the engine, read from the script itself.
 fn lay_out(resources: &Path, repo: &Path) -> PathBuf {
-    let script = std::fs::read_to_string(repo.join("scripts/bundle-sidecar.sh")).unwrap();
+    let script = std::fs::read_to_string(repo.join("scripts/build-rust-app.sh")).unwrap();
     let skills = script
         .lines()
         .find_map(|l| l.strip_prefix("for skill in ")?.strip_suffix("; do"))

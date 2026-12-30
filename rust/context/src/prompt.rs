@@ -10,7 +10,7 @@ use marvin_notes::backlog::derive::derive_backlog_from_git;
 use marvin_practice::Rules;
 use marvin_settings::{Ctx, skills};
 
-use crate::personality::{Personality, system_prompt};
+use crate::personality::{Personality, system_prompt_without};
 use crate::project::{ContextOptions, project_context};
 
 pub struct PromptInput<'a> {
@@ -26,7 +26,10 @@ pub struct PromptInput<'a> {
 pub async fn append_system_prompt(settings: &Ctx<'_>, input: PromptInput<'_>) -> String {
     let work_dir = input.work_dir;
     let data = settings.data_dir;
-    let mut parts = vec![system_prompt(input.personality)];
+    let rules = Rules::new(data);
+    let project = slugify_work_dir(work_dir);
+    let off: Vec<String> = rules.off(&project).into_iter().map(Into::into).collect();
+    let mut parts = vec![system_prompt_without(input.personality, &off)];
     if !input.skip_project_context {
         // The backlog listed below must not name work that git shows as done.
         let (dir, folder) = (DataDir(data.to_path_buf()), work_dir.to_string());
@@ -37,11 +40,12 @@ pub async fn append_system_prompt(settings: &Ctx<'_>, input: PromptInput<'_>) ->
         let options = ContextOptions {
             first_message: true,
             env: input.env,
+            off,
         };
         parts.push(project_context(Path::new(work_dir), options).await.text);
     }
     parts.push(skills::active_block(settings, Path::new(work_dir)));
-    parts.push(Rules::new(data).prompt_block(&slugify_work_dir(work_dir)));
+    parts.push(rules.prompt_block(&project));
     parts.retain(|p| !p.is_empty());
     parts.join("\n\n")
 }

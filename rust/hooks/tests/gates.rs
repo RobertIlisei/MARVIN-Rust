@@ -190,6 +190,17 @@ async fn usage_is_counted_and_paths_are_lifted() {
     assert_eq!(pointers, ["apps/web/src/a.tsx", "sidecar/src/app/route.ts"]);
 }
 
+/// The search the engine makes before a turn names files with a line: they are
+/// pointers like those of a call the model makes.
+#[tokio::test]
+async fn an_answer_the_engine_gave_counts_as_a_pointer() {
+    let p = project();
+    let mut ctx = p.ctx();
+    let answer = json!("- **parse()** \u{2014} `src/feature/big.ts:L12` (3 edges)");
+    marvin_hooks::note_graph_answer(&mut ctx, "mcp__marvin-graph__graph_search", &answer);
+    assert!(ctx.graph_pointers.contains("src/feature/big.ts"));
+}
+
 async fn rewritten(p: &Project, command: &str) -> Option<String> {
     let said = p.bash(&mut p.ctx(), command).await;
     let h = &said.output["hookSpecificOutput"];
@@ -423,12 +434,9 @@ async fn a_failed_command_run_again_is_remarked_once() {
         None
     );
 
-    // A refusal counts as a failure: the same command again says so first.
+    // A refused command did not run, so it did not fail.
     let first = p.bash(&mut ctx, "rg -l Foo").await.deny.unwrap();
-    assert!(!first.contains("already failed once"));
-    let second = p.bash(&mut ctx, "rg -l Foo").await.deny.unwrap();
-    assert!(second.starts_with("[command retry"), "{second}");
-    assert!(second.ends_with(&first), "{second}");
+    assert_eq!(p.bash(&mut ctx, "rg -l Foo").await.deny.unwrap(), first);
 }
 
 /// `hook-decisions.test.ts`: a changed input is dropped when one hook answers

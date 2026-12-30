@@ -1,17 +1,15 @@
 # Health checks
 
-One endpoint: `GET /api/health`. A snapshot of whether MARVIN can take a turn,
-which version is serving, and how full the engine's memory is.
-
-The sidecar listens on `127.0.0.1:3030` only.
+One endpoint: `GET /api/health`. A snapshot of whether MARVIN can take a turn
+and which version is serving. The engine listens on this Mac only.
 
 ```bash
-curl -s http://localhost:3030/api/health | jq .
+curl -s http://127.0.0.1:3030/api/health | jq .
 ```
 
 ## Response
 
-```ts
+```
 {
   ok: boolean;
   auth: {
@@ -21,35 +19,33 @@ curl -s http://localhost:3030/api/health | jq .
     error: string | null;
   };
   claudeBinary: string | null;
-  binaryNote: string | null; // set when no `claude` command is installed
+  binaryNote: string | null; // set when the engine found no `claude` program
   model: string;          // used when a turn picks no model
   modelIsLive: boolean;   // true when `model` came from the live model list
   dataDir: string;
-  version: string | null; // app version that started this sidecar
+  version: string | null; // version of the app that started the engine
   memory: {
-    heapUsedMb: number;
-    heapLimitMb: number;
-    share: number;        // heapUsed / heapLimit
-    level: "ok" | "warn" | "high" | "critical";
-    rssMb: number;
+    rssMb: number;        // memory the engine holds
     uptimeMin: number;
+    level: "ok";          // always; see below
+    heapUsedMb: 0;
+    heapLimitMb: 0;
+    share: 0;
     levelSince: string;
   };
 }
 ```
 
-`ok` is true when a credential was found (`auth.mode` is not `none`). An
-installed `claude` command is optional: chat uses the CLI bundled with MARVIN,
-and only drafting a commit message needs an installed one.
+`ok` is true when a credential was found (`auth.mode` is not `none`).
 
+- `claudeBinary` is the `claude` program inside the app. An engine started on its
+  own looks for an installed one instead, or takes `MARVIN_CLAUDE_BIN`.
 - `model` is the `MARVIN_MODEL` override, or else the newest Opus in the live
   model list, or else a built-in fallback. A live turn can use a different model:
   each tab picks its own.
-- `version` is `null` for a sidecar that the app did not start.
-- `memory.level` is `warn` from 60 % of the heap limit, `high` from 75 %,
-  `critical` from 90 %.
-
-That installed binary can be overridden with `MARVIN_CLAUDE_BIN`.
+- `version` is `null` for an engine that the app did not start.
+- `memory.rssMb` is the figure to read. The engine has no heap limit, so the heap
+  fields are always `0` and `level` is always `ok`.
 
 ## What it does not check
 
@@ -61,7 +57,7 @@ That installed binary can be overridden with `MARVIN_CLAUDE_BIN`.
 
 ## The engine stopping
 
-If the sidecar process stops on its own, the app restarts it, up to 8 attempts
+If the engine stops on its own, the app restarts it, up to 8 attempts
 with growing delays. While it restarts, the health endpoint does not answer.
 See [Troubleshooting](../guides/troubleshooting.md#engine-restarting-or-engine-stopped).
 

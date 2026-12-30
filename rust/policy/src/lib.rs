@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 mod env;
+mod git_index;
 mod js;
 mod posix;
 
@@ -22,6 +23,7 @@ pub mod gate;
 pub mod git_write_confirm_registry;
 pub mod git_write_policy;
 pub mod lanes;
+pub mod mcp_words;
 pub mod metered_ci;
 pub mod parse_porcelain_v2;
 pub mod paths;
@@ -36,6 +38,7 @@ pub mod shell_commands;
 pub mod shell_words;
 pub mod shell_writes;
 pub mod supervisor_boundary;
+pub mod taken_in;
 pub mod vcs_command;
 pub mod work;
 

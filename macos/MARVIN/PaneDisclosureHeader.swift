@@ -55,7 +55,7 @@ import SwiftUI
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(tint.opacity(0.18)))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(MarvinTheme.onWash(tint))
                     Spacer(minLength: 0)
                 }
                 .frame(minHeight: 24)

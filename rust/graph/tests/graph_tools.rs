@@ -1,5 +1,5 @@
-//! `graph-cycles.test.ts`, `graph-lookup.test.ts`,
-//! `graph-query-errors.test.ts` and `deferred-tools.test.ts`.
+//! What the graph tools pass to graphify, what they make of its answers, and
+//! which tools there are.
 
 mod common;
 
@@ -43,7 +43,7 @@ async fn cycles_are_gated_on_the_version() {
     ] {
         let mut p = project();
         p.versioned_graphify(version, "echo x");
-        let r = p.call("graph_cycles", json!({})).await;
+        let r = p.call("graph_summary", json!({"show": "cycles"})).await;
         assert_eq!(
             r.text.contains("needs graphify 0.9.123"),
             refused,
@@ -75,7 +75,9 @@ fn bounds_a_huge_cycle_list() {
 async fn graph_cycles_runs_the_command() {
     let mut p = project();
     let log = p.versioned_graphify("0.9.131", &format!("cat <<'EOF'\n{RAW}\nEOF"));
-    let r = p.call("graph_cycles", json!({"limit": 3})).await;
+    let r = p
+        .call("graph_summary", json!({"show": "cycles", "limit": 3}))
+        .await;
     assert!(!r.is_error);
     assert!(r.text.contains("Import cycles (3 found)"));
     assert!(logged(&log).starts_with("cycles --top 3 --graph "));
@@ -86,7 +88,7 @@ async fn graph_cycles_runs_the_command() {
 async fn graph_cycles_on_an_old_graphify_does_not_run() {
     let mut p = project();
     let log = p.versioned_graphify("0.9.100", "echo should-not-run");
-    let r = p.call("graph_cycles", json!({})).await;
+    let r = p.call("graph_summary", json!({"show": "cycles"})).await;
     assert!(r.is_error && r.text.contains("needs graphify 0.9.123"));
     assert_eq!(logged(&log), "");
 }
@@ -96,50 +98,28 @@ async fn graph_cycles_is_code_only() {
     let mut p = project();
     p.versioned_graphify("0.9.131", "echo x");
     assert!(
-        p.call("graph_cycles", json!({"scope": "knowledge"}))
-            .await
-            .is_error
+        p.call(
+            "graph_summary",
+            json!({"show": "cycles", "scope": "knowledge"})
+        )
+        .await
+        .is_error
     );
 }
 
-/// Kind, target, second target, depth, and the arguments before `--graph`.
-type Case<'a> = (
-    &'a str,
-    &'a str,
-    Option<&'a str>,
-    Option<i64>,
-    &'a [&'a str],
-);
-
 #[test]
 fn builds_lookup_arguments() {
-    let cases: [Case; 8] = [
-        ("def", "foo", None, None, &["def", "foo"]),
-        ("callers", "foo", None, None, &["callers", "foo"]),
-        (
-            "callers",
-            "foo",
-            None,
-            Some(2),
-            &["callers", "foo", "--depth", "2"],
-        ),
-        ("callees", "Class.m", None, None, &["callees", "Class.m"]),
-        ("chain", "a", Some("b"), None, &["chain", "a", "b"]),
-        (
-            "importers",
-            "src/x.ts",
-            None,
-            None,
-            &["importers", "src/x.ts"],
-        ),
-        ("tests", "foo", None, None, &["tests", "foo"]),
-        ("outline", "src/x.ts", None, None, &["outline", "src/x.ts"]),
-    ];
-    for (kind, target, target2, depth, head) in cases {
-        let mut want = owned(head);
+    for (kind, target, target2, head) in [
+        ("def", "foo", None, vec!["def", "foo"]),
+        ("callees", "Class.m", None, vec!["callees", "Class.m"]),
+        ("chain", "a", Some("b"), vec!["chain", "a", "b"]),
+        ("importers", "src/x.ts", None, vec!["importers", "src/x.ts"]),
+        ("outline", "src/x.ts", None, vec!["outline", "src/x.ts"]),
+    ] {
+        let mut want = owned(&head);
         want.extend(owned(&["--graph", "G"]));
         assert_eq!(
-            lookup_args(kind, target, target2, depth, "G").ok(),
+            lookup_args(kind, target, target2, "G").ok(),
             Some(want),
             "{kind}"
         );
@@ -148,17 +128,13 @@ fn builds_lookup_arguments() {
 
 #[test]
 fn refuses_a_target_that_reads_as_an_option() {
-    assert!(lookup_args("def", "--graph", None, None, "G").is_err());
-    assert!(lookup_args("chain", "a", Some("-x"), None, "G").is_err());
+    assert!(lookup_args("def", "--graph", None, "G").is_err());
+    assert!(lookup_args("chain", "a", Some("-x"), "G").is_err());
 }
 
 #[test]
-fn chain_needs_a_second_target_and_depth_one_adds_no_flag() {
-    assert!(lookup_args("chain", "a", None, None, "G").is_err());
-    assert_eq!(
-        lookup_args("callers", "a", None, Some(1), "G").ok(),
-        Some(owned(&["callers", "a", "--graph", "G"]))
-    );
+fn chain_needs_a_second_target() {
+    assert!(lookup_args("chain", "a", None, "G").is_err());
 }
 
 #[tokio::test]
@@ -212,7 +188,7 @@ async fn lookup_ignores_warnings_beside_an_answer() {
 async fn lookup_falls_back_to_stderr() {
     let r = looked(
         "echo 'nothing here' >&2",
-        json!({"kind": "tests", "target": "foo"}),
+        json!({"kind": "importers", "target": "foo"}),
     )
     .await;
     assert!(r.text.contains("returned no output") && r.text.contains("nothing here"));
@@ -267,6 +243,25 @@ async fn lookup_refuses_chain_without_a_second_target() {
     assert!(r.is_error && r.text.contains("target2"));
 }
 
+/// The graph has no link for many calls: its silence is no proof.
+#[tokio::test]
+async fn a_chain_that_is_not_there_says_what_the_graph_misses() {
+    let ask = json!({"kind": "chain", "target": "start", "target2": " Store.save "});
+    let r = looked("echo \"no call path from 'start' to 'save'\"", ask.clone()).await;
+    assert!(!r.is_error);
+    for want in [
+        "no call path from 'start' to 'save' in the graph",
+        "The graph misses calls",
+        "no proof",
+        "graph_affected on 'Store.save'",
+    ] {
+        assert!(r.text.contains(want), "{want}: {}", r.text);
+    }
+    let found = "a.rs:3  start() -> save()  save(1)";
+    let r = looked(&format!("echo '{found}'"), ask).await;
+    assert_eq!(r.text, found);
+}
+
 #[tokio::test]
 async fn query_passes_each_seed() {
     let mut p = project();
@@ -306,34 +301,76 @@ async fn query_names_the_missing_extra() {
     assert!(r.text.contains(marvin_graph::graphify::EXTRAS_HINT));
 }
 
-const ALWAYS: [&str; 6] = [
+const ALWAYS: [&str; 5] = [
     "graph_affected",
     "graph_change_impact",
     "graph_lookup",
-    "graph_neighbors",
     "graph_query",
     "graph_search",
 ];
 
-#[test]
-fn offers_eighteen_tools_and_defers_all_but_six() {
-    let p = project();
-    let server = graph_server(p.engine(), p.root.clone(), p.root.clone());
-    assert_eq!(
-        (server.name.as_str(), server.tools.len()),
-        ("marvin-graph", 18)
-    );
-    assert!(server.always_load);
-    // `Tool` keeps its fields to itself: the listing the server is built from
-    // says which are deferred.
-    let listed: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../src/tools.json")).expect("listing");
+fn listing() -> Vec<serde_json::Value> {
+    serde_json::from_str(include_str!("../src/tools.json")).expect("listing")
+}
+
+#[tokio::test]
+async fn offers_eight_tools_and_defers_all_but_five() {
+    let listed = listing();
     let mut loaded: Vec<&str> = listed
         .iter()
         .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == json!(true))
         .filter_map(|t| t["name"].as_str())
         .collect();
     loaded.sort_unstable();
-    assert_eq!(listed.len(), 18);
+    assert_eq!(listed.len(), 8);
     assert_eq!(loaded, ALWAYS);
+    let p = project();
+    let server = graph_server(p.engine(), p.root.clone(), p.root.clone());
+    assert_eq!(server.name, "marvin-graph");
+    assert!(server.always_load);
+    let ask = |method: &str, params: serde_json::Value| {
+        let server = server.clone();
+        let message = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        async move { server.handle(&message).await }
+    };
+    let offered = ask("tools/list", json!({})).await;
+    let names = |list: &[serde_json::Value]| -> Vec<String> {
+        list.iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect()
+    };
+    let tools = offered["result"]["tools"].as_array().expect("tools");
+    assert_eq!(names(tools), names(&listed));
+    // Not offered, and still answered.
+    let old = ask(
+        "tools/call",
+        json!({"name": "graph_save_result", "arguments": {}}),
+    )
+    .await;
+    assert!(old.to_string().contains("This tool is gone"), "{old}");
+}
+
+/// Every turn carries these texts.
+#[test]
+fn the_tool_texts_stay_short_and_promise_nothing_the_graph_cannot_hold() {
+    let listed = listing();
+    let size = |always: bool| -> usize {
+        listed
+            .iter()
+            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == json!(always))
+            .map(|t| t.to_string().len())
+            .sum()
+    };
+    assert!(size(true) < 7200, "{}", size(true));
+    assert!(size(false) < 3600, "{}", size(false));
+    let all = include_str!("../src/tools.json");
+    for word in [
+        "dead code",
+        "36",
+        "MUST",
+        "graph_neighbors",
+        "graph_save_result",
+    ] {
+        assert!(!all.contains(word), "{word}");
+    }
 }

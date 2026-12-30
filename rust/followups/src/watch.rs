@@ -189,6 +189,9 @@ pub fn proposal_view(entries: &[Value], tool_use: &str) -> (Value, bool) {
         if let Some(answer) = answer {
             out.insert("answer".into(), answer.clone());
         }
+        if let Some(other) = proposal.get("other").filter(|o| o.is_object()) {
+            out.insert("other".into(), other.clone());
+        }
         if let Some(found) = proposal.get("grounds").filter(|g| !g.is_null()) {
             grounds = found.clone();
         }
@@ -403,6 +406,9 @@ impl Followups {
         out.insert("target".into(), target.map_or(Value::Null, Value::from));
         if json::truthy(w.get("mergedInto")) {
             out.insert("mergedInto".into(), w["mergedInto"].clone());
+        }
+        if let Some(note) = w.get("mergeNote") {
+            out.insert("mergeNote".into(), note.clone());
         }
         Some(Value::Object(out))
     }
@@ -713,6 +719,12 @@ impl Followups {
                 listing::session_preview(&self.data, project, &id).map_err(|e| e.to_string())?
             }
         };
+        let closed_at = meta
+            .and_then(|m| m.get("closedAt"))
+            .filter(|v| json::truthy(Some(v)));
+        // A closed session waits for nobody. Its record keeps the question, so
+        // a reopened one asks it again.
+        let shut = closed_at.is_some() && turn.is_none();
         let (turns, cost_usd) = shared.costs.get(&id).copied().unwrap_or((0, 0.0));
         let jobs = self.jobs.list(Some(&id));
         let wakeups = shared.wakeups.get(&id).map_or(&[][..], Vec::as_slice);
@@ -735,7 +747,8 @@ impl Followups {
                 .as_ref(),
             jobs.len() + wakeups.len(),
             stretch.as_ref(),
-        );
+        )
+        .filter(|_| !shut);
         let waiting_kind = waiting_on
             .as_ref()
             .map_or(Value::Null, |w| w["kind"].clone());
@@ -745,7 +758,7 @@ impl Followups {
         let last = |key: &str| last_turn.and_then(|t| t.get(key)).and_then(Value::as_str);
         let attention = meta
             .and_then(|m| m.get("attention"))
-            .filter(|a| a.is_object());
+            .filter(|a| a.is_object() && !shut);
         let scope_met = json::truthy(meta.and_then(|m| m.get("scopeMetAt")));
         let state = facts::derive_session_state(
             &facts::StateFacts {
@@ -809,6 +822,9 @@ impl Followups {
         put("marvinSessionId", id.clone().into());
         put("projectId", project.into());
         put("state", state.into());
+        if let Some(at) = closed_at {
+            put("closedAt", at.clone());
+        }
         put(
             "turn",
             turn.map_or(Value::Null, |t| {
@@ -854,7 +870,17 @@ impl Followups {
                 .session(project, &id)
                 .unwrap_or(Value::Null),
         );
+        let kept = meta.and_then(|m| m.get("context"));
+        let context = lock(&engine.contexts).row(&id, kept);
+        put("context", context.unwrap_or(Value::Null));
         put("skills", watch_skills(meta, &shared.work_dir));
+        if let Some(unread) = meta.and_then(|m| m.get("briefUnread")) {
+            put("briefUnread", unread.clone());
+        }
+        let unreviewed = strings(meta.and_then(|m| m.get("unreviewed")));
+        if !unreviewed.is_empty() {
+            put("unreviewed", unreviewed.into());
+        }
         put(
             "lastTurn",
             last_turn.map_or(Value::Null, |t| {

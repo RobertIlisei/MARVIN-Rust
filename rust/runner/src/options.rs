@@ -151,6 +151,8 @@ pub fn agents(
 /// Everything of a turn's start that is not the gate or the hooks.
 pub struct Start {
     pub program: PathBuf,
+    /// Under the name that the provider has for it.
+    pub model: String,
     pub env: BTreeMap<String, String>,
     pub settings: Map<String, Value>,
     pub sandbox: Option<Map<String, Value>>,
@@ -177,6 +179,7 @@ pub fn settings(
     }
     out.extend(role_settings);
     out.insert("disableSkillShellExecution".into(), true.into());
+    out.extend(marvin_claude::isolation());
     if let Some(rules) = deny_rules {
         out.insert("permissions".into(), json!({"deny": rules}));
     }
@@ -203,8 +206,8 @@ pub fn options(
         executable: start.program,
         cwd: Some(input.cwd.clone().into()),
         env: Some(start.env),
-        model: Some(input.model.clone()),
-        effort: Some(effort::resolve(Some(&input.thinking_mode), &input.model).into()),
+        effort: Some(effort::resolve(Some(&input.thinking_mode), &start.model).into()),
+        model: Some(start.model),
         system_prompt: SystemPrompt::ClaudeCode {
             append: Some(input.append_system_prompt.clone()),
             snapshot: Some(true),
@@ -218,6 +221,7 @@ pub fn options(
         resume: input.session_id.clone().filter(|s| !s.is_empty()),
         // The original names no program, so its SDK asks for this on a resume.
         reads_initialize_at_boot: input.session_id.as_ref().is_some_and(|s| !s.is_empty()),
+        allow_account_switch: input.turn.account_switch_allowed(),
         plugins: start.plugins,
         agents: Some(start.agents),
         mcp_servers: start.mcp_servers,

@@ -1,48 +1,33 @@
-# ADR-0082 — Claude plan usage from the SDK's `rate_limit_event`
+# ADR-0082 — The use of the Claude plan is shown from what the turns report
 
-- **Status:** Accepted
-- **Date:** 2026-08-29
-- **Related:** v0.1.67 changelog (OpenRouter credits block — the shape this mirrors)
+**Status:** Accepted · **Date:** 2026-08-29
 
 ## Context
 
-OpenRouter got an account block in the cost popover (`/api/v1/credits` →
-total credits, total usage). The user asked for the same for Claude. Claude
-on this machine runs on a subscription through host credentials: there is
-no dollar balance to poll, and the per-turn `total_cost_usd` MARVIN already
-records is a rate-card estimate, not a bill.
-
-What a subscription *does* have is the 5-hour and weekly windows the Claude
-app shows — and the SDK reports them on every turn as a `rate_limit_event`
-(`status`, `rateLimitType`, `utilization` 0–1, `resetsAt`, overage flags).
-MARVIN received the event on every turn and discarded it
-(`ChatMessageModels.swift`: "rate_limit_event … no list-visible mutation").
+With a Claude plan the limit is not money but windows of time: the current session, the week, the week for one model. A user who does not see them is surprised by a refused turn. The `claude` program reports the state of these windows during a turn. It does not report all of them every time, and not always with a percentage.
 
 ## Decision
 
-- `runAgent` records every `rate_limit_event` via `recordClaudeRateLimit`,
-  newest snapshot per window type, next to the OpenRouter balance in
-  `cost-tracker.json`. A bare status with no window type never overwrites a
-  typed window.
-- `GET /api/cost` returns `claudeRateLimits: []` until the first event —
-  the popover shows nothing rather than a fabricated number; a window the
-  API has not sized shows its status only.
-- The popover gains a **claude plan usage** block: one row per window with
-  a bar, percentage, refill time and an overage badge, tinted green /
-  orange / red at 70 % / 90 % or on `allowed_warning` / `rejected`.
-- The "completed in …" row now shows per-turn tokens (in / out / cached),
-  for both providers. They were recorded since the tracker existed and
-  never displayed.
+1. **The source is the `rate_limit_event` of a turn.** MARVIN asks nobody for these numbers and starts no turn to get them.
+2. **The newest report per window is kept** in `cost-tracker.json`, for the machine and not per project, because the plan belongs to the account. The status is one of `allowed`, `allowed_warning`, `rejected`; another one is ignored.
+3. **What is not known is not made up.** A report without a percentage keeps the last known one for that window, or shows "no % yet". A status without a named window never overwrites a named one.
+4. **Old numbers are not shown as current.** A window whose refill time has passed, and that was not reported since, is hidden. A window that the newest full report does not contain stays, marked "not in the latest report".
+5. **`GET /api/cost` returns them as `claudeRateLimits`** in a fixed order: current session, week for all models, week per model, the rest. The list is empty when there is nothing.
+6. **The usage window shows a bar per window,** the percentage, when it refills, and "using overage" when that is so. Red from 90 % or when rejected, warning colour from 70 % or when the program warns.
+7. **The row at the end of a turn shows its tokens:** in, out, and those from the cache.
+8. **OpenRouter has its own block.** Its limits are not mixed with these.
 
 ## Consequences
 
-- A Max-plan user sees the number that actually governs their session,
-  where OpenRouter users see credits — the popover reads the same either
-  way.
-- Snapshots are per machine, not per project (the plan is per account).
+- The numbers are as old as the last turn on this machine. Use from another device appears with the next report.
+- Without such an event the block is empty.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] Event captured, persisted, summarised; test-pinned
-- [x] Popover block + per-turn tokens
-- [ ] Not in scope: historical utilisation charts; per-project attribution
+- `rust/runner/src/run.rs`: `event`. `rust/sessions/src/cost/record.rs`: `record_claude_rate_limit`. `rust/sessions/src/cost/summary.rs`: `visible_windows`. Tests: `rust/sessions/tests/cost.rs`.
+- `macos/MARVIN/CostHistoryPopover.swift`: `claudePlanUsage`. `macos/MARVIN/ChatMessageModels.swift`: `reduceResult`.
+
+## Alternatives not taken
+
+- **Estimate the use from the tokens counted here:** the plan counts other devices too, and its rules are not public.
+- **Ask an account service with the login token:** the token is read for the model list only ([ADR-0029](./0029-keychain-token-read-for-model-discovery.md)).

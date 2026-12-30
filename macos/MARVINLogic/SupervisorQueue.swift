@@ -13,16 +13,6 @@ import Foundation
 /// in full, or a hold's two lines. Tolerant by construction: a kind this client
 /// does not know decodes with every field nil and draws as a plain escalation.
 public struct SupervisorQueueCard: Decodable, Equatable, Sendable {
-    public struct Posture: Decodable, Equatable, Sendable {
-        public let model: String?
-        public let thinkingMode: String?
-        public let permissionStrategy: String?
-        public let mode: String?
-        public init(model: String? = nil, thinkingMode: String? = nil, permissionStrategy: String? = nil, mode: String? = nil) {
-            self.model = model; self.thinkingMode = thinkingMode
-            self.permissionStrategy = permissionStrategy; self.mode = mode
-        }
-    }
     public struct ScopeRef: Decodable, Equatable, Sendable {
         public let path: String
         public let heading: String
@@ -32,18 +22,22 @@ public struct SupervisorQueueCard: Decodable, Equatable, Sendable {
         public let id: String
         public let title: String
         public let brief: String
-        public let posture: Posture?
+        /// The tab's settings as they were sent, so that one more is not lost.
+        public let posture: SupervisorJSON?
         public let wider: [String]?
         public let after: [String]?
         public let scopeRef: ScopeRef?
-        public init(id: String, title: String, brief: String, posture: Posture? = nil, wider: [String]? = nil,
-                    after: [String]? = nil, scopeRef: ScopeRef? = nil) {
+        /// Its kind of work, which may have a limit of its own.
+        public let kind: String?
+        public init(id: String, title: String, brief: String, posture: SupervisorJSON? = nil, wider: [String]? = nil,
+                    after: [String]? = nil, scopeRef: ScopeRef? = nil, kind: String? = nil) {
             self.id = id; self.title = title; self.brief = brief; self.posture = posture
-            self.wider = wider; self.after = after; self.scopeRef = scopeRef
+            self.wider = wider; self.after = after; self.scopeRef = scopeRef; self.kind = kind
         }
     }
 
-    /// `entries` | `guard` | `hold`.
+    /// `entries` | `guard` | `hold` | `merge`, and since ADR-0151 `mandate` | `mandate-refused` | `grant` |
+    /// `command` | `command-refused` | `program`.
     public let kind: String
     public let entries: [Entry]?
     public let warnings: [String]?
@@ -56,13 +50,48 @@ public struct SupervisorQueueCard: Decodable, Equatable, Sendable {
     /// ADR-0134 — a `merge` card: the standing authorisation as proposed (target and gate in full), and the one it would end.
     public let proposal: SupervisorMergeProposal?
     public let replaces: SupervisorMergeReplaces?
+    /// ADR-0151 — what the click gives, sentence by sentence, in the engine's words.
+    public let text: [String]
+    /// The mandate category's name.
+    public let label: String?
+    /// "supervisor" when it asked for this itself.
+    public let askedBy: String?
+    /// A command card's extra line: this one touches what stays the user's.
+    public let extra: String?
+    /// The proposal and what it replaces as they were sent: the terms of a mandate, a command or an act.
+    public let terms: SupervisorJSON
+    public let replacedTerms: SupervisorJSON
+    /// The other targets that have an authorisation of their own.
+    public let beside: [String]
 
     public init(kind: String, entries: [Entry]? = nil, warnings: [String]? = nil, command: String? = nil,
                 previous: String? = nil, entryId: String? = nil, detail: String? = nil,
-                proposal: SupervisorMergeProposal? = nil, replaces: SupervisorMergeReplaces? = nil) {
+                proposal: SupervisorMergeProposal? = nil, replaces: SupervisorMergeReplaces? = nil,
+                text: [String] = [], label: String? = nil, askedBy: String? = nil, extra: String? = nil,
+                terms: SupervisorJSON = .null, replacedTerms: SupervisorJSON = .null, beside: [String] = []) {
         self.kind = kind; self.entries = entries; self.warnings = warnings; self.command = command
         self.previous = previous; self.entryId = entryId; self.detail = detail
         self.proposal = proposal; self.replaces = replaces
+        self.text = text; self.label = label; self.askedBy = askedBy; self.extra = extra
+        self.terms = terms; self.replacedTerms = replacedTerms; self.beside = beside
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, entries, warnings, command, previous, entryId, detail, proposal, replaces, text, label, askedBy, extra, beside
+    }
+
+    /// Field by field: `proposal` has another shape for each kind, and one this
+    /// client cannot read must not cost the user the card.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func read<T: Decodable>(_ type: T.Type, _ key: CodingKeys) -> T? { try? c.decodeIfPresent(type, forKey: key) }
+        self.init(kind: read(String.self, .kind) ?? "", entries: read([Entry].self, .entries), warnings: read([String].self, .warnings),
+                  command: read(String.self, .command), previous: read(String.self, .previous),
+                  entryId: read(String.self, .entryId), detail: read(String.self, .detail),
+                  proposal: read(SupervisorMergeProposal.self, .proposal), replaces: read(SupervisorMergeReplaces.self, .replaces),
+                  text: read([String].self, .text) ?? [], label: read(String.self, .label), askedBy: read(String.self, .askedBy),
+                  extra: read(String.self, .extra), terms: read(SupervisorJSON.self, .proposal) ?? .null,
+                  replacedTerms: read(SupervisorJSON.self, .replaces) ?? .null, beside: read([String].self, .beside) ?? [])
     }
 }
 
@@ -108,6 +137,8 @@ public struct SupervisorQueueView: Decodable, Equatable, Sendable {
         public let hold: Reason?
         /// Why the runtime did not open it at its last look.
         public let blocked: Reason?
+        /// The kind of work, one the user named a limit for.
+        public let kind: String?
     }
 
     public let cap: Int
@@ -116,9 +147,11 @@ public struct SupervisorQueueView: Decodable, Equatable, Sendable {
     public let guardRef: Guard?
     public let guardLast: GuardRun?
     public let entries: [Entry]
+    /// ADR-0151 — the limit on working tabs, beside the cap on open ones; nil from an engine without it.
+    public let places: SupervisorTabPlaces?
 
     private enum CodingKeys: String, CodingKey {
-        case cap, effectiveCap, capLowered, guardRef = "guard", guardLast, entries
+        case cap, effectiveCap, capLowered, guardRef = "guard", guardLast, entries, places
     }
 
     public init(from decoder: Decoder) throws {
@@ -128,13 +161,18 @@ public struct SupervisorQueueView: Decodable, Equatable, Sendable {
         capLowered = try? c.decodeIfPresent(CapLowered.self, forKey: .capLowered)
         guardRef = try? c.decodeIfPresent(Guard.self, forKey: .guardRef)
         guardLast = try? c.decodeIfPresent(GuardRun.self, forKey: .guardLast)
-        entries = (try? c.decode([Entry].self, forKey: .entries)) ?? []
+        struct Lossy: Decodable {
+            let entry: Entry?
+            init(from decoder: Decoder) throws { entry = try? Entry(from: decoder) }
+        }
+        entries = ((try? c.decode([Lossy].self, forKey: .entries)) ?? []).compactMap(\.entry)
+        places = try? c.decodeIfPresent(SupervisorTabPlaces.self, forKey: .places)
     }
 
     public init(cap: Int, effectiveCap: Int? = nil, capLowered: CapLowered? = nil, guardRef: Guard? = nil,
-                guardLast: GuardRun? = nil, entries: [Entry] = []) {
+                guardLast: GuardRun? = nil, entries: [Entry] = [], places: SupervisorTabPlaces? = nil) {
         self.cap = cap; self.effectiveCap = effectiveCap ?? cap; self.capLowered = capLowered
-        self.guardRef = guardRef; self.guardLast = guardLast; self.entries = entries
+        self.guardRef = guardRef; self.guardLast = guardLast; self.entries = entries; self.places = places
     }
 
     public static func decode(_ data: Data) -> SupervisorQueueView? {
@@ -161,14 +199,15 @@ public enum SupervisorQueuePresentation {
         case "opened": return RowState(label: "Opened", tone: .done, reason: nil)
         case "opening": return RowState(label: "Opening", tone: .active, reason: nil)
         case "expired": return RowState(label: "Expired", tone: .done, reason: "Not opened within 7 days of approval.")
-        case "failed": return RowState(label: "Needs you", tone: .needsYou, reason: e.blocked?.reason ?? "The opening did not finish.")
-        default:
+        case "failed": return RowState(label: "Needs you", tone: .needsYou, reason: SupervisorLabels.why(e.blocked?.code, e.blocked?.reason) ?? "The opening did not finish.")
+        case "queued":
             // The supervisor's hold is the user's to read first: it names who and why.
             if let h = e.hold { return RowState(label: "Held", tone: .held, reason: h.reason) }
             if let b = e.blocked {
-                return RowState(label: b.code == "scope" || b.code == "guard" ? "Held" : "Waiting", tone: .held, reason: b.reason)
+                return RowState(label: b.code == "scope" || b.code == "guard" ? "Held" : "Waiting", tone: .held, reason: SupervisorLabels.why(b.code, b.reason))
             }
             return RowState(label: e.position == 1 ? "Next" : "Queued", tone: .neutral, reason: nil)
+        default: return RowState(label: SupervisorLabels.readable(e.status), tone: .neutral, reason: SupervisorLabels.why(e.blocked?.code, e.blocked?.reason))
         }
     }
 
@@ -207,14 +246,33 @@ public enum SupervisorQueuePresentation {
         return held == 0 ? "\(pending) queued" : "\(pending) queued · \(held) held"
     }
 
-    /// First lines of a brief, for the card and the list; the whole brief stays one tap away.
-    public static func head(_ brief: String, lines: Int = 3) -> String {
-        brief.split(separator: "\n", omittingEmptySubsequences: false).prefix(lines).joined(separator: "\n")
+    /// The page's row on the Work part: what waits, and how full it is.
+    public static func rowSummary(_ q: SupervisorQueueView) -> String {
+        let pending = q.entries.filter { $0.status == "queued" || $0.status == "opening" }.count
+        let places = q.places.flatMap { p in p.limit.map { "\(p.working) of \($0) places taken" } }
+        return [pending == 0 ? "Empty" : "\(pending) wait\(pending == 1 ? "s" : "")", places].compactMap { $0 }.joined(separator: " · ")
     }
 
-    public static func postureLine(_ p: SupervisorQueueCard.Posture?) -> String {
-        guard let p else { return "posture: the tab's default" }
-        return [p.permissionStrategy, p.mode, p.model, p.thinkingMode].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    /// The short name of what an entry waits for; the reason in full stands beside it.
+    public static func chip(_ e: SupervisorQueueView.Entry) -> String? {
+        guard e.status == "queued" || e.status == "failed" else { return nil }
+        if e.hold != nil { return SupervisorLabels.refusal("supervisor-hold") }
+        return e.blocked?.code.flatMap(SupervisorLabels.refusal)
+    }
+
+    /// More open tabs is the user's to say twice; fewer goes at once.
+    public static func capWidens(from old: Int, to new: Int) -> Bool { new > old }
+    public static func capQuestion(from old: Int, to new: Int) -> String {
+        "Let \(new) tab\(new == 1 ? "" : "s") be open at the same time instead of \(old)?"
+    }
+
+    /// Every setting of the tab an entry opens: the ones with weight first, then what else was sent.
+    public static func postureLine(_ posture: SupervisorJSON?) -> String {
+        let fields = (posture?.fields ?? [:]).filter { !$0.value.isNull && $0.value.text != "" }
+        if fields.isEmpty { return "The settings of a new tab" }
+        let first = ["permissionStrategy", "mode", "model", "thinkingMode"]
+        return (first.filter { fields[$0] != nil } + fields.keys.filter { !first.contains($0) }.sorted())
+            .map { "\(SupervisorCards.setting($0)): \(SupervisorCards.value($0, fields[$0]))" }.joined(separator: " · ")
     }
 
     // MARK: Request bodies — the user's own settings; the approval is the inbox card's click
@@ -269,4 +327,14 @@ public struct SupervisorQueueSelection: Equatable, Sendable {
     }
 
     public var buttonTitle: String { isAll ? "Approve all (\(count))" : "Approve \(count) of \(order.count)" }
+}
+
+extension String {
+    /// "A tab asked" inside a sentence: "a tab asked".
+    var lowercasedStart: String { prefix(1).lowercased() + dropFirst() }
+
+    /// A reason of the engine as a sentence of its own. A path or a branch it starts with keeps its letters.
+    public var capitalizedStart: String {
+        prefix { $0 != " " }.allSatisfy(\.isLetter) ? prefix(1).uppercased() + dropFirst() : self
+    }
 }

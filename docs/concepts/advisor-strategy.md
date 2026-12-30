@@ -15,7 +15,7 @@ setup is a Sonnet executor with an Opus advisor. Plan mode runs on the advisor
 model if one is picked.
 
 Effort (`low` to `max`, default `high`) can be set for the advisor
-independently of the executor. The top rungs need an Opus model.
+independently of the executor. The menu offers the levels that the model has.
 
 ## Resolution order
 
@@ -23,10 +23,13 @@ For a turn sent to `/api/chat`:
 
 1. The explicit `model` and `advisorModel` in the request. The app sends the
    tab's picks.
-2. Otherwise `runtimeMode`: `opus` (the default) runs the newest Opus;
-   `advisor` runs the newest Sonnet with the newest Opus as advisor.
-3. Otherwise the default model. `MARVIN_MODEL` applies only here, when no
-   newer pick is available; it does not override the tab's choice.
+2. Otherwise, when the request leaves the field and `runtimeMode` out, what the
+   tab has. A field sent empty is not left out.
+3. Otherwise `runtimeMode`: `advisor` runs the newest Sonnet with the newest
+   Opus as advisor. `opus`, which is the default, runs the default model.
+
+The default model is `MARVIN_MODEL`, or else the newest Opus. The status shows
+the same one.
 
 Without an `advisorModel`, the advisor subagent still uses the newest Opus, and
 a Plan turn runs on the executor model.
@@ -91,4 +94,4 @@ ledger records per-model figures for each turn.
 
 - [Single assistant](./single-assistant.md)
 - [Cost tracking](../operations/cost-tracking.md)
-- [`sdk-runner.ts`](../../sidecar/packages/runtime/src/sdk-runner.ts), [`personality.ts`](../../sidecar/packages/runtime/src/personality.ts)
+- [`agents.json`](../../rust/runner/src/agents.json) (the agent definitions), [`advisor.rs`](../../rust/hooks/src/advisor.rs) (the checks)

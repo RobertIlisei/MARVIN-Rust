@@ -7,14 +7,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use indexmap::IndexSet;
-use marvin_practice::{Rules, Spoken};
+use marvin_base::projects::slugify_work_dir;
+use marvin_practice::{BuiltinGate, Rules, Spoken};
 use marvin_settings::Ctx;
 use marvin_settings::brief::Sessions;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
+use crate::brake::Loaded;
 use crate::git;
 use crate::nested::Nested;
+use crate::reminders::Reminders;
+use crate::reviewed::Before;
 use crate::turn_close::CloseState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,6 +107,16 @@ pub struct DesignCtx {
     pub(crate) numbered_denies: u32,
     pub spoken: Spoken,
     pub pending_practice_nudge: Option<String>,
+    /// What the turn's program has loaded, once it said so.
+    pub loaded: Loaded,
+    /// Whether the last end of this turn was refused. A turn that ended all the
+    /// same was ended by its program, which overrides a check after 8 refusals
+    /// in a row.
+    pub close_refused: bool,
+    /// The rules a call went by this turn because they could not be met.
+    pub(crate) let_go: HashSet<String>,
+    /// What the next allowed call is told about them.
+    pub(crate) notes: Vec<String>,
     pub mutation_count: u32,
     pub(crate) failed_bash: HashMap<String, u32>,
     pub(crate) retry_nudged: HashSet<String>,
@@ -115,9 +129,27 @@ pub struct DesignCtx {
     pub(crate) graph_pointer_denies: u32,
     pub(crate) plan_spine_denies: u32,
     pub(crate) close: CloseState,
+    pub(crate) reminders: Reminders,
+    /// The checkout before each shell call that has not ended yet.
+    pub(crate) shell_calls: HashMap<String, Before>,
 }
 
 impl DesignCtx {
+    /// How one of MARVIN's working rules works in this project, now.
+    pub(crate) fn gate(&self, id: &str) -> BuiltinGate {
+        self.rules.gate(&slugify_work_dir(&self.cwd), id)
+    }
+
+    /// The same for one call. A subagent may have no way to meet a rule, so for
+    /// it no rule stops every time.
+    pub(crate) fn gate_for(&self, id: &str, agent: bool) -> BuiltinGate {
+        let mut gate = self.gate(id);
+        if agent && gate.always() {
+            gate.brake = None;
+        }
+        gate
+    }
+
     pub fn new(setup: TurnSetup) -> DesignCtx {
         let has_graph = std::path::Path::new(&setup.cwd)
             .join("graphify-out/graph.json")
@@ -164,6 +196,10 @@ impl DesignCtx {
             numbered_denies: 0,
             spoken: Spoken::default(),
             pending_practice_nudge: None,
+            loaded: Loaded::default(),
+            close_refused: false,
+            let_go: HashSet::new(),
+            notes: Vec::new(),
             mutation_count: 0,
             failed_bash: HashMap::new(),
             retry_nudged: HashSet::new(),
@@ -175,6 +211,8 @@ impl DesignCtx {
             graph_pointer_denies: 0,
             plan_spine_denies: 0,
             close: CloseState::default(),
+            reminders: Reminders::default(),
+            shell_calls: HashMap::new(),
         }
     }
 }
@@ -314,6 +352,15 @@ pub enum Effect {
     EditedAt(String),
     /// Files changed, relative to the checkout.
     EditedPaths(Vec<String>),
+    /// Reviews that a commit needed and did not get, while the user's rules
+    /// do not stop it.
+    Unreviewed(Vec<String>),
+    /// A review ran, or the commit it was asked for was made: the work up to
+    /// this commit is reviewed.
+    Reviewed {
+        skill: String,
+        commit: String,
+    },
     /// Files a commit seals: only those not yet known.
     CommittedPaths(Vec<String>),
     /// `skills-first` refused a call.

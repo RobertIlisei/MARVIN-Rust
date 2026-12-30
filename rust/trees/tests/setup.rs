@@ -136,6 +136,40 @@ async fn links_configured_dirs_and_copies_ignored_matches_never_tracked_ones() {
 }
 
 #[tokio::test]
+async fn the_graph_is_never_linked() {
+    let repo = repo();
+    write(&repo.dir, "graphify-out/graph.json", "{}");
+    write(&repo.dir, "apps/web/graphify-out/graph.json", "{}");
+    repo.commit(".gitignore", "node_modules/\ngraphify-out/\n.env\n");
+    let found = repo.detect_setup(&repo.dir).await.unwrap();
+    assert_eq!(found.symlink_directories, ["node_modules"]);
+    // A file that names it does not get it either, and is told so.
+    let named = [
+        "node_modules",
+        "graphify-out",
+        "./Graphify-Out",
+        "graphify-out/cache",
+        "apps/web/graphify-out",
+    ];
+    config(&repo, json!({"symlinkDirectories": named}));
+    let path = tree(&repo, "s-graph").await;
+    let report = repo
+        .prepare_setup(&repo.dir, &path, &read_setup_config(&repo.dir))
+        .await
+        .unwrap();
+    assert_eq!(report.symlinked, ["node_modules"]);
+    let why = "the tab gets its own copy of the graph";
+    let said: Vec<&str> = report
+        .skipped
+        .iter()
+        .filter(|(_, reason)| reason == why)
+        .map(|(dir, _)| dir.as_str())
+        .collect();
+    assert_eq!(said, &named[1..]);
+    assert!(fs::symlink_metadata(format!("{path}/graphify-out")).is_err());
+}
+
+#[tokio::test]
 async fn a_linked_dir_never_shows_in_git_status() {
     let repo = repo();
     config(&repo, json!({"symlinkDirectories": ["node_modules"]}));
@@ -271,7 +305,9 @@ BUN_OPTIONS BUN_INSPECT_PRELOAD BUN_CONFIG_REGISTRY DENO_CERT NODE_REPL_EXTERNAL
 PYTHONHOME PYTHONUSERBASE PYTHONEXECUTABLE PYTHONPYCACHEPREFIX PYTHONBREAKPOINT PYTHONWARNINGS \
 PIP_CONFIG_FILE PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_TRUSTED_HOST PIP_CERT PIP_PROXY \
 UV_CONFIG_FILE UV_INDEX UV_INDEX_URL UV_DEFAULT_INDEX UV_EXTRA_INDEX_URL UV_PYTHON \
-RUBYLIB RUBYGEMS_GEMDEPS GEMRC";
+RUBYLIB RUBYGEMS_GEMDEPS GEMRC \
+_JAVA_OPTIONS JDK_JAVA_OPTIONS GRADLE_OPTS GOFLAGS MAKEFLAGS GNUMAKEFLAGS PHPRC PHP_INI_SCAN_DIR KUBECONFIG \
+RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER";
 
 #[test]
 fn env_refuses_each_reserved_name() {

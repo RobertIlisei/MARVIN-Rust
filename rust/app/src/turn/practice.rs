@@ -1,7 +1,9 @@
 //! The routes of `marvin-practice-loop` and its nightly timer: practice runs,
 //! the session and supervisor audits, skill discovery and the commit message.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
 use axum::http::{Response, request};
@@ -9,15 +11,17 @@ use bytes::Bytes;
 use marvin_files::reply::Reply;
 use marvin_practice_loop::model::{Claude, Host};
 use marvin_practice_loop::run::RunOptions;
-use marvin_practice_loop::{commit, routes, schedule};
+use marvin_practice_loop::{choice, commit, routes, schedule};
 use marvin_settings::Ctx;
 use marvin_trees::checkpoints::Key;
+use serde_json::json;
 
 use super::supervisor::{program_environment, token};
-use super::{TurnService, projects};
+use super::{TurnService, answer, projects};
 use crate::csrf;
 use crate::files::{context, response};
 use crate::settings::with_ctx;
+use crate::user_key::hand;
 
 type Work = fn(&TurnService, &request::Parts, &[u8]) -> Reply;
 
@@ -51,13 +55,23 @@ pub async fn get_practice(
     .await
 }
 
+/// The supervisor's folder of this project in the data folder.
+fn supervisor_dir(service: &TurnService, project: &str) -> PathBuf {
+    let ledger = service.followups.ledger.path(project);
+    ledger
+        .and_then(|p| Some(p.parent()?.to_path_buf()))
+        .unwrap_or_default()
+}
+
 pub async fn get_audit(
     service: Arc<TurnService>,
     parts: request::Parts,
     body: Bytes,
 ) -> Response<Body> {
     blocking(service, parts, body, |s, p, _| {
-        routes::get_audit(&context(&s.config), p.uri.query())
+        let allowed = s.followups.supervisor.verify_token(token(p).as_deref());
+        let folder = |project: &str| supervisor_dir(s, project);
+        routes::get_audit(&context(&s.config), p.uri.query(), folder, allowed)
     })
     .await
 }
@@ -75,26 +89,81 @@ macro_rules! change {
     };
 }
 
-change!(post_practice, |s, _, body| routes::post_practice(
+/// ADR-0158 rule 11: only the user's own hand changes a rule.
+macro_rules! rule_change {
+    ($name:ident, $work:expr) => {
+        pub async fn $name(
+            service: Arc<TurnService>,
+            parts: request::Parts,
+            body: Bytes,
+        ) -> Response<Body> {
+            guarded!(parts);
+            if let Err(why) = hand(&parts).own() {
+                return answer(403, json!({"error": why, "code": "user-only"}));
+            }
+            blocking(service, parts, body, $work).await
+        }
+    };
+}
+
+// Turning the look back on, starting it and drafting a rule each run a model or
+// write what the rules are made from.
+rule_change!(post_practice, |s, _, body| routes::post_practice(
     &s.practice,
     body
 ));
-change!(post_findings, |s, p, body| routes::post_findings(
+rule_change!(post_findings, |s, p, body| routes::post_findings(
     &s.practice,
     p.uri.query(),
     body
 ));
-change!(post_rules, |s, p, body| routes::post_rules(
+rule_change!(post_set, |s, p, body| choice::post_set(
     &s.practice,
     p.uri.query(),
     body
 ));
-change!(post_fit, |s, _, body| routes::post_fit(&s.practice, body));
-change!(post_run, |s, p, body| routes::post_run(
+rule_change!(post_rules, |s, p, body| routes::post_rules(
     &s.practice,
     p.uri.query(),
     body
 ));
+rule_change!(post_fit, |s, _, body| routes::post_fit(&s.practice, body));
+rule_change!(post_run, |s, p, body| routes::post_run(
+    &s.practice,
+    p.uri.query(),
+    body
+));
+
+change!(post_line, |s, p, body| routes::post_line(
+    &s.practice,
+    p.uri.query(),
+    body
+));
+
+/// Turns true when the request is given up: dropping the answer's future is
+/// how a caller that went away shows.
+struct Gone(Arc<AtomicBool>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+pub async fn post_try(
+    service: Arc<TurnService>,
+    parts: request::Parts,
+    body: Bytes,
+) -> Response<Body> {
+    guarded!(parts);
+    let gone = Arc::new(AtomicBool::new(false));
+    let _held = Gone(gone.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        let go_on = || !gone.load(Ordering::Relaxed);
+        routes::post_try(&service.practice, parts.uri.query(), &body, &go_on)
+    });
+    response(done.await.unwrap_or_else(|_| Reply::thrown()))
+}
 
 /// A route that runs a model. It reads the settings through a borrowed
 /// context, so the whole request runs on one blocking thread.
@@ -132,6 +201,9 @@ pub async fn post_draft(
     body: Bytes,
 ) -> Response<Body> {
     guarded!(parts);
+    if let Err(why) = hand(&parts).own() {
+        return answer(403, json!({"error": why, "code": "user-only"}));
+    }
     model(service, async move |s, host| {
         routes::post_draft(&s.practice, host, parts.uri.query(), &body).await
     })
@@ -177,13 +249,10 @@ pub async fn post_audit(
         };
         let supervisor = |project: &str| {
             let ledger = &s.followups.ledger;
-            let folder = ledger
-                .path(project)
-                .and_then(|p| Some(p.parent()?.to_path_buf()));
             (
                 ledger.read(project, None, None),
                 s.supervisor.list_inbox(project),
-                folder.unwrap_or_default(),
+                supervisor_dir(s, project),
             )
         };
         let around = routes::Surroundings {

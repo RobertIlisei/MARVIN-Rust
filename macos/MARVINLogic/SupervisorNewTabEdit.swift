@@ -18,7 +18,7 @@ public enum SupervisorNewTabEdit {
     public static let effortOrder = ["low", "medium", "high", "xhigh", "max"]
     /// Widest first, as NEW_TAB_DELEGATIONS.
     public static let delegationOrder = ["answer-questions", "observe", "off"]
-    static let tierOrder = ["haiku", "sonnet", "opus"]
+    static let tierOrder = ["haiku", "sonnet", "opus", "fable"]
 
     /// A model as the active catalogue (`/api/models`) describes it.
     public struct CatalogModel: Equatable, Sendable, Identifiable {
@@ -50,7 +50,7 @@ public enum SupervisorNewTabEdit {
         public init(_ item: SupervisorInboxItem) {
             let p = item.newTab?.posture
             self.init(firstMessage: item.newTab?.firstMessage ?? "",
-                      title: SupervisorNewTabEdit.proposedTitle(item) ?? "",
+                      title: (item.newTab?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                       // The server's default when the card carries none (act.delegation ?? "off").
                       delegation: item.newTab?.delegation ?? "off",
                       strategy: p?.strategy ?? "", mode: p?.mode ?? "agent",
@@ -70,8 +70,9 @@ public enum SupervisorNewTabEdit {
         proposed == "agent" ? ["agent", "plan", "ask"] : [proposed]
     }
 
-    public static func efforts(proposed: String) -> [String] {
-        narrowerOrSame(effortOrder, proposed)
+    /// `available`: what the chosen model has. The proposed level stays, whatever it is.
+    public static func efforts(proposed: String, available: [String] = effortOrder) -> [String] {
+        narrowerOrSame(effortOrder, proposed).filter { $0 == proposed || available.contains($0) }
     }
 
     public static func delegations(proposed: String) -> [String] {
@@ -99,15 +100,6 @@ public enum SupervisorNewTabEdit {
     private static func narrowerOrSame(_ narrowestFirst: [String], _ proposed: String) -> [String] {
         guard let i = narrowestFirst.firstIndex(of: proposed) else { return proposed.isEmpty ? [] : [proposed] }
         return Array(narrowestFirst[...i].reversed())
-    }
-
-    // MARK: - What the card proposed that the wire carries elsewhere
-
-    /// The title rides in the server-built raw act's input (`new_session`), not in `newTab`.
-    public static func proposedTitle(_ item: SupervisorInboxItem) -> String? {
-        guard case .object(let o)? = item.rawAct?.input, case .string(let t)? = o["title"] else { return nil }
-        let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
     }
 
     // MARK: - The edits the server reads

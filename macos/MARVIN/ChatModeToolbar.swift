@@ -6,6 +6,7 @@
 // controls under the textarea matches Cursor / Zed and keeps the top bar
 // focused on identity (models, voice, permission posture).
 
+import MARVINLogic
 import SwiftUI
 
 @MainActor struct ChatModeToolbar: View {
@@ -18,6 +19,7 @@ import SwiftUI
             thinkingModePicker
             advisorEffortPicker
         }
+        .task { await ModelList.shared.load() }
     }
 
     // MARK: - Autonomy mode (Ask · Agent · Plan)
@@ -98,7 +100,7 @@ import SwiftUI
         switch m {
         case "ask": return MarvinTheme.info
         case "plan": return MarvinTheme.plan
-        default: return .accentColor
+        default: return MarvinTheme.accentText
         }
     }
 
@@ -116,22 +118,19 @@ import SwiftUI
     // MARK: - Reasoning effort (executor)
 
     /// Reasoning-effort picker — the full SDK ladder (Low / Medium /
-    /// High / XHigh / Max). Maps to the SDK's `effort` field. The top two
-    /// rungs (XHigh, Max) are Opus-only; disabled when the executor is
-    /// Sonnet. XHigh enables Claude's dynamic-workflow ("ultracode") path.
+    /// High / XHigh / Max). Maps to the SDK's `effort` field. A level the
+    /// executor's model does not have is disabled. XHigh enables Claude's
+    /// dynamic-workflow ("ultracode") path.
     private var thinkingModePicker: some View {
         let active = bridge.thinkingMode
-        let executorIsOpus: Bool = {
-            guard let e = bridge.executorModel else { return true }
-            return e.range(of: "opus", options: .caseInsensitive) != nil
-        }()
+        let levels = ModelList.shared.efforts(of: bridge.executorModel)
         return Menu {
-            effortButton("low", "Low", "hare", executorIsOpus: executorIsOpus)
-            effortButton("medium", "Medium", "gauge.with.dots.needle.33percent", executorIsOpus: executorIsOpus)
-            effortButton("high", "High", "brain", executorIsOpus: executorIsOpus)
+            effortButton("low", "Low", "hare", levels: levels)
+            effortButton("medium", "Medium", "gauge.with.dots.needle.33percent", levels: levels)
+            effortButton("high", "High", "brain", levels: levels)
             Divider()
-            effortButton("xhigh", "XHigh", "brain.head.profile", executorIsOpus: executorIsOpus)
-            effortButton("max", "Max", "bolt.fill", executorIsOpus: executorIsOpus)
+            effortButton("xhigh", "XHigh", "brain.head.profile", levels: levels)
+            effortButton("max", "Max", "bolt.fill", levels: levels)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: thinkingModeIcon(active))
@@ -154,7 +153,7 @@ import SwiftUI
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(thinkingModeHelp(active, executorIsOpus: executorIsOpus))
+        .help(thinkingModeHelp(active, levels: levels))
     }
 
     // MARK: - Reasoning effort (advisor)
@@ -163,10 +162,7 @@ import SwiftUI
     /// executor's effort (the pre-0033 default).
     private var advisorEffortPicker: some View {
         let active = bridge.advisorThinkingMode // nil = follow executor
-        let advisorIsOpus: Bool = {
-            guard let a = bridge.advisorModel else { return true }
-            return a.range(of: "opus", options: .caseInsensitive) != nil
-        }()
+        let levels = ModelList.shared.efforts(of: bridge.advisorModel)
         return Menu {
             Button {
                 NativePrefs.shared.setAdvisorThinkingMode(nil)
@@ -174,12 +170,12 @@ import SwiftUI
                 Label("Follow Executor", systemImage: "arrow.turn.down.left")
             }
             Divider()
-            advisorEffortButton("low", "Low", "hare", advisorIsOpus: advisorIsOpus)
-            advisorEffortButton("medium", "Medium", "gauge.with.dots.needle.33percent", advisorIsOpus: advisorIsOpus)
-            advisorEffortButton("high", "High", "brain", advisorIsOpus: advisorIsOpus)
+            advisorEffortButton("low", "Low", "hare", levels: levels)
+            advisorEffortButton("medium", "Medium", "gauge.with.dots.needle.33percent", levels: levels)
+            advisorEffortButton("high", "High", "brain", levels: levels)
             Divider()
-            advisorEffortButton("xhigh", "XHigh", "brain.head.profile", advisorIsOpus: advisorIsOpus)
-            advisorEffortButton("max", "Max", "bolt.fill", advisorIsOpus: advisorIsOpus)
+            advisorEffortButton("xhigh", "XHigh", "brain.head.profile", levels: levels)
+            advisorEffortButton("max", "Max", "bolt.fill", levels: levels)
         } label: {
             // "adv" read as an abbreviation nobody could decode (U11).
             advisorEffortLabel(active)
@@ -224,15 +220,14 @@ import SwiftUI
         _ value: String,
         _ title: String,
         _ icon: String,
-        executorIsOpus: Bool
+        levels: [String]
     ) -> some View {
-        let opusOnly = value == "xhigh" || value == "max"
         Button {
             NativePrefs.shared.setThinkingMode(value)
         } label: {
             Label(title, systemImage: icon)
         }
-        .disabled(opusOnly && !executorIsOpus)
+        .disabled(!levels.contains(value))
     }
 
     @ViewBuilder
@@ -240,15 +235,14 @@ import SwiftUI
         _ value: String,
         _ title: String,
         _ icon: String,
-        advisorIsOpus: Bool
+        levels: [String]
     ) -> some View {
-        let opusOnly = value == "xhigh" || value == "max"
         Button {
             NativePrefs.shared.setAdvisorThinkingMode(value)
         } label: {
             Label(title, systemImage: icon)
         }
-        .disabled(opusOnly && !advisorIsOpus)
+        .disabled(!levels.contains(value))
     }
 
     private func effortLabel(_ mode: String) -> String {
@@ -275,25 +269,25 @@ import SwiftUI
     private func thinkingModeColour(_ mode: String) -> Color {
         switch mode {
         case "fast", "low": return MarvinTheme.textMuted
-        case "xhigh", "max": return .accentColor
+        case "xhigh", "max": return MarvinTheme.accentText
         default: return .primary
         }
     }
 
-    private func thinkingModeHelp(_ mode: String, executorIsOpus: Bool) -> String {
+    private func thinkingModeHelp(_ mode: String, levels: [String]) -> String {
+        let runs = ModelFacts.effort(mode, among: levels)
+        if runs != mode {
+            return "Effort: \(effortLabel(mode)) — this model does not have it and runs at \(effortLabel(runs))."
+        }
         switch mode {
         case "fast", "low":
             return "Effort: Low — minimal extended reasoning, quickest responses."
         case "medium":
             return "Effort: Medium — moderate reasoning."
         case "xhigh":
-            return executorIsOpus
-                ? "Effort: XHigh — deeper than High. Enables dynamic workflows (parallel subagents for large audits/migrations). Opus only."
-                : "Effort: XHigh — falls back to High on a non-Opus executor."
+            return "Effort: XHigh — deeper than High. Enables dynamic workflows (parallel subagents for large audits/migrations)."
         case "max":
-            return executorIsOpus
-                ? "Effort: Max — maximum reasoning, longest budget. Opus only."
-                : "Effort: Max — falls back to High on a non-Opus executor."
+            return "Effort: Max — maximum reasoning, longest budget."
         default:
             return "Effort: High — deep reasoning when needed. Default."
         }

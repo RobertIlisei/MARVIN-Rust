@@ -29,14 +29,26 @@ impl TurnInput {
 
     /// False once the turn takes no more.
     pub fn push(&self, text: &str) -> bool {
+        self.push_after(text, || Ok::<(), ()>(())) == Ok(true)
+    }
+
+    /// `write` runs only when the turn still takes the message, and in one step
+    /// with it: a closed turn writes nothing, and what could not be written is
+    /// not taken.
+    pub fn push_after<E>(
+        &self,
+        text: &str,
+        write: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
         let mut state = self.lock();
         if state.closed {
-            return false;
+            return Ok(false);
         }
+        write()?;
         state.queue.push_back(text.into());
         drop(state);
         self.changed.notify_one();
-        true
+        Ok(true)
     }
 
     pub fn close(&self) {

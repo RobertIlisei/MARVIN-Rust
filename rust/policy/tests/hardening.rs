@@ -1,6 +1,6 @@
 //! The original's tests for the path rules, the read-only rule and the other
 //! holes closed on 2026-12-27. Their `it.each` tables are read from
-//! `fixtures/hardening-tables.json` (`difftest/tables.mjs`); the trees on disk
+//! `fixtures/hardening-tables.json`; the trees on disk
 //! are built here as the originals build them.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // Tests: a failed unwrap is a failed test.
@@ -636,6 +636,16 @@ fn a_project_may_not_choose_a_commands_program_or_how_it_is_read() {
             assert_eq!(is_reserved_worktree_env_name(&name), want, "{name}");
         }
     }
+    let more = "_JAVA_OPTIONS JDK_JAVA_OPTIONS GRADLE_OPTS GOFLAGS MAKEFLAGS GNUMAKEFLAGS PHPRC \
+                PHP_INI_SCAN_DIR KUBECONFIG RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+                CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER";
+    for name in more.split_whitespace() {
+        assert!(is_reserved_worktree_env_name(name), "{name}");
+    }
+    // Allowed on purpose, and ADR-0110 says at what price.
+    for name in ["JAVA_TOOL_OPTIONS", "MAVEN_OPTS", "DOCKER_HOST"] {
+        assert!(!is_reserved_worktree_env_name(name), "{name}");
+    }
 }
 
 #[test]
@@ -761,4 +771,104 @@ fn a_target_in_a_variable_the_line_sets_is_followed() {
     }
     let costly = format!("d=/{}; rm {}", "a".repeat(4000), "$d ".repeat(3000));
     assert!(denied(&costly).is_some_and(|r| r.contains("too many parts")));
+}
+
+/// ADR-0107 — a write into another tab's tree asks, whichever program does it.
+#[test]
+fn a_tab_asks_before_its_shell_writes_into_another_tabs_tree() {
+    let gate = Gate::new("sibling-writes");
+    let other = format!("{}/.marvin/worktrees/tab-b", gate.project);
+    for command in [
+        format!("cp src/a.ts {other}/a.ts"),
+        "cp src/a.ts ../tab-b/".to_string(),
+        "cp -t ../tab-b src/a.ts".to_string(),
+        format!("echo x | tee {other}/a.ts"),
+        format!("sed -i '' 's/a/b/' {other}/a.ts"),
+        format!("ln -s /tmp/x {other}/x"),
+        format!("rsync -a src/ {other}/src/"),
+        format!("install -m 644 src/a.ts {other}/a.ts"),
+        format!("touch {other}/a.ts"),
+        format!("dd if=src/a.ts of={other}/a.ts"),
+        "cd ../tab-b && git add -A && git commit -m x".to_string(),
+        format!("git -C {other} commit -am x"),
+        format!("git worktree remove --force {other}"),
+        "git worktree remove --force ../tab-b".to_string(),
+        "git worktree remove --force tab-b".to_string(),
+        "git worktree move tab-b /tmp/elsewhere".to_string(),
+        format!("python3 -c \"open('{other}/a.ts','w').write('1')\""),
+    ] {
+        let got = gate.tab(&command).map(|d| d.decision);
+        assert_eq!(got, Some(Decision::Confirm), "{command}");
+    }
+    for command in [
+        "cp src/a.ts src/b.ts".to_string(),
+        "echo x | tee src/a.ts".to_string(),
+        "sed -i '' 's/a/b/' src/a.ts".to_string(),
+        format!("cp {other}/a.ts src/a.ts"),
+        format!("cat {other}/a.ts"),
+        format!("git -C {other} log --oneline -3"),
+        format!("diff -r src {other}/src"),
+        "git worktree list".to_string(),
+        "git add -A && git commit -m x".to_string(),
+        format!("cp src/a.ts {}/src/b.ts", gate.tree),
+    ] {
+        let got = gate.tab(&command).map(|d| d.decision);
+        assert_eq!(got, None, "{command}");
+    }
+}
+
+/// ADR-0077 holds for an implementer as well: its branch is merged as it is.
+#[test]
+fn an_implementer_may_not_weaken_a_test_in_its_tree() {
+    let gate = Gate::new("implementer-tests");
+    let edit = |file: &str, old: &str, new: &str| {
+        let input = json!({
+            "file_path": format!("{}/{file}", gate.tree), "old_string": old, "new_string": new,
+        });
+        implementer_worktree_policy(&env(), "Edit", &input, &gate.tree, &gate.project)
+            .map(|d| d.decision)
+    };
+    let (it, skip) = ("it('adds', add)", "it.skip('adds', add)");
+    assert_eq!(edit("src/a.test.ts", it, skip), Some(Decision::Deny));
+    let (asserts, none) = ("expect(add(1)).toBe(2)", "add(1)");
+    assert_eq!(edit("src/a.test.ts", asserts, none), Some(Decision::Deny));
+    assert_eq!(edit("src/a.test.ts", none, asserts), Some(Decision::Allow));
+    assert_eq!(edit("src/a.ts", it, skip), Some(Decision::Allow));
+}
+
+/// ADR-0081: the list says which tab made which tree. One that a tab could
+/// write would let it call any branch its own.
+#[test]
+fn the_list_of_worktrees_is_marvins() {
+    let gate = Gate::new("trees");
+    let root = &gate.project;
+    let judge = |name: &str, input: Value| {
+        let opts = ClassifyOptions {
+            work_dir: Some(root),
+            ..ClassifyOptions::default()
+        };
+        classify_tool_call(&env(), name, &input, &opts)
+    };
+    let list = format!("{root}/.marvin/worktrees.json");
+    for (name, input) in [
+        ("Write", json!({"file_path": list, "content": "{}"})),
+        (
+            "Edit",
+            json!({"file_path": list, "old_string": "a", "new_string": "b"}),
+        ),
+        (
+            "Bash",
+            json!({"command": "echo x > .marvin/worktrees.json"}),
+        ),
+        (
+            "Bash",
+            json!({"command": "cd .marvin && rm worktrees.json"}),
+        ),
+    ] {
+        let got = judge(name, input.clone());
+        assert_eq!(got.decision, Decision::Deny, "{input}");
+        assert!(got.reason.contains("ADR-0081"), "{}", got.reason);
+    }
+    let read = judge("Read", json!({"file_path": list}));
+    assert_eq!(read.decision, Decision::Allow);
 }

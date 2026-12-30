@@ -105,8 +105,66 @@ enum EditorSnapshot {
                 }
             }
         }
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        failures += panelScenarios(health: health, bridge: bridge, file: swiftFile, out: out)
         NativePrefs.shared.setTheme(nil)
         print("[editor] \(failures == 0 ? "ALL OK" : "\(failures) CHECK(S) FAILED"); PNGs in \(out.path)")
+    }
+
+    // MARK: - The bottom panel at each height
+
+    /// With the panel open the editor is still below the title bar: open from the start or opened
+    /// later, the file tree shown or not, the divider at both ends, the window at three sizes.
+    @MainActor
+    private static func panelScenarios(health: HealthMonitor, bridge: MarvinBridge, file: String, out: URL) -> Int {
+        var failed = 0
+        let prefs = NativePrefs.shared
+        for (fromStart, files) in [(true, false), (true, true), (false, false)] {
+            autoreleasepool {
+                for f in bridge.openFiles { bridge.closeFile(f) }
+                if prefs.panes.bottom.isOpen { prefs.toggleBottomPanel() }
+                if prefs.panes.files != files { prefs.togglePane("files") }
+                bridge.setSelectedFile(file)
+                if fromStart { prefs.revealPane(.graph) }
+                let host = NSHostingView(rootView: ContentView().environment(health).environment(bridge))
+                host.sizingOptions = []
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.setFrame(NSRect(x: -12_000, y: -12_000, width: 1100, height: 760), display: true)
+                window.orderFront(nil)
+                settle(0.3)
+                window.toolbar = NSToolbar(identifier: "snapshot.editor.panel")
+                window.toolbarStyle = .unified
+                settle(1.5)
+                if !fromStart { prefs.revealPane(.graph); settle(0.8) }
+                for (w, h) in [(1500, 960), (1100, 700), (1500, 960)] as [(CGFloat, CGFloat)] {
+                    window.setFrame(NSRect(x: -12_000, y: -12_000, width: w, height: h), display: true)
+                    settle(0.6)
+                    for (end, at) in [("as opened", nil), ("panel smallest", h), ("panel largest", 0), ("panel smallest again", h)] as [(String, CGFloat?)] {
+                        if let at { workSplit(in: host)?.setPosition(at, ofDividerAt: 0) }
+                        settle(0.4)
+                        let label = "panel \(fromStart ? "from the start" : "opened later") files=\(files) \(Int(w))x\(Int(h)) \(end)"
+                        failed += report(label, host: host, window: window, expectScroll: .sourceText, out: out,
+                                         png: "editor-panel-\(fromStart)-\(files)-\(Int(h))-\(end.replacingOccurrences(of: " ", with: "-"))")
+                    }
+                }
+                SurfaceSnapshot.discard(window)
+            }
+        }
+        if prefs.panes.bottom.isOpen { prefs.toggleBottomPanel() }
+        return failed
+    }
+
+    /// The split between the editor and the bottom panel.
+    @MainActor
+    private static func workSplit(in root: NSView) -> NSSplitView? {
+        if let split = root as? NSSplitView, !split.isVertical { return split }
+        for v in root.subviews { if let found = workSplit(in: v) { return found } }
+        return nil
     }
 
     // MARK: - Tab widths (owner, 25.11.2026: "it shows like a full line of text")
@@ -214,7 +272,7 @@ enum EditorSnapshot {
             let wanted = expectScroll == .sourceText ? isSource : isMarkdown
             if wanted {
                 let f = top(v)
-                if f.width > 250, f.height > 200, f.minX > 150, f.minY >= titlebar - 1,
+                if f.width > 250, f.height > 20, f.minX >= 0, f.minX < 450, f.minY >= titlebar - 1,
                    best == nil || f.minY < best!.minY || (expectScroll == .markdown && f.height > best!.height) {
                     if expectScroll == .sourceText || f.height > 200 { best = f }
                 }

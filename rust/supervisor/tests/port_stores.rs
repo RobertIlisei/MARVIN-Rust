@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use common::{PROJECT, World};
 use marvin_supervisor::inbox::{Draft, actions_for, build_raw_act};
 use marvin_supervisor::merge::check_merge_proposal;
+use marvin_turns::answer::Hand;
 use serde_json::{Value, json};
 
 fn entry(id: &str, extra: Value) -> Value {
@@ -184,6 +185,101 @@ async fn a_merge_card_shows_the_gate_whole_and_must_be_opened() {
     );
 }
 
+/// What a card's one line leaves out is counted, and the click for it waits
+/// until the act is opened.
+#[test]
+fn a_card_that_shows_only_a_part_says_so_and_must_be_opened() {
+    let left = |lines: u32, characters: u32| json!({"lines": lines, "characters": characters});
+    let long = "x".repeat(200);
+    let expanded = |act: &str, tool: &str, input: &Value, id: &str| {
+        let item = json!({"act": {"type": act}, "rawAct": build_raw_act(tool, input)});
+        let all = actions_for(&item);
+        all.iter().find(|a| a["id"] == id).unwrap()["requiresExpanded"].clone()
+    };
+    for (tool, input, summary, hidden) in [
+        (
+            "Bash",
+            json!({"command": "npm test\npython3 scripts/wipe.py"}),
+            "npm test (+1 more line)",
+            left(1, 24),
+        ),
+        (
+            "Bash",
+            json!({"command": format!("npm test{}wipe", "\n".repeat(40))}),
+            "npm test (+40 more lines)",
+            left(40, 44),
+        ),
+        (
+            "Bash",
+            json!({"command": long}),
+            &format!("{}…", "x".repeat(159)),
+            left(0, 41),
+        ),
+        (
+            "Bash",
+            json!({"command": "ls", "description": "List", "timeout": 5}),
+            "ls",
+            Value::Null,
+        ),
+        (
+            "Bash",
+            json!({"command": "ls", "dangerouslyDisableSandbox": true}),
+            "ls",
+            left(1, 4),
+        ),
+        (
+            "Write",
+            json!({"file_path": "a.sh", "content": "one\ntwo"}),
+            "Write a.sh",
+            left(2, 7),
+        ),
+        (
+            "WebFetch",
+            json!({"url": "https://a.example"}),
+            "WebFetch",
+            left(1, 17),
+        ),
+    ] {
+        let shown = build_raw_act(tool, &input);
+        assert_eq!(
+            (&shown["summary"], &shown["notShown"]),
+            (&json!(summary), &hidden),
+            "{input}"
+        );
+        assert_eq!(
+            expanded("confirm", tool, &input, "allow"),
+            !hidden.is_null(),
+            "{input}"
+        );
+        assert_eq!(expanded("confirm", tool, &input, "deny"), false);
+    }
+    let send = |text: &str| json!({"marvinSessionId": "t", "message": text});
+    assert_eq!(expanded("send", "send", &send("Go on."), "perform"), false);
+    assert_eq!(
+        expanded("send", "send", &send("Go on.\nThen push."), "perform"),
+        true
+    );
+    let notice = |text: &str| json!({"text": text});
+    assert_eq!(
+        expanded("notice", "post_notice", &notice("Freeze."), "perform"),
+        false
+    );
+    assert_eq!(
+        expanded("notice", "post_notice", &notice(&long), "perform"),
+        true
+    );
+    // What other parts of the card show is not counted.
+    let merge = json!({"slugs": ["a"]});
+    assert_eq!(
+        build_raw_act("worktrees.merge", &merge)["notShown"],
+        Value::Null
+    );
+    assert_eq!(
+        expanded("worktrees", "worktrees.merge", &merge, "perform"),
+        false
+    );
+}
+
 #[tokio::test]
 async fn an_approval_is_shown_in_full() {
     let w = started();
@@ -329,11 +425,121 @@ async fn a_queue_file_with_entries_of_the_wrong_kind_is_kept_beside() {
     let dir = w.supervisor.dir(PROJECT).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("queue.json"), r#"{"version":1,"entries":{"a":1}}"#).unwrap();
-    w.supervisor.set_user_cap(PROJECT, Some(&json!(2))).unwrap();
+    w.supervisor
+        .set_user_cap(PROJECT, Some(&json!(2)), Hand::User)
+        .unwrap();
     let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
         e.file_name()
             .to_string_lossy()
             .starts_with("queue.json.unreadable-")
     });
     assert!(kept);
+}
+
+/// MARVIN's own tools speak plain words; the sentence of a foreign server is
+/// for foreign servers.
+#[test]
+fn an_own_tools_act_is_said_in_plain_words() {
+    let merge = "mcp__marvin-control__worktree_merge";
+    let shown = build_raw_act(merge, &json!({"slug": "retry-backoff"}));
+    assert_eq!(shown["summary"], "Merge the worktree retry-backoff");
+    assert_eq!(shown["notShown"], Value::Null);
+    // What the words do not name still has to be opened.
+    let remove = "mcp__marvin-control__worktree_remove";
+    let shown = build_raw_act(remove, &json!({"slug": "x", "force": true}));
+    assert_eq!(shown["notShown"], json!({"lines": 1, "characters": 4}));
+    let shown = build_raw_act("mcp__other__do", &json!({"slug": "x"}));
+    assert_eq!(
+        shown["summary"],
+        "mcp__other__do (a server MARVIN did not register)"
+    );
+    assert_eq!(shown["notShown"], json!({"lines": 1, "characters": 1}));
+}
+
+#[test]
+fn a_forced_removal_is_destructive_and_the_browser_is_marvins() {
+    let remove = "mcp__marvin-control__worktree_remove";
+    for (input, destructive) in [
+        (json!({"slug": "x", "force": true}), true),
+        (json!({"slug": "x"}), false),
+    ] {
+        assert_eq!(build_raw_act(remove, &input)["destructive"], destructive);
+    }
+    let click = "mcp__playwright__browser_click";
+    assert_eq!(build_raw_act(click, &json!({}))["summary"], click);
+}
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[tokio::test]
+async fn supervisor_files_that_cannot_be_read_are_never_replaced() {
+    let w = started();
+    let s = &w.supervisor;
+    let cap = |n: u64| s.set_user_cap(PROJECT, Some(&json!(n)), Hand::User);
+    cap(2).unwrap();
+    let dir = s.dir(PROJECT).unwrap();
+    assert!(unreadable(&dir.join("queue.json"), || cap(3)).is_err());
+    let hold = || {
+        s.update_merge(PROJECT, "test", |m| {
+            m["past"] = json!(["a"]);
+            Ok(())
+        })
+    };
+    hold().unwrap();
+    let refused = unreadable(&dir.join("merge.json"), hold).unwrap_err();
+    assert!(refused.contains("merge.json cannot be read"), "{refused}");
+}
+
+/// The count of what was said is not worth silence: it is moved aside.
+#[tokio::test]
+async fn reminders_go_on_when_their_count_cannot_be_read() {
+    let w = started();
+    let dir = w.supervisor.dir(PROJECT).unwrap();
+    let file = dir.join("reminders.json");
+    std::fs::write(&file, r#"{"a":{"times":3,"last":1}}"#).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    w.supervisor.remind(PROJECT);
+    let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("reminders.json.unreadable-")
+    });
+    assert!(kept);
+}
+
+#[tokio::test]
+async fn images_stay_when_the_conversation_cannot_be_read() {
+    let w = started();
+    let mut data = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    data.extend([1u8; 32]);
+    let image = marvin_supervisor::messages::Image {
+        media_type: "image/png".into(),
+        data,
+    };
+    let sent = w
+        .supervisor
+        .add_user_message(PROJECT, "look", std::slice::from_ref(&image))
+        .unwrap();
+    let path = w
+        .supervisor
+        .attachment_path(PROJECT, &sent["attachments"][0])
+        .unwrap();
+    let file = w.supervisor.dir(PROJECT).unwrap().join("messages.jsonl");
+    // It can be written to and not read.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+    w.supervisor
+        .add_user_message(PROJECT, "and this", &[image])
+        .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(path.exists());
 }

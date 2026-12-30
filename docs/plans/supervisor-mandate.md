@@ -1,9 +1,9 @@
 # The supervisor acts for the user: plan
 
-- **Status:** plan only, 2026-12-28. Nothing here is built. Build starts after the Rust version has replaced the original engine, and only in the Rust version.
-- **Decision wanted by:** the owner, 2026-12-28: "I want the supervisor to be able to approve things for me, delegate work and do everything the other claude session is currently doing". The supervisor stays project agnostic. Phone control is out of scope.
-- **Decision record:** [ADR-0151](../decisions/0151-a-mandate-lets-the-supervisor-act-for-the-user.md) (proposed). Commands and schedules, and the merge changes, get their own ADRs when their step starts.
-- **Builds on:** [ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md), [0128](../decisions/0128-the-user-talks-to-the-supervisor.md), [0133](../decisions/0133-an-approved-queue-the-user-approves-a-list-once.md), [0134](../decisions/0134-a-standing-merge-authorisation-behind-the-gate.md) and [0139](../decisions/0139-supervisor-pull-from-ready-backlog.md). 0139 was accepted on 2026-11-27 and never built.
+- **Status:** in build. Steps 1 to 7 are built, with their screens, and pass their tests; they are not yet used on a real project. Step 8 is open.
+- **Purpose:** the supervisor can approve, delegate and carry out what a user otherwise needs a second Claude session outside MARVIN for ("the external session" below). It stays project agnostic. Phone control is out of scope.
+- **Decision record:** [ADR-0151](../decisions/0151-a-mandate-lets-the-supervisor-act-for-the-user.md). The merge changes are [ADR-0153](../decisions/0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md). Named commands, schedules and the limits of the Mac are [ADR-0152](../decisions/0152-named-commands-the-user-approves-once.md). The investigation tab, the web helper and the daily report are [ADR-0155](../decisions/0155-an-investigation-tab-a-web-helper-and-a-daily-report.md).
+- **Builds on:** [ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md), [0128](../decisions/0128-the-user-talks-to-the-supervisor.md), [0133](../decisions/0133-an-approved-queue-the-user-approves-a-list-once.md), [0134](../decisions/0134-a-standing-merge-authorisation-behind-the-gate.md) and [0139](../decisions/0139-supervisor-pull-from-ready-backlog.md).
 
 ## Goal
 
@@ -11,7 +11,7 @@ One project can be supervised end to end from inside MARVIN, with no external se
 
 **Definition of done for the whole plan**
 
-1. Every row of the ability table below is `done`, or the owner has struck it out.
+1. Every row of the ability table below is `done`, or the maintainer has struck it out.
 2. The supervisor has run one real project beside the external session for a week, and then alone through one complete release.
 3. A search of the product for that project's names, paths, branches and commands finds nothing.
 4. The emergency stop ends every running supervisor activity within five seconds, in a test and in the app.
@@ -24,7 +24,7 @@ One project can be supervised end to end from inside MARVIN, with no external se
 
 ## What the external session can do, and where it goes
 
-| Ability | Today in MARVIN | Added by | Stays in the project |
+| Ability | Before this plan | Added by | Stays in the project |
 |---|---|---|---|
 | Watch tabs, wake only on events | yes, for tabs switched on by hand | step 2 (new tabs automatically) | |
 | Notice a silent tab, an unanswered question, finished work nobody queued | idle and scope-met only | step 2 | |
@@ -54,7 +54,7 @@ One project can be supervised end to end from inside MARVIN, with no external se
 | Report in plain words, keep a status page | chat, log | step 7 | page contents |
 | Count its own cost | daily cap | yes, kept | |
 
-Left out on purpose: phone control (dropped by the owner), posting on social media (not supervision), and editing MARVIN's own code.
+Left out on purpose: phone control, posting on social media (not supervision), and editing MARVIN's own code.
 
 ## Steps
 
@@ -166,9 +166,7 @@ Never: pushing, force, reverting a merge by itself, leaving a checkout half merg
 - **Good features, poor judgement.** Matching features does not prove equal decisions. Only step 8.2 shows that.
 - **Work without end.** More rights means more started work. Answer: the daily cap counts all of it, plus limits on tabs.
 
-## Decisions the owner can change
-
-These are the defaults this plan assumes.
+## Defaults that can still change
 
 1. **Always the user's:** production, deploys, pushing the main line, release tags, deleting or rewriting stored data, discarding work, money and contracts, passwords and keys, switching off a check, and the supervisor's own rights. A one-time grant is possible for all of them except the last two.
 2. **Order:** as numbered. Steps 1 to 4 bring most of the daily relief.

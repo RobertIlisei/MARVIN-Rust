@@ -161,6 +161,7 @@ async fn a_graph_call_or_an_allowed_search_satisfies_it() {
 async fn graph_first_has_the_brake() {
     let p = Project::new();
     p.graph();
+    p.gives_way("builtin:graphify-first");
     p.rows(vec![row(
         "builtin:graphify-first",
         "deny",
@@ -238,7 +239,7 @@ async fn a_reject_refuses_once_and_a_second_consult_on_it_is_refused() {
         .deny
         .unwrap();
     assert!(
-        first.contains("REJECT") && first.contains("fires ONCE"),
+        first.contains("REJECT") && first.contains("Change the approach"),
         "{first}"
     );
     assert_eq!(
@@ -301,6 +302,11 @@ async fn which_edits_the_advisor_rule_refuses() {
 #[tokio::test]
 async fn the_advisor_brake_is_per_turn() {
     let p = Project::new();
+    let mut ctx = p.ctx();
+    for _ in 0..5 {
+        assert!(p.edit(&mut ctx, "src/auth/login.ts").await.deny.is_some());
+    }
+    p.gives_way("builtin:advisor-on-adr");
     let mut ctx = p.ctx();
     assert!(p.edit(&mut ctx, "src/auth/login.ts").await.deny.is_some());
     assert!(p.edit(&mut ctx, "src/auth/login.ts").await.deny.is_some());
@@ -381,6 +387,7 @@ async fn drift_spares_what_is_not_exploration() {
 async fn searches_charge_once_per_pattern_and_drift_far_is_refused() {
     let p = Project::new();
     p.graph();
+    p.gives_way("builtin:graph-drift-deny");
     let mut ctx = p.ctx();
     for _ in 0..5 {
         p.allowed(

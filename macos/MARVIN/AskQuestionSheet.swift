@@ -12,57 +12,12 @@
 // `{ questions: <echo>, answers: { <question text>: <label(s)> } }`). Skipping
 // denies with a nudge to proceed on the model's own recommendation, so the
 // turn never hangs.
+//
+// The form itself is `AskForm` (MARVINLogic): nothing that was asked is dropped,
+// and a pick is an option's id.
 
+import MARVINLogic
 import SwiftUI
-
-// MARK: - Parsed question model
-
-struct AskOption: Identifiable, Equatable {
-    /// Derived from position and label, not minted: the sheet re-parses on every
-    /// keystroke in the "Other" field, and fresh `UUID`s made every row a new
-    /// identity each time (audit C25).
-    let id: String
-    let label: String
-    let description: String
-    let preview: String?
-}
-
-struct AskQuestion: Identifiable, Equatable {
-    let id: String
-    let question: String
-    let header: String
-    let multiSelect: Bool
-    let options: [AskOption]
-
-    /// Parse the `AskUserQuestion` tool input (ChatJSON) into typed questions.
-    /// Tolerant — a malformed entry is skipped rather than crashing the sheet.
-    static func parse(_ input: ChatJSON?) -> [AskQuestion] {
-        guard case let .object(root)? = input,
-              case let .array(rawQuestions)? = root["questions"] else { return [] }
-        return rawQuestions.enumerated().compactMap { qi, q in
-            guard case let .object(qo) = q,
-                  case let .string(question)? = qo["question"],
-                  case let .array(rawOpts)? = qo["options"] else { return nil }
-            let header: String = {
-                if case let .string(h)? = qo["header"] { return h }
-                return "Choose"
-            }()
-            let multi: Bool = {
-                if case let .bool(b)? = qo["multiSelect"] { return b }
-                return false
-            }()
-            let opts: [AskOption] = rawOpts.enumerated().compactMap { oi, o in
-                guard case let .object(oo) = o,
-                      case let .string(label)? = oo["label"] else { return nil }
-                let desc: String = { if case let .string(d)? = oo["description"] { return d }; return "" }()
-                let preview: String? = { if case let .string(p)? = oo["preview"] { return p }; return nil }()
-                return AskOption(id: "\(qi).\(oi)", label: label, description: desc, preview: preview)
-            }
-            guard !opts.isEmpty else { return nil }
-            return AskQuestion(id: "\(qi)", question: question, header: header, multiSelect: multi, options: opts)
-        }
-    }
-}
 
 // MARK: - Sheet
 
@@ -73,32 +28,35 @@ struct AskQuestion: Identifiable, Equatable {
     /// Deny — "you decide", proceed on MARVIN's recommendation.
     let onSkip: () -> Void
 
-    /// qIndex → chosen option labels (a Set so multi-select is natural; a
+    /// question id → chosen option ids (a Set so multi-select is natural; a
     /// single-select question just holds 0 or 1).
-    @State private var picked: [Int: Set<String>] = [:]
-    /// qIndex → free-text for the auto-added "Other" choice.
-    @State private var otherText: [Int: String] = [:]
+    @State private var picked: [String: Set<String>] = [:]
+    /// question id → free-text for the auto-added "Other" choice.
+    @State private var otherText: [String: String] = [:]
+    @State private var isOpen = false
 
-    private var questions: [AskQuestion] { AskQuestion.parse(request.input) }
+    private var form: AskForm { AskForm(request.input?.act ?? .null) }
 
-    private func isChosen(_ q: Int, _ label: String) -> Bool { picked[q]?.contains(label) ?? false }
-    private func otherChosen(_ q: Int) -> Bool { !(otherText[q]?.trimmingCharacters(in: .whitespaces).isEmpty ?? true) }
+    private func otherChosen(_ q: AskQuestion) -> Bool { !(otherText[q.id]?.trimmingCharacters(in: .whitespaces).isEmpty ?? true) }
 
-    /// Every question must have an answer (a picked option or Other text).
-    private var canSubmit: Bool {
-        questions.indices.allSatisfy { i in !(picked[i]?.isEmpty ?? true) || otherChosen(i) }
+    /// What the form could not read, or does not know, and where it stood.
+    private func unread(_ form: AskForm) -> [SupervisorActPart] {
+        form.unread + form.questions.flatMap { q in
+            q.unread.map { .init("\(q.header): \($0.title)", $0.text, isCode: true) }
+                + q.options.flatMap { o in o.unread.map { .init("\(o.label): \($0.title)", $0.text, isCode: true) } }
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let form = form, unread = unread(form)
+        return VStack(alignment: .leading, spacing: 0) {
             header
             MarvinDivider()
             ScrollView {
                 VStack(alignment: .leading, spacing: MarvinSpace.xl) {
-                    ForEach(Array(questions.enumerated()), id: \.offset) { qi, q in
-                        questionBlock(qi, q)
-                    }
-                    if questions.isEmpty {
+                    ForEach(form.questions) { questionBlock($0) }
+                    ExactUnread(parts: unread, isOpen: $isOpen)
+                    if form.questions.isEmpty {
                         Text("MARVIN asked a question, but its options couldn't be read. Skip to let it proceed.")
                             .font(MarvinFont.label)
                             .foregroundStyle(MarvinTheme.textMuted)
@@ -107,7 +65,7 @@ struct AskQuestion: Identifiable, Equatable {
                 .padding(MarvinSpace.sheet)
             }
             MarvinDivider()
-            footer
+            footer(form, locked: !isOpen && ActParts(unread).isCut)
         }
         .frame(width: 520)
         .frame(maxHeight: 600)
@@ -122,10 +80,10 @@ struct AskQuestion: Identifiable, Equatable {
     }
 
     @ViewBuilder
-    private func questionBlock(_ qi: Int, _ q: AskQuestion) -> some View {
+    private func questionBlock(_ q: AskQuestion) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text(q.header)
+                Text(ActText.visible(q.header))
                     .font(MarvinFont.detail.weight(.semibold))
                     .foregroundStyle(MarvinTheme.textMuted)
                 if q.multiSelect {
@@ -134,13 +92,13 @@ struct AskQuestion: Identifiable, Equatable {
                         .foregroundStyle(MarvinTheme.textMuted)
                 }
             }
-            Text(q.question)
+            Text(ActText.visible(q.question))
                 .font(MarvinFont.headline)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(q.options) { opt in
-                optionRow(qi, q, opt)
+                optionRow(q, opt)
             }
-            otherRow(qi, q)
+            otherRow(q)
         }
         // The options are the answer to this question: group them under it so
         // VoiceOver reads "<question>, group" before the first choice (C5).
@@ -148,29 +106,28 @@ struct AskQuestion: Identifiable, Equatable {
         .accessibilityLabel(q.question)
     }
 
-    private func optionRow(_ qi: Int, _ q: AskQuestion, _ opt: AskOption) -> some View {
-        let chosen = isChosen(qi, opt.label)
+    private func optionRow(_ q: AskQuestion, _ opt: AskOption) -> some View {
+        let chosen = picked[q.id]?.contains(opt.id) ?? false
         return Button {
-            toggle(qi, q, opt.label)
+            toggle(q, opt)
         } label: {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: selectionIcon(multi: q.multiSelect, on: chosen))
                     .foregroundStyle(chosen ? Color.accentColor : MarvinTheme.textMuted)
                     .font(.system(size: 13))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(opt.label)
+                    Text(ActText.visible(opt.label))
                         .font(MarvinFont.label.weight(.medium))
                         .foregroundStyle(MarvinTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if !opt.description.isEmpty {
-                        Text(opt.description)
+                        Text(ActText.visible(opt.description))
                             .font(MarvinFont.detail)
                             .foregroundStyle(MarvinTheme.textMuted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if let preview = opt.preview, !preview.isEmpty {
-                        Text(preview)
-                            .font(MarvinFont.codeSmall)
-                            .foregroundStyle(MarvinTheme.textMuted)
+                        ExactText(text: ActText(preview), color: MarvinTheme.textMuted)
                             .padding(6)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).fill(Color(nsColor: .textBackgroundColor).opacity(0.5)))
@@ -191,23 +148,23 @@ struct AskQuestion: Identifiable, Equatable {
     }
 
     /// The "Other" free-text choice the harness adds automatically.
-    private func otherRow(_ qi: Int, _ q: AskQuestion) -> some View {
+    private func otherRow(_ q: AskQuestion) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: otherChosen(qi) ? "largecircle.fill.circle" : "circle")
-                .foregroundStyle(otherChosen(qi) ? Color.accentColor : MarvinTheme.textMuted)
+            Image(systemName: otherChosen(q) ? "largecircle.fill.circle" : "circle")
+                .foregroundStyle(otherChosen(q) ? Color.accentColor : MarvinTheme.textMuted)
                 .font(.system(size: 13))
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Other")
                     .font(MarvinFont.label.weight(.medium))
                 TextField("Type your own answer…", text: Binding(
-                    get: { otherText[qi] ?? "" },
+                    get: { otherText[q.id] ?? "" },
                     set: { newValue in
-                        otherText[qi] = newValue
+                        otherText[q.id] = newValue
                         // Typing in Other clears single-select picks so the two
                         // don't both submit; multi-select keeps its picks.
                         if !q.multiSelect, !newValue.trimmingCharacters(in: .whitespaces).isEmpty {
-                            picked[qi] = []
+                            picked[q.id] = []
                         }
                     }
                 ))
@@ -219,17 +176,23 @@ struct AskQuestion: Identifiable, Equatable {
         .padding(8)
     }
 
-    private var footer: some View {
+    private func footer(_ form: AskForm, locked: Bool) -> some View {
         MarvinSheetFooter(leading: {
             Button("Skip — You Decide") { onSkip() }
                 .help("Let MARVIN proceed using its own recommended option.")
         }, actions: {
-            // ⌘⏎, not bare Return: the "Other" field owns Return.
-            Button("Send Choice") { submit() }
-                .keyboardShortcut(.return, modifiers: [.command])
-                .buttonStyle(.borderedProminent)
-                .disabled(!canSubmit)
-                .help("Send your choice (⌘⏎)")
+            if locked {
+                Button("Read All of It First…") { isOpen = true }
+                    .buttonStyle(.borderedProminent)
+                    .help("You can answer once all of it was on the screen.")
+            } else {
+                // ⌘⏎, not bare Return: the "Other" field owns Return.
+                ConsentButton("Send Choice", for: request.toolUseId) { submit(form) }
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!form.isAnswered(picked: picked, other: otherText))
+                    .help("Send your choice (⌘⏎)")
+            }
         })
         .padding(MarvinSpace.l)
     }
@@ -241,32 +204,23 @@ struct AskQuestion: Identifiable, Equatable {
         return on ? "largecircle.fill.circle" : "circle"
     }
 
-    private func toggle(_ qi: Int, _ q: AskQuestion, _ label: String) {
-        var set = picked[qi] ?? []
+    private func toggle(_ q: AskQuestion, _ option: AskOption) {
+        var set = picked[q.id] ?? []
         if q.multiSelect {
-            if set.contains(label) { set.remove(label) } else { set.insert(label) }
+            if set.contains(option.id) { set.remove(option.id) } else { set.insert(option.id) }
         } else {
-            set = [label]
-            otherText[qi] = ""  // single-select option supersedes Other
+            set = [option.id]
+            otherText[q.id] = ""  // single-select option supersedes Other
         }
-        picked[qi] = set
+        picked[q.id] = set
     }
 
     // MARK: - Submit → AskUserQuestionOutput
 
-    private func submit() {
-        var answers: [String: Any] = [:]
-        for (qi, q) in questions.enumerated() {
-            var parts = q.options.map(\.label).filter { picked[qi]?.contains($0) ?? false }
-            let other = otherText[qi]?.trimmingCharacters(in: .whitespaces) ?? ""
-            if !other.isEmpty { parts.append(other) }
-            // AskUserQuestionOutput keys answers by the full question text;
-            // multi-select joins labels with commas (SDK convention).
-            answers[q.question] = parts.joined(separator: ",")
-        }
+    private func submit(_ form: AskForm) {
         // Echo the original questions back alongside the answers — the SDK
         // builds the tool result (AskUserQuestionOutput) from updatedInput.
-        var updated: [String: Any] = ["answers": answers]
+        var updated: [String: Any] = ["answers": form.answers(picked: picked, other: otherText)]
         if let qs = chatJSONToAny(request.input), case let dict as [String: Any] = qs,
            let questionsAny = dict["questions"] {
             updated["questions"] = questionsAny

@@ -52,10 +52,10 @@ pub fn write_plan_state(
         return Err("state must be a JSON object".into());
     }
     let serialized = json::stringify(state);
-    marvin_base::fsx::keep_unreadable(&path, Value::is_object);
     if serialized.len() > PLAN_STATE_MAX_BYTES {
         return Err(format!("state exceeds {PLAN_STATE_MAX_BYTES} bytes"));
     }
+    fsx::keep_unreadable(&path, Value::is_object)?;
     fs::create_dir_all(&dir).map_err(|e| fsx::node_error(&e, "mkdir", &dir))?;
     // The original writes `<path>.tmp`; a name of our own cannot collide with
     // its write of the same session.

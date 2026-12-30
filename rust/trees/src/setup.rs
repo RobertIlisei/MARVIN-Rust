@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use marvin_base::{fsx, js, json};
+use marvin_base::{disk, fsx, js, json};
 use marvin_files::nodefs;
 use serde_json::{Map, Value, json};
 
@@ -91,7 +91,7 @@ const MAX_SPARSE_LENGTH: usize = 200;
 const MAX_DEFERRED_HEADINGS: usize = 32;
 const MAX_HEADING_LENGTH: usize = 200;
 
-pub const DEPENDENCY_DIRS: [&str; 8] = [
+pub const DEPENDENCY_DIRS: [&str; 7] = [
     "node_modules",
     ".venv",
     "venv",
@@ -99,8 +99,10 @@ pub const DEPENDENCY_DIRS: [&str; 8] = [
     "vendor",
     ".yarn/cache",
     ".gradle",
-    "graphify-out",
 ];
+/// Never linked: a graph update in the tab would write into the project's
+/// graph. The tab gets its own copy.
+const GRAPH_DIR: &str = "graphify-out";
 pub const COPY_PATTERNS: [&str; 4] = [".env", ".env.*", ".envrc", "*.local"];
 
 // `toolchain-env.ts`.
@@ -122,6 +124,8 @@ const RESERVED_NAMES: &str = concat!(
     "PATH NODE_OPTIONS NODE_PATH NODE_REPL_EXTERNAL_MODULE PERL5OPT PERL5LIB PERL5DB ",
     "PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONUSERBASE PYTHONEXECUTABLE PYTHONPYCACHEPREFIX PYTHONBREAKPOINT PYTHONWARNINGS UV_PYTHON ",
     "RUBYOPT RUBYLIB RUBYGEMS_GEMDEPS BUN_OPTIONS BUN_INSPECT_PRELOAD ",
+    "_JAVA_OPTIONS JDK_JAVA_OPTIONS GRADLE_OPTS GOFLAGS MAKEFLAGS GNUMAKEFLAGS PHPRC PHP_INI_SCAN_DIR KUBECONFIG ",
+    "RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER ",
     "RIPGREP_CONFIG_PATH GREP_OPTIONS CDPATH IFS JQ_LIBRARY_PATH ",
     "SHELL BASH_ENV ENV ZDOTDIR SHELLOPTS BASHOPTS PS4 PROMPT_COMMAND FPATH XDG_CONFIG_HOME CURL_HOME ",
     "EDITOR VISUAL PAGER MANPAGER BROWSER LESSOPEN LESSCLOSE GEMRC PIP_CONFIG_FILE UV_CONFIG_FILE ",
@@ -322,10 +326,7 @@ pub fn read_setup_config(work_dir: &str) -> SetupConfig {
             list("sparseExclude").filter_map(safe_sparse_path),
             MAX_SPARSE_ENTRIES,
         ),
-        min_free_gb: raw
-            .get("minFreeGb")
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1024.0),
+        min_free_gb: disk::min_free_gb(&raw),
         deferred_headings: read_headings(raw.get("deferredHeadings")),
     }
 }
@@ -642,6 +643,12 @@ impl Trees {
 
         let mut linked: Vec<String> = Vec::new();
         for dir in &config.symlink_directories {
+            if dir.split('/').any(|p| p.eq_ignore_ascii_case(GRAPH_DIR)) {
+                report
+                    .skipped
+                    .push((dir.clone(), "the tab gets its own copy of the graph".into()));
+                continue;
+            }
             let (source, target) = (join(&root, dir), join(&wt, dir));
             if !is_dir(&source) {
                 report
@@ -761,6 +768,30 @@ impl Trees {
         title: Option<&str>,
         replace: bool,
     ) -> Result<Prepared, String> {
+        self.prepared(work_dir, session_id, title, replace, None)
+            .await
+    }
+
+    /// A closed tab's own branch, checked out again where it was and prepared
+    /// like a new tab's. `tree` is what the tab's record says of it.
+    pub async fn check_out_prepared_again(
+        &self,
+        work_dir: &str,
+        session_id: &str,
+        tree: &Value,
+    ) -> Result<Prepared, String> {
+        self.prepared(work_dir, session_id, None, false, Some(tree))
+            .await
+    }
+
+    async fn prepared(
+        &self,
+        work_dir: &str,
+        session_id: &str,
+        title: Option<&str>,
+        replace: bool,
+        again: Option<&Value>,
+    ) -> Result<Prepared, String> {
         let (config, detected, unanswered) = self.read_or_detect_setup(work_dir).await;
         let report: std::sync::Mutex<SetupReport> = std::sync::Mutex::default();
         let prepare = |path: String| -> BoxFuture<'_, Result<(), String>> {
@@ -778,6 +809,7 @@ impl Trees {
                     session_id,
                     title,
                     replace,
+                    again,
                     min_free_bytes: Some(self.min_free_bytes(config.min_free_gb)),
                     sparse_exclude: config.sparse_exclude.clone(),
                     prepare: Some(Box::new(prepare)),

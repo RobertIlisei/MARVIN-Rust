@@ -1,143 +1,47 @@
-# ADR-0108 — Posture is per session, not per app
+# ADR-0108 — The posture belongs to the tab
 
-- **Status:** Accepted — implemented 2026-09-09
-- **Date:** 2026-09-09
-- **Related:** [ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md) (one worktree per tab; the session meta that already records a posture), [ADR-0036](./0036-ask-agent-plan-modes.md) (Ask · Agent · Plan), [ADR-0033](./0033-advisor-registered-agent-per-role-effort.md) (advisor effort), [ADR-0021](./0021-webview-removal-fully-native-swift.md) (NativePrefs owns the pref family), [ADR-0102](./0102-multiple-sessions-one-worktree.md) (two sessions, one tree)
+**Status:** Accepted · **Date:** 2026-09-09
 
 ## Context
 
-The user, on 2026-09-09:
+A user reviews with care in one tab and lets another one run by itself. If the permission strategy, the mode and the model are settings of the app, changing them for one tab silently changes them for all, including a tab that is in the middle of a turn.
 
-> *"i believe the agent mode: Plan / Agent / Ask are not session separated, i
-> mean if i put agent on Plan in 1 session, the rest of the sessions will have
-> the same mode"*
-
-They are right, and it was not only the autonomy mode. Seven controls were
-single app-wide values:
-
-| Control | Where it was stored |
-|---|---|
-| Autonomy mode (Ask · Agent · Plan) | `marvin.mode` |
-| Executor model | `marvin.model.executor` |
-| Advisor model | `marvin.model.advisor` |
-| Executor effort | `marvin.thinkingMode` |
-| Advisor effort | `marvin.advisorThinkingMode` |
-| Personality | `marvin.personality` |
-| Permission gate (auto / gated) | `marvin.permissionStrategy` |
-
-Each was one `UserDefaults` key, one field on the `MarvinBridge` singleton, and
-one setter on `NativePrefs`. `ChatModeToolbar` and `ChatAgentsFooter` rendered
-the singleton's value and wrote it back, so switching a tab to Plan switched
-every open tab to Plan — visibly, since the other tabs' pickers re-rendered
-with the new value — and the *next turn any of them sent* ran under it.
-
-This was harmless when there was one chat surface. ADR-0107 made a new tab its
-own git worktree by default, which is precisely the arrangement where the
-controls must diverge: a tab planning a refactor in an isolated checkout wants
-Plan and Opus at `max`; the tab answering questions about the codebase next to
-it wants Ask and something cheap. Under one global they cannot both exist.
-
-**The sidecar already had this right.** `SessionPosture` in `session-meta.ts`
-records exactly these fields per session, written on every turn start so a
-server-initiated resume can rebuild the turn under the posture it ran with. The
-client was the half that had not caught up: it sent a posture per turn, the
-server filed it per session, and then the client threw its own copy away.
+Some turns are started by the engine: a wakeup, a finished job, a queued message, the supervisor. They must not run with more freedom than the user gave the tab.
 
 ## Decision
 
-**A session's posture is per session. The app-wide values become the defaults a
-new tab starts from.**
-
-Three pieces:
-
-1. **`SessionPosture` + `SessionPostureStore`** (`MARVINLogic/SessionPosture.swift`)
-   — pure value types. The store is MRU-ordered and capped at 200 entries, so
-   the eviction policy *is* the ordering rather than a second structure that can
-   disagree with the first. Persisted as one JSON pref, `marvin.sessionPostures`;
-   a corrupt or absent value decodes as empty rather than bricking a launch.
-
-2. **`NativePrefs` keeps the seven scalar fields as DEFAULTS.** Every setter now
-   writes the *active session's* posture and moves the matching default, so a
-   change is scoped to the tab that made it and the next new tab inherits it.
-   `posture(for:)` falls back to the defaults, which is what every session that
-   predates this ADR gets.
-
-3. **`MarvinBridge`'s posture fields describe the tab on screen.** They are the
-   projection the views already read, so `ChatModeToolbar`, `ChatAgentsFooter`,
-   `TopBarPopovers` and `AppStatusBar` needed no changes at all — they became
-   session-aware by virtue of what the bridge now holds. `setActiveMarvinSession`
-   applies the arriving session's posture, in the bridge rather than at the four
-   call sites, because a tab switch that forgot to re-read the posture would
-   silently run the next turn under the tab it just left.
-
-**Hydration comes from the server's record.** `SessionWatchRow` gains `posture`,
-read from the meta it already loads, so the cold-start snapshot the client
-already fetches restores every open tab's posture in the same request — no
-extra round-trip and no new route. A local record always outranks the server's:
-the server's is history, the local one is what the user last chose here.
-
-**Playwright stays app-wide.** The MCP browser server (ADR-0045) is in the
-sidecar's posture record but is a machine-level opt-in, not a per-tab choice,
-and it has no control on the chat toolbar. It keeps its single pref.
-
-### Why the defaults are last-used rather than fixed
-
-A fresh tab could start at a fixed Agent / auto / default-model posture instead.
-Inheriting was chosen because the alternative fights the common case: a user who
-has settled on Opus at `high` opens tabs all day and would have to re-pick every
-time. The failure mode inheritance risks — opening a tab that is silently in Ask
-and wondering why nothing is being written — is visible in the toolbar, which
-shows the mode on every tab, and the value carried over is one the user
-themselves chose moments earlier.
+1. **Seven values belong to a tab:** personality, main model, advisor model, permission strategy, mode, thinking level, and the advisor's thinking level. Whether the Playwright server is on is a setting of the app.
+2. **The app-wide values are only the start for a new tab.** Changing a value changes the tab in front and what the next new tab starts from. No other open tab changes.
+3. **Switching tabs applies the posture of that tab.** The app keeps the postures of the 200 tabs used last. Without a local record it takes the one the engine stored; without any, the defaults.
+4. **The engine stores the posture with the session** and runs the turns it starts itself with it. A stored value that is missing or damaged falls back to `ultron`, `auto`, `agent` and `high`.
+5. **A turn that the engine starts never runs wider than the tab.** For each value it takes the narrower of what was set when the turn was armed and what the tab has now. Another model is taken only when it is of the same vendor and known not to cost more.
+6. **What is narrower:** `gated` < `auto` < `full`; `ask` < `plan` < `agent`; `low` < `medium` < `high` < `xhigh` < `max`; for models the price, and without a known price Haiku < Sonnet < Opus < Fable. An unknown model counts as wider, and so does a model of another vendor at any price, because another company then reads the project's text. The vendor is the first part of an id (`vendor/model`); Claude's own names without one are Anthropic's. For the advisor's model the same holds, and choosing one where none was chosen, or none where one was, counts as wider too: without a choice it is the newest Opus. An advisor's thinking level that is not set is the main one's. The Playwright server on is wider than off. The personality is a style and is neither.
+7. **Four values can be changed from outside the chat** with `PUT /api/sessions/posture`: model, thinking level, permission strategy and mode. Any other field is refused with 400, an unknown session with 404, too large a body with 413.
+8. **Who may widen.** The user may widen and narrow. The supervisor may only narrow: a request that widens any value is refused as a whole with 409 and goes to the user as an escalation. The one exception is a mandate that the user gave for exactly those values ([ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md)). The supervisor is known by a secret token that is new at each start of the engine; without it the claim is refused with 403. A tab cannot change its own posture or another tab's: its tools cannot reach this route ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)).
+9. **When a change counts.** A narrower permission strategy or mode applies to the running turn at once. A wider one waits for the next turn. Model and thinking level always wait for the next turn.
+10. **A change from outside is not lost to an old window.** Each one raises a revision number, is announced as `session.posture`, and holds until the app has sent that revision back with a message. The tab shows a badge until the user changes the value.
+11. **A message sets the posture of the turn it starts,** and rule 8 holds for it too. With the user's key set, a message from another program that would start a turn wider than the tab in any value of rule 6 is refused with 403 and the code `posture-widening`: no turn starts, no background turn makes way, and the message is not kept. The first message of a new tab sets its posture freely, but a tab that another program opened is no measure of what the user allows: the supervisor opens no tab as wide as it on that ground. In Plan mode the model that counts is the one the turn would run with, the advisor's when there is one. A message that a running turn takes, or that waits behind it, changes no posture.
+12. **A value that a message leaves out stays as the tab has it.** Only a new tab takes the default. The model, the advisor model and the advisor's thinking level can be sent empty, which unsets them.
+13. **A tab in Plan mode keeps its own model.** The stored `model` is the one the turn ran with, in Plan the advisor's; `executorModel` beside it is the tab's own. Setting the model sets the tab's own, and it is that one a wider model is measured against, also while the tab is in Plan. When Plan ends, by a message, by the posture route or by an approved plan, the tab is back on its own model, and that is never wider. A turn that the engine starts next runs with it. In a record of a tab in Plan that has no `executorModel` and names the advisor's model, the tab's own is unknown and the default model takes its place.
 
 ## Consequences
 
-- Two tabs can run different models, efforts, voices, modes and gates at once.
-- A tab restored after a relaunch comes back in the posture it was left in,
-  from the local store, or from the sidecar's meta if this install never drove
-  it.
-- The About panel and the Skills pane's model row now show the selected
-  session's model rather than a global. That is a behaviour change; it is also
-  the correct answer to "what will the next turn use".
-- The posture store is capped, so a user with hundreds of historical tabs keeps
-  the 200 most recently touched. An evicted session falls back to the defaults
-  on the client and to its server meta on the next snapshot.
-- Nothing about the wire changed for the turn itself. The chat route already
-  accepted all seven fields per request; it now receives per-tab values instead
-  of seven copies of the same one.
+- A user can leave one tab in `full` and another in `gated`, and each stays as it is after a restart.
+- Two windows on one tab see the change of the other through the feed.
+- The next new tab starts with the last choice, also when that choice was `full`.
+- Another program on this computer may narrow a posture and may not widen it: once the app has given the engine the user's key, a request without that key gets 403 for a wider value. While the engine has no such key, nobody can tell the two apart, and every local program counts as the user.
+- **Without a key** a message from another program sets the posture it carries, also a wider one, because the engine cannot tell it from the user's.
+- A prompt already sent to the model cannot be taken back by narrowing. What is narrowed at once is which tool calls of the turn still run.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `SessionPostureStore` resolves a session's posture, keeps sessions
-      independent, promotes on write without duplicating, caps at 200 evicting
-      the oldest, refuses an empty id, and round-trips through JSON with a
-      corrupt value decoding as empty.
-- [x] `SessionPostureWire.resolved(against:)` fills missing fields from the
-      defaults, treats an empty model string as "not chosen", and leaves the
-      two advisor fields nil rather than inheriting them.
-- [x] A turn POSTs `posture(for:)` the sending tab, including the permission
-      gate — which used to be read straight from `UserDefaults` to dodge
-      `NativePrefs` staleness, a dodge the per-session record removes the need
-      for.
-- [x] `setActiveMarvinSession` applies the arriving session's posture, so the
-      toolbar and the next turn agree with each other on every tab switch.
-- [x] `GET /api/sessions/watch` carries each row's stored posture, and the
-      client seeds only tabs it has no local record for.
-- [x] `swift build` clean; 800 Swift assertions green.
+- `rust/sessions/src/posture.rs`: the orders, `own_model` and `patched` (the tab's own model and the way out of Plan), `scheduled_turn_posture`, `api_posture_hold`, `ack_revision`; tests in `rust/sessions/tests/posture.rs`.
+- `rust/followups/src/routes.rs`: `posture_put`.
+- `rust/sessions/src/meta.rs`: where it is stored.
+- `rust/app/src/turn/chat.rs`: `posture_of`, what the chat route takes from a message; `refuse_widening`. Tests in `rust/app/tests/routes/user_key.rs`.
+- `macos/MARVINLogic/SessionPosture.swift`, `macos/MARVIN/NativePrefs.swift`, `macos/MARVINLogic/SessionFeed.swift`, `macos/MARVIN/ChatPreviewView.swift`: the app's side.
 
-## Amendment (2026-10-30, [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)) — the supervisor may narrow a tab's posture, never widen it
+## Alternatives not taken
 
-- Posture stays per session, and the user's choice stays the authority. `PUT /api/sessions/posture` changes a tab's posture without sending a turn; the meta records a revision and a source.
-- On its own the supervisor may only **narrow**: auto or full → gated, Agent → Plan or Ask, a cheaper model, lower effort. Every widening — including Plan → Agent, which is how plan approval is expressed today — escalates to the user.
-- "A local record always outranks the server's" is amended for API-set posture: the chat route keeps an API-set posture until the client has seen its revision. The app adopts revisions in ADR-0127 milestone 6; a user who never uses the route sees no change.
-- Server-started turns — wakeups, job completions, resumes, supervisor sends — run in the tab's stored **mode**. Today that path drops it and runs them as Agent (`turn-orchestrator.ts:725-745`, `sdk-runner.ts:2158`); fixed in ADR-0127 milestone 2.
-
-## Amendment (2026-10-30, ADR-0127 milestone 6) — the app adopts an API-set posture, and the user may widen through the API again
-
-The hydration rule now reads: **a local record outranks the server's, except for a posture set through `PUT /api/sessions/posture` that this install has not seen.** That one is the posture the tab will actually run with, so the toolbar shows it.
-
-- **Adoption.** A watch row carries `postureRevision` and `postureSource` (`user` | `supervisor`). When the row's revision is newer than the newest one this install adopted for the session, the app lays the API-set fields (model, effort, strategy, mode) over the local posture and keeps the rest (voice, advisor, advisor effort). The adopted revision is recorded per session (`PostureRevisionLedger`, `marvin.postureRevisions`, monotonic, capped at 200 like the posture store). A row with no revision only seeds, as before.
-- **Within one feed event.** The posture route announces `session.posture {marvinSessionId, postureRevision, postureSource}` on the project feed — ids and the revision only, because that stream holds no token. The app re-reads the watch rows on it and adopts.
-- **The echo.** Every chat post carries `postureRevision`: the newest revision the app adopted for that session. Until it is echoed the chat route keeps the API-set fields over the posted ones; once it is, the posted posture wins. So a toolbar change made after an API-set one sends the revision it was made on top of, and takes effect.
-- **The badge.** A tab whose posture the supervisor last narrowed shows a `binoculars` badge on its mode pill, with "Narrowed by the supervisor at 14:02 — click to change" as help, until the user changes the posture in the app.
-- **User widening re-allowed.** The milestone 2 refusal of a *user's* widening through the API existed because the app could not show it; it now can, so `applyPostureChange` accepts it, revisioned and held like any API change. It reaches the next turn, never a live one (`liveApplied` carries narrowings only). A supervisor widening still escalates and changes nothing. A tab cannot call the route itself: `sessions` is a control path the gate denies to tab tool calls (ADR-0127 §5).
+- One posture for the app with a warning: the warning is read once.
+- Let the supervisor widen when the reason is good: the reason is written by a model.

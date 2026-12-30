@@ -390,6 +390,29 @@ impl Commit {
 
 const SAYS: &str = "printf '%s\\n' 'not json' '{\"type\":\"result\",\"result\":\"```\\nfeat: add the kestrel\\n```\",\"total_cost_usd\":0.5}'";
 
+/// ADR-0012: the message is drafted from the change itself.
+#[test]
+fn the_commit_message_runs_no_program_of_the_repository() {
+    let c = Commit::new(SAYS);
+    let ran = Path::new(&c.repo).join(".git/ran");
+    let program = format!("touch '{}'; echo never-this #", ran.display());
+    fs::create_dir_all(Path::new(&c.repo).join(".git/info")).unwrap();
+    fs::write(
+        Path::new(&c.repo).join(".git/info/attributes"),
+        "* diff=d\n",
+    )
+    .unwrap();
+    fs::write(Path::new(&c.repo).join("kestrel.txt"), "kestrel\n").unwrap();
+    c.git(&["add", "kestrel.txt"]);
+    for name in ["diff.external", "diff.d.textconv"] {
+        c.git(&["config", name, &program]);
+    }
+    let (status, body) = c.post(json!({ "cwd": c.repo }));
+    assert_eq!(status, 200, "{body}");
+    assert!(c.argv()[1].contains("+kestrel"));
+    assert!(!ran.exists());
+}
+
 #[test]
 fn the_commit_message_is_drafted_with_no_tool_and_nothing_is_committed() {
     let c = Commit::new(SAYS);
@@ -429,7 +452,7 @@ fn the_commit_message_is_drafted_with_no_tool_and_nothing_is_committed() {
             "",
             "--strict-mcp-config",
             "--settings",
-            "{\"disableAllHooks\":true}",
+            "{\"disableAllHooks\":true,\"crossSessionInbound\":\"refuse\",\"syncClaudeAiSkills\":false,\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"pluginConfigs\":{\"cc-plugin-agents-md@builtin\":{\"options\":{\"instructionFiles\":\"claude-md\"}}}}",
             "--setting-sources",
             "user"
         ]
@@ -475,7 +498,7 @@ fn the_practice_routes_ask_for_a_known_project_and_change_nothing_otherwise() {
     let (code, body) = status(routes::get_practice(&w.store, Some("projectId=nope")));
     assert_eq!(
         (code, body["error"].as_str()),
-        (400, Some("unknown or missing projectId"))
+        (400, Some(marvin_base::projects::UNKNOWN_PROJECT))
     );
     let (code, _) = status(routes::post_findings(
         &w.store,
@@ -514,6 +537,14 @@ fn the_practice_routes_ask_for_a_known_project_and_change_nothing_otherwise() {
     ));
     assert_eq!((code, body["config"]["hour"].as_u64()), (200, Some(5)));
     assert!(body["config"].get("unknown").is_none());
+    let (code, body) = status(routes::post_practice(
+        &w.store,
+        br#"{"config":{"windowDays":90}}"#,
+    ));
+    let config = &body["config"];
+    assert_eq!((code, config["windowDays"].as_u64()), (200, Some(90)));
+    assert_eq!(config["hour"].as_u64(), Some(5));
+    assert_eq!(w.store.config()["windowDays"], 90);
     let (code, body) = status(routes::post_run(
         &w.store,
         Some("projectId=p-practice"),
@@ -603,4 +634,81 @@ fn the_model_routes_can_be_spawned(
     send(routes::post_discover(host, files, b""));
     send(routes::post_audit(store, host, around, b""));
     send(commit::route(host, files, b""));
+}
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[test]
+fn practice_files_that_cannot_be_read_are_never_replaced() {
+    let w = World::new();
+    w.store.write_config(&json!({ "hour": 3 })).unwrap();
+    let config = w.store.dir().join("config.json");
+    let refused = unreadable(&config, || {
+        w.store.write_config(&json!({ "enabled": true }))
+    });
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("config.json cannot be read")
+    );
+    let note = |l: &mut serde_json::Value| ((), std::mem::replace(&mut l["x"], json!(1)) != 1);
+    // The first ledger is written beside the choice, and not without it.
+    assert!(unreadable(&config, || w.store.update_ledger(P, note)).is_err());
+    assert!(w.store.ledger_projects().is_empty());
+    w.store.update_ledger(P, note).unwrap();
+    let ledger = w.store.ledger_path(P).unwrap();
+    assert!(unreadable(&ledger, || w.store.update_ledger(P, note)).is_err());
+}
+
+#[test]
+fn a_damaged_setting_costs_only_itself() {
+    let w = World::new();
+    w.store.write_config(&json!({ "windowDays": 90 })).unwrap();
+    let config = w.store.dir().join("config.json");
+    let fine = w.store.config();
+    let fit = json!({"at": "2026-01-01T00:00:00Z", "samples": 4, "labelled": 2, "method": "m", "rho": 0.5});
+    for key in fine.as_object().unwrap().keys() {
+        for damaged in [
+            json!(null),
+            json!("x"),
+            json!([1]),
+            json!(2.5),
+            json!(1e300),
+        ] {
+            let mut held = fine.clone();
+            held["fit"] = fit.clone();
+            held[key] = damaged.clone();
+            fs::write(&config, held.to_string()).unwrap();
+            let read = w.store.config();
+            let said = format!("{key} as {damaged}: {read}");
+            assert!(read["enabled"].is_boolean(), "{said}");
+            for whole in ["hour", "verifyWindow", "windowDays"] {
+                assert!(read[whole].is_i64(), "{said}");
+            }
+            assert!(read["thresholds"]["minSessions"].is_i64(), "{said}");
+            assert_eq!(read["weights"], fine["weights"], "{said}");
+            // The others are as they were.
+            if key != "windowDays" {
+                assert_eq!(read["windowDays"], 90, "{said}");
+            }
+            assert_eq!(read["fit"], fit, "{said}");
+        }
+    }
+    let mut held = fine.clone();
+    held["weights"]["cost"] = json!("much");
+    held["thresholds"]["minSessions"] = json!({});
+    held["fit"] = json!({"at": 4});
+    fs::write(&config, held.to_string()).unwrap();
+    assert_eq!(w.store.config(), fine);
 }

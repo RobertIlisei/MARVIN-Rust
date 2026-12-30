@@ -21,6 +21,7 @@ pub mod sessions;
 pub mod settings;
 mod turn;
 pub mod turns;
+pub mod user_key;
 
 use std::fs::File;
 use std::io::Write;
@@ -120,8 +121,9 @@ async fn nothing_answers(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Start, serve until SIGTERM, SIGINT or SIGHUP, then stop.
-pub async fn run() -> Result<(), String> {
+/// Start, serve until SIGTERM, SIGINT or SIGHUP, then stop. With the user's
+/// key, a request without it is another program's.
+pub async fn run(user_key: Option<user_key::UserKey>) -> Result<(), String> {
     let config = config::Config::from_env()?;
     // Installed before the child exists, so a signal during start-up cannot
     // leave it behind.
@@ -154,10 +156,18 @@ pub async fn run() -> Result<(), String> {
             ));
         }
         let turns = turn::TurnService::start(&config).await?;
-        Arc::new(routes::App::new(config, routes::Behind::Rust(turns)))
+        Arc::new(routes::App::new(
+            config,
+            routes::Behind::Rust(turns),
+            user_key,
+        ))
     } else {
         let child = child::Engine::spawn(&config).await?;
-        Arc::new(routes::App::new(config, routes::Behind::Original(child)))
+        Arc::new(routes::App::new(
+            config,
+            routes::Behind::Original(child),
+            user_key,
+        ))
     };
 
     let in_app = app.config.app;

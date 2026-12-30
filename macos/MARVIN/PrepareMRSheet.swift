@@ -67,11 +67,20 @@ import SwiftUI
                             get: { picked.contains(w.slug) },
                             set: { on in if on { picked.insert(w.slug) } else { picked.remove(w.slug) } }
                         )) {
-                            HStack(spacing: 6) {
-                                row(w, note: w.diffBadge.map { "\(w.summary) · \($0)" } ?? w.summary)
-                                if let p {
-                                    MarvinBadge(text: p.verdictLabel, tint: p.isConflict ? MarvinTheme.warning : GitDecorationColor.added)
-                                        .help(p.isConflict ? "Would conflict with the current branch in: \(p.conflicts.joined(separator: ", ")). Sync the tab first (Sessions pane)." : "Applies cleanly on the current branch.")
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    row(w, note: w.diffBadge.map { "\(w.summary) · \($0)" } ?? w.summary)
+                                    if let p {
+                                        MarvinBadge(text: p.verdictLabel, tint: p.isConflict ? MarvinTheme.warning : GitDecorationColor.added)
+                                            .help(p.isConflict ? "Would conflict with the current branch in: \(p.conflicts.joined(separator: ", ")). Sync the tab first (Sessions pane)." : "Applies cleanly on the current branch.")
+                                    }
+                                }
+                                if let note = p?.mergeNote ?? w.mergeNote {
+                                    Text(note)
+                                        .font(MarvinFont.detail)
+                                        .foregroundStyle(MarvinTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, 6)
                                 }
                             }
                         }
@@ -133,6 +142,7 @@ import SwiftUI
                     set: { message = $0; messageEdited = true }
                 ))
                 .font(MarvinFont.code)
+                .hidesIdleScroller()
                 .frame(height: 100)
                 .overlay(
                     RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
@@ -167,7 +177,7 @@ import SwiftUI
         } actions: {
             Button("Cancel") { dismiss() }
                 .keyboardShortcut(.cancelAction)
-            Button(push ? (openMergeRequest ? "Squash, Push & Open MR" : "Squash & Push") : "Squash") {
+            ConsentButton(push ? (openMergeRequest ? "Squash, Push & Open MR" : "Squash & Push") : "Squash", for: "squash") {
                 onPrepare(chosen.map(\.slug), name, message, push, push && openMergeRequest)
                 dismiss()
             }

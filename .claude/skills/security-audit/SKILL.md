@@ -168,16 +168,13 @@ For each major component (service boundary, trust zone), walk STRIDE:
 
 MARVIN's major components:
 
-- The Next.js API layer (`sidecar/src/app/api/*`). Local-only, but
-  worth reasoning about if the app is ever exposed over network.
-- The Agent SDK runner (`sidecar/packages/runtime/src/sdk-runner.ts`) — the
-  trust boundary for tool execution.
-- The confirm gate (`canUseTool` callback). The security-relevant
+- The engine's HTTP routes (`rust/app/src/routes.rs`). Localhost only, but any
+  program of the user can reach them.
+- The permission gate (`rust/runner/src/gate.rs`). The security-relevant
   boundary — a bypass is an EoP.
 - The MCP server (`marvin-graph`). In-process today; STRIDE matters more
   if it ever becomes remote.
-- The shell spawner (`/api/terminal/run`). Executes user-provided
-  commands in the project cwd. High-value threat surface.
+- Background jobs. They run a command the assistant chose, outside its turn.
 
 ## Severity and confidence
 
@@ -210,7 +207,7 @@ Findings (by severity):
 
   [CRITICAL] (confidence 9/10) <ID>
   Category:     A03 — Injection
-  File:Line:    sidecar/src/app/api/terminal/run/route.ts:47
+  File:Line:    src/api/run_command.rs:47
   Title:        Unescaped command interpolation in shell spawn
   Exploit:      <concrete attack scenario>
   Impact:       <what can go wrong>
@@ -232,18 +229,18 @@ MARVIN-specific location suggestion: `<workDir>/.marvin/security/<date>.md`.
 
 Highest-value surfaces for MARVIN to audit:
 
-1. **Tool policy** (`sidecar/packages/tools/src/policy.ts`) — auto-allow regex
+1. **Tool policy** (`rust/policy/src/`) — auto-allow regex
    list, hard-deny list. A gap here is a direct EoP.
-2. **Credential handlers** (`sidecar/packages/runtime/src/auth.ts`) — token
+2. **Credential handlers** (`rust/settings/src/auth.rs`) — token
    readers, Keychain access, env var fallback. Leakage into logs or
    transcripts = CRITICAL.
-3. **Shell spawn** (`sidecar/src/app/api/terminal/run/route.ts`) —
-   user-controlled command string, process lifetime, output
-   streaming. Review when touched.
+3. **Programs the engine starts** (`marvin_base::spawn`, background jobs in
+   `rust/followups/src/`) — argument lists, environment, process lifetime.
+   Review when touched.
 4. **File access** — `/api/files/*` endpoints. Path sandbox
    enforcement, symlink resolution, `..` rejection.
-5. **SSE endpoints** — `/api/chat`, `/api/chat/resume`,
-   `/api/terminal/run`. Session-ID handling, reconnect auth.
+5. **Event streams** — `/api/chat`, `/api/chat/resume`. Session-ID handling,
+   reconnect auth.
 
 ## Attribution
 
@@ -251,7 +248,7 @@ Adapted from the `/cso` skill in
 [github.com/garrytan/gstack](https://github.com/garrytan/gstack), by
 Garry Tan, under its MIT licence. The OWASP Top 10 category list,
 STRIDE matrix, severity/confidence scheme, and phased-audit structure
-are ports. The Chief-Security-Officer role-catalog framing was
+come from there. The Chief-Security-Officer role-catalog framing was
 stripped to honour MARVIN's single-assistant rule
 ([ADR-0001](../../../docs/decisions/0001-single-assistant.md)); the
 output remains structurally identical.

@@ -79,14 +79,12 @@ struct AgentFileDiff: Codable, Equatable {
 final class ChangesService {
     static let shared = ChangesService()
     private let baseURL = ServerConfig.baseURL
-    private let session: URLSession
-
-    private init() {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
-        self.session = URLSession(configuration: config)
+    private let session = UserKey.makeSession {
+        $0.timeoutIntervalForRequest = 30
+        $0.timeoutIntervalForResource = 60
     }
+
+    private init() {}
 
     func fetchChanges(cwd: String, marvinSessionId: String) async throws -> [AgentChangedFile] {
         var comps = URLComponents(
@@ -146,7 +144,7 @@ final class ChangesService {
         if let path { body["path"] = path }
         if let hunkIndex { body["hunkIndex"] = hunkIndex }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await UserKey.send(req, over: session)
         guard let http = response as? HTTPURLResponse else { return false }
         if http.statusCode == 409 { return false }
         return (200..<300).contains(http.statusCode)
@@ -437,7 +435,7 @@ final class ReviewWindowTarget {
             Button("Reject All") { requestReject(.all(files: model.files.count)) }
                 .disabled(model.busy || model.files.isEmpty)
                 .padding(.trailing, 6)
-            Button("Accept All") { model.resolve(action: "accept") }
+            ConsentButton("Accept All", for: model.files.map(\.path)) { model.resolve(action: "accept") }
                 .buttonStyle(.borderedProminent)
                 // Return must not accept everything while the user is on a
                 // line or writing a comment.
@@ -537,7 +535,7 @@ final class ReviewWindowTarget {
                         .controlSize(.small)
                         .disabled(model.busy)
                         .padding(.trailing, 6)
-                    Button("Accept File") { model.resolve(action: "accept", path: diff.path) }
+                    ConsentButton("Accept File", for: diff.path) { model.resolve(action: "accept", path: diff.path) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(model.busy)
@@ -1019,7 +1017,7 @@ final class ReviewWindowTarget {
             // hunk counting as pending. Same size, different weight: Reject is
             // plain text, Accept is the bordered control (U17). The file and
             // review-wide buttons step up one more rung.
-            Button {
+            ConsentButton(for: [path, hunk.header]) {
                 model.resolve(action: "reject", path: path, hunkIndex: hunk.index)
             } label: {
                 Label("Reject", systemImage: "xmark")
@@ -1029,7 +1027,7 @@ final class ReviewWindowTarget {
             .foregroundStyle(MarvinTheme.textMuted)
             .disabled(model.busy)
             .help("Revert this hunk on disk; the rest of the file stays.")
-            Button {
+            ConsentButton(for: [path, hunk.header]) {
                 model.resolve(action: "accept", path: path, hunkIndex: hunk.index)
             } label: {
                 Label("Accept", systemImage: "checkmark")

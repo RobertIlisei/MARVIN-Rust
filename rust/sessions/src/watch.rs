@@ -135,13 +135,17 @@ pub fn plan_progress(data: &DataDir, project_id: &str, session_id: &str) -> Opti
             .count()
     };
     let (done, superseded) = (count("completed"), count("superseded"));
-    Some(json!({
+    let mut progress = json!({
         "done": done,
         "total": steps.len(),
         "open": steps.len() - done - superseded,
         "lastTodoAt": state.get("lastTodoAt").filter(|v| v.is_string()),
         "seeded": json::truthy(plan.get("seeded")),
-    }))
+    });
+    if let Some(by) = plan.get("seededBy").filter(|by| by.is_string()) {
+        progress["seededBy"] = by.clone();
+    }
+    Some(progress)
 }
 
 /// Which of the named skills ran.

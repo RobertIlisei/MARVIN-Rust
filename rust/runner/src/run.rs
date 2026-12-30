@@ -8,6 +8,7 @@ use std::time::Duration;
 use marvin_claude::{Handle, McpServer, Prompt, Query};
 use marvin_graph::Graph;
 use marvin_notes::reminder_dedupe::{confirm_reminders, forget_reminders, reminder_for_turn};
+use marvin_policy::gate::is_unknown_tool;
 use marvin_policy::policy::PLAYWRIGHT_SERVER_KEY;
 use marvin_sessions::attention::ChainCapRefusal;
 use marvin_sessions::cost;
@@ -23,9 +24,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::gate::{Facts, Gate, Tree};
-use crate::parts::{
-    After, Closing, Extras, FollowUp, Hooks, Snapshots, StandIn, TurnRules, TurnStart,
-};
+use crate::parts::{After, Closing, Extras, Hooks, Snapshots, StandIn, TurnRules, TurnStart};
 use crate::prompt::{Reminders, turn_prompt};
 use crate::{baseline, friendly, hooks, options, orient, sandbox, tabs};
 
@@ -71,6 +70,8 @@ pub struct AgentRunner {
     staged: Mutex<HashSet<PathBuf>>,
     /// The account signals of each SDK session.
     accounts: Arc<Mutex<HashMap<String, Map<String, Value>>>>,
+    /// The tools no list of the gate names that were told, by program version.
+    told_tools: Mutex<HashSet<(String, String)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -120,6 +121,14 @@ impl Drop for Counted {
     }
 }
 
+/// The browser server the policy's list of its tools is written for. A newer
+/// one is taken on purpose, after a look at what its tools do.
+const PLAYWRIGHT_MCP: &str = "@playwright/mcp@0.0.88";
+
+const HOOKS_OFF: &str = "Your Claude Code settings have a PermissionRequest hook. It would answer \
+    permission questions in place of MARVIN's cards, so all hooks of your settings are off in this \
+    tab. Take that hook out of settings.json to have the others back.";
+
 /// What the set-up reads, gathered in one blocking step.
 struct Setup {
     env: std::collections::BTreeMap<String, String>,
@@ -128,10 +137,16 @@ struct Setup {
     agents: Map<String, Value>,
     mcp_servers: Map<String, Value>,
     plugins: Vec<PathBuf>,
+    /// Both under the names that the provider has for them.
+    model: String,
     advisor_model: String,
     /// `(mode, provider)` at the turn's start.
     auth: (String, Option<String>),
     data_dir: PathBuf,
+    /// The hooks of the user's settings are off for this turn.
+    hooks_off: bool,
+    /// Of the plugins the project switched on: `(name, reason)`.
+    left_out: Vec<(String, String)>,
 }
 
 struct Request {
@@ -142,11 +157,13 @@ struct Request {
     work_dir: String,
     cwd: String,
     session: String,
+    model: String,
     advisor_model: Option<String>,
     advisor_effort: String,
     tree_env: Vec<(String, String)>,
     skill_session: Vec<String>,
     linked: Vec<String>,
+    core_skills: Option<PathBuf>,
     playwright: bool,
 }
 
@@ -173,6 +190,20 @@ const CLI_CHOSEN_WITH_NO_LOGIN: &str = "Nothing was sent. 'Claude CLI' is chosen
     your message again. (ANTHROPIC_API_KEY is set, but MARVIN does not use it while 'Claude CLI' is \
     chosen; to pay with a key instead, choose 'Anthropic API key' there and enter it.)";
 
+/// What the user is told of plugins that are switched on and not loaded.
+fn left_out(skipped: &[(String, String)]) -> Option<String> {
+    let all: Vec<String> = skipped
+        .iter()
+        .map(|(name, why)| format!("{name} ({why})"))
+        .collect();
+    let told = format!(
+        "Switched on for this project and not loaded: {}.",
+        all.join("; ")
+    );
+    // The names are the project's words.
+    (!all.is_empty()).then(|| marvin_base::js::slice_to(&told, 2000).to_string())
+}
+
 fn set_up(
     ctx: &Ctx<'_>,
     request: &Request,
@@ -198,13 +229,17 @@ fn set_up(
         env: &inherited,
         ..*ctx
     };
-    let provider = models::active_provider(&ctx);
-    let advisor = request.advisor_model.clone().unwrap_or_else(|| {
-        let list = models::list_models_cached(&ctx);
-        models::latest_for_tier(&ctx, &list, "opus")
-            .unwrap_or_else(|| models::resolve_default_model(&ctx))
-    });
-    let advisor = models::ensure_provider_model_id(&advisor, &[], provider);
+    let list = models::list_models_cached(&ctx);
+    let model = models::named_in_provider(&ctx, &request.model, &list)?;
+    let advisor = match &request.advisor_model {
+        Some(named) => models::named_in_provider(&ctx, named, &list)?,
+        None => {
+            let newest = models::latest_for_tier(&ctx, &list, "opus")
+                .unwrap_or_else(|| models::resolve_default_model(&ctx));
+            let provider = models::active_provider(&ctx);
+            models::ensure_provider_model_id(&newest, &list.models, provider)
+        }
+    };
     let chosen = roles::read_models(&ctx);
     let mut catalogue = None;
     let mut role = |name: &str| roles::resolve(&ctx, name, &chosen, &mut catalogue);
@@ -231,6 +266,10 @@ fn set_up(
             .map_or_else(|| "/tmp".into(), |t| t.trim_end_matches('/').to_string()),
         session: Some(request.session.clone()).filter(|s| !s.is_empty()),
         linked: request.linked.clone(),
+        skills: request
+            .core_skills
+            .as_ref()
+            .map(|d| d.display().to_string()),
     };
     let sandbox = sandbox::turn(&sandbox_scope);
     let marker = reaper::marker(&marvin_base::paths::DataDir(ctx.data_dir.to_path_buf()));
@@ -276,12 +315,12 @@ fn set_up(
         let browser: Map<String, Value> = browser.into_iter().map(|(k, v)| (k, v.into())).collect();
         mcp_servers.insert(
             PLAYWRIGHT_SERVER_KEY.into(),
-            json!({"type": "stdio", "command": "npx", "args": ["@playwright/mcp@latest"], "env": browser}),
+            json!({"type": "stdio", "command": "npx", "args": [PLAYWRIGHT_MCP], "env": browser}),
         );
     }
     mcp_servers.extend(enabled.mcp_servers);
 
-    let settings = options::settings(
+    let mut settings = options::settings(
         plugin_loader::user_plugins_off(&ctx, None),
         options::auto_compact_window(
             inherited
@@ -292,6 +331,12 @@ fn set_up(
         object(role_settings),
         sandbox.as_ref().map(|s| s.deny_rules.clone()),
     );
+    // The flag layer can only switch off all hooks of the settings, not one
+    // event. MARVIN's own hooks are not among them.
+    let hooks_off = plugin_loader::answers_permissions(&ctx);
+    if hooks_off {
+        settings.insert("disableAllHooks".into(), true.into());
+    }
     let agents = options::agents(
         scout.as_deref(),
         &advisor,
@@ -307,12 +352,15 @@ fn set_up(
         agents,
         mcp_servers,
         plugins: enabled.plugins,
+        model,
         advisor_model: advisor,
         auth: (
             status.mode.to_string(),
             config.map(|c| c.provider.to_string()),
         ),
         data_dir: ctx.data_dir.to_path_buf(),
+        hooks_off,
+        left_out: enabled.skipped,
     })
 }
 
@@ -342,7 +390,7 @@ struct Seen {
     api_key_source: Option<String>,
 }
 
-fn take_result(seen: &mut Seen, event: &Value) -> bool {
+fn take_result(seen: &mut Seen, event: &Value) {
     let out = &mut seen.result;
     out.session_id = event["session_id"].as_str().map(Into::into);
     out.duration_ms = event.get("duration_ms").cloned();
@@ -384,7 +432,6 @@ fn take_result(seen: &mut Seen, event: &Value) -> bool {
         let detail = event["result"].as_str().filter(|s| !s.is_empty());
         seen.result_error = Some(detail.unwrap_or(subtype).to_string());
     }
-    !failed
 }
 
 fn model_refused(event: &Value, model: &str) -> Option<String> {
@@ -460,6 +507,9 @@ struct Live<'a> {
     account: Option<tokio::task::JoinHandle<Map<String, Value>>>,
     measured: bool,
     captured_commands: bool,
+    /// Set while the hooks of the settings are off: a program that leaves out
+    /// MARVIN's own too would leave the gate out with them.
+    watched: Option<&'a Gate>,
 }
 
 impl Live<'_> {
@@ -502,10 +552,23 @@ impl Live<'_> {
                 }
             }
             "system" if subtype == "init" => self.init(seen, &event),
-            "result" => {
-                if take_result(seen, &event) {
-                    end.on_result(&event, Instant::now());
+            "user" if event["isReplay"] != true => {
+                let blocks = event["message"]["content"].as_array();
+                let ran = blocks
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b["type"] == "tool_result" && b["is_error"] != true);
+                for id in ran.filter_map(|b| b["tool_use_id"].as_str()) {
+                    if let Some(gate) = self.watched.filter(|g| !g.passed(id)) {
+                        hooks::ran_ungated(gate, "A tool", id);
+                    }
                 }
+            }
+            "result" => {
+                take_result(seen, &event);
+                // A failed result is the last one too: the program waits for
+                // more input after it, and would hold the turn for ever.
+                end.on_result(&event, Instant::now());
             }
             _ => {}
         }
@@ -522,6 +585,9 @@ impl Live<'_> {
                 started.prompt,
                 &known,
             );
+            if let Some(call) = started.tool_use_id {
+                self.engine.subagents.started(call, started.task_id);
+            }
             if let Some(worktree) = &binding.worktree {
                 snapshots.bind_task(self.work_dir, worktree, started.task_id);
             }
@@ -546,9 +612,31 @@ impl Live<'_> {
         }
     }
 
+    /// A tool that a new version of the program brings raises a card in every
+    /// mode, so it is told before a tab waits on one.
+    fn tell_unknown_tools(&self, event: &Value) {
+        let version = event["claude_code_version"].as_str().unwrap_or("unknown");
+        let offered = event["tools"].as_array().into_iter().flatten();
+        for tool in offered.filter_map(Value::as_str) {
+            let key = (tool.to_string(), version.to_string());
+            if !is_unknown_tool(tool) || !lock(&self.runner.told_tools).insert(key) {
+                continue;
+            }
+            telemetry::log(
+                json!({"kind": "program.unknown_tool", "tool": tool, "version": version,
+                                  "turnId": self.input.turn_id}),
+            );
+            telemetry::warn(&format!(
+                "[marvin] Claude {version} offers the tool {tool}, which MARVIN does not know. Each call of it asks the user."
+            ));
+        }
+    }
+
     /// The account signals, the slash commands and the fixed load, asked once
     /// the program's session is up.
     fn init(&mut self, seen: &mut Seen, event: &Value) {
+        self.rules.loaded(event);
+        self.tell_unknown_tools(event);
         let session = event["session_id"].as_str().unwrap_or_default().to_string();
         seen.result.session_id = Some(session.clone()).filter(|s| !s.is_empty());
         confirm_reminders(
@@ -667,6 +755,7 @@ impl AgentRunner {
             passes: Mutex::default(),
             staged: Mutex::default(),
             accounts: Arc::default(),
+            told_tools: Mutex::default(),
         }
     }
 
@@ -702,7 +791,7 @@ impl AgentRunner {
         engine: &Arc<Engine>,
         input: &RunInput,
         turn: &TurnStart,
-        follow_up: Option<&Arc<dyn FollowUp>>,
+        control: Option<McpServer>,
     ) -> Vec<McpServer> {
         let work_dir = PathBuf::from(&turn.work_dir);
         let branch = input
@@ -719,6 +808,11 @@ impl AgentRunner {
             branch,
             project_id: some(&input.project_id),
             tabs: Some(Arc::new(tabs::EngineTabs(Arc::downgrade(engine)))),
+            pulled: marvin_sessions::meta::pulled_item(
+                &engine.data,
+                &input.project_id,
+                &input.marvin_session_id,
+            ),
         };
         let mut servers = vec![
             marvin_graph::graph_server(
@@ -730,7 +824,7 @@ impl AgentRunner {
             marvin_notes::tools::backlog::backlog_server(backlog),
             marvin_context::obsidian_server(work_dir),
         ];
-        servers.extend(follow_up.and_then(|f| f.server()));
+        servers.extend(control);
         servers
     }
 
@@ -746,7 +840,11 @@ impl AgentRunner {
             return None;
         }
         let query = orient::query(&input.message)?;
-        let hits = match self.graph.preorient(work_dir, &query).await {
+        let found = self
+            .graph
+            .preorient(work_dir, &input.cwd, &input.message)
+            .await;
+        let hits = match found {
             Ok(hits) => hits,
             Err(e) => {
                 telemetry::log(json!({
@@ -757,8 +855,13 @@ impl AgentRunner {
                 return None;
             }
         };
-        let text = orient::format(&query, &hits)?;
-        rules.oriented(&query).await;
+        // The search runs in every project; what it asks for are two rules.
+        let habits = orient::Habits {
+            graph_first: rules.rule_on("builtin:graphify-first"),
+            reach_first: rules.rule_on("builtin:ship-impact"),
+        };
+        let text = orient::format(&query, &hits, &habits)?;
+        rules.oriented(&query, &text).await;
         let at = marvin_base::js::now_iso();
         telemetry::log(json!({
             "kind": "graph.preorient",
@@ -782,9 +885,7 @@ impl AgentRunner {
             return RunResult::failed("the engine is stopping");
         };
         let Some(program) = self.program.clone() else {
-            return RunResult::failed(
-                "this engine has no claude program: set MARVIN_RUST_CLAUDE to one",
-            );
+            return RunResult::failed(friendly::NO_PROGRAM);
         };
         let work_dir = input.work_dir.clone().unwrap_or_else(|| input.cwd.clone());
         let tree = Tree::read(input.session_tree.as_ref());
@@ -818,6 +919,13 @@ impl AgentRunner {
                 linked = names(&setup["symlinked"]);
             }
         }
+        let extras = self.parts.extras.clone();
+        let (root, cwd) = (work_dir.clone(), input.cwd.clone());
+        let found = tokio::task::spawn_blocking(move || extras.plugins(&root, &cwd));
+        let Ok(mut plugins) = found.await else {
+            return RunResult::failed("the turn's set-up failed");
+        };
+        let core_skills = marvin_context::core_skills_of(&engine.data.0, &plugins).cloned();
         let pass = self.pass();
         let request = Request {
             program: program.clone(),
@@ -827,6 +935,7 @@ impl AgentRunner {
             work_dir: work_dir.clone(),
             cwd: input.cwd.clone(),
             session: input.marvin_session_id.clone(),
+            model: input.model.clone(),
             advisor_model: input.advisor_model.clone(),
             advisor_effort: input
                 .advisor_thinking_mode
@@ -835,6 +944,7 @@ impl AgentRunner {
             tree_env,
             skill_session,
             linked,
+            core_skills: core_skills.clone(),
             playwright: input.playwright_enabled == Some(true),
         };
         let surroundings = self.surroundings.clone();
@@ -871,6 +981,8 @@ impl AgentRunner {
             advisor_model: setup.advisor_model.clone(),
             resume: input.session_id.clone(),
             oriented_earlier,
+            by_supervisor: input.turn.by_supervisor,
+            external: input.turn.external,
         };
         let rules = self.parts.hooks.turn(&turn);
         // Folded however the turn ends.
@@ -897,21 +1009,20 @@ impl AgentRunner {
             self.parts.hooks.clone(),
             self.parts.snapshots.clone(),
         ));
-        let extras = self.parts.extras.clone();
-        let (root, cwd) = (work_dir.clone(), input.cwd.clone());
-        let found = tokio::task::spawn_blocking(move || extras.plugins(&root, &cwd));
-        let Ok(mut plugins) = found.await else {
-            return RunResult::failed("the turn's set-up failed");
-        };
         plugins.extend(setup.plugins.iter().cloned());
+        let executable = program.clone();
+        let control = follow_up
+            .as_ref()
+            .and_then(|f| f.server(core_skills.as_deref()));
         let start = options::Start {
             program,
+            model: setup.model,
             env: setup.env,
             settings: setup.settings,
             sandbox: setup.sandbox,
             agents: setup.agents,
             mcp_servers: setup.mcp_servers,
-            own_servers: self.own_servers(&engine, &input, &turn, follow_up.as_ref()),
+            own_servers: self.own_servers(&engine, &input, &turn, control),
             plugins,
         };
         let options = options::options(
@@ -949,6 +1060,16 @@ impl AgentRunner {
                 notices: marvin_files::notices::notices_reminder(&work_dir, now),
             },
         );
+        let hooks_off = setup.hooks_off.then_some(HOOKS_OFF);
+        if let Some(told) = reminder_for_turn(&key, resume, "hooks", hooks_off, now) {
+            host.event(json!({"type": "system", "subtype": "informational",
+                              "level": "warning", "content": told}));
+        }
+        let left_out = left_out(&setup.left_out);
+        if let Some(told) = reminder_for_turn(&key, resume, "plugins", left_out.as_deref(), now) {
+            host.event(json!({"type": "system", "subtype": "informational",
+                              "level": "warning", "content": told}));
+        }
         let started_at = marvin_base::js::now_iso();
         host.before_start().await;
         if input.turn.aborted() || engine.stopping() {
@@ -957,9 +1078,23 @@ impl AgentRunner {
 
         let mut query = match Query::start(options, Prompt::Stream) {
             Ok(query) => query,
-            Err(e) => return RunResult::failed(friendly::error(&e.to_string(), engine.stopping())),
+            // It was there when the engine started.
+            Err(_) if !executable.is_file() => return RunResult::failed(friendly::NO_PROGRAM),
+            Err(e) => {
+                let raw = e.to_string();
+                return RunResult {
+                    code: friendly::code(&raw),
+                    ..RunResult::failed(friendly::error(&raw, engine.stopping()))
+                };
+            }
         };
-        let _own = reaper::own(query.pid());
+        let _own = reaper::own(
+            query.pid(),
+            reaper::Tab {
+                project: input.project_id.clone(),
+                session: input.marvin_session_id.clone(),
+            },
+        );
         let handle = query.handle();
         let mut end = TurnEnd::new(
             input.input.clone(),
@@ -1003,8 +1138,9 @@ impl AgentRunner {
             account: None,
             measured: false,
             captured_commands: false,
+            watched: setup.hooks_off.then_some(&*gate),
         };
-        let mut stopped = false;
+        let (mut stopped, mut hurried) = (false, false);
         loop {
             let due = end.next_due();
             tokio::select! {
@@ -1038,6 +1174,10 @@ impl AgentRunner {
                 () = input.turn.abort_signal(), if !stopped => {
                     stopped = true;
                     handle.abort();
+                }
+                () = input.turn.hurry_signal(), if stopped && !hurried => {
+                    hurried = true;
+                    handle.abort_now();
                 }
             }
             if end.abort_requested() && !stopped {
@@ -1093,6 +1233,7 @@ impl AgentRunner {
         match seen.result_error {
             Some(error) => {
                 result.ok = false;
+                result.code = friendly::code(&error).filter(|_| !result.fault);
                 result.error = Some(if result.fault {
                     error
                 } else {
@@ -1242,11 +1383,13 @@ mod tests {
             work_dir: work.display().to_string(),
             cwd: work.display().to_string(),
             session: "s".into(),
+            model: "claude-opus-5-6".into(),
             advisor_model: None,
             advisor_effort: "high".into(),
             tree_env,
             skill_session: Vec::new(),
             linked: Vec::new(),
+            core_skills: None,
             playwright: true,
         };
         set_up(&ctx, &request, &mut HashSet::new())

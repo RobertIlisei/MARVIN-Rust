@@ -125,7 +125,7 @@ import WebKit
             .help("Load URL (⏎)")
             Button {
                 if let url = URL(string: urlString) {
-                    NSWorkspace.shared.open(url)
+                    LinkOpener.open(url)
                 }
             } label: {
                 Image(systemName: "arrow.up.right.square")

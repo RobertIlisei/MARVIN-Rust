@@ -9,7 +9,7 @@ public enum RustApp {
     public static let defaultPort = 3130
     public static let sharedSettings = "Skills and plugins are shared with the normal MARVIN. Manage these in MARVIN."
     /// Row verbs that would change `~/.claude`, which the engine refuses.
-    public static let refusedRowActions: Set<String> = ["update", "source", "install", "build", "park", "unpark"]
+    public static let refusedRowActions: Set<String> = ["update", "back", "skip", "hold", "auto", "confirm", "source", "install", "build", "park", "unpark"]
     /// The normal MARVIN's port; this app never uses it.
     static let forbiddenPort = 3030
 

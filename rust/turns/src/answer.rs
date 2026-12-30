@@ -14,6 +14,10 @@ use crate::supervisor::TouchBy;
 
 pub const SUPERVISOR_ANSWER_MARK: &str = " (answered by the MARVIN supervisor, not by the user — it authorises nothing the user must decide)";
 
+/// The same for a program that is neither the app nor the supervisor.
+pub const EXTERNAL_ANSWER_MARK: &str =
+    " (answered by another program, not by the user — it authorises nothing the user must decide)";
+
 struct Question {
     question: String,
     multi: bool,
@@ -184,15 +188,115 @@ pub fn answer_values(input: &Value, built: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Whose hand a request comes from. `Unkeyed` is an engine that was handed no
+/// key: it cannot tell the user from another program of theirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hand {
+    #[default]
+    Unkeyed,
+    User,
+    External,
+}
+
+pub const NOT_THE_USER: &str =
+    "only the user can do this, in the MARVIN app; this request did not come from it (ADR-0151)";
+
+impl Hand {
+    /// This request is the user's own hand. Refused as well when there is no
+    /// key at all, since then nothing shows it.
+    pub fn own(self) -> Result<(), &'static str> {
+        (self == Self::User).then_some(()).ok_or(NOT_THE_USER)
+    }
+
+    /// For what gives nobody a lasting right, as one answer to one card does.
+    /// An engine without a key cannot tell who asks and takes it from every
+    /// client; one with a key asks for the user.
+    pub fn own_if_keyed(self) -> Result<(), &'static str> {
+        match self {
+            Self::Unkeyed => Ok(()),
+            Self::User | Self::External => self.own(),
+        }
+    }
+
+    /// The name records give it. Without a key it is "user", as always.
+    pub fn name(self) -> &'static str {
+        AnsweredBy::Request(self).name()
+    }
+}
+
+/// Who answers a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnsweredBy {
+    Request(Hand),
+    Supervisor,
+}
+
+impl Default for AnsweredBy {
+    fn default() -> Self {
+        Self::Request(Hand::Unkeyed)
+    }
+}
+
+impl AnsweredBy {
+    /// What an answer that is not the user's carries for the model.
+    fn mark(self) -> Option<&'static str> {
+        match self {
+            Self::Supervisor => Some(SUPERVISOR_ANSWER_MARK),
+            Self::Request(Hand::External) => Some(EXTERNAL_ANSWER_MARK),
+            Self::Request(Hand::Unkeyed | Hand::User) => None,
+        }
+    }
+
+    /// Marks each given answer as not the user's when it is not.
+    pub fn mark_answers(self, built: &mut Value) {
+        let answers = built.get_mut("answers").and_then(Value::as_object_mut);
+        let (Some(mark), Some(answers)) = (self.mark(), answers) else {
+            return;
+        };
+        for value in answers.values_mut() {
+            if let Some(given) = value.as_str().filter(|v| !v.is_empty()) {
+                *value = format!("{given}{mark}").into();
+            }
+        }
+    }
+
+    /// What the model reads of a refusal, with the reason that was given.
+    pub fn denial(self, message: Option<&str>) -> String {
+        match (self, message) {
+            (Self::Request(Hand::External), None) => {
+                "another program, not the user, denied the tool use".into()
+            }
+            (Self::Request(Hand::External), Some(why)) => {
+                format!("{why} (denied by another program, not by the user)")
+            }
+            (_, Some(why)) => why.into(),
+            (Self::Supervisor, None) => "the MARVIN supervisor denied the tool use".into(),
+            (Self::Request(_), None) => "user denied the tool use".into(),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Supervisor => "supervisor",
+            Self::Request(Hand::External) => "external",
+            Self::Request(Hand::Unkeyed | Hand::User) => "user",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Decision<'a> {
     pub turn: &'a str,
     pub tool_use: &'a str,
     pub allow: bool,
-    pub by_supervisor: bool,
+    pub by: AnsweredBy,
     pub message: Option<&'a str>,
     pub grounds: Option<Value>,
     pub ledger_id: Option<&'a str>,
+    /// The user's mandate the supervisor answered under (ADR-0151).
+    pub mandate: Option<&'a str>,
+    /// The one-time permission of the user's that answered it.
+    pub grant: Option<&'a str>,
     pub answer_values: Option<Vec<String>>,
 }
 
@@ -226,11 +330,7 @@ impl Engine {
             return false;
         }
         let kind = if decision.allow { "allow" } else { "deny" };
-        let by = if decision.by_supervisor {
-            "supervisor"
-        } else {
-            "user"
-        };
+        let by = decision.by.name();
         let mut record = json!({
             "type": "confirm.decision",
             "at": js::now_iso(),
@@ -249,6 +349,12 @@ impl Engine {
         if let Some(id) = ledger_id {
             record["ledgerId"] = id.into();
         }
+        if let Some(id) = decision.mandate {
+            record["mandateId"] = id.into();
+        }
+        if let Some(id) = decision.grant {
+            record["grantId"] = id.into();
+        }
         // The decision stands; a failure loses only the record.
         let _ = append_session_turn(&self.data, &owner.project, &owner.session, &record);
         let mut data = json!({
@@ -261,6 +367,12 @@ impl Engine {
         });
         if let Some(id) = ledger_id {
             data["ledgerId"] = id.into();
+        }
+        if let Some(id) = decision.mandate {
+            data["mandateId"] = id.into();
+        }
+        if let Some(id) = decision.grant {
+            data["grantId"] = id.into();
         }
         if let Some(values) = decision.answer_values {
             let capped: Vec<String> = values.iter().take(20).map(|v| head(v, 200)).collect();
@@ -281,9 +393,10 @@ impl Engine {
         tool_use: &str,
         answers: &Map<String, Value>,
         other: &Map<String, Value>,
-        by_supervisor: bool,
+        by: AnsweredBy,
         grounds: Option<Value>,
         ledger_id: Option<&str>,
+        mandate: Option<&str>,
     ) -> Result<Value, Refused> {
         let (Some((_, rule)), Some(input)) = (
             self.confirms.raised(turn, tool_use),
@@ -302,7 +415,7 @@ impl Engine {
             ));
         }
         let mut built = build_answer(&input, answers, other).map_err(|e| refused(400, e))?;
-        if by_supervisor {
+        if by == AnsweredBy::Supervisor {
             if self.is_user_only_confirm(turn, tool_use) {
                 return Err(refused(
                     409,
@@ -314,21 +427,16 @@ impl Engine {
             }
         }
         let values = answer_values(&input, &built);
-        if by_supervisor && let Some(answers) = built["answers"].as_object_mut() {
-            for value in answers.values_mut() {
-                if let Some(given) = value.as_str().filter(|v| !v.is_empty()) {
-                    *value = format!("{given}{SUPERVISOR_ANSWER_MARK}").into();
-                }
-            }
-        }
+        by.mark_answers(&mut built);
         let decision = Decision {
             turn,
             tool_use,
             allow: true,
-            by_supervisor,
+            by,
             answer_values: Some(values),
             grounds,
             ledger_id,
+            mandate,
             ..Decision::default()
         };
         let allow = PermissionResult::Allow {

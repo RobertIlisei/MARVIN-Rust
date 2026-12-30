@@ -10,16 +10,24 @@ use marvin_files::notices::Refusal;
 use marvin_followups::supervisor::acts::classify_human_only_act;
 use marvin_sessions::posture::{self, Actor, ModelCost, Patch};
 use marvin_trees::merge_request::MergeRequestInput;
+use marvin_trees::seen::Seen;
+use marvin_trees::stop::{cleaning_until, until_stopped};
 use marvin_trees::worktrees::Prepare;
-use marvin_turns::answer::Decision;
+use marvin_turns::answer::{AnsweredBy, Decision, Hand};
 use marvin_turns::confirms::Rule;
+use marvin_turns::engine::Engine;
 use marvin_turns::host::BoxFuture;
 use marvin_turns::supervisor::{TouchBy, human_only};
 use serde_json::{Map, Value, json};
 
 use crate::Supervisor;
 use crate::follows::Opened;
+use crate::inbox::raw_act;
+use crate::mandate::{Mandate, Raw};
+use crate::ordinary::{Tree, why};
 use crate::send::Message;
+use crate::starts::{First, Stage};
+use crate::stop::STOP_CODE;
 use crate::util::str_of;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +68,10 @@ pub fn said(message: impl Into<String>) -> Done {
 
 pub type Performed = Result<Done, Failed>;
 
+#[derive(Clone)]
 pub struct NewTab {
+    /// What asked for it; one key is one tab, however often it is asked.
+    pub key: String,
     pub first_message: String,
     pub title: Option<String>,
     pub posture: Value,
@@ -68,8 +79,12 @@ pub struct NewTab {
     pub ledger_id: Option<String>,
     pub edited_by_user: bool,
     pub delegation: String,
+    /// The kind of work, for the limits by kind.
+    pub kind: Option<String>,
     /// `until` and the request.
     pub follow: Option<(String, String)>,
+    /// The backlog item it is pulled for (ADR-0139).
+    pub pull: Option<String>,
 }
 
 /// One act a card may carry out.
@@ -84,6 +99,7 @@ pub enum Act {
         turn: String,
         tool_use: String,
         allow: bool,
+        message: Option<String>,
     },
     Posture {
         session: String,
@@ -105,16 +121,39 @@ pub enum Act {
     ApproveEntries(Vec<Value>),
     ApproveGuard(String),
     ApproveMerge(Value),
+    /// The mandate of a card, and the card's id.
+    GiveMandate {
+        proposal: Value,
+        card: String,
+    },
+    /// The one-time permission of a card, and the card's id.
+    GiveGrant {
+        proposal: Value,
+        card: String,
+    },
+    /// The named command of a card, and the card's id.
+    GiveCommand {
+        proposal: Value,
+        card: String,
+    },
+    /// The plan a tab waits with, by the digest of its text.
+    ApprovePlan {
+        session: String,
+        digest: String,
+    },
     Cancel(String),
     Worktrees {
         op: String,
         slugs: Vec<String>,
         push: bool,
         open_merge_request: bool,
+        /// The commits on the card.
+        seen: Option<Seen>,
     },
     Close {
         session: String,
         worktree: String,
+        seen: Option<Seen>,
     },
     OpenTab(Box<NewTab>),
     Cap(Value),
@@ -125,6 +164,25 @@ pub enum Act {
 pub trait Perform: std::marker::Send + Sync {
     fn perform(&self, act: Act) -> BoxFuture<'_, Performed>;
     fn model_costs(&self) -> BoxFuture<'_, HashMap<String, ModelCost>>;
+    fn hand(&self) -> Hand {
+        Hand::Unkeyed
+    }
+}
+
+/// The mandate an act of the supervisor is carried out under, instead of a
+/// click of the user (ADR-0151).
+#[derive(Debug, Clone)]
+pub struct Under {
+    pub mandate: String,
+    pub ledger_id: String,
+    pub grounds: Vec<Value>,
+}
+
+/// The mandate does not cover the act where it takes effect.
+pub const MANDATE_CODE: &str = "mandate";
+
+fn uncovered(why: impl Into<String>) -> Failed {
+    failed_as(409, MANDATE_CODE, why)
 }
 
 /// The project's own hands.
@@ -133,6 +191,9 @@ pub struct Hands {
     pub project: String,
     pub work_dir: String,
     pub token: Option<String>,
+    /// Whose click it is.
+    pub hand: Hand,
+    pub under: Option<Under>,
 }
 
 impl Perform for Hands {
@@ -142,6 +203,10 @@ impl Perform for Hands {
 
     fn model_costs(&self) -> BoxFuture<'_, HashMap<String, ModelCost>> {
         Box::pin(async move { self.supervisor.model_costs().await })
+    }
+
+    fn hand(&self) -> Hand {
+        self.hand
     }
 }
 
@@ -159,8 +224,91 @@ impl Supervisor {
         }
     }
 
+    /// The folder and the tree mode of the tab a turn runs in.
+    pub(crate) fn tree_of_turn(&self, engine: &Engine, turn: &str) -> (String, Option<String>) {
+        let owner = engine.turns.by_turn_id(turn);
+        let meta = owner.and_then(|o| self.meta(&o.project, &o.session));
+        let cwd = meta.as_ref().map_or_else(
+            || {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
+            |m| marvin_sessions::meta::resolve_session_cwd(m).0,
+        );
+        let mode = meta
+            .as_ref()
+            .and_then(|m| m.get("tree"))
+            .and_then(|t| t["mode"].as_str())
+            .map(str::to_string);
+        (cwd, mode)
+    }
+
+    /// A card the supervisor is not woken for, when a mandate stands for its
+    /// kind: the user sees how many there are, and why.
+    pub(crate) fn note_left_card(&self, project: &str, session: &str, turn: &str, tool_use: &str) {
+        let Some(engine) = self.engine() else { return };
+        let (Some((tool, rule)), Some(input)) = (
+            engine.confirms.raised(turn, tool_use),
+            engine.confirms.original_input(turn, tool_use),
+        ) else {
+            return;
+        };
+        let tree = self.tree_of_turn(&engine, turn);
+        let raw = Raw::Card {
+            rule,
+            tool: &tool,
+            input: &input,
+            tree: Tree {
+                cwd: &tree.0,
+                mode: tree.1.as_deref(),
+            },
+        };
+        let Some(mandate) = self.beside(project, &raw) else {
+            return;
+        };
+        if let Err(why) = self.covering(project, Some(session), &raw, None) {
+            let foreign = engine.confirms.from_foreign_server(turn, tool_use);
+            let shown = raw_act(&tool, &input, foreign);
+            let line = json!({"verb": "confirm", "tab": session, "turnId": turn,
+                "toolUseId": tool_use, "wakeId": null,
+                "rawAct": {"summary": shown["summary"], "digest": shown["digest"]}});
+            self.note_miss(project, &mandate, &why, line);
+        }
+    }
+
+    /// The act itself is one that ADR-0127 §4 leaves to the user, seen from the
+    /// tree of the tab that asks.
+    fn human_only_act(
+        &self,
+        engine: &Engine,
+        (turn, tool_use): (&str, &str),
+        tool: &str,
+        input: &Value,
+    ) -> bool {
+        let (cwd, mode) = self.tree_of_turn(engine, turn);
+        let foreign = engine.confirms.from_foreign_server(turn, tool_use);
+        classify_human_only_act(tool, input, &cwd, mode.as_deref(), foreign).is_some()
+    }
+
+    /// Whether only the user may allow this card, for the rule that raised it
+    /// or for its act.
+    pub fn only_the_user_allows(&self, turn: &str, tool_use: &str) -> bool {
+        let Some(engine) = self.engine() else {
+            return true;
+        };
+        let raised = engine.confirms.raised(turn, tool_use);
+        let input = engine.confirms.original_input(turn, tool_use);
+        raised.zip(input).is_some_and(|((tool, rule), input)| {
+            rule.is_some_and(human_only)
+                || self.human_only_act(&engine, (turn, tool_use), &tool, &input)
+        })
+    }
+
     /// `resolveConfirm`. A supervisor's answer is checked against the act
-    /// itself here, after the verb that classified it: the second lock.
+    /// itself here, after the verb that classified it: the second lock. Under a
+    /// mandate that one must cover the act here as well, and nothing else lets
+    /// it through.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_confirm(
         &self,
@@ -168,9 +316,10 @@ impl Supervisor {
         tool_use: &str,
         allow: bool,
         message: Option<&str>,
-        by_supervisor: bool,
+        by: AnsweredBy,
         grounds: Option<Value>,
         ledger_id: Option<&str>,
+        mandate: Option<&str>,
     ) -> Result<(), Failed> {
         let gone = || {
             failed(
@@ -179,6 +328,7 @@ impl Supervisor {
             )
         };
         let engine = self.engine().ok_or_else(gone)?;
+        let by_supervisor = by == AnsweredBy::Supervisor;
         let (Some((tool, rule)), Some(input)) = (
             engine.confirms.raised(turn, tool_use),
             engine.confirms.original_input(turn, tool_use),
@@ -188,7 +338,7 @@ impl Supervisor {
         if rule == Some(Rule::AskUserQuestion) {
             return Err(failed(400, "that is a question — answer it by label"));
         }
-        if by_supervisor {
+        if by_supervisor && mandate.is_none() {
             if engine.is_user_only_confirm(turn, tool_use)
                 || rule.is_some_and(human_only)
                 || rule != Some(Rule::Gated)
@@ -198,50 +348,36 @@ impl Supervisor {
                     "only the user can answer this confirm (ADR-0127 §4–§5)",
                 ));
             }
-            let owner = engine.turns.by_turn_id(turn);
-            let meta = owner
-                .as_ref()
-                .and_then(|o| self.meta(&o.project, &o.session));
-            let cwd = meta.as_ref().map_or_else(
-                || {
-                    std::env::current_dir()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                },
-                |m| marvin_sessions::meta::resolve_session_cwd(m).0,
-            );
-            let mode = meta
-                .as_ref()
-                .and_then(|m| m.get("tree"))
-                .and_then(|t| t["mode"].as_str());
-            if classify_human_only_act(&tool, &input, &cwd, mode).is_some() {
+            if self.human_only_act(&engine, (turn, tool_use), &tool, &input) {
                 return Err(failed(
                     409,
                     "that act is on the human-only list (ADR-0127 §4) — only the user answers it",
                 ));
             }
-            if let Some(owner) = owner {
-                engine.mark_turn_touched(&owner.project, &owner.session, turn, TouchBy::Confirm);
-            }
         }
+        let tree = self.tree_of_turn(&engine, turn);
+        let raw = Raw::Card {
+            rule,
+            tool: &tool,
+            input: &input,
+            tree: Tree {
+                cwd: &tree.0,
+                mode: tree.1.as_deref(),
+            },
+        };
+        let owner = engine.turns.by_turn_id(turn);
         let message = message
             .map(js::trim)
             .filter(|m| !m.is_empty())
             .map(|m| js::slice_to(m, 500));
         let result = if allow {
             PermissionResult::Allow {
-                updated_input: Some(input),
+                updated_input: Some(input.clone()),
                 updated_permissions: None,
             }
         } else {
             PermissionResult::Deny {
-                message: message.clone().unwrap_or_else(|| {
-                    if by_supervisor {
-                        "the MARVIN supervisor denied the tool use".into()
-                    } else {
-                        "user denied the tool use".into()
-                    }
-                }),
+                message: by.denial(message.as_deref()),
                 interrupt: false,
             }
         };
@@ -249,16 +385,285 @@ impl Supervisor {
             turn,
             tool_use,
             allow,
-            by_supervisor,
+            by,
             message: message.as_deref().filter(|_| !allow),
             grounds,
             ledger_id,
+            mandate,
+            grant: None,
             answer_values: None,
         };
-        if !engine.decide(decision, result) {
+        let decided = || {
+            if by_supervisor && let Some(owner) = &owner {
+                engine.mark_turn_touched(&owner.project, &owner.session, turn, TouchBy::Confirm);
+            }
+            engine.decide(decision, result)
+        };
+        let done = match (mandate, &owner) {
+            (None, _) => decided(),
+            (Some(id), Some(owner)) => self
+                .under(&owner.project, Some(&owner.session), &raw, id, decided)
+                .map_err(uncovered)?,
+            (Some(_), None) => return Err(gone()),
+        };
+        if !done {
             return Err(failed(409, "the confirm was answered a moment ago"));
         }
         Ok(())
+    }
+
+    /// `answer_question` under a mandate: the question is read again.
+    fn answer_under(
+        &self,
+        turn: &str,
+        tool_use: &str,
+        answers: &Map<String, Value>,
+        other: &Map<String, Value>,
+        under: &Under,
+    ) -> Result<(), Failed> {
+        let gone = || failed(409, "no pending question with that id");
+        let engine = self.engine().ok_or_else(gone)?;
+        let input = engine.confirms.original_input(turn, tool_use);
+        let (Some(owner), Some(input)) = (engine.turns.by_turn_id(turn), input) else {
+            return Err(gone());
+        };
+        let questions = crate::verbs::tabs::parse_questions(&input);
+        let texts = crate::verbs::tabs::question_texts(&questions, other);
+        let raw = Raw::Question(&texts);
+        self.under(
+            &owner.project,
+            Some(&owner.session),
+            &raw,
+            &under.mandate,
+            || {
+                engine.answer_question(
+                    turn,
+                    tool_use,
+                    answers,
+                    other,
+                    AnsweredBy::Supervisor,
+                    Some(under.grounds.clone().into()),
+                    Some(&under.ledger_id),
+                    Some(&under.mandate),
+                )
+            },
+        )
+        .map_err(uncovered)?
+        .map(|_| ())
+        .map_err(|r| failed(r.status, r.error))
+    }
+
+    /// The plans of a tab as they are stored, all of it: what an approval is
+    /// bound to.
+    pub fn whole_plan(&self, project: &str, session: &str) -> String {
+        marvin_notes::plans::state::read_plan_state(&self.data, project, session)
+            .ok()
+            .filter(|state| marvin_base::json::truthy(Some(state)))
+            .map(|state| marvin_base::json::stringify_indent(&state, 1))
+            .unwrap_or_default()
+    }
+
+    /// Every text of the tab since it was last spoken to. Nothing when that
+    /// is more than the end of its record holds.
+    pub fn last_message(&self, project: &str, session: &str) -> String {
+        let tail =
+            marvin_sessions::transcript::load_session_tail(&self.data, project, session, 200.0);
+        let turns: Vec<Value> = tail
+            .ok()
+            .flatten()
+            .map(|tail| {
+                let read =
+                    |l: &marvin_sessions::transcript::Line| marvin_base::json::parse(&l.json);
+                tail.turns.iter().filter_map(read).collect()
+            })
+            .unwrap_or_default();
+        let Some(asked) = turns.iter().rposition(|t| t["type"] == "turn.user") else {
+            return String::new();
+        };
+        let mut out = Vec::new();
+        for t in &turns[asked..] {
+            if t["type"] != "cli.event" || t["event"]["type"] != "assistant" {
+                continue;
+            }
+            for b in t["event"]["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if b["type"] == "text" {
+                    out.push(str_of(b, "text").to_string());
+                }
+            }
+        }
+        out.join("\n")
+    }
+
+    /// The posture of the tab the user used last: what the supervisor opened
+    /// or changed itself is no measure of what the user allows, and neither is
+    /// a tab that is not known to be the user's.
+    fn users_posture(&self, project: &str) -> Option<Value> {
+        let mut all: Vec<_> = marvin_sessions::meta::list_session_metas(&self.data, project)
+            .ok()?
+            .into_iter()
+            .filter(|m| {
+                let text = |key: &str| m.get(key).and_then(Value::as_str).unwrap_or_default();
+                let id = text("marvinSessionId");
+                !marvin_base::json::truthy(m.get("closedAt"))
+                    && text("postureSource") != "supervisor"
+                    && !self.is_supervisor_session(id)
+                    && !self.opened_by_supervisor(project, id)
+            })
+            .filter_map(|m| {
+                let text = |key: &str| Some(m.get(key)?.as_str()?.to_string());
+                let (at, id) = (text("updatedAt")?, text("marvinSessionId")?);
+                Some((at, id, m.get("posture")?.clone()))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all.into_iter()
+            .rev()
+            .find(|(_, id, _)| self.begun_by_user(project, id))
+            .map(|(.., posture)| posture)
+    }
+
+    /// How a new tab's posture differs from the one of the user's newest tab.
+    pub(crate) async fn beside_users(
+        &self,
+        project: &str,
+        wanted: &Value,
+    ) -> Result<Vec<posture::FieldChange>, Failed> {
+        let base = self
+            .users_posture(project)
+            .ok_or_else(|| uncovered("no tab of the user's shows what a new one may have"))?;
+        let mut fields = json!({});
+        for key in ["model", "thinkingMode", "permissionStrategy", "mode"] {
+            if let Some(v) = wanted.get(key).filter(|v| !v.is_null()) {
+                fields[key] = v.clone();
+            }
+        }
+        // In Plan the other one is the advisor's.
+        if let Some(own) = posture::own_model(wanted) {
+            fields["model"] = own.into();
+        }
+        let patch = posture::validate_posture_patch(&fields).map_err(|e| failed(400, e))?;
+        let lookup = posture::lookup_in(self.model_costs().await);
+        Ok(posture::classify_posture_change(&base, &patch, &lookup))
+    }
+
+    /// The new tab's posture has nothing wider than the user's own.
+    async fn covers_opening(
+        &self,
+        project: &str,
+        tab: &NewTab,
+        mandate: &str,
+    ) -> Result<(), Failed> {
+        let changes = self.beside_users(project, &tab.posture).await?;
+        let wider: Vec<String> = changes
+            .iter()
+            .filter(|c| c.direction == posture::Direction::Widen)
+            .map(posture::FieldChange::text)
+            .collect();
+        let texts = [
+            tab.title.as_deref().unwrap_or_default(),
+            tab.first_message.as_str(),
+        ];
+        let raw = Raw::Open {
+            texts: &texts,
+            wider: &wider,
+        };
+        self.under(project, None, &raw, mandate, || ())
+            .map_err(uncovered)
+    }
+
+    /// The tab's watch row as it is now, its `unreviewed` read from the branch
+    /// as a whole.
+    pub(crate) async fn closing_row(
+        &self,
+        project: &str,
+        work_dir: &str,
+        session: &str,
+    ) -> Result<Value, Failed> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| failed(500, "no engine to carry the act out"))?;
+        let only = vec![session.to_string()];
+        let rows = self
+            .followups
+            .watch_rows(&engine, project, work_dir, only, true, None)
+            .await
+            .map_err(|why| failed(500, why))?;
+        let mut row = rows
+            .into_iter()
+            .find(|r| r["marvinSessionId"] == session)
+            .ok_or_else(|| failed(409, "the tab is gone"))?;
+        self.note_reviews(project, work_dir, &mut row).await;
+        Ok(row)
+    }
+
+    /// Adds to the row the reviews that the tab's branch as a whole lacks.
+    pub(crate) async fn note_reviews(&self, project: &str, work_dir: &str, row: &mut Value) {
+        let meta = self.meta(project, str_of(row, "marvinSessionId"));
+        let reviewed = meta.as_ref().and_then(|m| m.get("reviewed"));
+        note_unreviewed(work_dir, row, reviewed.unwrap_or(&Value::Null)).await;
+    }
+
+    /// The tab as it is now can be closed under the mandate.
+    async fn covers_closing(
+        &self,
+        project: &str,
+        work_dir: &str,
+        session: &str,
+        worktree: &str,
+        mandate: &str,
+    ) -> Result<Mandate, Failed> {
+        let row = self.closing_row(project, work_dir, session).await?;
+        let met = self
+            .meta(project, session)
+            .is_some_and(|m| marvin_base::json::truthy(m.get("scopeMetAt")));
+        let raw = Raw::Close {
+            row: &row,
+            worktree,
+            scope_met: met,
+        };
+        self.covering(project, Some(session), &raw, Some(mandate))
+            .and_then(|m| {
+                if m.on {
+                    Ok(m)
+                } else {
+                    Err(why(
+                        "shadow",
+                        "in shadow",
+                        "the mandate is in shadow; it does nothing",
+                    ))
+                }
+            })
+            .map_err(uncovered)
+    }
+}
+
+/// Adds to the row the reviews that the tab's branch as a whole lacks. The
+/// marks its session keeps know only what a check saw.
+async fn note_unreviewed(work_dir: &str, row: &mut Value, reviewed: &Value) {
+    let tree = &row["worktree"];
+    let into = [&tree["target"], &tree["base"]]
+        .into_iter()
+        .find_map(Value::as_str);
+    let (Some(into), Some(branch)) = (into, tree["branch"].as_str()) else {
+        return;
+    };
+    if tree["mergedInto"].is_string() {
+        return;
+    }
+    let missing = marvin_hooks::missing_reviews(work_dir, into, branch, reviewed)
+        .await
+        .unwrap_or_else(|| vec![marvin_hooks::Review::PrReview.name().into()]);
+    let marked = crate::facts::names(&row["unreviewed"]);
+    let mut all: Vec<String> = marked.into_iter().map(str::to_string).collect();
+    all.extend(missing);
+    all.sort();
+    all.dedup();
+    if !all.is_empty() {
+        row["unreviewed"] = all.into();
     }
 }
 
@@ -266,8 +671,42 @@ impl Hands {
     async fn run(&self, act: Act) -> Performed {
         let s = &self.supervisor;
         let (project, work_dir) = (self.project.as_str(), self.work_dir.as_str());
+        let under = self.under.as_ref();
+        let mandate = under.map(|u| u.mandate.as_str());
+        let by = match under {
+            Some(_) => AnsweredBy::Supervisor,
+            None => AnsweredBy::Request(self.hand),
+        };
         let no_engine = || failed(500, "no engine to carry the act out");
+        // Ending a turn is what a stop is for; everything else waits.
+        if let Some(why) = s.stopped(project)
+            && !matches!(act, Act::Cancel(_))
+        {
+            return Err(failed_as(409, STOP_CODE, why));
+        }
+        // Only these are read again against the mandate below.
+        let read_again = matches!(
+            act,
+            Act::Answer { .. }
+                | Act::Confirm { .. }
+                | Act::Posture { .. }
+                | Act::ApproveEntries(_)
+                | Act::ApprovePlan { .. }
+                | Act::Close { .. }
+                | Act::OpenTab(_)
+        );
+        if under.is_some() && !read_again {
+            return Err(uncovered("no mandate covers this act"));
+        }
         match act {
+            Act::Answer {
+                turn,
+                tool_use,
+                answers,
+                other,
+            } if let Some(under) = under => s
+                .answer_under(&turn, &tool_use, &answers, &other, under)
+                .map(|()| Done::default()),
             Act::Answer {
                 turn,
                 tool_use,
@@ -276,21 +715,75 @@ impl Hands {
             } => s
                 .engine()
                 .ok_or_else(no_engine)?
-                .answer_question(&turn, &tool_use, &answers, &other, false, None, None)
+                .answer_question(&turn, &tool_use, &answers, &other, by, None, None, None)
                 .map(|_| Done::default())
                 .map_err(|r| failed(r.status, r.error)),
             Act::Confirm {
                 turn,
                 tool_use,
                 allow,
+                message,
             } => s
-                .resolve_confirm(&turn, &tool_use, allow, None, false, None, None)
+                .resolve_confirm(
+                    &turn,
+                    &tool_use,
+                    allow,
+                    message.as_deref(),
+                    by,
+                    under.map(|u| u.grounds.clone().into()),
+                    under.map(|u| u.ledger_id.as_str()),
+                    mandate,
+                )
                 .map(|()| Done::default()),
             Act::Posture { session, patch } => {
                 let patch = posture::validate_posture_patch(&patch).map_err(|e| failed(400, e))?;
-                s.change_posture(project, &session, &patch, Actor::User)
-                    .await
-                    .map(|_| Done::default())
+                let actor = match under {
+                    Some(_) => Actor::Mandated(&["model", "thinkingMode"]),
+                    None => Actor::User,
+                };
+                s.change_posture_under(
+                    project,
+                    &session,
+                    &patch,
+                    actor,
+                    mandate.map(|id| (id, None)),
+                )
+                .await
+                .map(|_| Done::default())
+            }
+            Act::GiveMandate { proposal, card } => {
+                self.hand
+                    .own()
+                    .map_err(|why| failed_as(403, "user-only", why))?;
+                let given = s
+                    .give_mandate(project, &proposal, &card)
+                    .map_err(|e| failed(409, e))?;
+                Ok(said(format!(
+                    "\"{}\" is {} until {}",
+                    given.category.label(),
+                    if given.on { "on" } else { "in shadow" },
+                    js::iso(given.expires_ms)
+                )))
+            }
+            Act::GiveGrant { proposal, card } => {
+                self.hand
+                    .own()
+                    .map_err(|why| failed_as(403, "user-only", why))?;
+                s.give_grant(project, &proposal, &card)
+                    .map_err(|e| failed(409, e))?;
+                Ok(said("allowed once"))
+            }
+            Act::GiveCommand { proposal, card } => {
+                self.hand
+                    .own()
+                    .map_err(|why| failed_as(403, "user-only", why))?;
+                let name = s
+                    .give_command(project, &proposal, &card)
+                    .map_err(|e| failed(409, e))?;
+                Ok(said(format!("\"{name}\" is approved")))
+            }
+            Act::ApprovePlan { session, digest } => {
+                s.approve_plan(project, &session, &digest, under).await
             }
             Act::Send {
                 session,
@@ -360,9 +853,22 @@ impl Hands {
                 )))
             }
             Act::ApproveEntries(entries) => {
-                let added = s
-                    .approve_entries(project, &entries)
-                    .map_err(|e| failed(409, e))?;
+                let added = match mandate {
+                    None => s.approve_entries(project, &entries),
+                    Some(id) => {
+                        let (texts, wider) = crate::queue::texts_and_wider(&entries);
+                        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                        let raw = Raw::Open {
+                            texts: &texts,
+                            wider: &wider,
+                        };
+                        s.under(project, None, &raw, id, || {
+                            s.approve_entries_as(project, &entries, Some(id))
+                        })
+                        .map_err(uncovered)?
+                    }
+                }
+                .map_err(|e| failed(409, e))?;
                 Ok(said(format!(
                     "approved {added} — the runtime opens them as slots free"
                 )))
@@ -380,13 +886,27 @@ impl Hands {
                 slugs,
                 push,
                 open_merge_request,
+                seen,
             } => {
-                s.integrate(work_dir, &op, slugs, push, open_merge_request)
+                let act = json!({"type": "worktrees", "op": op, "slugs": slugs});
+                let seen = s.as_on_card(work_dir, &act, seen).await?;
+                s.integrate(work_dir, &op, slugs, push, open_merge_request, seen)
                     .await
             }
-            Act::Close { session, worktree } => {
+            Act::Close {
+                session,
+                worktree,
+                seen,
+            } => {
+                if let Some(id) = mandate {
+                    s.covers_closing(project, work_dir, &session, &worktree, id)
+                        .await?;
+                }
+                let act = json!({"type": "close", "sessionId": session, "worktree": worktree});
+                let seen = s.as_on_card(work_dir, &act, seen).await?;
                 let body = json!({"projectId": project, "marvinSessionId": session,
-                    "worktree": worktree, "commitFirst": worktree == "keep"});
+                    "worktree": worktree, "commitFirst": worktree == "keep",
+                    "seen": seen.map(|s| s.value())});
                 let reply = s
                     .close_tab(marvin_base::json::stringify(&body).as_bytes())
                     .await;
@@ -431,65 +951,86 @@ impl Hands {
                 "the supervisor's daily cap is reached — raise it first",
             ));
         }
-        let session = uuid::Uuid::new_v4().to_string();
-        let prepared = s
-            .followups
-            .trees
-            .create_prepared_session_worktree(work_dir, &session, tab.title.as_deref(), false)
-            .await
-            .map_err(|why| {
-                failed_as(
+        let under = self.under.as_ref();
+        let _one = match s.engine() {
+            Some(engine) => Some(
+                engine
+                    .locks
+                    .hold(&format!("start:{project}:{}", tab.key))
+                    .await,
+            ),
+            None => None,
+        };
+        // One that is under way has its tree already and goes on.
+        if s.start_of(project, &tab.key).is_none()
+            && let Some(why) = s.followups.machine.hold()
+        {
+            return Err(failed_as(409, "machine", why));
+        }
+        let start = s
+            .begin_start(project, &tab, under)
+            .map_err(|why| failed_as(500, "start-unrecorded", why))?;
+        let session = start.session.clone();
+        match start.stage {
+            Stage::Making => {}
+            // Cut off by a restart: whether the message went is looked up.
+            Stage::Sent if s.start_is_left(project, &tab.key) => {}
+            Stage::Sent | Stage::Done => {
+                return Ok(Done {
+                    message: Some("that tab is open already".into()),
+                    session: Some(session),
+                    edited_by_user: false,
+                });
+            }
+            Stage::Failed => {
+                return Err(failed_as(
                     409,
-                    "worktree-failed",
-                    format!("worktree could not be created: {why}"),
-                )
-            })?;
-        let record = &prepared.record;
-        let mut tree = json!({"mode": "worktree"});
-        for key in ["slug", "path", "branch", "base", "baseRef"] {
-            if let Some(v) = record
-                .get(key)
-                .filter(|v| marvin_base::json::truthy(Some(v)))
-            {
-                tree[key] = v.clone();
+                    "first-message-refused",
+                    format!("the tab {session} is open already, but its first message was refused"),
+                ));
             }
         }
-        let mut patch = vec![
-            ("posture", Some(tab.posture.clone())),
-            ("tree", Some(tree.clone())),
-        ];
-        if let Some(title) = tab.title.as_deref().filter(|t| !t.is_empty()) {
-            patch.push(("title", Some(title.into())));
-        }
-        let meta = marvin_sessions::meta::upsert_session_meta(
-            &s.data,
-            project,
-            &session,
-            marvin_sessions::meta::Seed {
-                work_dir: work_dir.into(),
-                tree: tree.clone(),
-                posture: tab.posture.clone(),
-            },
-            &patch,
-            s.now_ms(),
-        );
-        if !matches!(meta, Ok(Some(_))) {
-            s.followups
-                .trees
-                .discard_fresh_session_worktree(work_dir, record)
-                .await;
+        s.start_at("start.recorded");
+        // One that a restart cut off needs a mandate that stands now, not the
+        // one it began with. A tab that has its message is past that.
+        if let Some(under) = under
+            && s.first_message(project, &session) == First::Missing
+            && let Err(why) = s.covers_opening(project, &tab, &under.mandate).await
+        {
+            if s.take_back_start(project, work_dir, &start).await {
+                return Err(why);
+            }
             return Err(failed_as(
-                500,
-                "meta-failed",
-                "the tab's record could not be written; nothing was opened",
+                409,
+                "first-message-refused",
+                format!(
+                    "the tab {session} is in use, so it stays without its first message: {}",
+                    why.error
+                ),
             ));
         }
-        s.announce(
-            "session.tree",
-            json!({"marvinSessionId": session, "projectId": project, "tree": tree}),
-        );
+        if s.start_is_left(project, &tab.key) {
+            s.followups.trees.recover_interrupted(work_dir).await;
+        }
+        if let Err((code, why)) = s.begin_pull(project, work_dir, &tab, &session) {
+            s.pull_refused(project, work_dir, &tab, &session, code);
+            s.abandon_start(project, work_dir, &start).await;
+            return Err(failed_as(409, code, why));
+        }
+        s.start_at("start.claimed");
+        if !s.has_record(project, &session) {
+            // What takes the tree back takes the start back with it.
+            if let Err(why) = self.make_tab(&tab, &session).await {
+                let code = why.code.as_deref().unwrap_or("refused");
+                s.pull_refused(project, work_dir, &tab, &session, code);
+                s.forget_start(project, &tab.key, None);
+                return Err(why);
+            }
+        }
+        s.pull_opened(project, work_dir, &tab, &session);
         let mut note = None;
-        if !tab.delegation.is_empty() && tab.delegation != "off" {
+        let chosen = s.state(project)["delegation"].get(&session).is_some();
+        if !chosen && !tab.delegation.is_empty() && tab.delegation != "off" {
             let delegated = s.apply_action(
                 &json!({"projectId": project, "action": "delegate",
                     "marvinSessionId": session, "level": tab.delegation}),
@@ -509,32 +1050,126 @@ impl Hands {
                 (Ok(_), None) => {}
             }
         }
-        let sent = s
-            .send_to_tab(Message {
-                project,
-                session: &session,
-                text: &tab.first_message,
-                kind: "first-message",
-                grounds: tab.grounds,
-                ledger_id: tab.ledger_id.as_deref(),
-                edited_by_user: tab.edited_by_user,
-            })
-            .await;
-        if let Err(why) = sent {
-            return Err(failed_as(
-                409,
-                why.code,
-                format!(
-                    "the tab opened, but its first message was refused: {}",
-                    why.reason
-                ),
-            ));
-        }
+        s.start_at("start.delegated");
+        s.send_first(project, &session, &tab, under)
+            .await
+            .inspect_err(|why| s.release_pull(project, work_dir, &tab.key, &why.error))?;
+        s.start_at("start.sent");
         Ok(Done {
             message: note,
             session: Some(session),
             edited_by_user: false,
         })
+    }
+
+    /// The tree and the record of a new tab. When it fails nothing is left.
+    async fn make_tab(&self, tab: &NewTab, session: &str) -> Result<(), Failed> {
+        let s = &self.supervisor;
+        let (project, work_dir) = (self.project.as_str(), self.work_dir.as_str());
+        let trees = &s.followups.trees;
+        let halt = s.halt(project);
+        let halted = || {
+            failed_as(
+                409,
+                STOP_CODE,
+                "the emergency stop came; nothing was opened",
+            )
+        };
+        let making =
+            trees.create_prepared_session_worktree(work_dir, session, tab.title.as_deref(), false);
+        let prepared = until_stopped(halt.listen(), making).await.map_err(|why| {
+            if halt.aborted() {
+                return halted();
+            }
+            failed_as(
+                409,
+                "worktree-failed",
+                format!("worktree could not be created: {why}"),
+            )
+        })?;
+        s.start_at("start.tree");
+        let record = &prepared.record;
+        let discard = async || {
+            cleaning_until(
+                halt.listen(),
+                trees.discard_fresh_session_worktree(work_dir, record),
+            )
+            .await;
+        };
+        if s.stopped(project).is_some() {
+            discard().await;
+            return Err(halted());
+        }
+        // Making the tree took time: the mandate may be gone.
+        if let Some(under) = &self.under
+            && let Err(why) = s.covers_opening(project, tab, &under.mandate).await
+        {
+            discard().await;
+            return Err(why);
+        }
+        if let Err(why) = s.note_opened_tab(project, session) {
+            discard().await;
+            return Err(failed_as(
+                500,
+                "meta-failed",
+                format!(
+                    "the tab could not be put on the list of the supervisor's tabs, so nothing was opened: {why}"
+                ),
+            ));
+        }
+        s.start_at("start.listed");
+        let mut tree = json!({"mode": "worktree"});
+        for key in ["slug", "path", "branch", "base", "baseRef"] {
+            if let Some(v) = record
+                .get(key)
+                .filter(|v| marvin_base::json::truthy(Some(v)))
+            {
+                tree[key] = v.clone();
+            }
+        }
+        let mut patch = vec![
+            ("posture", Some(tab.posture.clone())),
+            ("tree", Some(tree.clone())),
+            (crate::starts::START_KEY, Some(tab.key.as_str().into())),
+        ];
+        if let Some(title) = tab.title.as_deref().filter(|t| !t.is_empty()) {
+            patch.push(("title", Some(title.into())));
+        }
+        if let Some(kind) = &tab.kind {
+            patch.push((crate::places::KIND_KEY, Some(kind.as_str().into())));
+        }
+        if let Some(item) = &tab.pull {
+            patch.push((
+                marvin_sessions::meta::PULLED_KEY,
+                Some(item.as_str().into()),
+            ));
+        }
+        let meta = marvin_sessions::meta::upsert_session_meta(
+            &s.data,
+            project,
+            session,
+            marvin_sessions::meta::Seed {
+                work_dir: work_dir.into(),
+                tree: tree.clone(),
+                posture: tab.posture.clone(),
+            },
+            &patch,
+            s.now_ms(),
+        );
+        if !matches!(meta, Ok(Some(_))) {
+            discard().await;
+            return Err(failed_as(
+                500,
+                "meta-failed",
+                "the tab's record could not be written; nothing was opened",
+            ));
+        }
+        s.announce(
+            "session.tree",
+            json!({"marvinSessionId": session, "projectId": project, "tree": tree}),
+        );
+        s.start_at("start.made");
+        Ok(())
     }
 }
 
@@ -548,21 +1183,57 @@ impl Supervisor {
         patch: &Patch,
         actor: Actor,
     ) -> Result<(), Failed> {
+        self.change_posture_under(project, session, patch, actor, None)
+            .await
+    }
+
+    async fn change_posture_under(
+        &self,
+        project: &str,
+        session: &str,
+        patch: &Patch,
+        actor: Actor,
+        // The mandate, and the plan when it is one that is approved.
+        mandate: Option<(&str, Option<&str>)>,
+    ) -> Result<(), Failed> {
         let lookup = posture::lookup_in(self.model_costs().await);
         let engine = self.engine();
         let _held = match &engine {
             Some(engine) => Some(engine.hold_session(session).await),
             None => None,
         };
-        let outcome = posture::apply_posture_change(
-            &self.data,
-            project,
-            session,
-            patch,
-            actor,
-            &lookup,
-            self.now_ms(),
-        );
+        let change = || {
+            posture::apply_posture_change(
+                &self.data,
+                project,
+                session,
+                patch,
+                actor,
+                &lookup,
+                self.now_ms(),
+            )
+        };
+        let outcome = match mandate {
+            None => change(),
+            Some((id, plan)) => {
+                let meta = self
+                    .meta(project, session)
+                    .ok_or_else(|| failed(404, "no such session"))?;
+                let from = meta.get("posture").cloned().unwrap_or_default();
+                let changes = posture::classify_posture_change(&from, patch, &lookup);
+                let said = self.last_message(project, session);
+                let raw = match plan {
+                    Some(text) => Raw::Plan {
+                        mode: str_of(&from, "mode"),
+                        text,
+                        said: &said,
+                    },
+                    None => Raw::Posture(&changes),
+                };
+                self.under(project, Some(session), &raw, id, change)
+                    .map_err(uncovered)?
+            }
+        };
         match outcome {
             Err(_) => Err(failed(500, "the tab's record could not be read")),
             Ok(posture::Outcome::Refused { status, error, .. }) => Err(failed(status, error)),
@@ -585,6 +1256,74 @@ impl Supervisor {
 }
 
 impl Supervisor {
+    /// The plan as it stands is approved: the tab leaves plan mode and is told.
+    async fn approve_plan(
+        &self,
+        project: &str,
+        session: &str,
+        digest: &str,
+        under: Option<&Under>,
+    ) -> Performed {
+        let text = self.whole_plan(project, session);
+        if crate::mandate::plan_digest(&text) != digest {
+            return Err(failed(409, "the plan changed since it was read"));
+        }
+        if let Some(why) = self.tab_send_refusal(project, session) {
+            return Err(failed_as(409, why.code, why.reason));
+        }
+        let engine = self
+            .engine()
+            .ok_or_else(|| failed(500, "no engine to carry the act out"))?;
+        if engine.turns.get(session).is_some_and(|t| !t.ended()) {
+            return Err(failed(409, "a turn is running in this tab"));
+        }
+        let mode = self
+            .meta(project, session)
+            .and_then(|m| Some(m.get("posture")?["mode"].as_str()?.to_string()));
+        if mode.as_deref() != Some("plan") {
+            return Err(failed(409, "the tab has no plan waiting for a yes"));
+        }
+        let to = |mode: &str| Patch {
+            mode: Some(mode.into()),
+            ..Patch::default()
+        };
+        let (start, back) = (to("agent"), to("plan"));
+        match under {
+            None => {
+                self.change_posture(project, session, &start, Actor::User)
+                    .await?;
+            }
+            Some(under) => {
+                let actor = Actor::Mandated(&["mode"]);
+                let cover = Some((under.mandate.as_str(), Some(text.as_str())));
+                self.change_posture_under(project, session, &start, actor, cover)
+                    .await?;
+            }
+        }
+        let sent = self
+            .send_to_tab(Message {
+                project,
+                session,
+                text: "The plan you presented is approved as it stands. Start on it.",
+                kind: if under.is_some() {
+                    "plan-mandate"
+                } else {
+                    "plan-approved"
+                },
+                grounds: under.map_or(Value::Null, |u| u.grounds.clone().into()),
+                ledger_id: under.map(|u| u.ledger_id.as_str()),
+                edited_by_user: false,
+            })
+            .await;
+        if let Err(why) = sent {
+            // A tab that never heard of it keeps planning.
+            self.change_posture(project, session, &back, Actor::Supervisor)
+                .await?;
+            return Err(failed_as(409, why.code, why.reason));
+        }
+        Ok(said("the plan is approved and the tab was told to start"))
+    }
+
     /// The user's integration act, as the worktrees routes run it.
     async fn integrate(
         &self,
@@ -593,13 +1332,14 @@ impl Supervisor {
         slugs: Vec<String>,
         push: bool,
         open_merge_request: bool,
+        seen: Option<Seen>,
     ) -> Performed {
         let trees = &self.followups.trees;
         let refused = |why: String| failed(409, why);
         match op {
             "merge" => {
                 let slug = slugs.first().map_or("", String::as_str);
-                let out = trees.merge_worktree(work_dir, slug).await;
+                let out = trees.merge_as_seen(work_dir, slug, seen.as_ref()).await;
                 if out.ok {
                     Ok(said(out.message))
                 } else {
@@ -608,7 +1348,7 @@ impl Supervisor {
             }
             "merge-all" => {
                 let out = trees
-                    .merge_all(work_dir)
+                    .merge_all_as_seen(work_dir, seen.as_ref())
                     .await
                     .map_err(|e| failed(500, e))?;
                 match out.stopped {
@@ -633,6 +1373,7 @@ impl Supervisor {
                     push,
                     open_merge_request,
                     target: None,
+                    seen,
                     prepare: Some(prepare),
                 };
                 let out = trees
@@ -648,7 +1389,7 @@ impl Supervisor {
             "drop" => {
                 for slug in &slugs {
                     let (ok, message) = trees
-                        .discard_worktree(work_dir, slug)
+                        .discard_as_seen(work_dir, slug, seen.as_ref())
                         .await
                         .map_err(|e| failed(500, e))?;
                     if !ok {

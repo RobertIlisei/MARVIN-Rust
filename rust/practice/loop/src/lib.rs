@@ -10,17 +10,23 @@
 
 pub mod actions;
 pub mod audit;
+pub mod audit_mandates;
 pub mod audit_supervisor;
+pub mod choice;
 pub mod commit;
+pub mod corrections;
 pub mod discover;
 pub mod draft;
 pub mod extract;
 pub mod fit;
 pub mod model;
+pub mod own;
+pub mod project_line;
 pub mod routes;
 pub mod run;
 pub mod schedule;
 pub mod texts;
+pub mod trial;
 
 use std::io;
 use std::path::PathBuf;
@@ -89,26 +95,43 @@ impl Store {
     }
 
     pub fn config(&self) -> Value {
-        let raw = read_json(&self.config_path()).unwrap_or_else(|| Value::Object(Map::new()));
+        self.config_of(read_json(&self.config_path()))
+    }
+
+    fn config_of(&self, held: Option<Value>) -> Value {
+        let raw = held.unwrap_or_else(|| Value::Object(Map::new()));
         let defaults = &texts::get().default_config;
         let mut out = json::spread(defaults);
-        // ADR-0136: opt-in; an install whose loop already ran keeps it on.
+        // ADR-0136: opt-in; an install whose loop ran before there was a choice
+        // keeps it on.
         out.insert(
             "enabled".into(),
             (!self.ledger_projects().is_empty()).into(),
         );
-        out.extend(json::spread(&raw));
+        // One damaged value costs that value, never the whole of it.
+        out.extend(like(defaults, &raw));
         for key in ["weights", "thresholds", "costScale"] {
             let mut merged = json::spread(&defaults[key]);
-            merged.extend(json::spread(&raw[key]));
+            merged.extend(like(&defaults[key], &out[key]));
+            // Every value of the three is a number, known or not.
+            merged.retain(|_, v| v.is_number());
+            if key == "thresholds" {
+                whole(&mut merged, &defaults[key], "minSessions");
+            }
             out.insert(key.into(), Value::Object(merged));
+        }
+        for key in ["hour", "verifyWindow", "windowDays"] {
+            whole(&mut out, defaults, key);
+        }
+        if out.get("fit").is_some_and(|fit| !is_fit(fit)) {
+            out.remove("fit");
         }
         Value::Object(out)
     }
 
     pub fn write_config(&self, patch: &Value) -> io::Result<Value> {
         let _held = file_lock::hold(&self.config_path())?;
-        let next = self.config();
+        let next = self.config_of(store::read(&self.config_path())?);
         let mut merged = json::spread(&next);
         merged.extend(json::spread(patch));
         for key in ["weights", "thresholds", "costScale"] {
@@ -125,21 +148,28 @@ impl Store {
         Ok(merged)
     }
 
+    /// ADR-0136: a ledger without a stored choice means on, so the first one of
+    /// this machine is written with the choice beside it.
+    fn stay_off(&self) -> io::Result<()> {
+        if !self.ledger_projects().is_empty() {
+            return Ok(());
+        }
+        let path = self.config_path();
+        let _held = file_lock::hold(&path)?;
+        let held = fsx::read_to_change(&path, Value::is_object).map_err(io::Error::other)?;
+        let mut raw = json::spread(&held.unwrap_or_default());
+        if raw.get("enabled").is_some_and(Value::is_boolean) {
+            return Ok(());
+        }
+        raw.insert("enabled".into(), false.into());
+        store::write(&path, &Value::Object(raw))
+    }
+
     /// The ledger of a project; a new one when there is none or it is no JSON.
     /// What is in a file that is JSON stays, whatever its shape.
     pub fn ledger(&self, project_id: &str) -> Value {
-        self.ledger_path(project_id)
-            .and_then(|p| read_json(&p))
-            .map_or_else(
-                || new_ledger(project_id),
-                |l| {
-                    if l.is_object() {
-                        l
-                    } else {
-                        serde_json::json!({ "projectId": project_id })
-                    }
-                },
-            )
+        let held = self.ledger_path(project_id).and_then(|p| read_json(&p));
+        ledger_of(project_id, held)
     }
 
     /// Read, change and write a ledger with no other writer in between.
@@ -154,9 +184,10 @@ impl Store {
             .ledger_path(project_id)
             .ok_or_else(|| io::Error::other("unsafe project id"))?;
         let _held = file_lock::hold(&path)?;
-        let mut ledger = self.ledger(project_id);
+        let mut ledger = ledger_of(project_id, store::read(&path)?);
         let (answer, changed) = change(&mut ledger);
         if changed {
+            self.stay_off()?;
             store::write(&path, &ledger)?;
         }
         Ok(answer)
@@ -181,6 +212,39 @@ pub(crate) fn new_ledger(project_id: &str) -> Value {
         "findings": {},
         "runs": [],
     })
+}
+
+/// What `held` says, without the values that are of another kind than the
+/// default of the same name.
+fn like(defaults: &Value, held: &Value) -> Map<String, Value> {
+    let mut held = json::spread(held);
+    held.retain(|key, v| {
+        defaults
+            .get(key)
+            .is_none_or(|d| std::mem::discriminant(d) == std::mem::discriminant(v))
+    });
+    held
+}
+
+fn whole(held: &mut Map<String, Value>, defaults: &Value, key: &str) {
+    let n = num(round(number(held.get(key))));
+    let n = if n.is_i64() { n } else { defaults[key].clone() };
+    held.insert(key.into(), n);
+}
+
+/// Where the weights came from, as `apply_fit` writes it.
+fn is_fit(fit: &Value) -> bool {
+    ["at", "method"].iter().all(|k| fit[*k].is_string())
+        && ["samples", "labelled"].iter().all(|k| fit[*k].is_i64())
+        && fit["rho"].is_number()
+}
+
+fn ledger_of(project_id: &str, held: Option<Value>) -> Value {
+    match held {
+        None => new_ledger(project_id),
+        Some(l) if l.is_object() => l,
+        Some(_) => serde_json::json!({ "projectId": project_id }),
+    }
 }
 
 fn read_json(path: &std::path::Path) -> Option<Value> {

@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use common::Fixture;
 use marvin_settings::auth::Secret;
-use marvin_settings::models::{SignIn, list_models, list_models_cached, refresh_models};
+use marvin_settings::models::{
+    SignIn, context_window_for, list_models, list_models_cached, refresh_models,
+};
+use marvin_settings::roles::effort_options;
 use marvin_settings::routes::get_auth;
 use marvin_settings::{Ctx, Http, HttpError};
 use serde_json::{Value, json};
@@ -229,7 +232,7 @@ fn a_stored_list_that_does_not_fit_is_not_used() {
     };
     // The other provider's: left where it is.
     common::write(&file, &stored("vendor/claude-opus-9"));
-    assert!(ids(&after_a_start(http)).contains(&"claude-opus-5"));
+    assert!(ids(&after_a_start(http)).contains(&"claude-opus-5-6"));
     assert!(file.exists());
     for damaged in [
         "{not json".to_string(),
@@ -237,7 +240,7 @@ fn a_stored_list_that_does_not_fit_is_not_used() {
         "{}".into(),
     ] {
         common::write(&file, &damaged);
-        assert!(ids(&after_a_start(http)).contains(&"claude-opus-5"));
+        assert!(ids(&after_a_start(http)).contains(&"claude-opus-5-6"));
         assert!(!file.exists(), "{damaged}");
     }
     let aside = std::fs::read_dir(&http.fixture.data)
@@ -249,4 +252,41 @@ fn a_stored_list_that_does_not_fit_is_not_used() {
         })
         .count();
     assert!(aside >= 1);
+}
+
+/// The window and the levels are the provider's word where it gives them.
+#[test]
+fn a_listed_model_has_the_window_and_the_levels_of_the_list() {
+    let http = stalls("sk-ant-facts");
+    let level = |on: bool| json!({"supported": on});
+    let model = |id: &str, window: u64| {
+        json!({"type": "model", "id": id, "display_name": id,
+               "created_at": "2027-01-01T00:00:00Z", "max_input_tokens": window,
+               "capabilities": {"effort": {
+                   "supported": true, "low": level(true), "medium": level(true),
+                   "high": level(true), "xhigh": null, "max": level(true)}}})
+    };
+    let answer = json!({"has_more": false, "data": [
+        model("claude-invented-9", 750_000),
+        model("claude-opus-4-6", 1_000_000),
+    ]});
+    *http.answer.lock().unwrap() = Some((200, answer));
+    let list = list_models(&ctx(http));
+    assert_eq!(list.error, None);
+    let window = |id: &str| context_window_for(&list, id);
+    assert_eq!(window("claude-invented-9"), 750_000.0);
+    // The program uses the long window of this one only when asked by name.
+    assert_eq!(window("claude-opus-4-6"), 200_000.0);
+    assert_eq!(window("claude-opus-4-6[1m]"), 1_000_000.0);
+    assert_eq!(
+        effort_options(Some("claude-invented-9")),
+        ["low", "medium", "high", "max"]
+    );
+    // What the app's menus offer is what a turn can run with.
+    let sent = list.to_json();
+    assert!(sent["models"].as_array().unwrap().len() == 2);
+    for model in sent["models"].as_array().unwrap() {
+        let runs = effort_options(model["id"].as_str());
+        assert_eq!(model["efforts"], json!(runs), "{model}");
+    }
 }

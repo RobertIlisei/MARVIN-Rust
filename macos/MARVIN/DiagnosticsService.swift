@@ -81,13 +81,16 @@ struct Toolchain {
     let id: String
     /// Filenames whose presence in a directory means "this is one of mine".
     let markers: [String]
-    /// Executable to look for. Resolved against `node_modules/.bin` first.
+    /// Executable to look for, see `ProjectPrograms`.
     let command: String
     /// Argv, given the project directory.
     let args: (String) -> [String]
     let timeout: TimeInterval
     /// Slow enough that it must not fire on its own.
     let isSlow: Bool
+    /// Its configuration is code of the project, wherever the program itself
+    /// is installed. Without the user's yes it runs only on the Run button.
+    var configIsCode = false
     let parse: (String, String) -> [DiagnosticItem]
 
     static let all: [Toolchain] = [
@@ -112,7 +115,7 @@ struct Toolchain {
             ],
             command: "eslint",
             args: { _ in [".", "--format", "compact", "--max-warnings", "500"] },
-            timeout: 90, isSlow: false,
+            timeout: 90, isSlow: false, configIsCode: true,
             parse: DiagnosticParsers.eslintCompact
         ),
         Toolchain(
@@ -173,6 +176,8 @@ struct Toolchain {
 struct DiagnosticRunner: Identifiable {
     let toolchain: Toolchain
     let directory: String
+    /// The project the directory belongs to.
+    let root: String
     var id: String { "\(toolchain.id)@\(directory)" }
 }
 
@@ -237,10 +242,16 @@ final class DiagnosticsService {
             self.discovered = found
             self.noToolchainFound = found.isEmpty
 
-            let selected = found.filter { includeSlow || !$0.toolchain.isSlow }
+            let ownAllowed = ProjectPrograms.allowed(workDir)
+            let wanted = found.filter { includeSlow || !$0.toolchain.isSlow }
+            let selected = wanted.filter {
+                includeSlow || ownAllowed || !$0.toolchain.configIsCode
+            }
+            let held = wanted.filter { r in !selected.contains { $0.id == r.id } }
+                .map(ToolLocator.held)
             self.activeRunners = selected.map(\.id)
             guard !selected.isEmpty else {
-                MarvinBridge.shared.applyDiagnostics([])
+                MarvinBridge.shared.applyDiagnostics(held)
                 self.lastRunAt = Date()
                 return
             }
@@ -260,7 +271,7 @@ final class DiagnosticsService {
             }
             guard !Task.isCancelled else { return }
 
-            MarvinBridge.shared.applyDiagnostics(Self.dedupeAndSort(items))
+            MarvinBridge.shared.applyDiagnostics(Self.dedupeAndSort(items + held))
             self.lastRunAt = Date()
         }
     }
@@ -285,7 +296,9 @@ final class DiagnosticsService {
 
     private nonisolated static func execute(_ runner: DiagnosticRunner) -> [DiagnosticItem] {
         let tc = runner.toolchain
-        guard let exec = ToolLocator.locate(tc.command, workDir: runner.directory) else {
+        guard let exec = ToolLocator.locate(
+            tc.command, in: runner.directory, root: runner.root
+        ) else {
             return [ToolLocator.missing(tc.command, in: runner.directory, source: tc.id)]
         }
         let out = Shell.run(
@@ -329,7 +342,7 @@ enum DiagnosticDiscovery {
                 }
                 if hit {
                     claimed[tc.id] = dir
-                    out.append(DiagnosticRunner(toolchain: tc, directory: dir))
+                    out.append(DiagnosticRunner(toolchain: tc, directory: dir, root: root))
                 }
             }
         }
@@ -371,42 +384,26 @@ enum DiagnosticDiscovery {
 // MARK: - Tool location
 
 enum ToolLocator {
-    /// Locate a project tool, in the order a developer would expect.
-    ///
-    /// `which` alone is not enough, for two compounding reasons. A
-    /// Finder-launched app inherits the minimal launchd PATH
-    /// (`/usr/bin:/bin:/usr/sbin:/sbin`), so Homebrew and node tooling are
-    /// invisible to it — the same class of problem `enrichedToolPath()`
-    /// solves on the sidecar. And a TypeScript project almost never
-    /// installs `tsc` globally: it lives in `node_modules/.bin`.
-    static func locate(_ cmd: String, workDir: String) -> String? {
-        let fm = FileManager.default
-        // Project-local wrappers first — `./mvnw` and `./gradlew` exist
-        // precisely so the project is built with its own pinned version.
-        for wrapper in wrappers(for: cmd) {
-            let p = workDir + "/" + wrapper
-            if fm.isExecutableFile(atPath: p) { return p }
-        }
-        let local = workDir + "/node_modules/.bin/" + cmd
-        if fm.isExecutableFile(atPath: local) { return local }
-        for dir in [
-            "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
-            NSHomeDirectory() + "/.local/bin",
-            NSHomeDirectory() + "/.cargo/bin",
-            NSHomeDirectory() + "/go/bin",
-        ] {
-            let p = dir + "/" + cmd
-            if fm.isExecutableFile(atPath: p) { return p }
-        }
-        return which(cmd)
+    /// A program of the project itself is used only after the user allowed it.
+    static func locate(_ cmd: String, in directory: String, root: String) -> String? {
+        ProjectPrograms.locate(
+            cmd, in: directory, root: root, allowed: ProjectPrograms.allowed(root)
+        )
     }
 
-    private static func wrappers(for cmd: String) -> [String] {
-        switch cmd {
-        case "mvn": return ["mvnw"]
-        case "gradle": return ["gradlew"]
-        default: return []
-        }
+    static let howToAllow =
+        "To use it, turn on \"Use This Project's Own Programs\" under More actions."
+
+    static func held(_ runner: DiagnosticRunner) -> DiagnosticItem {
+        DiagnosticItem(
+            severity: .info,
+            message: "\(runner.toolchain.id) did not run by itself: its configuration "
+                + "is code of this project. Run it here, or turn on "
+                + "\"Use This Project's Own Programs\" under More actions.",
+            filePath: runner.directory,
+            line: 0, col: 0,
+            source: runner.toolchain.id
+        )
     }
 
     /// A tool we needed and could not find, surfaced AS a diagnostic.
@@ -418,28 +415,15 @@ enum ToolLocator {
     static func missing(_ cmd: String, in dir: String, source: String) -> DiagnosticItem {
         DiagnosticItem(
             severity: .warning,
-            message: "\(cmd) not found — looked in the project's own wrapper, "
-                + "node_modules/.bin, Homebrew and PATH. Install it to get "
-                + "\(source) diagnostics here.",
+            message: ProjectPrograms.own(cmd, in: dir) == nil
+                ? "\(cmd) not found in Homebrew or on PATH. Install it to get "
+                    + "\(source) diagnostics here."
+                : "\(cmd) was not run: only this project brings it. "
+                    + howToAllow,
             filePath: dir,
             line: 0, col: 0,
             source: source
         )
-    }
-
-    private static func which(_ cmd: String) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        p.arguments = [cmd]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        try? p.run()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return nil }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return out?.isEmpty == false ? out : nil
     }
 }
 
@@ -453,7 +437,7 @@ enum Shell {
         p.executableURL = URL(fileURLWithPath: exec)
         p.arguments = args
         p.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        var env = ProcessInfo.processInfo.environment
+        var env = TerminalEnvironment.withoutSecrets(ProcessInfo.processInfo.environment)
         // A Finder launch has the bare launchd PATH; a tool that shells out
         // to another tool (eslint → node, mvnw → java) needs the real one.
         let extra = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin"

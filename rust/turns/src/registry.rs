@@ -13,6 +13,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::pending::{EXTERNAL, RUNTIME};
+use crate::turn_input::TurnInput;
+
 /// A turn that is over can still be asked for, for this long.
 pub const ENDED_KEPT: Duration = Duration::from_secs(60);
 /// A reader this many events behind is cut off; it attaches again.
@@ -47,6 +50,8 @@ pub struct NewTurn {
     pub project: String,
     pub kind: Kind,
     pub by_supervisor: bool,
+    /// Its message is from a program that is not the app (ADR-0151).
+    pub external: bool,
 }
 
 /// One event of a turn's stream or of a project's feed.
@@ -112,7 +117,6 @@ impl Subscription {
 
 pub type Feed = Subscription;
 
-type Inject = Box<dyn Fn(&str) -> bool + Send>;
 type Preempted = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
@@ -122,8 +126,11 @@ struct State {
     mutated_at: Option<i64>,
     files_edited: bool,
     cancelled_by_supervisor: bool,
+    account_switch: bool,
+    /// The messages another program put into the running turn.
+    external_texts: Vec<String>,
     subscribers: Vec<Sender>,
-    inject: Option<Inject>,
+    input: Option<Arc<TurnInput>>,
     on_preempted: Option<Preempted>,
 }
 
@@ -134,7 +141,9 @@ pub struct LiveTurn {
     pub started_at: i64,
     pub kind: Kind,
     pub by_supervisor: bool,
+    pub external: bool,
     abort: watch::Sender<bool>,
+    hurry: watch::Sender<bool>,
     state: Mutex<State>,
     order: Mutex<()>,
 }
@@ -157,6 +166,18 @@ impl LiveTurn {
         let mut seen = self.abort.subscribe();
         // The sender lives in `self`, so the wait cannot fail.
         let _ = seen.wait_for(|aborted| *aborted).await;
+    }
+
+    /// The turn is ended by an emergency stop (ADR-0151): its program does not
+    /// get the usual time. The turn itself is cancelled as always.
+    pub fn hurry(&self) {
+        self.hurry.send_replace(true);
+    }
+
+    /// Returns when the turn's program must end at once.
+    pub async fn hurry_signal(&self) {
+        let mut seen = self.hurry.subscribe();
+        let _ = seen.wait_for(|hurried| *hurried).await;
     }
 
     pub fn subscribe(&self) -> Subscription {
@@ -203,6 +224,27 @@ impl LiveTurn {
         lock(&self.state).files_edited
     }
 
+    /// Whose message the turn runs, as `turn.user` has it; none is the user's.
+    pub fn author(&self) -> Option<&'static str> {
+        if self.by_supervisor {
+            Some("supervisor")
+        } else if self.kind == Kind::Machine {
+            Some(RUNTIME)
+        } else {
+            self.external.then_some(EXTERNAL)
+        }
+    }
+
+    /// The user said that this one turn may go on with an account or key the
+    /// session was not started with. No other turn inherits it.
+    pub fn allow_account_switch(&self) {
+        lock(&self.state).account_switch = true;
+    }
+
+    pub fn account_switch_allowed(&self) -> bool {
+        lock(&self.state).account_switch
+    }
+
     pub fn cancelled_by_supervisor(&self) -> bool {
         lock(&self.state).cancelled_by_supervisor
     }
@@ -212,13 +254,38 @@ impl LiveTurn {
         state.ended_at.is_none() && self.kind == Kind::Machine && !state.mutated
     }
 
-    pub fn set_inject(&self, inject: Option<Inject>) {
-        lock(&self.state).inject = inject;
+    /// Where messages for the running turn go. Nothing once it is over.
+    pub fn set_input(&self, input: Option<Arc<TurnInput>>) {
+        lock(&self.state).input = input;
     }
 
     /// True when the running turn took the message.
     pub fn inject(&self, text: &str) -> bool {
-        lock(&self.state).inject.as_ref().is_some_and(|f| f(text))
+        self.inject_after(text, || Ok::<(), ()>(())) == Ok(true)
+    }
+
+    /// The same, with [`TurnInput::push_after`]. `write` may use the turn.
+    pub fn inject_after<E>(
+        &self,
+        text: &str,
+        write: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let input = lock(&self.state).input.clone();
+        input.map_or(Ok(false), |input| input.push_after(text, write))
+    }
+
+    /// Keeps whose words these are, for when the turn ends without them.
+    pub fn note_external(&self, text: &str) {
+        lock(&self.state).external_texts.push(text.into());
+    }
+
+    /// Whether another program started it or spoke into it.
+    pub fn heard_external(&self) -> bool {
+        self.external || !lock(&self.state).external_texts.is_empty()
+    }
+
+    pub fn is_external(&self, text: &str) -> bool {
+        lock(&self.state).external_texts.iter().any(|t| t == text)
     }
 
     pub fn set_on_preempted(&self, f: Preempted) {
@@ -362,7 +429,9 @@ impl Turns {
             started_at: js::now_ms(),
             kind: new.kind,
             by_supervisor: new.by_supervisor,
+            external: new.external,
             abort: watch::Sender::new(false),
+            hurry: watch::Sender::new(false),
             state: Mutex::default(),
             order: Mutex::default(),
         });
@@ -445,7 +514,12 @@ impl Turns {
         self.finish(turn, terminal, false)
     }
 
-    fn finish(&self, turn: &LiveTurn, terminal: Terminal, only_preemptible: bool) -> bool {
+    fn finish(&self, turn: &LiveTurn, mut terminal: Terminal, only_preemptible: bool) -> bool {
+        if terminal.name == "turn.error"
+            && let Some(author) = turn.author()
+        {
+            terminal.data["author"] = author.into();
+        }
         let mut registry = lock(&self.registry);
         let announced = terminal_data(turn, &terminal);
         {

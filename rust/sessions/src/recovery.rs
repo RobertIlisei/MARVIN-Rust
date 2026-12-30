@@ -340,7 +340,12 @@ pub fn mark_interrupted_at_boot(
                     ("lastTurn", Some(last_turn)),
                     ("closedAt", Some(js::iso(now_ms).into())),
                 ];
-                meta::upsert_session_meta(data, project_id, &s.session_id, seed, &patch, now_ms)?;
+                // A record that cannot be read stays, and the other tabs go on.
+                if let Err(why) =
+                    meta::upsert_session_meta(data, project_id, &s.session_id, seed, &patch, now_ms)
+                {
+                    eprintln!("[recovery] {}: {why}", s.session_id);
+                }
             }
             marked += 1;
         }
@@ -602,6 +607,13 @@ pub fn build_resume_record(
         && json::strict_eq(touched.get("turnId"), last.get("turnId"))
     {
         put("supervisorTouched", touched.get("by").cloned());
+    }
+    // Another program started it or spoke into it.
+    if last.is_some_and(|l| {
+        let turn = record.get("externalTurn");
+        json::truthy(turn) && json::strict_eq(turn, l.get("turnId"))
+    }) {
+        put("external", Some(true.into()));
     }
     Ok(Value::Object(out))
 }

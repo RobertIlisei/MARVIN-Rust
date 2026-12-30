@@ -611,3 +611,39 @@ fn the_file_is_written_as_the_original_writes_it() {
     assert!(env.raw().starts_with("{\n  \"zzTop\""), "the order is kept");
     assert_eq!(env.file.parses(), 1);
 }
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[test]
+fn a_ledger_that_cannot_be_read_is_never_replaced() {
+    let env = env();
+    env.record(json!({"projectId": "p", "costUsd": 1, "tokenUsage": {"input_tokens": 1}}));
+    let file = cost_path(&env.data());
+    let refused = unreadable(&file, || {
+        // Another engine's: this one has read nothing yet.
+        CostFile::default()
+            .record_account_info(
+                &env.data(),
+                "p",
+                &json!({"subscriptionType": "ultra"}),
+                env.at,
+            )
+            .unwrap_err()
+    });
+    assert!(
+        refused
+            .to_string()
+            .contains("cost-tracker.json cannot be read"),
+        "{refused}"
+    );
+}

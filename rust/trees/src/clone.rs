@@ -409,7 +409,7 @@ async fn clone_tracked(
     for _ in 0..PARALLEL_COPIES {
         let (trees, queue, failed) = (trees.clone(), queue.clone(), failed.clone());
         let (cp, source) = (cp.clone(), plan.source.clone());
-        workers.spawn(async move {
+        workers.spawn(crate::stop::inherit(async move {
             while lock(&failed).is_none() {
                 let Some(files) = lock(&queue).pop_front() else {
                     break;
@@ -420,7 +420,7 @@ async fn clone_tracked(
                     lock(&failed).get_or_insert(why);
                 }
             }
-        });
+        }));
     }
     while let Some(done) = workers.join_next().await {
         done.map_err(|e| e.to_string())?;

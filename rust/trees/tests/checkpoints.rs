@@ -295,3 +295,29 @@ fn many_records_at_once_lose_nothing() {
     assert_eq!(it.repo.reject_all(&key()), 200);
     assert_eq!(it.read("f-7-24.txt"), "before\n");
 }
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[test]
+fn a_manifest_that_cannot_be_read_is_never_replaced() {
+    let at = at();
+    at.seed("a.txt", "a\n");
+    at.agent_writes("a.txt", "b\n");
+    let file = format!("{}/checkpoints/proj-t/sess-t/manifest.json", at.repo.data);
+    let refused = unreadable(file.as_ref(), || {
+        at.repo
+            .record_pre_image(&key(), &at.cwd, "turn-2", &at.abs("c.txt"))
+    });
+    assert!(refused.unwrap_err().contains("cannot be read"));
+    assert_eq!(at.paths(), ["a.txt"]);
+}

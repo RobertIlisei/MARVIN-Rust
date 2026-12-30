@@ -28,6 +28,7 @@ pub struct Node {
     pub community_name: Text,
     pub file_type: Text,
     pub source_file: Text,
+    pub source_location: Text,
 }
 
 impl Node {
@@ -60,6 +61,22 @@ impl Node {
     pub fn file(&self) -> Option<&str> {
         self.source_file.as_deref().filter(|f| !f.is_empty())
     }
+    /// The line of the definition, when the graph has it.
+    pub fn line(&self) -> Option<u32> {
+        line_of(self.source_location.as_deref()?)
+    }
+}
+
+/// `"L68"` → 68.
+pub fn line_of(location: &str) -> Option<u32> {
+    location.strip_prefix('L').unwrap_or(location).parse().ok()
+}
+
+/// A file and a line in it, as a link names one.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub source_file: Text,
+    pub source_location: Text,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -70,6 +87,12 @@ pub struct Link {
     pub confidence: Text,
     pub source_file: Text,
     pub source_location: Text,
+    /// Where the same relation was seen again: graphify keeps one link for two
+    /// ends, whatever the number of calls.
+    pub also_seen: Vec<Place>,
+    /// The two ends call each other: the place of the call the other way.
+    /// An empty one when graphify says that much and no more.
+    pub reverse_call: Option<Place>,
 }
 
 #[derive(Debug, Default)]
@@ -131,6 +154,9 @@ enum Field {
     Null,
     Str(Arc<str>),
     Num(f64),
+    True,
+    Place(Place),
+    Places(Vec<Place>),
     Other,
 }
 
@@ -160,8 +186,8 @@ impl<'de> Visitor<'de> for Value<'_> {
     fn visit_unit<E>(self) -> Result<Field, E> {
         Ok(Field::Null)
     }
-    fn visit_bool<E>(self, _: bool) -> Result<Field, E> {
-        Ok(Field::Other)
+    fn visit_bool<E>(self, yes: bool) -> Result<Field, E> {
+        Ok(if yes { Field::True } else { Field::Other })
     }
     fn visit_i64<E>(self, n: i64) -> Result<Field, E> {
         Ok(Field::Num(n as f64))
@@ -176,12 +202,29 @@ impl<'de> Visitor<'de> for Value<'_> {
         Ok(Field::Str(self.0.get(s)))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Field, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Field::Other)
+        let mut places = Vec::new();
+        while let Some(found) = seq.next_element_seed(Value(self.0))? {
+            if let Field::Place(place) = found {
+                places.push(place);
+            }
+        }
+        Ok(Field::Places(places))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Field, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Field::Other)
+        const KEYS: &[&str] = &["source_file", "source_location"];
+        let mut place = Place::default();
+        while let Some(key) = map.next_key_seed(Key(KEYS))? {
+            match key {
+                Some("source_file") => {
+                    place.source_file = map.next_value_seed(Value(self.0))?.text();
+                }
+                Some(_) => place.source_location = map.next_value_seed(Value(self.0))?.text(),
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Field::Place(place))
     }
 }
 
@@ -200,6 +243,7 @@ impl Element for Node {
         "community_name",
         "file_type",
         "source_file",
+        "source_location",
     ];
     fn set(&mut self, key: &str, value: Field) {
         match key {
@@ -226,7 +270,8 @@ impl Element for Node {
                     _ => Some(Arc::from("\u{0}")),
                 }
             }
-            _ => self.source_file = value.text(),
+            "source_file" => self.source_file = value.text(),
+            _ => self.source_location = value.text(),
         }
     }
 }
@@ -239,16 +284,29 @@ impl Element for Link {
         "confidence",
         "source_file",
         "source_location",
+        "also_seen",
+        "reverse_call",
     ];
     fn set(&mut self, key: &str, value: Field) {
-        let value = value.text();
         match key {
-            "source" => self.source = value,
-            "target" => self.target = value,
-            "relation" => self.relation = value,
-            "confidence" => self.confidence = value,
-            "source_file" => self.source_file = value,
-            _ => self.source_location = value,
+            "source" => self.source = value.text(),
+            "target" => self.target = value.text(),
+            "relation" => self.relation = value.text(),
+            "confidence" => self.confidence = value.text(),
+            "source_file" => self.source_file = value.text(),
+            "source_location" => self.source_location = value.text(),
+            "also_seen" => {
+                if let Field::Places(places) = value {
+                    self.also_seen = places;
+                }
+            }
+            _ => {
+                self.reverse_call = match value {
+                    Field::Place(place) => Some(place),
+                    Field::True => Some(Place::default()),
+                    _ => None,
+                }
+            }
         }
     }
 }

@@ -108,6 +108,7 @@ impl Host<'_> {
             env: Some(env),
             model,
             setting_sources: Some(Vec::new()),
+            settings: Some(marvin_claude::isolation()),
             // These prompts quote transcripts and project files: an `@path` in
             // them must attach nothing.
             verbatim_prompts: true,
@@ -124,7 +125,10 @@ pub(crate) fn cost(x: Option<f64>) -> Option<Value> {
 /// For the two auditors: the report is stored, so no secret reaches it, by a
 /// search either.
 pub(crate) fn no_secret_reads() -> Option<serde_json::Map<String, Value>> {
-    serde_json::json!({ "permissions": { "deny": secret_read_deny() } })
-        .as_object()
-        .cloned()
+    let mut settings = marvin_claude::isolation();
+    settings.insert(
+        "permissions".into(),
+        serde_json::json!({ "deny": secret_read_deny() }),
+    );
+    Some(settings)
 }

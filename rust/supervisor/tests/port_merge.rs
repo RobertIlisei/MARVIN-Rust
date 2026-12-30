@@ -1,7 +1,6 @@
-//! `supervisor-merge-pass.test.ts` on real repositories in a temp folder. The
-//! original injects git, the gate, the session record and the close; the port
-//! has none to inject, so a `git` wrapper records the argv, the gate command
-//! is the hook into the middle of a pass and the tabs are real records.
+//! The standing merge on real repositories in a temp folder: a `git` wrapper
+//! records the argv, the gate command is the hook into the middle of a pass
+//! and the tabs are real records.
 //!
 //! Every repository is thrown away. Gate commands only read, write marker
 //! files and move refs of that repository.
@@ -9,8 +8,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod engine_world;
+mod merge_lab;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -18,283 +17,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use engine_world::*;
+use marvin_followups::machine::Limits;
 use marvin_supervisor::Loop;
-use marvin_supervisor::dispatch::Abort;
-use marvin_supervisor::merge_pass::{Bounds, MergeState, PassResult, argv_violation};
-use marvin_turns::registry::{Kind, LiveTurn, NewTurn, Terminal};
+use marvin_supervisor::merge_pass::{Bounds, argv_violation};
+use marvin_turns::registry::Terminal;
+use merge_lab::git;
+use merge_lab::*;
 use serde_json::{Value, json};
-
-struct Lab {
-    w: World,
-    shim: tempfile::TempDir,
-    state: Arc<MergeState>,
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-struct Tab {
-    branch: String,
-    session: String,
-    dir: PathBuf,
-}
-
-#[derive(Default, Clone, Copy)]
-struct As {
-    no_scope: bool,
-    open: bool,
-    dirty: bool,
-    /// The record has no `closedAt`, so the pass closes the tab itself.
-    unclosed: bool,
-}
-
-impl Lab {
-    fn new() -> Self {
-        let shim = tempfile::tempdir().unwrap();
-        let real = String::from_utf8(
-            Command::new("sh")
-                .args(["-c", "command -v git"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
-        let at = shim.path().display().to_string();
-        // Records each call. A file `revoke.json` beside it replaces the merge
-        // record when a scratch tree is removed.
-        let script = format!(
-            "#!/bin/sh\nprintf '%s ' \"$@\" >> '{at}/argv'\nprintf '\\n' >> '{at}/argv'\n\
-             if [ \"$1 $2\" = 'worktree remove' ] && [ -f '{at}/revoke.json' ]; then\n\
-             cat '{at}/revoke.json' > \"$(cat '{at}/merge-path')\"\nrm '{at}/revoke.json'\nfi\n\
-             if [ \"$1 $2\" = 'worktree list' ] && [ -f '{at}/no-list' ]; then exit 1; fi\n\
-             exec '{}' \"$@\"\n",
-            real.trim()
-        );
-        let file = shim.path().join("git");
-        std::fs::write(&file, script).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{at}:{}", std::env::var("PATH").unwrap());
-        let w = World::with_env(scripts(json!([])), &[("PATH", &path)]);
-        git(&w.repo(), &["branch", "integration"]);
-        Self {
-            w,
-            shim,
-            state: Arc::default(),
-        }
-    }
-
-    fn repo(&self) -> PathBuf {
-        self.w.repo()
-    }
-
-    fn tip(&self, branch: &str) -> String {
-        git(
-            &self.repo(),
-            &["rev-parse", &format!("refs/heads/{branch}")],
-        )
-    }
-
-    async fn tab(&self, name: &str, files: &[(&str, &str)], how: As) -> Tab {
-        let repo = self.repo().display().to_string();
-        let session = format!("sess-{name}");
-        let made = self
-            .w
-            .followups
-            .trees
-            .create_prepared_session_worktree(&repo, &session, Some(name), false)
-            .await
-            .unwrap();
-        let dir = PathBuf::from(made.record["path"].as_str().unwrap());
-        let branch = made.record["branch"].as_str().unwrap().to_string();
-        for (file, content) in files {
-            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
-            std::fs::write(dir.join(file), content).unwrap();
-        }
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-qm", name]);
-        if how.dirty {
-            std::fs::write(dir.join("uncommitted.txt"), "wip").unwrap();
-        }
-        if !how.open {
-            self.w
-                .followups
-                .trees
-                .mark_session_closed(&repo, &session, self.w.supervisor.now_ms())
-                .unwrap();
-        }
-        let at = || Value::from("2026-01-01T00:00:00.000Z");
-        let patch = [
-            (
-                "tree",
-                Some(json!({"mode": "worktree", "path": dir, "branch": branch})),
-            ),
-            ("scopeMetAt", (!how.no_scope).then(at)),
-            ("closedAt", (!how.open && !how.unclosed).then(at)),
-        ];
-        self.w.tab_with(&session, "auto", &patch);
-        Tab {
-            branch,
-            session,
-            dir,
-        }
-    }
-
-    fn proposal(&self, extra: Value) {
-        let mut p = json!({"target": "integration", "gate": "exit 0", "holds": [],
-            "validForHours": 24, "timeZone": "UTC"});
-        for (k, v) in extra.as_object().unwrap() {
-            p[k] = v.clone();
-        }
-        self.w.supervisor.approve_merge(PROJECT, &p).unwrap();
-    }
-
-    fn authorise(&self, extra: Value) {
-        self.w.start_supervisor(json!({}));
-        self.proposal(extra);
-    }
-
-    async fn run(&self) -> PassResult {
-        self.w
-            .supervisor
-            .merge_pass(&self.state, PROJECT, &Abort::default())
-            .await
-    }
-
-    fn merge(&self) -> Value {
-        self.w.supervisor.read_merge(PROJECT)
-    }
-
-    fn record(&self, branch: &str) -> Value {
-        self.merge()["branches"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|b| b["branch"] == branch)
-            .cloned()
-            .unwrap_or(Value::Null)
-    }
-
-    fn scratch(&self) -> Vec<String> {
-        let root = self.w.supervisor.scratch_root(PROJECT).unwrap();
-        std::fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect()
-    }
-
-    fn argv(&self) -> String {
-        std::fs::read_to_string(self.shim.path().join("argv")).unwrap_or_default()
-    }
-
-    fn forget_argv(&self) {
-        let _ = std::fs::remove_file(self.shim.path().join("argv"));
-    }
-
-    /// Nothing the pass may not do was asked of git by anyone.
-    fn argv_is_safe(&self) {
-        let argv = self.argv();
-        assert!(argv.contains("merge "), "the wrapper saw no merge:\n{argv}");
-        for line in argv.lines() {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            let word = match words.first() {
-                Some(&"-c") => words.get(2),
-                first => first,
-            };
-            let never = [
-                "push", "tag", "fetch", "pull", "reset", "rebase", "gc", "stash",
-            ];
-            assert!(!word.is_some_and(|w| never.contains(w)), "{line}");
-            if word == Some(&"update-ref") {
-                assert_eq!(words[1], "refs/heads/integration", "{line}");
-            }
-        }
-    }
-
-    fn worktrees(&self) -> String {
-        git(&self.repo(), &["worktree", "list", "--porcelain"])
-    }
-
-    async fn state_of(&self, branch: &str) -> Value {
-        let repo = self.repo().display().to_string();
-        let all = self
-            .w
-            .followups
-            .trees
-            .reconcile(&repo, self.w.supervisor.now_ms())
-            .await
-            .unwrap();
-        all.iter()
-            .find(|r| r.get("branch") == Some(&json!(branch)))
-            .and_then(|r| r.get("state").cloned())
-            .unwrap_or(Value::Null)
-    }
-
-    fn lines(&self, verb: &str) -> Vec<Value> {
-        self.w
-            .ledger()
-            .into_iter()
-            .filter(|l| l["verb"] == verb)
-            .collect()
-    }
-
-    /// A commit on the target that no checkout sees.
-    fn move_target(&self) -> String {
-        format!(
-            "git -C '{0}' update-ref refs/heads/integration \"$(git -C '{0}' -c user.name=t -c user.email=t@example.invalid commit-tree 'integration^{{tree}}' -p integration -m \"moved $$\")\"",
-            self.repo().display()
-        )
-    }
-
-    fn mark(&self, name: &str) -> String {
-        self.shim.path().join(name).display().to_string()
-    }
-
-    /// Local time of day `hour`, at or after now.
-    fn at_hour(&self, hour: i64) {
-        let now = self.w.supervisor.now_ms();
-        let local = marvin_base::tz::local_of_utc(now).rem_euclid(86_400_000);
-        let ahead = (hour * 3_600_000 - local).rem_euclid(86_400_000);
-        self.w.ahead.0.fetch_add(ahead, Ordering::SeqCst);
-    }
-
-    fn live(&self, session: &str) -> Arc<LiveTurn> {
-        self.w.engine.turns.register(NewTurn {
-            turn: format!("turn-{session}"),
-            session: session.into(),
-            project: PROJECT.into(),
-            kind: Kind::Human,
-            by_supervisor: false,
-        })
-    }
-
-    async fn gate_stage(&self) {
-        self.w
-            .until("the gate runs", || {
-                self.merge()["running"]["stage"] == "gate"
-            })
-            .await;
-    }
-}
-
-const WIDE: As = As {
-    no_scope: false,
-    open: false,
-    dirty: false,
-    unclosed: false,
-};
-const UNCLOSED: As = As {
-    unclosed: true,
-    ..WIDE
-};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_no_authorisation_no_git_command_runs() {
@@ -429,7 +158,7 @@ async fn a_failing_gate_moves_nothing_and_reports_the_tail() {
     let lab = Lab::new();
     let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
     lab.authorise(
-        json!({"gate": "echo 'FAIL: 3 tests failed'; echo 'the tail line' 1>&2; exit 3"}),
+        json!({"gate": "test -f a.txt || exit 0; echo 'FAIL: 3 tests failed'; echo 'the tail line' 1>&2; exit 3"}),
     );
     let before = lab.tip("integration");
     assert!(lab.run().await.merged.is_empty());
@@ -463,7 +192,7 @@ async fn a_failing_gate_moves_nothing_and_reports_the_tail() {
 async fn a_gate_past_its_timeout_is_killed() {
     let lab = Lab::new();
     let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
-    lab.authorise(json!({"gate": "sleep 90", "timeoutMs": 60_000}));
+    lab.authorise(json!({"gate": "test -f a.txt || exit 0; sleep 90", "timeoutMs": 60_000}));
     // Shorter than a proposal may ask for.
     lab.w.supervisor.limit_gate_runs(Duration::from_secs(1));
     let before = lab.tip("integration");
@@ -517,6 +246,16 @@ async fn a_predicted_conflict_spends_no_gate_run() {
         report.contains("readme.txt") && report.contains("never resolves a conflict"),
         "{report}"
     );
+    // The next engine finds the same two tips: the tab is not told once more.
+    let told = lab.w.says("merge.skipped", "conflict");
+    let lab = Lab {
+        w: lab.w.restarted(),
+        state: Arc::default(),
+        shim: lab.shim,
+    };
+    lab.run().await;
+    assert_eq!(told, 1);
+    assert_eq!(lab.w.says("merge.skipped", "conflict"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -686,6 +425,55 @@ async fn a_live_turn_in_the_shared_checkout_makes_it_wait() {
     );
 }
 
+/// A turn in the shared checkout, and what `harm` did to the records: the
+/// tested commit waits and says why, until that turn has ended.
+async fn waits_out_a_running_turn(harm: impl FnOnce(&Lab), said: &str) {
+    let lab = Lab::new();
+    let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+    git(&lab.repo(), &["checkout", "-q", "integration"]);
+    lab.authorise(json!({}));
+    lab.w.tab("shared-tab", "gated");
+    let turn = lab.live("shared-tab");
+    harm(&lab);
+    let old = lab.tip("integration");
+    assert_eq!(lab.run().await.stopped.as_deref(), Some("waiting"));
+    assert_eq!(lab.tip("integration"), old);
+    let reason = lab.record(&tab.branch)["reason"].clone();
+    assert!(reason.as_str().unwrap().contains(said), "{reason}");
+    assert_eq!(lab.lines("merge.waiting").len(), 1);
+    lab.w.engine.turns.end(
+        &turn,
+        Terminal {
+            name: "turn.completed",
+            data: json!({}),
+        },
+    );
+    assert_eq!(lab.run().await.merged.len(), 1);
+}
+
+fn session_file(lab: &Lab, id: &str) -> PathBuf {
+    lab.w.engine.data.session_meta_file(PROJECT, id).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_without_an_id_does_not_hide_a_running_turn() {
+    let nameless = |lab: &Lab| {
+        let file = session_file(lab, "shared-tab");
+        let mut meta: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("marvinSessionId");
+        std::fs::write(session_file(lab, "0-first"), meta.to_string()).unwrap();
+    };
+    waits_out_a_running_turn(nameless, "shared checkout").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_tab_whose_record_cannot_be_read_makes_it_wait() {
+    let damaged = |lab: &Lab| std::fs::write(session_file(lab, "shared-tab"), "{").unwrap();
+    waits_out_a_running_turn(damaged, "record could not be read").await;
+    let gone = |lab: &Lab| std::fs::remove_file(session_file(lab, "shared-tab")).unwrap();
+    waits_out_a_running_turn(gone, "record could not be read").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clean_checkout_of_the_target_is_fast_forwarded_in_place() {
     let lab = Lab::new();
@@ -744,6 +532,55 @@ async fn a_tab_that_did_not_close_scope_met_is_skipped() {
         "scope-not-met",
     )
     .await;
+}
+
+/// ADR-0158: with the review rule off nobody looked at it, so the user does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_that_nothing_reviewed_is_left_to_the_user() {
+    skipped_as(
+        As {
+            unreviewed: true,
+            ..WIDE
+        },
+        &[("a.txt", "a\n")],
+        "not-reviewed",
+    )
+    .await;
+}
+
+/// The pass judges the branch itself: a commit that no check saw left no mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_that_needed_a_review_is_left_to_the_user_without_a_mark() {
+    let ci: (&str, &str) = (".github/workflows/deploy.yml", "on: push\n");
+    skipped_as(WIDE, &[ci], "not-reviewed").await;
+    let large = "x\n".repeat(80);
+    skipped_as(WIDE, &[("src/large.ts", &large)], "not-reviewed").await;
+
+    let lab = Lab::new();
+    let tab = lab.tab("reviewed", &[ci], WIDE).await;
+    let reviewed = |at: String| {
+        let both = json!({"pr-review": at, "security-audit": at});
+        lab.w.tab_with(
+            &tab.session,
+            "auto",
+            &[
+                (
+                    "tree",
+                    Some(json!({"mode": "worktree", "path": tab.dir, "branch": tab.branch})),
+                ),
+                ("scopeMetAt", Some("2026-01-01T00:00:00.000Z".into())),
+                ("closedAt", Some("2026-01-01T00:00:00.000Z".into())),
+                ("reviewed", Some(both)),
+            ],
+        );
+    };
+    reviewed(lab.tip("main"));
+    lab.authorise(json!({}));
+    let out = lab.run().await;
+    assert_eq!((out.merged.len(), out.skipped.len()), (0, 1));
+    assert_eq!(lab.record(&tab.branch)["code"], "not-reviewed");
+    reviewed(lab.tip(&tab.branch));
+    assert_eq!(lab.run().await.merged, std::slice::from_ref(&tab.branch));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -807,7 +644,7 @@ async fn the_target_may_be_the_checked_out_branch() {
 }
 
 fn guard(lab: &Lab, command: &str) {
-    lab.w.supervisor.set_guard(PROJECT, command).unwrap();
+    lab.w.guard(command);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -841,6 +678,56 @@ async fn a_passing_guard_is_asked_once_and_the_gate_runs() {
     assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), 1);
 }
 
+/// The Mac is short of something: not even the guard runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mac_at_its_limit_makes_the_pass_wait() {
+    let lab = Lab::new();
+    let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+    lab.authorise(json!({}));
+    let asked = lab.mark("asked");
+    guard(&lab, &format!("echo >> '{asked}'"));
+    let machine = &lab.w.followups.machine;
+    machine.set_reader(|| None);
+    let limits = Limits::read(&json!({"maxSwapGb": 4})).unwrap();
+    machine.set_limits(&limits).unwrap();
+    assert_eq!(lab.run().await.stopped.as_deref(), Some("machine"));
+    let rec = lab.record(&tab.branch);
+    assert_eq!(
+        (&rec["status"], &rec["code"]),
+        (&json!("waiting"), &json!("machine"))
+    );
+    assert!(!Path::new(&asked).exists());
+    machine.set_limits(&Limits::default()).unwrap();
+    assert_eq!(lab.run().await.merged.len(), 1);
+}
+
+/// A guard that is there and cannot be read is not "no guard".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guard_that_cannot_be_read_makes_the_pass_wait() {
+    let lab = Lab::new();
+    let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+    let ran = lab.mark("ran");
+    lab.authorise(json!({"gate": format!("touch '{ran}'")}));
+    guard(&lab, "exit 0");
+    let file = lab.w.supervisor.dir(PROJECT).unwrap().join("queue.json");
+    let whole = std::fs::read(&file).unwrap();
+    let mut unapproved: Value = serde_json::from_slice(&whole).unwrap();
+    unapproved["guard"]["approvedAt"] = "yesterday".into();
+    for damaged in ["{".to_string(), unapproved.to_string()] {
+        std::fs::write(&file, damaged).unwrap();
+        assert_eq!(lab.run().await.stopped.as_deref(), Some("guard"));
+        assert!(!Path::new(&ran).exists());
+        let rec = lab.record(&tab.branch);
+        assert_eq!(
+            (&rec["status"], &rec["code"]),
+            (&json!("waiting"), &json!("guard"))
+        );
+        assert!(rec["reason"].as_str().unwrap().contains("read"), "{rec}");
+    }
+    std::fs::write(&file, whole).unwrap();
+    assert_eq!(lab.run().await.merged.len(), 1);
+}
+
 /// The argv here are only judged; none is run.
 #[test]
 fn the_never_list_allows_the_passs_own_commands_and_refuses_the_rest() {
@@ -870,6 +757,7 @@ fn the_never_list_allows_the_passs_own_commands_and_refuses_the_rest() {
         "worktree prune",
         "worktree add --detach /data/merge-scratch/proj/x-1 SHA",
         "worktree remove --force /data/merge-scratch/proj/x-1",
+        "worktree remove --force --force /data/merge-scratch/proj/x-1",
         "-c core.hooksPath=/dev/null merge --no-ff -m msg SHA",
         "-c core.hooksPath=/dev/null merge --ff-only SHA",
         "merge --abort",
@@ -902,6 +790,7 @@ fn the_never_list_allows_the_passs_own_commands_and_refuses_the_rest() {
         "merge main",
         "merge --squash SHA",
         "worktree remove --force /home/user/project",
+        "worktree remove --force --force /home/user/project",
         "worktree remove --force /data/merge-scratch/proj/../../x",
         "worktree remove /data/merge-scratch/proj/x",
         "worktree add --detach /home/user/other SHA",
@@ -1055,7 +944,7 @@ async fn a_past_authorisation_merges_nothing_and_ends_once() {
     );
     assert_eq!(lab.lines("merge.expired").len(), 1);
     lab.run().await;
-    assert_eq!(lab.lines("merge.expired").len(), 1);
+    assert_eq!(lab.w.actors("merge.expired"), ["runtime"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1081,15 +970,15 @@ async fn an_expiry_during_the_gate_stops_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_start_one_pass_at_a_time() {
     let lab = Lab::new();
-    lab.authorise(json!({}));
-    lab.w.runtime.ensure();
     let busy = lab.mark("busy");
     let overlap = lab.mark("overlap");
+    lab.authorise(json!({"gate":
+        format!("mkdir '{busy}' || touch '{overlap}'; sleep 1; rmdir '{busy}'")}));
+    lab.w.runtime.ensure();
     lab.w
         .supervisor
         .update_merge(PROJECT, "branch", |m| {
-            m["authorisation"]["gate"] =
-                format!("mkdir '{busy}' || touch '{overlap}'; sleep 1; rmdir '{busy}'").into();
+            m["note"] = "changed".into();
             Ok(())
         })
         .unwrap();
@@ -1236,7 +1125,7 @@ fn holds() -> Value {
 async fn a_held_path_waits_for_its_window() {
     let lab = Lab::new();
     let gate = lab
-        .tab("gate", &[("scripts/gate/run.sh", "exit 0\n")], WIDE)
+        .tab("gate", &[("scripts/gate/run.txt", "exit 0\n")], WIDE)
         .await;
     tokio::time::sleep(Duration::from_millis(15)).await;
     let plain = lab.tab("plain", &[("src/x.ts", "x\n")], WIDE).await;
@@ -1264,7 +1153,7 @@ async fn a_name_git_would_quote_is_still_held() {
     let tab = lab
         .tab(
             "gate",
-            &[("scripts/gate/né \"x\" run.sh", "exit 0\n")],
+            &[("scripts/gate/né \"x\" run.txt", "exit 0\n")],
             WIDE,
         )
         .await;
@@ -1283,13 +1172,13 @@ async fn moving_a_file_out_of_the_held_path_counts() {
     let lab = Lab::new();
     let repo = lab.repo();
     std::fs::create_dir_all(repo.join("scripts/gate")).unwrap();
-    std::fs::write(repo.join("scripts/gate/run.sh"), "exit 0\n").unwrap();
+    std::fs::write(repo.join("scripts/gate/run.txt"), "exit 0\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "gate"]);
     git(&repo, &["branch", "-q", "-f", "integration"]);
     let tab = lab.tab("mover", &[("keep.txt", "k\n")], WIDE).await;
     std::fs::create_dir_all(tab.dir.join("tools")).unwrap();
-    git(&tab.dir, &["mv", "scripts/gate/run.sh", "tools/run.sh"]);
+    git(&tab.dir, &["mv", "scripts/gate/run.txt", "tools/run.txt"]);
     git(&tab.dir, &["commit", "-qm", "move"]);
     lab.at_hour(14);
     lab.authorise(json!({"holds": holds()}));
@@ -1301,7 +1190,7 @@ async fn moving_a_file_out_of_the_held_path_counts() {
 async fn a_window_wraps_midnight() {
     let lab = Lab::new();
     let tab = lab
-        .tab("gate", &[("scripts/gate/run.sh", "exit 0\n")], WIDE)
+        .tab("gate", &[("scripts/gate/run.txt", "exit 0\n")], WIDE)
         .await;
     lab.at_hour(3);
     lab.authorise(json!({"holds": holds()}));
@@ -1369,7 +1258,7 @@ async fn a_held_branch_is_skipped_until_the_supervisor_releases_its_own_hold() {
 async fn releasing_cannot_undo_a_window_or_a_failed_gate() {
     let lab = Lab::new();
     let gate = lab
-        .tab("gate", &[("scripts/gate/run.sh", "exit 0\n")], WIDE)
+        .tab("gate", &[("scripts/gate/run.txt", "exit 0\n")], WIDE)
         .await;
     tokio::time::sleep(Duration::from_millis(15)).await;
     let bad = lab.tab("bad", &[("b.txt", "b\n")], WIDE).await;
@@ -1428,4 +1317,253 @@ async fn no_verb_merges_approves_or_revokes() {
         (lab.tip("integration"), lab.merge()["authorisation"].clone()),
         before
     );
+}
+
+// ── the emergency stop (ADR-0151) ───────────────────────────────────────────
+
+/// Stops a pass in the middle of `step`, then releases it and lets it finish.
+async fn stopped_at(step: &str, integration_is_checked_out: bool, gate: bool) {
+    let lab = Lab::new();
+    if integration_is_checked_out {
+        git(&lab.repo(), &["checkout", "-q", "integration"]);
+    }
+    let tab = lab.tab("a", &[("a.txt", "a\n")], UNCLOSED).await;
+    let once = lab.mark("once");
+    let command = if gate {
+        format!(
+            "test -f '{once}' && exit 0; touch '{once}'; . '{}'",
+            lab.mark("stubborn")
+        )
+    } else {
+        "exit 0".into()
+    };
+    lab.authorise(json!({"gate": command, "holds": [
+        {"pathGlob": "nothing/**", "window": {"from": "01:00", "to": "02:00"}}]}));
+    if !gate {
+        lab.put("hang", step);
+    }
+    let (tip, checkout) = (lab.tip("integration"), lab.checkout());
+    let (r, (child, at)) = tokio::join!(lab.run(), lab.stop_when_it_runs());
+    let took = at.elapsed();
+    assert!(took < OVER, "{step}: {took:?}");
+    let said = lab.w.dump();
+    assert_eq!(
+        r.stopped.as_deref(),
+        Some("emergency-stop"),
+        "{step}: {r:?} {said}"
+    );
+    assert!(r.merged.is_empty(), "{step}");
+    gone(&child, at).await;
+    assert_eq!(lab.tip("integration"), tip, "{step}");
+    assert_eq!(lab.checkout(), checkout, "{step}");
+    lab.nothing_locked(step);
+    assert_ne!(lab.record(&tab.branch)["status"], "merged", "{step}");
+    assert_eq!(lab.lines("merge.error"), Vec::<Value>::new(), "{step}");
+    assert_eq!(lab.lines("merge.stopped").len(), 1, "{step}");
+
+    // Still stopped: not one git command.
+    lab.forget_argv();
+    assert_eq!(lab.run().await.stopped.as_deref(), Some("emergency-stop"));
+    assert_eq!(lab.argv(), "", "{step}");
+
+    lab.act(json!({"action": "release"})).unwrap();
+    let r = lab.run().await;
+    assert_eq!(r.merged, std::slice::from_ref(&tab.branch), "{step}: {r:?}");
+    assert!(lab.scratch().is_empty(), "{step}: {:?}", lab.scratch());
+    let listed = lab.worktrees();
+    assert!(!listed.contains("merge-scratch"), "{step}: {listed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_the_pass_looks_leaves_everything_as_it_was() {
+    for step in [
+        "rev-parse --verify --quiet marvin/tab/",
+        "rev-parse --verify --quiet refs/heads/integration",
+        "diff --name-only --no-renames",
+        "merge-tree --write-tree",
+    ] {
+        stopped_at(step, false, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_in_the_scratch_tree_leaves_everything_as_it_was() {
+    for step in ["worktree add --detach", "merge --no-ff", "rev-parse HEAD"] {
+        stopped_at(step, false, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_right_before_the_target_moves_leaves_everything_as_it_was() {
+    for step in [
+        "worktree list --porcelain ",
+        "status --porcelain --untracked-files=no",
+    ] {
+        stopped_at(step.trim(), true, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_a_gate_that_ignores_it_and_the_child_it_started() {
+    stopped_at("the gate", true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_the_guard_of_the_pass() {
+    let lab = Lab::new();
+    let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+    lab.authorise(json!({}));
+    let guard = format!(". '{}'", lab.mark("stubborn"));
+    lab.w.guard(&guard);
+    let tip = lab.tip("integration");
+    let (r, (child, at)) = tokio::join!(lab.run(), lab.stop_when_it_runs());
+    assert!(at.elapsed() < OVER);
+    assert_eq!(r.stopped.as_deref(), Some("emergency-stop"));
+    gone(&child, at).await;
+    assert_eq!(lab.tip("integration"), tip);
+    lab.nothing_locked("guard");
+    assert_eq!(lab.record(&tab.branch)["code"], "emergency-stop");
+    lab.act(json!({"action": "release"})).unwrap();
+    lab.w.guard("exit 0");
+    assert_eq!(lab.run().await.merged, [tab.branch]);
+}
+
+/// git locks a tree while it makes it, and a killed `add` leaves the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scratch_tree_that_was_killed_half_made_is_not_left_locked() {
+    let lab = Lab::new();
+    let tab = lab.tab("a", &[("a.txt", "a\n")], UNCLOSED).await;
+    lab.authorise(json!({}));
+    lab.put("half", "");
+    let (r, (child, at)) = tokio::join!(lab.run(), lab.stop_when_it_runs());
+    assert!(at.elapsed() < OVER);
+    assert_eq!(r.stopped.as_deref(), Some("emergency-stop"));
+    gone(&child, at).await;
+    lab.act(json!({"action": "release"})).unwrap();
+    assert_eq!(lab.run().await.merged, [tab.branch]);
+    assert!(lab.scratch().is_empty(), "{:?}", lab.scratch());
+    let listed = lab.worktrees();
+    assert!(!listed.contains("merge-scratch"), "{listed}");
+}
+
+/// The one step that is not ended: half a fast-forward is a broken checkout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_of_the_target_that_has_begun_is_finished_and_nothing_follows() {
+    for (step, checked_out) in [("merge --ff-only", true), ("update-ref refs/heads", false)] {
+        let lab = Lab::new();
+        if checked_out {
+            git(&lab.repo(), &["checkout", "-q", "integration"]);
+        }
+        let a = lab.tab("a", &[("a.txt", "a\n")], UNCLOSED).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let b = lab.tab("b", &[("b.txt", "b\n")], UNCLOSED).await;
+        lab.authorise(json!({}));
+        lab.put("slow", step);
+        let (r, (_, at)) = tokio::join!(lab.run(), lab.stop_when_it_runs());
+        assert!(at.elapsed() < OVER, "{step}");
+        assert_eq!(r.merged, std::slice::from_ref(&a.branch), "{step}");
+        assert_eq!(r.stopped.as_deref(), Some("emergency-stop"), "{step}");
+        let record = lab.record(&a.branch);
+        assert_eq!(record["commit"], lab.tip("integration"), "{step}");
+        assert!(
+            record["tab"].as_str().unwrap().contains("left open"),
+            "{record}"
+        );
+        assert_eq!(git(&lab.repo(), &["status", "--porcelain"]), "", "{step}");
+        lab.nothing_locked(step);
+        lab.act(json!({"action": "release"})).unwrap();
+        assert_eq!(lab.run().await.merged, [b.branch], "{step}");
+        assert!(lab.scratch().is_empty(), "{step}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tested_commit_that_waits_still_waits_after_a_stop() {
+    let lab = Lab::new();
+    git(&lab.repo(), &["checkout", "-q", "integration"]);
+    let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+    let runs = lab.mark("gate-runs");
+    lab.authorise(json!({"gate": format!("echo run >> '{runs}'")}));
+    std::fs::write(lab.repo().join("readme.txt"), "edited\n").unwrap();
+    assert_eq!(lab.run().await.stopped.as_deref(), Some("waiting"));
+    lab.act(json!({"action": "stop-all"})).unwrap();
+    std::fs::write(lab.repo().join("readme.txt"), "made up\n").unwrap();
+    assert!(lab.run().await.merged.is_empty());
+    lab.act(json!({"action": "release"})).unwrap();
+    assert_eq!(lab.run().await.merged, [tab.branch]);
+    let gate_runs = std::fs::read_to_string(runs).unwrap();
+    assert_eq!(gate_runs.lines().count(), 1, "the test was not run twice");
+}
+
+/// Through the runtime: what the ledger and the status say, and that the
+/// release starts the pass again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_says_what_it_ended_and_a_release_goes_on() {
+    let lab = Lab::new();
+    let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+    let once = lab.mark("once");
+    lab.authorise(json!({"gate": format!(
+        "test -f '{once}' && exit 0; touch '{once}'; . '{}'", lab.mark("stubborn"))}));
+    lab.w.runtime.ensure();
+    lab.gate_stage().await;
+    let (child, at) = lab.stop_when_it_runs().await;
+    let status = |lab: &Lab| {
+        let state = lab.w.supervisor.state(PROJECT);
+        lab.w.supervisor.status(&state)
+    };
+    let stop = status(&lab)["stop"].clone();
+    assert_eq!(stop["by"], "user", "{stop}");
+    assert!(stop["ending"].to_string().contains("merge"), "{stop}");
+    assert_eq!(
+        stop["ended"]["merge"]["branch"],
+        tab.branch.as_str(),
+        "{stop}"
+    );
+    lab.w
+        .until("the pass ended", || {
+            status(&lab)["stop"]["ending"] == json!([])
+        })
+        .await;
+    assert!(at.elapsed() < OVER);
+    gone(&child, at).await;
+    let said = lab.lines("stop-all");
+    assert_eq!(said.len(), 1);
+    let reason = said[0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("user: stop-all"), "{reason}");
+    assert!(
+        reason.contains(&tab.branch) && reason.contains("gate"),
+        "{reason}"
+    );
+
+    lab.w.runtime.kick_merge(PROJECT);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(lab.record(&tab.branch)["code"], "emergency-stop");
+    lab.act(json!({"action": "release"})).unwrap();
+    assert_eq!(lab.lines("release").len(), 1);
+    assert!(status(&lab).get("stop").is_none());
+    lab.w
+        .until("the release merged it", || {
+            lab.record(&tab.branch)["status"] == "merged"
+        })
+        .await;
+}
+
+/// Pause and revoke end what they ended before, and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_and_a_kill_still_leave_the_gate_running() {
+    for action in ["pause", "kill"] {
+        let lab = Lab::new();
+        lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
+        let (began, done) = (lab.mark("child"), lab.mark("done"));
+        lab.authorise(json!({"gate": format!("echo $$ > '{began}'; sleep 1; touch '{done}'")}));
+        let (r, ()) = tokio::join!(lab.run(), async {
+            lab.w
+                .until("the gate runs", || Path::new(&began).exists())
+                .await;
+            lab.act(json!({"action": action})).unwrap();
+        });
+        assert!(Path::new(&done).exists(), "{action}");
+        assert_eq!(r.stopped.as_deref(), Some("paused"), "{action}");
+        assert!(lab.w.supervisor.stopped(PROJECT).is_none(), "{action}");
+    }
 }

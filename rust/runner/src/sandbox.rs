@@ -81,6 +81,8 @@ pub struct Scope {
     /// The dependency folders linked into this tab's tree, as its record
     /// names them.
     pub linked: Vec<String>,
+    /// The folder of MARVIN's own skills this turn loads.
+    pub skills: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,7 +93,7 @@ pub struct Paths {
     pub allow_read: Vec<String>,
 }
 
-const DEPENDENCY_DIRS: [&str; 8] = [
+const DEPENDENCY_DIRS: [&str; 7] = [
     "node_modules",
     ".venv",
     "venv",
@@ -99,7 +101,6 @@ const DEPENDENCY_DIRS: [&str; 8] = [
     "vendor",
     ".yarn/cache",
     ".gradle",
-    "graphify-out",
 ];
 
 fn join(base: &str, rest: &str) -> String {
@@ -147,7 +148,7 @@ pub fn paths(scope: &Scope, extra: &[String]) -> Paths {
     if fs::symlink_metadata(&pointer).is_ok_and(|m| m.is_file()) {
         deny_write.push(pointer);
     }
-    let mut allow_read = vec![join(&data, "core-skills")];
+    let mut allow_read: Vec<String> = scope.skills.iter().map(|dir| real(dir)).collect();
     if let Some(session) = &scope.session {
         allow_read.push(join(&data, &format!("tool-output/{session}")));
     }

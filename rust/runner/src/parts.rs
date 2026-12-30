@@ -26,6 +26,10 @@ pub struct TurnStart {
     pub resume: Option<String>,
     /// A wakeup of a tab that already asked the graph (ADR-0124).
     pub oriented_earlier: bool,
+    /// The message is the supervisor's, not the user's.
+    pub by_supervisor: bool,
+    /// Nor is it when another program than the app sent it.
+    pub external: bool,
 }
 
 /// A tab's graph calls against its source reads.
@@ -69,16 +73,23 @@ pub trait TurnRules: Send + Sync {
     fn stop(&self) -> Vec<HookCallback> {
         Vec::new()
     }
+    /// Whether one of MARVIN's working rules is on in this project (ADR-0158).
+    fn rule_on(&self, _id: &str) -> bool {
+        true
+    }
     fn spine_reminder(&self) -> Option<String> {
         None
     }
     fn skills_reminder(&self) -> Option<String> {
         None
     }
-    /// The runtime ran the turn's first graph call itself.
-    fn oriented<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, ()> {
+    /// The engine made the turn's first graph call itself, and this is what it
+    /// said.
+    fn oriented<'a>(&'a self, _query: &'a str, _answer: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(std::future::ready(()))
     }
+    /// The program's first message, which says what the turn has loaded.
+    fn loaded(&self, _init: &Value) {}
     fn compacted(&self) {}
     /// What the turn has counted so far.
     fn graph_counts(&self) -> GraphCounts {
@@ -114,6 +125,26 @@ pub trait Snapshots: Send + Sync {
             "What it holds could not be read.".to_string(),
         ))
     }
+    /// Why merging this tree's branch is the user's decision and not this
+    /// session's, or nothing.
+    fn merge_is_the_users<'a>(
+        &'a self,
+        _work_dir: &'a str,
+        _slug: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(Some(
+            "Merge this branch? Whose work it is could not be read.".into(),
+        )))
+    }
+    /// The same for what a shell command takes into the branch it runs on.
+    fn shell_merge_is_the_users<'a>(
+        &'a self,
+        work_dir: &'a str,
+        cwd: &'a str,
+        command: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, Option<String>>;
     /// An implementer finished: the record to announce, if its branch holds any.
     fn finished<'a>(
         &'a self,
@@ -134,8 +165,9 @@ pub type OnChainCap = Arc<dyn Fn(ChainCapRefusal) + Send + Sync>;
 
 /// What a turn arms its follow-ups through, under its own settings (P6).
 pub trait FollowUp: Send + Sync {
-    /// The `marvin-control` server.
-    fn server(&self) -> Option<McpServer>;
+    /// The `marvin-control` server. `skills` is the folder of MARVIN's own
+    /// skills this turn loads: its jobs may read it.
+    fn server(&self, skills: Option<&Path>) -> Option<McpServer>;
     /// A promise to look again that nothing backs gets its wakeup.
     fn check_back(&self, closing: &Closing);
     /// The corrective turn of the close guard: the wakeup's id, or why none.
@@ -216,6 +248,16 @@ impl Snapshots for StandIn {
                 Path::new(path).display()
             ));
         });
+    }
+
+    fn shell_merge_is_the_users<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(None))
     }
 }
 

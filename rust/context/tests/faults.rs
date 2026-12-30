@@ -24,7 +24,6 @@ async fn documents_behind_a_link_out_of_the_project_are_not_read() {
         "BUSINESS_OVERVIEW.md",
         ".marvin/memory.md",
         ".marvin/backlog.md",
-        "graphify-out/reflections/LESSONS.md",
         "docs/decisions/0002-y.md",
         "graphify-out/graph.json",
     ] {
@@ -115,6 +114,7 @@ fn plugins_are_not_written_through_a_link() {
         root: None,
         claude_dir: &claude,
         adopted: None,
+        off: &[],
     });
     assert_eq!(fs::read_dir(&outside.path).expect("outside").count(), 0);
     if let Some(root) = root {

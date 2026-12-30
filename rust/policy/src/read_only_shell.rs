@@ -11,10 +11,12 @@
 use crate::work;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::time::Duration;
 
 use unicode_normalization::UnicodeNormalization;
 
 use crate::fs_constants::is_secret_file_name;
+use crate::git_index::{Tracked, each_entry};
 use crate::js::{self, Unreadable, js_re};
 use crate::paths::{PathAt, expand_path, lexical_path, may_be_within, physical_path, within};
 use crate::posix;
@@ -81,6 +83,10 @@ mod why {
     pub const OPERAND: &str = "an argument this rule does not allow";
     pub const OUTSIDE: &str = "a path outside the project";
     pub const SECRET: &str = "it can show a secret file";
+    pub const PATCH: &str =
+        "its patch can show a secret file; name each file after `--`, or use --stat";
+    pub const ID: &str =
+        "an id can be a secret file's own; write `'<id>^{commit}'`, which only a commit is";
     pub const MANY: &str = "too many files to look through";
     pub const REPOSITORY: &str =
         "not the session's own git repository, or its config starts programs";
@@ -741,7 +747,7 @@ fn git_reader(sub: &str) -> Option<Reader> {
     Some(match sub {
         "status" => Reader {
             exact: "-uno -uall -unormal",
-            long: "short branch porcelain long verbose untracked-files ignored show-stash ahead-behind no-ahead-behind",
+            long: "short branch porcelain long untracked-files ignored show-stash ahead-behind no-ahead-behind",
             named: &[("porcelain", T), ("untracked-files", T), ("ignored", T)],
             ..flags("sbz")
         },
@@ -845,6 +851,9 @@ const SECRET_DIRS: &[&str] = &[
 
 /// A name as the Mac's volume compares it: `ſ` is `s`, `ß` is `ss`.
 fn folded(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     name.nfd()
         .collect::<String>()
         .to_uppercase()
@@ -898,6 +907,10 @@ struct Where<'a> {
     runs: usize,
     /// File words already answered, so that one written many times costs once.
     answered: HashMap<String, Vec<String>>,
+    /// The tracked secrets of a checkout already asked for them.
+    tracked: HashMap<String, Option<Vec<Secret>>>,
+    /// Whether an id of a checkout is a commit's.
+    commits: HashMap<(String, String), bool>,
     fault: Fault,
 }
 
@@ -1615,10 +1628,22 @@ fn exists(path: &str) -> bool {
 }
 
 fn read(path: &str) -> String {
-    fs::read(path).map_or_else(
-        |_| String::new(),
-        |bytes| js::head16(&String::from_utf8_lossy(&bytes), 200_000),
-    )
+    whole(path).unwrap_or_default()
+}
+
+/// Longer than any config that somebody wrote.
+const MAX_CONFIG: u64 = 1 << 20;
+
+/// The text of a file, `""` without one; None when it is not read whole.
+fn whole(path: &str) -> Option<String> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Some(String::new());
+    };
+    if !meta.is_file() || meta.len() > MAX_CONFIG {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// JavaScript's `^` and `$` see these as line ends too.
@@ -1626,10 +1651,18 @@ fn lines(text: &str) -> String {
     text.replace(['\r', '\u{2028}', '\u{2029}'], "\n")
 }
 
+/// Only a partial clone fetches what it misses in the middle of a read, and
+/// only there does a read start the programs of a connection. Elsewhere a key
+/// or a login helper of one repository is an everyday setting.
+fn in_partial_clone(lower: &str) -> bool {
+    js_re!(r"\b(?:promisor|partialclone(?:filter)?)\s*(?:=|\n|$)").is_match(lower)
+}
+
 /// Does this config have git start a program or look elsewhere?
 fn starts_programs(text: &str) -> bool {
     let text = lines(text).to_ascii_lowercase();
     js_re!(r"(?m)\[\s*(?:include|includeif|filter|pager)\b|(?:^|[\]\s])(?:fsmonitor|textconv|external|pager|showsignature|worktree|command|process|clean|smudge|program)\s*(?:=|$)").is_match(&text)
+        || in_partial_clone(&text) && js_re!(r#"(?:^|[\]\s])(?:sshcommand|gitproxy|askpass|alternaterefscommand|helper|uploadpack|vcs)\s*(?:=|$)|[a-z0-9]::"#).is_match(&text)
         || js_re!(r#"\[\s*alias[^\]]*\](?:[^\[]*?)\b(?:status|log|diff|show|ls-files|branch|rev-parse|merge-base|rev-list|describe|tag|stash|worktree|blame|grep)\s*=|\[\s*alias\s+""#).is_match(&text)
 }
 
@@ -1673,7 +1706,10 @@ fn index_hook(top: &str, files: &[String; 2], home: &str) -> bool {
     let line = js_re!(r"(?m)(?:^|\])[ \t]*hookspath[ \t]*=(.*)$");
     let quoted = js_re!(r#"^\s*"([^"\\]*)"\s*(?:[#;].*)?$"#);
     for file in &configs {
-        let text = lines(&read(file));
+        let Some(text) = whole(file) else {
+            return true;
+        };
+        let text = lines(&text);
         // ASCII lowercasing keeps every offset.
         let lower = text.to_ascii_lowercase();
         for found in line.captures_iter(&lower) {
@@ -1718,10 +1754,277 @@ fn own_repository(at: &Where, refreshes: bool) -> bool {
         if !roots.iter().any(|r| *r == found || r.starts_with(&below)) {
             return false;
         }
-        let files = config_files(&dir);
-        files.iter().all(|file| !starts_programs(&read(file)))
-            && !(refreshes && index_hook(&dir, &files, at.scope.home))
+        starts_nothing(&dir, refreshes, at.scope.home, 0)
     })
+}
+
+/// Submodules inside submodules; real ones stop at two or three.
+const MAX_NESTED: usize = 8;
+
+/// Does a reading git start no program in the checkout at `dir`? With
+/// `refreshes` git also looks into each submodule, as a git of its own.
+fn starts_nothing(dir: &str, refreshes: bool, home: &str, depth: usize) -> bool {
+    let files = config_files(dir);
+    let [Some(shared), Some(own)] = files.each_ref().map(|file| whole(file)) else {
+        return false;
+    };
+    let mut text = format!("{shared}\n{own}");
+    if depth > 0 {
+        text = without_own_place(&text, dir, &posix::dirname(&files[0]));
+    }
+    if starts_programs(&text) {
+        return false;
+    }
+    if !refreshes {
+        return true;
+    }
+    if index_hook(dir, &files, home) {
+        return false;
+    }
+    let mut submodules = Vec::new();
+    let listed = each_entry(&index_file(&files), id_length(&text), |entry| {
+        if entry.submodule {
+            submodules.push(format!("{dir}/{}", entry.path));
+        }
+    });
+    listed.is_some()
+        && submodules
+            .iter()
+            .filter(|sub| exists(&format!("{sub}/.git")))
+            .all(|sub| depth < MAX_NESTED && starts_nothing(sub, true, home, depth + 1))
+}
+
+/// A submodule's config says where its checkout is. That place is no other one.
+fn without_own_place(config: &str, dir: &str, git: &str) -> String {
+    js_re!(r"(?mi)^[ \t]*worktree[ \t]*=[ \t]*([^\r\n]*?)[ \t]*$")
+        .replace_all(config, |found: &regex::Captures| {
+            let place = posix::resolve(git, &[&found[1]]);
+            if within(&place, dir, false) && within(dir, &place, false) {
+                String::new()
+            } else {
+                found[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
+/// The index of the checkout whose config files these are.
+fn index_file(files: &[String; 2]) -> String {
+    format!("{}/index", posix::dirname(&files[1]))
+}
+
+/// How long the ids of a repository with this config are.
+fn id_length(config: &str) -> usize {
+    let sha256 = js_re!(r#"(?i)\bobjectformat\s*=\s*"?sha256"#).is_match(config);
+    if sha256 { 32 } else { 20 }
+}
+
+/// The ids that a word of `git show` can name: `abc123`, `v1-3-gabc123` as
+/// `git describe` gives it, and both ends of a range. One that git can only
+/// read as a commit (`abc123^`, `abc123~2`, `abc123^{commit}`) is none.
+fn ids_in(word: &str) -> Vec<String> {
+    word.split("..")
+        .filter_map(|side| {
+            let side = side.trim_start_matches(['.', '^']);
+            let (name, how) = side.split_at(side.find(['^', '~']).unwrap_or(side.len()));
+            if js_re!(r"^(?:~|\^(?:$|[0-9@!~^-]|\{commit\}))").is_match(how) {
+                return None;
+            }
+            let id = name.rsplit_once("-g").map_or(name, |(_, id)| id);
+            (id.len() >= 4 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| id.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// How many ids one command may ask git about.
+const MAX_IDS: usize = 12;
+const GIT_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Does git know this id as a commit? The one question here that git's files do
+/// not answer in a line. It is asked in the session's own repository, whose
+/// config was already found to start nothing, and reads one object's header.
+fn is_commit(top: &str, id: &str) -> bool {
+    let mut command = marvin_base::spawn::command("git", None);
+    command
+        .args(["-C", top, "cat-file", "-t", id])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    marvin_base::proc::output(command, GIT_PATIENCE, 100).is_ok_and(|kind| kind.trim() == "commit")
+}
+
+/// Could what `git show`, `git diff` or `git log` prints hold what is in a
+/// secret file? Only a patch does. git's list of files settles it for changes
+/// that are not staged. A patch of anything else may show a file that is in no
+/// list, so it has to name files; a folder may have held a secret once.
+fn shows_a_secret(
+    sub: &str,
+    parsed: &Parsed,
+    said: &[&str],
+    at: &mut Where,
+) -> Option<&'static str> {
+    let has = |names: &[&str]| {
+        parsed
+            .options
+            .iter()
+            .any(|(o, _)| names.contains(&o.as_str()))
+    };
+    let patch = has(&["-p", "--patch", "-U", "--unified", "--word-diff", "--check"]);
+    let list = has(&[
+        "--stat",
+        "--shortstat",
+        "--numstat",
+        "--name-only",
+        "--name-status",
+        "--summary",
+        "--no-patch",
+        "--quiet",
+    ]);
+    let listed = !patch && (list || sub == "log");
+    // `git show <id of a file>` prints the file, whatever the options are.
+    let ids: Vec<String> = parsed
+        .operands
+        .iter()
+        .filter(|_| sub == "show")
+        .flat_map(|w| ids_in(&w.text))
+        .collect();
+    if at.scope.blind || listed && ids.is_empty() {
+        return None;
+    }
+    // The words after `--` are paths, and no others.
+    let ended = said.iter().position(|w| *w == "--");
+    let first_path = ended.map(|i| parsed.operands.len().saturating_sub(said.len() - i - 1));
+    let cwds = at.cwds.clone();
+    cwds.iter().find_map(|cwd| {
+        let mut top = physical_path(cwd, false).unwrap_or_else(|| cwd.clone());
+        let mut below = String::new();
+        while !exists(&format!("{top}/.git")) {
+            let parent = posix::dirname(&top);
+            if parent == top {
+                // A repository without a checkout has no index to ask.
+                return Some(why::PATCH);
+            }
+            below = format!("{}/{below}", posix::basename(&top));
+            top = parent;
+        }
+        for id in &ids {
+            let key = (top.clone(), id.clone());
+            if !at.commits.contains_key(&key) && at.commits.len() < MAX_IDS {
+                at.commits.insert(key.clone(), is_commit(&top, id));
+            }
+            if at.commits.get(&key) != Some(&true) {
+                return Some(why::ID);
+            }
+        }
+        if listed {
+            return None;
+        }
+        // Where the patch may go, from the top; and what it is of.
+        let (mut limits, mut objects) = (Vec::new(), Vec::new());
+        let mut trees = false;
+        for (i, word) in parsed.operands.iter().enumerate() {
+            let w = word.text.as_str();
+            if first_path.map_or_else(|| exists(&posix::resolve(cwd, &[w])), |first| i >= first) {
+                limits.push(if w.starts_with('/') {
+                    let full = physical_path(w, false).unwrap_or_else(|| w.to_string());
+                    let within = full.strip_prefix(&format!("{top}/"));
+                    format!("/{}", within.unwrap_or(""))
+                } else {
+                    posix::resolve("/", &[&below, w])
+                });
+            } else if let Some((_, path)) = w.split_once(':') {
+                // `git show <rev>:<path>` is that file alone, and was asked about.
+                if sub != "show" {
+                    trees = true;
+                    let from = if path.starts_with('.') { &below } else { "" };
+                    limits.push(posix::resolve("/", &[from, path]));
+                }
+            } else {
+                objects.push(w);
+            }
+        }
+        if sub == "show" && !parsed.operands.is_empty() && limits.is_empty() && objects.is_empty() {
+            return None;
+        }
+        // Nothing but the changes that are not staged yet.
+        let unstaged = sub == "diff"
+            && objects.is_empty()
+            && !trees
+            && !has(&["--cached", "--staged", "--merge-base"]);
+        if !unstaged {
+            let is_file = |limit: &String| {
+                fs::symlink_metadata(format!("{top}{limit}")).is_ok_and(|meta| !meta.is_dir())
+            };
+            // A followed file had another name before.
+            if limits.is_empty() || !limits.iter().all(is_file) || has(&["--follow"]) {
+                return Some(why::PATCH);
+            }
+            return None;
+        }
+        let limits: Vec<String> = limits.iter().map(|l| folded(&l[1..])).collect();
+        // A loop asks many times about the same files.
+        let secrets = at
+            .tracked
+            .entry(top)
+            .or_insert_with_key(|top| tracked_secrets(top));
+        let shown = secrets.as_ref().is_none_or(|secrets| {
+            secrets.iter().any(|secret| {
+                let inside = limits.is_empty()
+                    || limits.iter().any(|l| {
+                        l.is_empty()
+                            || secret.path == *l
+                            || secret.path.starts_with(&format!("{l}/"))
+                    });
+                inside && secret.changed
+            })
+        });
+        shown.then_some(why::PATCH)
+    })
+}
+
+/// A tracked file that is a secret.
+struct Secret {
+    path: String,
+    /// Not as git last saw it, so that `git diff` may show it.
+    changed: bool,
+}
+
+/// The tracked secrets of the checkout at `top`; None when its list of files
+/// cannot be read.
+fn tracked_secrets(top: &str) -> Option<Vec<Secret>> {
+    let files = config_files(top);
+    let mut found = Vec::new();
+    each_entry(&index_file(&files), id_length(&read(&files[0])), |entry| {
+        if !entry.submodule && tracked_secret(entry.path) {
+            found.push(Secret {
+                path: folded(entry.path),
+                changed: !unchanged(top, &entry),
+            });
+        }
+    })?;
+    Some(found)
+}
+
+/// Is the file as git last saw it? Then `git diff` does not show it.
+fn unchanged(top: &str, entry: &Tracked) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(format!("{top}/{}", entry.path)).is_ok_and(|meta| {
+        u32::try_from(meta.mtime()) == Ok(entry.modified.0)
+            // Not every git keeps the part of a second.
+            && (entry.modified.1 == 0 || u32::try_from(meta.mtime_nsec()) == Ok(entry.modified.1))
+            && u32::try_from(meta.size()) == Ok(entry.size)
+    })
+}
+
+/// A secret by its name or folder. These three are commonly shared through git:
+/// with them every patch would ask.
+fn tracked_secret(path: &str) -> bool {
+    let shared = [".npmrc", ".yarnrc.yml", ".mcp.json"];
+    match path.rsplit_once('/') {
+        _ if shared.contains(&path) => false,
+        Some((folder, name)) if shared.contains(&name) => secret_path(&format!("{folder}/x")),
+        _ => secret_path(path),
+    }
 }
 
 /// A revision, `<rev>:<path>` or a plain path: nothing git would expand, nothing
@@ -1817,6 +2120,11 @@ fn git_reads(words: &[Word], at: &mut Where) -> Result<bool, Unreadable> {
     }
     if !named.iter().all(|a| git_operand(sub, a, at)) {
         return Ok(false);
+    }
+    if matches!(sub, "show" | "diff" | "log")
+        && let Some(why) = shows_a_secret(sub, &parsed, &said, at)
+    {
+        return Ok(at.no(&format!("git {sub}"), why));
     }
     if sub != "grep" {
         return Ok(true);
@@ -2127,6 +2435,8 @@ fn first_unproven(command: &str, scope: ReadScope) -> Result<Option<Unproven>, U
         steps: 0,
         runs: 0,
         answered: HashMap::new(),
+        tracked: HashMap::new(),
+        commits: HashMap::new(),
         fault,
     };
     if let Some(commands) = commands

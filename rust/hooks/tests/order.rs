@@ -238,18 +238,3 @@ fn one_checkout_one_lock() {
         assert_eq!(passed, 1, "round {round}");
     }
 }
-
-#[test]
-fn the_texts_are_the_originals() {
-    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    if !here.join("../../sidecar").exists() {
-        return;
-    }
-    let run = std::process::Command::new("python3")
-        .arg("-I")
-        .arg(here.join("gen_texts.py"))
-        .arg("--check")
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{run:?}");
-}

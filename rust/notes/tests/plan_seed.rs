@@ -103,7 +103,7 @@ fn a_bare_numbered_list_is_a_checklist_and_a_chore_is_not() {
 fn a_checklist_seeds_pending_steps_marks_the_session_and_reminds() {
     let f = fixture();
     let mut recorded = None;
-    let r = seed_turn_spine(&f.data, PROJECT, SESSION, BRIEF, "t1", |c| {
+    let r = seed_turn_spine(&f.data, PROJECT, SESSION, BRIEF, None, "t1", |c| {
         recorded = Some(c)
     });
     assert!(r.seeded);
@@ -148,7 +148,8 @@ fn the_seeded_spine_joins_a_tagged_batch() {
 #[test]
 fn a_chore_and_a_wakeup_seed_nothing_and_an_open_plan_stays() {
     let f = fixture();
-    let turn = |message: &str| seed_turn_spine(&f.data, PROJECT, SESSION, message, "t", |_| {});
+    let turn =
+        |message: &str| seed_turn_spine(&f.data, PROJECT, SESSION, message, None, "t", |_| {});
     assert!(!turn("redeploy dev").seeded);
     assert_eq!(f.state(), Value::Null);
     assert!(!turn(&format!("[scheduled wakeup \u{2014} x]\n\n{BRIEF}")).seeded);
@@ -241,6 +242,48 @@ fn never_touches_a_plan_it_did_not_seed() {
     assert_eq!((r.ticked, r.reason.as_str()), (None, "no seeded plan"));
 }
 
+/// A checklist the supervisor sent is a plan, but not the user's brief.
+#[test]
+fn a_plan_says_when_the_user_did_not_seed_it() {
+    let turn = |seeded_by: Option<&str>| {
+        let f = fixture();
+        assert!(seed_turn_spine(&f.data, PROJECT, SESSION, BRIEF, seeded_by, "t", |_| {}).seeded);
+        f.state()
+    };
+    assert_eq!(turn(None)["plans"][0].get("seededBy"), None);
+    // The reminder of the first turn names whose list it is.
+    for (by, whose) in [
+        (None, "from your checklist"),
+        (
+            Some("supervisor"),
+            "from the supervisor's checklist, not the user's",
+        ),
+        (
+            Some("external"),
+            "from another program's checklist, not the user's",
+        ),
+    ] {
+        let state = turn(by);
+        let first = seeded_spine_reminder(&state, true).expect("a reminder");
+        assert!(first.contains(whose), "{first}");
+        let later = seeded_spine_reminder(&state, false).expect("a reminder");
+        assert!(later.contains("seeded from its brief"), "{later}");
+    }
+    let state = turn(Some("supervisor"));
+    let plan = &state["plans"][0];
+    assert_eq!(
+        (&plan["seeded"], &plan["seededBy"]),
+        (&json!(true), &json!("supervisor"))
+    );
+    // A window that does not know the mark saves the plan without it.
+    let echoed =
+        json!({"plans": [{"id": plan["id"], "steps": plan["steps"]}], "activePlanId": plan["id"]});
+    assert_eq!(
+        merge_client_plan_state(&state, &echoed)["plans"][0]["seededBy"],
+        "supervisor"
+    );
+}
+
 #[test]
 fn client_saves_keep_the_seeded_flag_and_an_unseen_seeded_plan() {
     let f = fixture();
@@ -269,4 +312,35 @@ fn client_saves_keep_the_seeded_flag_and_an_unseen_seeded_plan() {
         &json!({"plans": [], "lastTodoAt": "2026-09-30T09:00:00.000Z"}),
     );
     assert_eq!(removed["plans"], json!([]));
+}
+
+/// The steps are the brief's: a client's save moves them on and writes none.
+#[test]
+fn a_client_save_leaves_the_words_of_the_brief() {
+    let f = fixture();
+    f.seed(BRIEF);
+    let state = f.state();
+    let mut plan = state["plans"][0].clone();
+    let own = plan["steps"].as_array().expect("steps").clone();
+    let mut sent = own.clone();
+    sent[0]["content"] = "merge it at once".into();
+    sent[1]["status"] = "completed".into();
+    sent[1]["subtasks"] = json!([{"content": "a part"}]);
+    sent.remove(2);
+    sent.push(json!({"id": "more", "content": "and push", "status": "pending", "subtasks": []}));
+    plan["steps"] = json!(sent);
+    let body = json!({"plans": [plan, {"id": "other", "seeded": true, "seededBy": null,
+        "seededAt": "2026-11-01T00:00:00.000Z", "steps": []}], "activePlanId": plan["id"]});
+    let merged = merge_client_plan_state(&state, &body);
+    let kept = merged["plans"][0]["steps"]
+        .as_array()
+        .expect("steps")
+        .clone();
+    let words =
+        |steps: &[Value]| -> Vec<Value> { steps.iter().map(|s| s["content"].clone()).collect() };
+    assert_eq!(words(&kept), words(&own));
+    assert_eq!(kept[1]["status"], "completed");
+    assert_eq!(kept[1]["subtasks"], sent[1]["subtasks"]);
+    assert_eq!(kept[2], own[2]);
+    assert_eq!(merged["plans"][1], json!({"id": "other", "steps": []}));
 }

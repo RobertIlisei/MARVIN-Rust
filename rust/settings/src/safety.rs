@@ -19,6 +19,8 @@ pub const MAX_BYTES: u64 = 200 * 1024 * 1024;
 pub enum Failure {
     /// Worded for the person who asked.
     Refused(String),
+    /// Something of that name is there already, and it stays.
+    Exists(String),
     /// A file operation failed, with Node's error code where there is one.
     Failed(Option<&'static str>),
 }
@@ -27,7 +29,7 @@ impl Failure {
     /// `installFailure`.
     pub fn message(&self) -> String {
         match self {
-            Failure::Refused(message) => message.clone(),
+            Failure::Refused(message) | Failure::Exists(message) => message.clone(),
             Failure::Failed(code) => {
                 let code = code.map(|c| format!(" ({c})")).unwrap_or_default();
                 format!("The install failed{code}. Nothing was replaced.")
@@ -276,6 +278,19 @@ pub fn unique() -> String {
     format!("{:012x}", mixed & 0xffff_ffff_ffff)
 }
 
+/// Two entries of one volume change places in one step. `false` when the
+/// volume cannot do that; nothing has moved then.
+pub fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// A copy that has taken its place; the old one still exists.
 #[must_use]
 pub struct Swapped {
@@ -322,6 +337,15 @@ pub fn swap_in(
         copy::cp_sync(source, &fresh)?;
         finish(&fresh)?;
         match fs::symlink_metadata(dest) {
+            Ok(_) if exchange(&fresh, dest)? => {
+                // From here on the new copy is in place. The old one gets its
+                // own name, so that a failure below puts it back.
+                fs::rename(&fresh, &old).inspect_err(|_| {
+                    let _ = exchange(&fresh, dest);
+                })?;
+                had = true;
+                return Ok(());
+            }
             Ok(_) => {
                 fs::rename(dest, &old)?;
                 had = true;

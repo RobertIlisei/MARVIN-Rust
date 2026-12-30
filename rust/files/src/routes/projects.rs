@@ -9,8 +9,8 @@ use crate::reply::{Reply, Step};
 use crate::routes::{Query, body_of, trimmed};
 
 impl From<Thrown> for Box<Reply> {
-    fn from(_: Thrown) -> Self {
-        Box::new(Reply::thrown())
+    fn from(why: Thrown) -> Self {
+        Box::new(Reply::error(500, &why.0))
     }
 }
 
@@ -24,10 +24,18 @@ fn answered(work: impl FnOnce() -> Step<Reply>) -> Option<Reply> {
 
 pub fn list(ctx: &Ctx) -> Option<Reply> {
     answered(|| {
-        let body = json!({
-            "projects": projects::list_projects(&ctx.data_dir)?,
+        let (listed, problem) = match projects::list_projects(&ctx.data_dir) {
+            Ok(listed) => (listed, None),
+            Err(why) => (Vec::new(), Some(why.0)),
+        };
+        let mut body = json!({
+            "projects": listed,
             "active": projects::active_project_id(&ctx.data_dir),
         });
+        // A list that is there and says nothing is not an empty one.
+        if let Some(problem) = problem {
+            body["problem"] = problem.into();
+        }
         Ok(Reply::ok(&body).header("cache-control", "no-store"))
     })
 }
@@ -97,7 +105,7 @@ pub fn set_active(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
         let body = body_of(body, "Invalid JSON body")?;
         let id = body.get("id").cloned().unwrap_or(Value::Null);
         if !id.is_null() && projects::get_project(&ctx.data_dir, &id)?.is_none() {
-            return Ok(Reply::error(404, "Unknown project id"));
+            return Ok(Reply::error(404, marvin_base::projects::UNKNOWN_PROJECT));
         }
         projects::set_active_project_id(&ctx.data_dir, &id)?;
         Ok(Reply::ok(&with_project(ctx, &id)?))

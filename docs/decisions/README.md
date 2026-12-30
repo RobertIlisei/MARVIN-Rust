@@ -1,216 +1,253 @@
 # Architecture decisions
 
-This directory is MARVIN's Architecture Decision Record (ADR) log. Each file captures *why* a material decision was made.
+A record says what holds in MARVIN today and why. The code shows what is built. It does not show which other way was looked at, or which limit must not be moved.
 
-## Why ADRs
+The records are the rules. When the code and a record disagree, one of them is a defect.
 
-Code tells you *what*. Comments tell you *what*. Commit messages tell you *what changed*. None of them reliably tell you *why we picked this over the alternative*, especially six months later when the trade-off matters again.
+## Index
 
-ADRs live in the repo, travel with the code, are visible in review, and survive reinstalls. The format is deliberately small — 1-3 pages — so writing one doesn't feel heavy.
+Numbers are not consecutive.
 
-See [ADRs + memory](../concepts/memory-and-adrs.md) for how MARVIN uses ADRs.
+### How MARVIN works
 
-## All ADRs
+- [0001](./0001-single-assistant.md): One assistant in a loop with the user, not a team of agents.
+- [0005](./0005-per-project-isolation.md): What one project knows never reaches another.
+- [0036](./0036-ask-agent-plan-modes.md): Ask, Agent and Plan: what the assistant may do in a turn.
+- [0040](./0040-interactive-ask-user-question.md): A question from the assistant is a form that the user answers.
+- [0067](./0067-gate-on-scope-not-turn-boundaries.md): Work goes on to the end of the approved scope and stops there.
 
-0074 was never used. The status column gives the headline; a record's own status
-line says which parts are built or were later amended.
+### Permissions and security
 
-| ADR | Title | Status | Date |
-|---|---|---|---|
-| [0001](./0001-single-assistant.md) | Single assistant, not an agent team | Accepted | 2026-04-17 |
-| [0002](./0002-default-to-opus-4-7.md) | Default to Claude Opus 4.7 | Accepted | 2026-04-17 |
-| [0003](./0003-advisor-strategy.md) | Advisor strategy as an experiment | **Superseded by 0007** | 2026-04-18 |
-| [0004](./0004-structural-confirm-gate.md) | Structural confirm gate via Agent SDK | Accepted | 2026-04-17 |
-| [0005](./0005-per-project-isolation.md) | Per-project isolation | Accepted | 2026-04-17 |
-| [0006](./0006-light-first-theme-cascade.md) | Light-first theme cascade | Accepted | 2026-04-19 |
-| [0007](./0007-advisor-as-subagent-pattern.md) | Advisor as userland subagent pattern | Accepted | 2026-04-19 |
-| [0008](./0008-user-initiated-write-channel.md) | User-initiated write channel for the file tree | Accepted | 2026-04-21 |
-| [0009](./0009-file-uploads-from-os.md) | File uploads from the OS to the project tree | Accepted | 2026-04-21 |
-| [0010](./0010-desktop-wrapper-tauri.md) | Desktop wrapper via Tauri | **Superseded by 0016** | 2026-04-21 |
-| [0011](./0011-sidecar-node-bundling.md) | Standalone `.app` via bundled Node sidecar | **Superseded by 0023** | 2026-04-21 |
-| [0012](./0012-source-control-mutation-channel.md) | Source-control mutation channel | Accepted | 2026-04-21 |
-| [0013](./0013-git-remote-ops-and-credentials.md) | Git remote ops and credentials | Accepted | 2026-04-21 |
-| [0014](./0014-scout-subagents-read-only.md) | Read-only scout subagents for parallel research | Accepted | 2026-04-21 |
-| [0015](./0015-auto-mode-policy-floor-and-audit-log.md) | Auto-mode policy floor + audit log | Accepted | 2026-04-26 |
-| [0016](./0016-swift-migration.md) | SwiftUI macOS migration (phased) | Accepted (implemented) | 2026-05-04 |
-| [0017](./0017-phase-2-chat-native.md) | Phase 2 native chat surface: shape and sub-phases | Accepted | 2026-05-04 |
-| [0018](./0018-phase-3-files-source-control-native.md) | Phase 3 native files + source control: shape and sub-phases | Accepted | 2026-05-04 |
-| [0019](./0019-phase-4-brain-metalkit.md) | Phase 4 native BrainLiquid: shape and sub-phases | Accepted | 2026-05-04 |
-| [0020](./0020-phase-5-embedded-surfaces-native.md) | Phase 5 native embedded surfaces: shape and sub-phases | Accepted | 2026-05-05 |
-| [0021](./0021-webview-removal-fully-native-swift.md) | Remove WKWebView ghost; fully-native Swift macOS app | Accepted | 2026-05-05 |
-| [0022](./0022-context-pressure-observability-and-session-hygiene.md) | Context-pressure observability + session-hygiene nudges | Accepted | 2026-05-06 |
-| [0023](./0023-brew-distributable-bundled-sidecar.md) | Brew-distributable `.app` via bundled Node sidecar | Accepted (install location superseded by 0027) | 2026-05-08 |
-| [0024](./0024-project-aware-skill-recommendations.md) | Project-aware skill recommendations | Accepted | 2026-05-11 |
-| [0025](./0025-skills-pane-ui.md) | Skills pane UI (v1) | Accepted | 2026-05-11 |
-| [0026](./0026-release-artefact-signing-minisign.md) | Release artefact signing via minisign | Accepted | 2026-05-20 |
-| [0027](./0027-macos-26-gatekeeper-user-applications.md) | Install MARVIN.app to `~/Applications`, not `/Applications` | Accepted | 2026-05-20 |
-| [0028](./0028-multi-graph-architecture.md) | Multi-graph (code + knowledge), federated at the MCP layer | Accepted (development branch) | 2026-05-21 |
-| [0029](./0029-keychain-token-read-for-model-discovery.md) | Read Keychain token for live model discovery + tier-based defaults | Accepted (development branch) | 2026-05-28 |
-| [0030](./0030-dynamic-workflows-read-only-fan-out.md) | Dynamic workflows as a third subagent pattern, scoped read-only | Accepted (development branch) | 2026-05-28 |
-| [0031](./0031-self-scheduled-wakeups.md) | MARVIN may self-schedule bounded wakeups | Accepted | 2026-05-30 |
-| [0032](./0032-deny-background-bash.md) | Hard-deny Bash `run_in_background` at the tool gate | Accepted | 2026-06-01 |
-| [0033](./0033-advisor-registered-agent-per-role-effort.md) | Advisor as a registered agent with its own reasoning effort | Accepted | 2026-06-07 |
-| [0034](./0034-agent-change-review-checkpoints.md) | Cursor-style review of agent edits via pre-image checkpoints | Accepted | 2026-06-10 |
-| [0035](./0035-bundled-app-owns-its-port.md) | The bundled app owns its port: reclaim-then-spawn + version-stamped health | Accepted | 2026-06-10 |
-| [0036](./0036-ask-agent-plan-modes.md) | Ask / Agent / Plan modes + live to-do list | Accepted | 2026-06-11 |
-| [0037](./0037-skill-enablement-active-set.md) | Per-project skill enablement (installed ≠ active) | Accepted | 2026-06-11 |
-| [0038](./0038-background-jobs-event-wakeups.md) | Background jobs with event-based completion wakeups | Accepted | 2026-06-11 |
-| [0039](./0039-fetch-skills-from-git.md) | Fetch skills from Git repos and marketplaces | Accepted | 2026-06-11 |
-| [0040](./0040-interactive-ask-user-question.md) | Interactive AskUserQuestion (clickable decision options) | Accepted | 2026-06-14 |
-| [0041](./0041-project-graph-lifecycle-and-context-budget.md) | Project-graph lifecycle + first-message context budget | Accepted | 2026-06-14 |
-| [0042](./0042-memory-as-durable-facts.md) | memory.md as a curated durable-facts layer (not an activity log) | Accepted | 2026-06-14 |
-| [0043](./0043-server-turn-announcements.md) | Server-initiated turns reach the idle client (turn announcements) | Accepted | 2026-06-18 |
-| [0044](./0044-project-backlog.md) | Project backlog: a durable parking lot for deferred work | Accepted | 2026-06-19 |
-| [0045](./0045-playwright-mcp-gated.md) | Playwright MCP: opt-in, gated browser-automation server | Accepted | 2026-06-19 |
-| [0046](./0046-plan-as-durable-spine.md) | Plan as the durable spine: reconcile, don't clobber | Accepted | — |
-| [0047](./0047-backlog-capture-at-discovery.md) | Backlog capture at discovery (provisional items) | Accepted | — |
-| [0048](./0048-full-session-history-tail-first.md) | Full session history: tail-first paint, background full-load | Accepted | — |
-| [0049](./0049-plan-step-join-key-and-rollup.md) | Plan-step join key + subtask roll-up: link tasks to the plan by tag, not by fuzzy text | Accepted | — |
-| [0050](./0050-continue-control-anchors-active-plan.md) | The Continue control anchors on the active plan, not a project re-audit | Accepted | — |
-| [0051](./0051-plan-in-context-injection.md) | Plan-in-context: re-inject the active plan into the model every turn | Accepted | — |
-| [0052](./0052-durable-plan-spine-and-plan-file-ownership.md) | Durable plan spine, plan-file ownership, and the re-base guard | Accepted | 2026-07-02 |
-| [0053](./0053-plugins-as-local-plugin-loader.md) | Claude Code plugins in MARVIN: opt-in local-plugin loader | Accepted | 2026-07-23 |
-| [0054](./0054-plugin-agents-read-only-hooks-stay-stripped.md) | Plugin subagents: admitted read-only; plugin hooks stay stripped | Accepted | 2026-07-23 |
-| [0055](./0055-checkback-promise-auto-arm-guard.md) | Check-back promise guard: auto-arm the wakeup the model forgot | Accepted | 2026-07-24 |
-| [0056](./0056-file-tree-outlinegroup-crash-treewide-id.md) | File-tree crash: enforce whole-tree id uniqueness; schedule the NSOutlineView migration | Accepted | 2026-07-24 |
-| [0057](./0057-workflow-completion-guard.md) | Workflow-completion guard: force plan/ADR reconciliation on scope-met | Accepted | 2026-07-24 |
-| [0058](./0058-parallel-graph-extraction-scoped-write-subagent.md) | Parallel graph extraction: a Haiku `graph-extractor` subagent with a graphify-out-scoped write | Accepted | 2026-07-24 |
-| [0059](./0059-session-auditor-runtime-dispatched-read-only.md) | Session auditor: runtime-dispatched, read-only, reports to the user | Accepted | 2026-07-24 |
-| [0060](./0060-graph-drift-nudge-rearm-graphify-first.md) | Graph drift: re-arm graphify-first mid-turn as a nudge, not a wall | Accepted | 2026-07-25 |
-| [0061](./0061-file-tree-flat-list-not-outlinegroup.md) | File tree renders a flat list; `OutlineGroup` is retired | Accepted | 2026-08-06 |
-| [0062](./0062-update-constraints-loop-identified-mitigated.md) | The `_postWindowNeedsUpdateConstraints` crash: identified, mitigated, not yet fixed | Accepted (mitigation) | 2026-08-07 |
-| [0063](./0063-backlog-groomer-review-not-execute.md) | Backlog groomer: the review half of the loop, without the execution half | Accepted | 2026-08-12 |
-| [0064](./0064-backlog-kind-and-blocked.md) | Backlog items get a `kind`, and `blocked` becomes its own axis | Accepted | 2026-08-14 |
-| [0065](./0065-obsidian-vault-project-as-vault.md) | Obsidian: the project directory IS the vault | Accepted | 2026-08-15 |
-| [0066](./0066-graphify-directed-call-index-and-work-memory.md) | Graphify at full surface: a directed call index, and closing the work-memory loop | Accepted | 2026-08-15 |
-| [0067](./0067-gate-on-scope-not-turn-boundaries.md) | Gate on scope boundaries, not turn boundaries | Accepted | 2026-08-17 |
-| [0068](./0068-plan-dedupe-provenance-and-negative-claims.md) | Plan de-duplication, context provenance, and the discipline of negative claims | Accepted | 2026-08-17 |
-| [0069](./0069-never-drop-a-user-message.md) | Never drop a user message: durable queue + safe preemption | Accepted | 2026-08-17 |
-| [0070](./0070-backlog-capture-bar-and-duplicate-gate.md) | A bar on backlog capture, and a gate on near-duplicates | Accepted | 2026-08-20 |
-| [0071](./0071-install-provenance-and-update-path.md) | Install provenance, and the update path it enables | Accepted | 2026-08-24 |
-| [0072](./0072-session-list-must-not-parse-transcripts.md) | The session list must not parse transcripts, and a slow list must never blank the chat | Accepted | 2026-08-24 |
-| [0073](./0073-agent-sdk-0-3-upgrade.md) | Agent SDK 0.2.113 → 0.3.245, behaviour-neutral by construction | Accepted | 2026-08-25 |
-| [0075](./0075-sidecar-drops-browser-ui.md) | Sidecar drops the browser UI; native macOS app is the only client | Accepted | 2026-08-29 |
-| [0076](./0076-mid-turn-steering-streaming-input.md) | Mid-turn steering: messages are delivered into the running turn (streaming input) | Accepted | 2026-08-29 |
-| [0077](./0077-ai-native-sdlc-selective-adoption.md) | Selective adoption of the AI-native SDLC playbook — evals in CI, test-weakening + publish guards; artifact set rejected | Accepted | 2026-08-29 |
-| [0078](./0078-pty-terminal-in-process.md) | The terminal is a real PTY owned by the app — persistent login shell, Ctrl-C, SwiftTerm as renderer only; `/api/terminal/run` deleted | Accepted | 2026-08-29 |
-| [0079](./0079-subagent-tool-rename-and-rails.md) | The subagent tool renamed `Task` → `Agent` and five guards went dead; Golden Rule 1 unchanged, depth/concurrency/`maxTurns` rails made mechanical | Accepted | 2026-08-29 |
-| [0080](./0080-background-subagents-and-builtin-readonly-agents.md) | Scouts run in the background — the runner defers `result` while background tasks are live instead of killing them; `Explore`/`Plan` sanctioned | Accepted | 2026-08-29 |
-| [0081](./0081-implementer-subagents-on-isolated-worktrees.md) | Implementer subagents on isolated worktrees — Golden Rule 1 amended from "cannot mutate the workspace" to "cannot mutate the main tree"; MARVIN names the branch, the user merges | Accepted | 2026-08-29 |
-| [0082](./0082-claude-plan-usage-from-rate-limit-events.md) | Claude plan usage (5-hour / weekly windows) from the SDK's `rate_limit_event`, shown beside OpenRouter credits; per-turn tokens on the completed row | Accepted | 2026-08-29 |
-| [0083](./0083-graph-drift-rail-rearms-and-escalates.md) | The graph-drift rail re-arms on compliance and escalates to a deny when ignored — measured 8:1–38:1 read:graph, critical by MARVIN's own bands | Accepted | 2026-08-30 |
-| [0084](./0084-blast-radius-and-pre-ship-impact-nudges.md) | Mechanical triggers for `graph_affected` (0.4 % of 5,823 calls) and `graph_change_impact` (0) — advisory first, with telemetry to decide escalation | Accepted | 2026-08-30 |
-| [0085](./0085-graphify-beyond-search.md) | Graphify beyond search: god-nodes + multigraph diagnose, live Postgres schema into the graph, git hooks for freshness, and LESSONS.md injected to close the work-memory loop | Accepted | 2026-08-30 |
-| [0086](./0086-dependency-bootstrap-and-update-check.md) | `bin/marvin deps` installs the toolchain (graphify was advisory), `graph-hooks` keeps graphs fresh outside the IDE, and a daily update check with a non-auto-installing prompt | Accepted | 2026-08-30 |
-| [0087](./0087-newest-claude-cli-and-reported-context-window.md) | MARVIN ran a Claude CLI 159 versions behind the user's (first-path-wins), which is why the plan-usage bars were blank; resolve the newest, and trust the SDK-reported context window | Accepted | 2026-08-30 |
-| [0088](./0088-rename-canary-for-the-dispatch-tool.md) | Gate the subagent dispatch by SHAPE (`subagent_type` in the input), not only by name — a future rename is gated and logged instead of silently ungated | Accepted | 2026-08-30 |
-| [0089](./0089-obsidian-trust-with-a-consent-exception.md) | `marvin-obsidian` was registered but not trusted, so every vault call was gated like a plugin; trust it, but keep `obsidian_init` on confirm because it writes into the user's repo | Accepted | 2026-08-30 |
-| [0090](./0090-vault-live-views-and-graph-note-filter.md) | Live Dataview tables in the vault index (only when the plugin is enabled), and `graphify-out/obsidian/` filtered so a 32k-note code export can't drown the graph view | Accepted | 2026-08-30 |
-| [0091](./0091-vault-plans-canvas-and-the-memory-loop-input.md) | 353 plans had no vault index; the graph canvas (one file, not 32k notes) was never wired; and the work-memory loop had an output but no input | Accepted | 2026-08-30 |
-| [0092](./0092-canvas-only-export.md) | `obsidian_init` wrote 34,463 files and truncated the file tree — the canvas function added in ADR-0091 was never wired to the call site; stage in temp, keep one canvas | Accepted | 2026-08-30 |
-| [0093](./0093-spawn-the-cli-we-resolved.md) | ADR-0087 fixed what MARVIN *said* about the CLI and not what it *ran* — the SDK resolves `claude` from PATH, which led with Homebrew's 2.1.92 | Accepted | 2026-08-30 |
-| [0094](./0094-advisor-dispatch-uses-the-registered-agent.md) | The advisor gate prescribes the registered `advisor` agent, not `general-purpose` | Accepted | 2026-08-30 |
-| [0095](./0095-advisor-verdict-is-read-and-caveats-persist.md) | The advisor's verdict is read, its caveats outlive the context window | Accepted | 2026-08-30 |
-| [0096](./0096-provider-aware-model-resolution.md) | When OpenRouter is the provider, every model id must be OpenRouter's | Accepted | 2026-08-30 |
-| [0097](./0097-verify-against-what-runs.md) | The SDK spawns its own bundled native CLI, so ADR-0087/0093 both missed it — the bundle linked 0.2.113 beside a 0.3.251 SDK; and the Skills pane listed skills the loader had skipped (29 `Unknown skill` calls) | Accepted | 2026-08-30 |
-| [0098](./0098-the-rail-must-outlive-the-tool-surface.md) | CLI 2.1.251 removed `Grep`/`Glob`, so searching moved to `Bash` where the graphify-first rail could not see it — 15 of 18 Bash calls search-shaped against 2 graph calls | Accepted | 2026-08-30 |
-| [0099](./0099-lsp-client-for-live-diagnostics.md) | An LSP client, because a CLI runner can never be an editor | Accepted | 2026-08-31 |
-| [0100](./0100-advisor-caveats-are-conditions-not-backlog.md) | An advisor caveat is a condition on the current scope, not deferred work | Accepted | 2026-08-31 |
-| [0101](./0101-refine-proposes-practice-lessons.md) | `/refine` proposes practice lessons; it never writes them | Accepted | 2026-09-01 |
-| [0102](./0102-multiple-sessions-one-worktree.md) | Multiple sessions in one worktree: surface the collision, don't isolate | Accepted | 2026-09-01 |
-| [0103](./0103-implementer-branch-lifecycle.md) | The implementer branch has a lifecycle, and it is derived from git | Accepted | 2026-09-01 |
-| [0104](./0104-ship-review-gate.md) | The ship-review gate: `pr-review` / `security-audit` are enforced at `git commit` | Accepted | 2026-09-02 |
-| [0105](./0105-practice-loop.md) | The practice loop: repeat failures mined from every session, rules with enforcement tiers, a pane that manages the whole thing | Accepted | 2026-09-03 |
-| [0106](./0106-plan-snapshot-semantics-superseded-subtasks.md) | Plan spine: snapshot semantics for sub-tasks, `superseded` status, lenient tags, bucket-free re-base guard | Accepted | 2026-09-08 |
-| [0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md) | One worktree per chat tab, a project-wide session feed, lanes for shared tabs, resume after a restart | Accepted | 2026-09-09 |
-| [0108](./0108-per-session-posture.md) | Posture is per session, not per app | Accepted | 2026-09-09 |
-| [0109](./0109-batch-integration-and-metered-ci.md) | Integration is batched, and spending CI minutes asks first | Accepted | 2026-09-10 |
-| [0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md) | A worktree isolates the filesystem, not the machine | Accepted | 2026-09-10 |
-| [0111](./0111-nothing-survives-a-tab-without-a-commit.md) | Nothing survives a tab unless it holds a commit; integration previews conflicts, the owning session resolves them | Accepted | 2026-09-10 |
-| [0112](./0112-one-place-for-each-thing.md) | One place for each thing: the multi-session chrome | Accepted | 2026-09-10 |
-| [0113](./0113-the-backlog-is-the-shared-task-list.md) | The backlog is the shared task list: claimed, read live, announced when it moves | Accepted | 2026-09-11 |
-| [0114](./0114-one-vocabulary-for-the-left-pane.md) | One vocabulary for the left pane: shared chrome, decided in logic, applied one pane at a time | Accepted | 2026-09-11 |
-| [0115](./0115-full-auto-is-the-third-posture.md) | Full auto is the third posture, and it is not the absence of rules | Accepted | 2026-09-11 |
-| [0116](./0116-the-spine-has-two-writers.md) | The plan spine has two writers, and a claim does not check itself | Accepted | 2026-09-11 |
-| [0117](./0117-mcp-trust-by-provenance.md) | An in-process MCP server is trusted by the SDK's word, not by its name | Accepted | 2026-09-21 |
-| [0118](./0118-one-prompt-per-session-and-settings-isolation.md) | One system prompt per session, deltas ride the turn, and settings isolation that is real | Accepted | 2026-09-21 |
-| [0119](./0119-instruction-files-claude-md-agents-md-imports-nested.md) | A project's instruction files, read the way the agent ecosystem writes them | Accepted | 2026-09-21 |
-| [0120](./0120-stalls-are-the-machine-asleep-and-a-turn-held-by-a-hung-search.md) | A stalled turn: the Mac was asleep, a search was reading stdin, and a job's result was dropped | Accepted | 2026-09-27 |
-| [0121](./0121-own-change-consequences-are-not-parked.md) | A break your own change caused is part of the change: cross-layer impact, a commit gate, and a scope-met check | Accepted | 2026-09-28 |
-| [0122](./0122-a-tab-gets-its-worktree-or-is-refused.md) | A tab gets its worktree or is refused: atomic creation, a disk floor, and an opt-in sparse checkout | Accepted | 2026-10-06 |
-| [0123](./0123-parallel-tabs-share-a-machine-and-a-numbering.md) | Parallel tabs share a machine and a numbering: guard what one tab can break for the others | Accepted | 2026-10-02 |
-| [0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md) | Shell reads go through the graph gate, each tab queries its own graph, and the sidecar seeds and holds the plan spine | Accepted | 2026-09-30 |
-| [0125](./0125-server-side-advisor-alongside-the-advisor-subagent.md) | Claude's server-side advisor runs alongside the advisor subagent, per tab and off by default | Accepted | 2026-10-12 |
-| [0126](./0126-a-model-for-every-helper-role.md) | Every helper role gets a user-selectable model, resolved against the active provider | Accepted | 2026-10-12 |
-| [0127](./0127-a-supervisor-session-oversees-the-tabs.md) | A supervisor session oversees a project's tabs, within limits the user sets, and never stands in for the user's consent | Accepted | 2026-10-30 |
-| [0128](./0128-the-user-talks-to-the-supervisor.md) | The user talks to the supervisor in its own tab, and every act the conversation leads to is a card the user clicks | Accepted | 2026-10-31 |
-| [0129](./0129-images-in-the-supervisor-conversation.md) | Images in the Supervisor conversation: the user's input, never consent, never a ground | Accepted | 2026-10-31 |
-| [0130](./0130-a-session-says-what-it-is-waiting-on.md) | A session says what it is waiting on: `idle` stops meaning three things | Accepted | 2026-11-11 |
-| [0131](./0131-a-project-notice-reaches-running-tabs.md) | A project notice reaches running tabs without a message to each | Accepted | 2026-11-11 |
-| [0132](./0132-the-supervisor-may-say-go-ahead-inside-the-seeded-spine.md) | The supervisor may say "go ahead" to a plan that stays inside the seeded spine | Accepted | 2026-11-11 |
-| [0133](./0133-an-approved-queue-the-user-approves-a-list-once.md) | An approved queue: the user approves a list of briefs once, and the supervisor opens them as slots free | Accepted | 2026-11-11 |
-| [0134](./0134-a-standing-merge-authorisation-behind-the-gate.md) | A standing merge authorisation: finished tab branches merge behind the project's gate, without a click each | Accepted | 2026-11-11 |
-| [0135](./0135-the-ship-review-gate-does-not-lift-on-a-boundary-path.md) | The ship-review gate does not lift by repetition on a security-boundary path | Accepted | 2026-11-24 |
-| [0136](./0136-practice-is-opt-in-and-a-fix-keeps-its-baseline.md) | Practice is opt-in, and a fix keeps the rate it was measured against | Accepted | 2026-11-24 |
-| [0137](./0137-the-backlog-is-checked-when-a-tab-closes-its-scope.md) | The backlog is checked when a tab closes its scope | Accepted | 2026-11-24 |
-| [0138](./0138-skills-a-brief-names-are-recorded-and-checked-at-the-close.md) | The skills a brief names are recorded and checked when the tab closes its scope | Accepted | 2026-11-24 |
-| [0139](./0139-supervisor-pull-from-ready-backlog.md) | The supervisor pulls the next ready backlog item, under a policy the owner sets once | Accepted | 2026-11-27 |
-| [0140](./0140-sidecar-memory-watch.md) | The sidecar watches its own heap: levels, what was running, an opt-in snapshot | Accepted | 2026-12-20 |
-| [0141](./0141-idle-cache-rewrites-measured-keep-alive-not-built.md) | Idle-hour cache rewrites: measured, a keep-alive turn not built | Accepted | 2026-12-26 |
-| [0142](./0142-the-app-restarts-its-engine.md) | The app restarts its engine when it dies | Accepted | 2026-12-27 |
-| [0143](./0143-worktrees-share-blocks-and-get-a-port-block.md) | A tab's worktree shares the main checkout's disk blocks, and gets ten ports | Accepted | 2026-12-27 |
-| [0144](./0144-rewind-to-a-message.md) | Rewind to a message: conversation, files or both | Accepted | 2026-12-27 |
-| [0146](./0146-status-after-a-restart-and-a-blocking-ratchet.md) | Tab status after a restart shows only what is still true; a ratchet on blocking calls | Accepted | 2026-12-27 |
-| [0147](./0147-code-navigation-for-the-assistant.md) | Exact code navigation for the assistant, over language servers already installed | Accepted | 2026-12-27 |
-| [0148](./0148-browser-checks-leave-a-recording.md) | Browser checks leave a recording | Accepted | 2026-12-27 |
-| [0149](./0149-the-ui-standard-after-the-2026-12-overhaul.md) | The UI standard after the 2026-12 overhaul: one scale, AA-checked colour tokens, a shared sheet kit, every screen listed | Accepted | 2026-12-27 |
-| [0150](./0150-an-opt-in-sandbox-for-the-shell-commands.md) | An opt-in OS sandbox for the shell commands | Accepted | 2026-12-27 |
-| [0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md) | A mandate lets the supervisor act for the user, by category, and only the user can give one | Proposed | 2026-12-28 |
+- [0004](./0004-structural-confirm-gate.md): Every tool call passes one gate before it runs.
+- [0015](./0015-auto-mode-policy-floor-and-audit-log.md): `auto` runs without cards, above a floor of refusals, with an audit log.
+- [0115](./0115-full-auto-is-the-third-posture.md): `full` drops the containment questions and keeps the refusals.
+- [0117](./0117-mcp-trust-by-provenance.md): An MCP server is trusted for where it comes from, not for its name.
+- [0045](./0045-playwright-mcp-gated.md): Browser tools are opt-in and have rules of their own.
+- [0089](./0089-obsidian-trust-with-a-consent-exception.md): Setting up a vault asks for consent although the server is trusted.
+- [0032](./0032-deny-background-bash.md): A shell command never runs in the background.
+- [0098](./0098-the-rail-must-outlive-the-tool-surface.md): A rule about searching covers the shell as well.
+- [0077](./0077-ai-native-sdlc-selective-adoption.md): MARVIN does not publish and does not weaken tests.
+- [0150](./0150-an-opt-in-sandbox-for-the-shell-commands.md): An opt-in sandbox for shell commands.
 
-## Template
+### Changes, reviews and git
 
-See the template in [ADRs + memory](../concepts/memory-and-adrs.md#template).
+- [0008](./0008-user-initiated-write-channel.md): File changes that the user makes have a channel of their own.
+- [0009](./0009-file-uploads-from-os.md): Files from outside enter a project through one upload route.
+- [0012](./0012-source-control-mutation-channel.md): So do git changes from the Source Control pane.
+- [0013](./0013-git-remote-ops-and-credentials.md): Remotes use the user's own credentials, and MARVIN never touches them.
+- [0034](./0034-agent-change-review-checkpoints.md): The user reviews edits against the file as it was before.
+- [0104](./0104-ship-review-gate.md): A commit that matters needs a review first.
+- [0121](./0121-own-change-consequences-are-not-parked.md): What your own change breaks is not parked in the backlog.
+- [0144](./0144-rewind-to-a-message.md): Go back to an earlier message, with the files or without.
 
-Summary:
+### Subagents and the advisor
+
+- [0007](./0007-advisor-as-subagent-pattern.md): The advisor is a subagent that gives a second opinion.
+- [0033](./0033-advisor-registered-agent-per-role-effort.md): It is registered, with its own model and effort.
+- [0094](./0094-advisor-dispatch-uses-the-registered-agent.md): A consult runs in the foreground, and one path rule requires it.
+- [0095](./0095-advisor-verdict-is-read-and-caveats-persist.md): Its verdict is read and its caveats are written down.
+- [0100](./0100-advisor-caveats-are-conditions-not-backlog.md): A caveat is a condition on the open work.
+- [0125](./0125-server-side-advisor-alongside-the-advisor-subagent.md): Claude Code's own advisor is a second, optional one.
+- [0014](./0014-scout-subagents-read-only.md): Scouts are read-only research subagents.
+- [0080](./0080-background-subagents-and-builtin-readonly-agents.md): Scouts run in the background, and a turn does not end while they work.
+- [0030](./0030-dynamic-workflows-read-only-fan-out.md): No subagent changes the workspace, and only a proven read runs without asking.
+- [0054](./0054-plugin-agents-read-only-hooks-stay-stripped.md): Plugin agents run read-only, and plugin hooks are never loaded.
+- [0058](./0058-parallel-graph-extraction-scoped-write-subagent.md): Graph extraction runs in parallel and writes only its own folder.
+- [0081](./0081-implementer-subagents-on-isolated-worktrees.md): An implementer writes only in a worktree that MARVIN made for it.
+- [0079](./0079-subagent-tool-rename-and-rails.md): The dispatch tool has two names, and subagents have limits.
+- [0088](./0088-rename-canary-for-the-dispatch-tool.md): An unknown tool with a subagent type counts as a dispatch.
+- [0126](./0126-a-model-for-every-helper-role.md): The user picks the model of every helper.
+
+### The supervisor and the auditor
+
+- [0127](./0127-a-supervisor-session-oversees-the-tabs.md): A supervisor session oversees a project's tabs, within what the user set.
+- [0128](./0128-the-user-talks-to-the-supervisor.md): The user talks to it, and consent is a click.
+- [0129](./0129-images-in-the-supervisor-conversation.md): Images in that conversation.
+- [0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md): A mandate lets it act for the user, by category.
+- [0152](./0152-named-commands-the-user-approves-once.md): A command the user approved once, started by name, by time or by event. In build.
+- [0155](./0155-an-investigation-tab-a-web-helper-and-a-daily-report.md): How it finds things out: a tab with one question, a web helper that knows only the question, a report made by code. In build.
+- [0130](./0130-a-session-says-what-it-is-waiting-on.md): A session says what it is waiting on.
+- [0131](./0131-a-project-notice-reaches-running-tabs.md): A project notice reaches running tabs.
+- [0132](./0132-the-supervisor-may-say-go-ahead-inside-the-seeded-spine.md): A plan that the user already gave needs no go-ahead.
+- [0133](./0133-an-approved-queue-the-user-approves-a-list-once.md): The user approves a list of tabs to open once.
+- [0134](./0134-a-standing-merge-authorisation-behind-the-gate.md): A standing permission to merge, behind the project's test.
+- [0153](./0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md): That merge with several targets, groups behind one test, and no culprit without proof. In build.
+- [0139](./0139-supervisor-pull-from-ready-backlog.md): The engine opens a tab for the next backlog item marked ready.
+- [0059](./0059-session-auditor-runtime-dispatched-read-only.md): The session auditor reads a session and reports to the user.
+
+### Tabs and worktrees
+
+- [0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md): One worktree per tab, and one view of all tabs.
+- [0122](./0122-a-tab-gets-its-worktree-or-is-refused.md): A tab gets its worktree or is refused.
+- [0102](./0102-multiple-sessions-one-worktree.md): Several tabs may share one checkout when the user wants it.
+- [0108](./0108-per-session-posture.md): The posture belongs to the tab.
+- [0109](./0109-batch-integration-and-metered-ci.md): Branches are brought together on this machine, and CI minutes are the user's to spend.
+- [0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md): A worktree separates the files, not the machine.
+- [0143](./0143-worktrees-share-blocks-and-get-a-port-block.md): A worktree shares its file blocks and has its own ports.
+- [0111](./0111-nothing-survives-a-tab-without-a-commit.md): A closed tab leaves commits, or nothing.
+- [0103](./0103-implementer-branch-lifecycle.md): The state of a worktree is read from git.
+- [0123](./0123-parallel-tabs-share-a-machine-and-a-numbering.md): Two tabs must not take the same number.
+
+### Plans and closing the work
+
+- [0046](./0046-plan-as-durable-spine.md): A plan is a lasting object, not the latest task list.
+- [0049](./0049-plan-step-join-key-and-rollup.md): Each task row names its plan step by number.
+- [0052](./0052-durable-plan-spine-and-plan-file-ownership.md): The plan is stored per session, and its file belongs to the app.
+- [0068](./0068-plan-dedupe-provenance-and-negative-claims.md): What counts as a step, and what may be said about a plan.
+- [0106](./0106-plan-snapshot-semantics-superseded-subtasks.md): A sub-task that MARVIN drops is superseded, not done.
+- [0116](./0116-the-spine-has-two-writers.md): The app and the engine both move the plan forward.
+- [0051](./0051-plan-in-context-injection.md): MARVIN reads the state of its plan in every message.
+- [0050](./0050-continue-control-anchors-active-plan.md): Continue resumes this plan and nothing else.
+- [0057](./0057-workflow-completion-guard.md): "Scope met" is checked against the plan and the records.
+- [0138](./0138-skills-a-brief-names-are-recorded-and-checked-at-the-close.md): Skills that a brief names are run before the work is called done.
+- [0137](./0137-the-backlog-is-checked-when-a-tab-closes-its-scope.md): The backlog is checked when a tab closes its scope.
+
+### Jobs and later turns
+
+- [0038](./0038-background-jobs-event-wakeups.md): A background job starts a turn when it ends.
+- [0031](./0031-self-scheduled-wakeups.md): MARVIN can schedule its own next turn.
+- [0055](./0055-checkback-promise-auto-arm-guard.md): A promise to come back is kept by a wakeup.
+- [0043](./0043-server-turn-announcements.md): The app hears about every turn that it did not start.
+
+### Memory, backlog, practice and the vault
+
+- [0042](./0042-memory-as-durable-facts.md): Project memory holds durable facts only.
+- [0101](./0101-refine-proposes-practice-lessons.md): `/refine` proposes lessons and writes none.
+- [0157](./0157-a-fact-shows-up-when-it-is-needed.md): A fact shows up when its file is touched, and says where it comes from.
+- [0044](./0044-project-backlog.md): The backlog is a parking lot for work that was put off.
+- [0047](./0047-backlog-capture-at-discovery.md): A follow-up is captured when it is noticed.
+- [0064](./0064-backlog-kind-and-blocked.md): An item has a kind, and blocked is not a status.
+- [0063](./0063-backlog-groomer-review-not-execute.md): The backlog can be reviewed, and the review changes nothing.
+- [0113](./0113-the-backlog-is-the-shared-task-list.md): It is also the shared task list of all tabs.
+- [0105](./0105-practice-loop.md): Repeated failures become rules that the user accepts.
+- [0136](./0136-practice-is-opt-in-and-a-fix-keeps-its-baseline.md): The practice loop is opt-in, and a fix is measured against the rate before it.
+- [0156](./0156-a-practice-is-applied-by-the-user.md): A user who cannot change MARVIN picks where a rule works, writes own rules and tries them first.
+- [0158](./0158-the-working-rules-are-the-users.md): The working rules are a list the user chooses; protection is not in it.
+- [0065](./0065-obsidian-vault-project-as-vault.md): The project folder is the Obsidian vault.
+- [0090](./0090-vault-live-views-and-graph-note-filter.md): Live tables only with Dataview, and no code notes in the vault.
+
+### The code graph and the language servers
+
+- [0028](./0028-multi-graph-architecture.md): Two graphs per project: one for the code, one for the documents.
+- [0041](./0041-project-graph-lifecycle-and-context-budget.md): MARVIN keeps the graphs fresh and its first context small.
+- [0066](./0066-graphify-directed-call-index-and-work-memory.md): The graph tools: who calls this, and what a change touches.
+- [0159](./0159-a-text-search-beside-the-graph-and-fewer-graph-tools.md): A text search beside the graph, and eight graph tools. Proposed.
+- [0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md): Shell reads count, each tab has its own graph, and a brief's checklist becomes the plan.
+- [0060](./0060-graph-drift-nudge-rearm-graphify-first.md): Ask the graph first, and be reminded when a turn drifts away from it.
+- [0083](./0083-graph-drift-rail-rearms-and-escalates.md): The reminder starts again after each question and becomes a refusal when ignored.
+- [0099](./0099-lsp-client-for-live-diagnostics.md): The editor gets its problems from language servers.
+- [0147](./0147-code-navigation-for-the-assistant.md): The assistant can ask language servers.
+- [0148](./0148-browser-checks-leave-a-recording.md): A check in the browser leaves a recording.
+
+### Prompt and context
+
+- [0118](./0118-one-prompt-per-session-and-settings-isolation.md): One prompt per session, isolated settings, and no call past the gate.
+- [0119](./0119-instruction-files-claude-md-agents-md-imports-nested.md): A project's instruction files are read the way other tools read them.
+- [0022](./0022-context-pressure-observability-and-session-hygiene.md): The user sees how full the context is, and logic is kept apart from views.
+
+### The Claude program, models and usage
+
+- [0073](./0073-claude-program-contract.md): One pinned `claude` program, with every option said explicitly.
+- [0087](./0087-newest-claude-cli-and-reported-context-window.md): The context window is what the model reported.
+- [0002](./0002-default-model.md): The default model is the newest Opus.
+- [0029](./0029-keychain-token-read-for-model-discovery.md): The Claude Code login token is read only to list the models.
+- [0096](./0096-provider-aware-model-resolution.md): The sign-in and the model id fit the provider, and the key stays in the engine.
+- [0082](./0082-claude-plan-usage-from-rate-limit-events.md): The use of the Claude plan is shown from what the turns report.
+
+### Skills and plugins
+
+- [0025](./0025-skills-pane-ui.md): The Skills pane shows what is there and copies a prompt for the rest.
+- [0037](./0037-skill-enablement-active-set.md): Installed skills and active skills are two things.
+- [0024](./0024-project-aware-skill-recommendations.md): MARVIN recommends skills from what the project is made of.
+- [0039](./0039-fetch-skills-from-git.md): The user can add skills from a Git repository.
+- [0071](./0071-install-provenance-and-update-path.md): Every install records its source, so it can be updated.
+- [0154](./0154-library-updates-are-found-shown-and-swapped-in-one-step.md): Updates are looked for once a day, shown before they are installed, and swapped in one step.
+- [0053](./0053-plugins-as-local-plugin-loader.md): Plugins are on per project, and MARVIN loads its own copy.
+
+### Sessions and messages
+
+- [0048](./0048-full-session-history-tail-first.md): A session opens with its last 200 lines, and the rest is one click away.
+- [0072](./0072-session-list-must-not-parse-transcripts.md): The list of sessions does not parse transcripts.
+- [0069](./0069-never-drop-a-user-message.md): A message that was sent is never lost.
+- [0076](./0076-mid-turn-steering-streaming-input.md): A message goes into the running turn.
+- [0120](./0120-stalls-are-the-machine-asleep-and-a-turn-held-by-a-hung-search.md): A turn does not stand still because the Mac sleeps or a search waits for input.
+- [0146](./0146-status-after-a-restart-and-a-blocking-ratchet.md): After a restart every tab says what is true.
+
+### The app and its engine
+
+- [0016](./0016-native-app-and-local-engine.md): A native macOS app and a local engine.
+- [0075](./0075-engine-serves-the-api-only.md): The engine serves an API and no pages.
+- [0023](./0023-engine-bundled-in-the-app.md): The app contains its engine.
+- [0035](./0035-bundled-app-owns-its-port.md): One engine per port and data folder, and the app stops only its own.
+- [0142](./0142-the-app-restarts-its-engine.md): The app restarts its engine, and nothing that it started stays behind.
+- [0140](./0140-engine-memory-watch.md): The engine measures its memory and its stalls.
+- [0026](./0026-release-artefact-signing-minisign.md): Releases are signed with minisign.
+- [0027](./0027-macos-26-gatekeeper-user-applications.md): MARVIN is installed in `~/Applications`.
+- [0086](./0086-dependency-bootstrap-and-update-check.md): The app says when a newer version exists, and installs nothing.
+
+### The interface
+
+- [0149](./0149-ui-standard.md): The UI standard: type, colour, space, and what a test checks.
+- [0112](./0112-one-place-for-each-thing.md): One place for each thing in the chat window.
+- [0114](./0114-one-vocabulary-for-the-left-pane.md): One vocabulary for the left pane.
+- [0017](./0017-native-chat.md): The chat is a native view.
+- [0018](./0018-native-files-and-source-control.md): Files and source control are native views over the engine.
+- [0056](./0056-file-tree-outlinegroup-crash-treewide-id.md): Every row id in the file tree is unique in the whole tree.
+- [0019](./0019-brain-metalkit.md): The brain is drawn on the graphics processor.
+- [0020](./0020-embedded-surfaces.md): Editor, preview and graph are inside the window.
+- [0021](./0021-no-web-view.md): No part of MARVIN's interface is a web page.
+- [0078](./0078-pty-terminal-in-process.md): The terminal is a real one, and the app owns it.
+- [0062](./0062-update-constraints-loop-identified-mitigated.md): A layout loop may cost a frame, not the app.
+
+## When a record is needed
+
+Write one when a change does any of these:
+
+1. changes a framework, a platform or a runtime that MARVIN is built on;
+2. changes the shape of the local API, of an event or of a stored file;
+3. moves a security boundary: the tool gate, a confirm, a credential, a sandbox, what a subagent or the supervisor may do;
+4. changes a default model or a default mode;
+5. adds an MCP server or a new kind of subagent;
+6. sets a rule that several parts have to follow;
+7. replaces a decision that has a record;
+
+or when the user asks for one.
+
+None is needed for typos, formatting, a refactoring that changes no contract, generated files, or documentation without a new rule.
+
+When it is not clear, ask: in eight weeks, would somebody who reads only the code and the commits come to the same conclusion? If not, write the record. MARVIN works with a similar list, the skill `marvin:adr`.
+
+## How a record is written
+
+- The file is `NNNN-short-title.md`, with a number that was never used before.
+- It is short, usually 25 to 70 lines, in the present tense. It says what holds, not how it came about; the history is in git.
+- When a decision changes, change the record itself. Add no amendments below it.
+- When a record has no effect any more, delete it, and move what still holds to the record that owns the subject. Its number is not used again.
+- A record that the code cites keeps its number and its meaning. Comments cite rules by number (`ADR-0068 rule 3`), so keep the numbers of the rules, too.
+- What is decided but not built is named as such in the status line.
 
 ```markdown
-# ADR-NNNN — Imperative decision statement
+# ADR-NNNN — The decision as a sentence
 
-**Status:** Proposed | Accepted | Superseded by ADR-MMMM | Deprecated
-**Date:** YYYY-MM-DD
-**Deciders:** @handle, MARVIN
+**Status:** Accepted · **Date:** YYYY-MM-DD
 
 ## Context
+
+The problem, in the present tense.
+
 ## Decision
+
+1. **The rule.** Limits, defaults and exceptions.
+
 ## Consequences
-## Alternatives considered
-## Related
+
+- What follows, the costs and the known gaps included.
+
+## Where it is enforced
+
+- `path/to/file.rs`: `symbol`; tests.
+
+## Alternatives not taken
+
+- Only those that somebody would otherwise try again.
 ```
-
-## Numbering
-
-Monotonic. ADR-0001 is first. Never overwrite a number. A superseded ADR keeps its number and gets `Status: Superseded by ADR-MMMM`.
-
-## When to write one
-
-MARVIN follows a fixed list, not judgement: nine categories that need an ADR, anti-triggers and a re-derivation test. The list and the template live in the `marvin:adr` skill, in [`core-skills.ts`](../../sidecar/packages/runtime/src/core-skills.ts).
-
-In short, the categories that require an ADR:
-
-- Foundational framework / runtime / platform change
-- Public API shape change
-- Persistent-state schema change
-- Security-boundary change (auth, creds, tool policy, sandbox, shell)
-- Default model or runtime-mode change
-- New MCP server
-- Cross-cutting architectural constraint
-- Superseding / deprecating an existing ADR
-- User explicitly names it ADR-worthy
-
-Not ADR-worthy:
-
-- Typos, lint-rule tweaks, formatting
-- Internal refactors that don't change contracts
-- Trivially-obvious choices with no credible alternative
-- Regenerated artefacts (graphify outputs, lockfile bumps)
-- Doc-only updates that don't encode new constraints

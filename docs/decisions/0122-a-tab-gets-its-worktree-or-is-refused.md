@@ -1,92 +1,57 @@
-# ADR-0122 — A tab gets its worktree or is refused: atomic creation, a disk floor, and an opt-in sparse checkout
+# ADR-0122 — A tab gets its worktree or is refused
 
-- **Status:** Accepted — implemented 2026-10-06
-- **Date:** 2026-10-06
-- **Related:** [ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md) (one worktree per tab; amended here — the "fall back to shared" clause is withdrawn), [ADR-0103](./0103-implementer-branch-lifecycle.md) (the same creation path serves implementers), [ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md) (the `worktree.json` read-boundary rule), [ADR-0102](./0102-multiple-sessions-one-worktree.md) (what a shared tree costs), Golden Rules 1 and 6 in `AGENTS.md`
+**Status:** Accepted · **Date:** 2026-10-06
 
 ## Context
 
-On 2026-10-06 at about 06:45 a real project's disk filled up. `git worktree add` failed for two new chat tabs. `POST /api/chat` caught the error, set `treeFallback`, and ran both tabs with `tree: { mode: "shared" }` — in the **user's main checkout**, which fifteen other tabs and the supervisor's merges were using at that moment. Nothing told the user; the session meta simply held no tree and no branch. The code said so in a comment: *"An unborn HEAD, a bare layout, a submodule: fall back to shared and say so in the record rather than failing the user's first message."* That sentence was written to be kind to the first message and it is the opposite of the isolation ADR-0107 exists to give: a tab that asked for its own branch got everyone's.
+Making a worktree can fail: the disk is full, git reports an error, a hook refuses. If a tab that was to have its own tree then quietly runs in the shared checkout, the user believes the files are separate and they are not. That is worse than no tab.
 
-Two more facts surfaced the same day. Each worktree costs about 1 GB, roughly 530 MB of it a `docs/` reference corpus (PDFs, screenshots) a tab rarely reads — which is how a disk fills with fifteen tabs. And nothing checked free space before starting a checkout of that size.
+A tree also needs files that git does not track, such as dependencies and `.env`, or nothing runs in it.
 
 ## Decision
 
-1. **No fallback, ever, from a worktree to the shared checkout.** The default is decided up front from facts about the repository (`body.tree ?? (repo has a commit ? "worktree" : "shared")` — a repository with no commit has nothing to branch from, and the tab is *recorded* as shared). Once a tab wants a worktree, any failure of creation or setup answers `409 { error: "worktree could not be created: <reason>", code: "worktree-failed", hint }` **before** a session meta, a transcript line or a turn exists, so nothing is written anywhere. The macOS app shows that sentence and the hint instead of an enum dump (`ServerRefusalText`). The same rule covers the closed-tab *recut* (the meta's `closedAt` is cleared only after the new tree exists, so a refused recut leaves the tab closed, and the old record untouched) and the header chip's switch-to-worktree (`PUT /api/sessions/meta`). `treeFallback` is removed.
-2. **Creation is atomic.** One function, `addWorktreeAtomically`, wraps the disk preflight, `git worktree add`, the optional sparse checkout and the registry write; if any step throws it removes what was made — checkout, `prune`, then the branch (which cannot be deleted while a checkout holds it), each step tolerant — and rethrows. `createPreparedSessionWorktree` adds the setup pass and takes the tree back if setup throws. Setup stays best-effort per entry **except** `ENOSPC` / `EDQUOT`, which fail the tab: a "skipped: copy failed" line on a full disk is the first symptom of a tab that cannot work. Implementer worktrees (`createWorktree`) use the same function.
-3. **A disk floor before any checkout.** Free bytes on the volume holding `.marvin/worktrees` (`statfs`, `bavail × bsize`) below the floor refuses with the numbers and the knobs. Default **10 GB**; `MARVIN_WORKTREE_MIN_FREE_GB` (the user's own environment) wins over `"minFreeGb"` in `.marvin/worktree.json`, which wins over the default — a repository must not be able to override its owner. `0` disables it.
-4. **`sparseExclude` — lighter worktrees, opt-in per project.** `.marvin/worktree.json` gains `"sparseExclude": ["docs/reference-corpus"]`. The worktree is added with `--no-checkout`, then `git sparse-checkout set --no-cone -- '/*' '!/<dir>/'…`, then checked out. Non-cone because cone mode can only say what to *include*; the requirement is "everything except". Never auto-detected (Golden Rule 6). Files stay in git: commits keep the excluded paths (they are skip-worktree, not deleted), `mergeWorktree` runs in the main checkout, and a catch-up merge of a main that moved inside an excluded path leaves the tab clean — all asserted in tests. The model is told which directories are absent and where to read them (the main checkout), because without that a `ENOENT` reads as "the files are gone" and it recreates them somewhere git will not see them.
-5. **`sparseExclude` and `minFreeGb` are project-controlled input** and are validated where they are read (REVIEW.md "Project-controlled config"). An entry is accepted only if it is boringly a directory path: `/`-separated segments of `[A-Za-z0-9._@+ -]`, no empty segment, no `.` / `..` / `.git`, no segment with leading or trailing space, no leading `/`, ≤ 200 chars, ≤ 64 entries. Nothing that is glob, negation, comment, escape or option syntax can pass, and each pattern is anchored with a leading `/` so none parses as an option to `git`. A rejected entry is dropped: that can only make a checkout *larger*, never wider. `minFreeGb` must be a finite number in `[0, 1024]`.
+1. **There is no fallback to the shared checkout.** When the tree cannot be made, the first message is refused with 409: `code` is `worktree-failed`, `reason` says why, `hint` says to free disk space or to open a shared chat. Nothing is written about the tab before that: no session record and no transcript.
+2. **Making a tree is all or nothing.** The order is: free space, `git worktree add`, the files, the setup. When any step fails, the checkout, the entry in git and the new branch are removed again. A tree cut off by a crash is removed at the next sweep, with its commits kept, and only when no record and no tab claims it and the process that made it is gone.
+3. **A tree needs free disk space.** 10 GB by default; `minFreeGb` in `.marvin/worktree.json` (0 to 1024) or `MARVIN_WORKTREE_MIN_FREE_GB` changes it, and the environment wins. `0` switches the check off. A volume that cannot be measured passes. The refusal names both numbers and both settings.
+4. **A shared tab exists only by the user's choice.** The message says `shared`, or the project has no repository or no commit. When git does not answer in 3 seconds, the project counts as one with commits, so the tab is refused rather than shared.
+5. **A tab whose tree has disappeared does not move to the main checkout.** Its next turn is refused with 409 `worktree-missing`, and a wakeup writes the same error into the conversation. A turn runs only in a registered project or in one of its worktrees that git still lists.
+6. **The setup is in `.marvin/worktree.json`:**
 
-### Considered and not taken
+| Key | Meaning |
+|---|---|
+| `symlinkDirectories` | folders linked from the main checkout, such as `node_modules` |
+| `copyIgnored` | patterns of git-ignored files that are copied, such as `.env` |
+| `honorWorktreeInclude` | also use the patterns in `.worktreeinclude` (on by default) |
+| `env` | variables for the tab's programs ([ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md)) |
+| `sparseExclude` | folders left out of the checkout |
+| `minFreeGb` | rule 3 |
+| `deferredHeadings` | up to 32 more headings under which a brief lists work for later |
 
-- **Keep the fallback but make it loud.** A banner on a tab that is quietly editing the shared checkout is a warning *after* the damage, and the damage is to other tabs. Refusing costs one resend.
-- **Cone-mode sparse checkout.** Reliable, but cannot express "everything except"; the project would have to list every directory it *wants*, which is project knowledge to maintain.
-- **Auto-detect big directories to exclude.** A guess about what a tab needs; wrong in both directions. The user states it.
-- **A 1 GB default floor** (the advisor's suggestion: a checkout needs ~300 MB). The owner specified 10 GB, configurable; the incident was a *project* whose tabs are ~1 GB each with fifteen open. Lower it per machine or per project.
+7. **Without that file MARVIN writes one,** with `"detected": true`, for the user to edit. It links the git-ignored folders `node_modules`, `.venv`, `venv`, `.pnpm-store`, `vendor`, `.yarn/cache` and `.gradle`, at the top or up to two levels below, and copies `.env`, `.env.*`, `.envrc` and `*.local`. An existing file is not detected again. When git does not answer, nothing is written, the tab is told so, and the next tab tries again. Build output is never linked: two tabs would write into it.
+   - **The graph is never linked either,** also when `symlinkDirectories` names `graphify-out`: the graph wins over the file, the entry is left out and recorded with the reason. The tab gets its own copy ([ADR-0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md)). The floor of rule 3 holds for that copy too.
+8. **Setup does not overwrite and does not leave the tree.** Only git-ignored files are copied, at most 500 files and 50 MB together. A path that is absolute, contains `..` or passes through a link out of the tree is skipped. What was linked, copied and skipped is recorded, and the model is told. A single failed entry does not fail the tab; a full disk does.
+9. **`sparseExclude` takes plain folder names only:** at most 64, each at most 200 characters, with letters, digits, `.`, `_`, `@`, `+`, `-` and spaces. An entry that does not fit is dropped, so the checkout becomes larger, never wrong. It needs git 2.36; an older git is refused by name.
+10. **The file is hostile input,** like everything in a repository. It is read only when it is a regular file of at most 256 KB, and each value is checked where it is read.
+11. **An implementer's tree** is made in the same way, all or nothing and with the same disk check, but without this setup ([ADR-0081](./0081-implementer-subagents-on-isolated-worktrees.md)). A tab that the supervisor opens always gets a new worktree.
 
 ## Consequences
 
-- A full disk now surfaces as one clear refusal on the first message instead of fifteen tabs and a supervisor sharing a checkout nobody chose. The cost is that a new tab cannot start until space is freed — or the user opens a **shared-checkout** chat explicitly, which the hint says.
-- `git sparse-checkout` in a linked worktree turns on `extensions.worktreeConfig` in the repository's shared config (git ≥ 2.36 does this correctly — a per-worktree `core.sparseCheckout`, so the main checkout and other worktrees are unaffected; asserted by a clean main-checkout status). It is persistent and outlives the worktree; very old libgit2-based tools may refuse a repository that carries the extension. A repository that does not set `sparseExclude` is never touched. Git older than 2.36 with `sparseExclude` set refuses the tab by name rather than ignoring the setting.
-- APFS `bavail` can under-report purgeable space, so the floor is conservative on a nearly full Mac.
-- Sessions that *already* fell back (a meta carrying `treeFallback` before this change) stay shared; the header chip shows it and switches them.
-- Wakeups and recovery already refuse a missing worktree (`turn-orchestrator`, `session-recovery`); a wakeup record with **no** session meta still runs at its recorded cwd — the pre-0107 shape — and is unchanged here.
+- With a nearly full disk no new tab starts, although the shared checkout would still work. The user has to choose that.
+- A linked `node_modules` is one folder for all tabs. An install in one of them changes it for the others.
+- A tracked folder that was left out is missing for the tab's programs too. The model is told which ones.
+- Changes in `.marvin/worktree.json` count for the next tab. The variables count for the next turn.
 
-## Verification
+## Where it is enforced
 
-- `worktree-atomic.test.ts` — a shimmed `git` failing `worktree add` ("No space left on device") leaves no record, branch or directory and the main checkout clean; a failure after the add (the sparse step) rolls everything back; the floor refuses with both numbers; env > project > default; the implementer path is atomic too; sparse checkout leaves the directory out with a clean status; a commit in a sparse tab keeps the excluded paths in its tree and merges back untouched; a catch-up merge with main moving inside the excluded path stays clean; git < 2.36 is refused by name; the read boundary for `sparseExclude` (good and ~25 hostile entries) and `minFreeGb`.
-- `ServerRefusalText` — 970 Swift assertions.
-- Not exercised by an automated test: the chat route's 409 itself — the route imports the SDK runner, which needs packages (`zod`, `diff`) absent from the development environment where this was written. It is thirty lines that return before any write; reviewed by hand.
+- `rust/app/src/turn/chat.rs`: rules 1, 4 and 5; `rust/files/src/session_cwd.rs`: where a turn may run.
+- `rust/trees/src/worktrees.rs`: `create_session_worktree`, `create_worktree`, `min_free_bytes`, `assert_sparse_capable_git`, `recover_interrupted`.
+- `rust/base/src/disk.rs`: the disk floor, for a tree and for the graph in it.
+- `rust/trees/src/setup.rs`: `read_setup_config`, `read_or_detect_setup`, `prepare_setup`, `safe_sparse_path`.
+- Tests: `rust/trees/tests/atomic.rs`, `crash.rs`, `setup.rs`, `hostile.rs`, `pending.rs`.
+- `macos/MARVINLogic/ServerRefusalText.swift`: the text in the app.
+- The guide for users: `docs/guides/worktrees.md`.
 
-## Scope of Done
+## Alternatives not taken
 
-- [x] A tab that asks for a worktree and cannot get one is refused (409 `worktree-failed`) before any meta / transcript write; no shared fallback; `treeFallback` gone
-- [x] Disk floor, default 10 GB, env / project configurable, with tests
-- [x] `sparseExclude` validated at the read boundary and applied as a non-cone sparse checkout; commits and merges proven to work
-- [x] AGENTS.md, the worktrees guide, CHANGELOG and roadmap updated
-
-## Amendment — 2026-12-24: atomic does not mean blocking
-
-**Measured.** From 17 to 24 December every tab worktree froze the sidecar while
-it was made: 387 of 387 (368 first messages, 19 recuts), median 28.4 s for the
-first messages, longest 64.6 s, about 25 minutes a day during which no other tab
-streamed, answered or saved. On a scratch clone of that project (82,339 tracked
-files) all of it is git writing the checkout; the setup pass is three symlinks
-and two small files. Removing such a tree froze it for another 7–11 s, merging a
-branch from it for 2.4–3.8 s, and *Prepare MR* cuts a tree of its own.
-
-**What changes.** The slow git calls run as child processes the event loop does
-not wait for: `worktree add`, `sparse-checkout`, `checkout`, the setup pass's
-`ls-files`, and the reads in front of a merge. A checkout is removed by renaming
-it to `.marvin/worktrees/.trash-…`, letting git drop its entry, and leaving the
-files to a child `rm`; if git refuses, the directory goes back. Every guarantee
-above stands: floor, full rollback, `409 worktree-failed` before a meta or
-transcript line, no fallback.
-
-**What blocking used to hide.** "Nothing else runs meanwhile" was the lock.
-Each of these is a rule now, with a test:
-
-| Danger | Rule |
-|---|---|
-| Two tabs opened in the same moment | One creation at a time per project (`withKeyedLock`); the name is chosen, and the registry re-read and written, inside it |
-| A reconcile or sweep sees half a tree | Trees being made are announced in memory; readers do not adopt them, sweeps do not touch them |
-| The main checkout moves while git works | The base commit is read first and passed to `worktree add`, so the recorded base is the one the branch was cut from |
-| A second message, a Stop or a close for the same tab | One at a time per tab; each waits and then sees the live turn. Before, the second message would have started a second turn and evicted the first |
-| The client goes away | Nothing changes: the message is kept and the turn starts (ADR-0069) |
-| The process dies half-way | A marker, `.marvin/worktrees/.creating-<dir>.json`, is there before the tree and gone before the record. The next sweep (boot runs one) takes back a tree whose marker outlived its process, unless a session's meta claims it |
-| Setup fails | It runs before the record is written, so there is no record to take back |
-
-The marker sits in the user's repository, so nothing in it is believed except
-that a creation started: path and branch come from its file name, under
-`.marvin/worktrees/` and `marvin/` only, and commits no other ref holds are
-archived as in every other deletion.
-
-**Still synchronous, by decision.** `git merge` itself, with the bookkeeping it
-sets aside and puts back: another writer between those steps would lose a memory
-or backlog line. That part takes 0.6 s here, but **the project's own merge hooks run
-inside it**, and a project whose `pre-merge-commit` runs a test gate blocks the
-sidecar for as long as that takes. That needs its own decision.
-
-**Not changed.** A tab still waits for git before its first turn starts. This
-stops the others waiting with it.
+- Fall back to the shared checkout with a notice: nobody reads it in time.
+- Copy dependencies instead of linking them: minutes and gigabytes for each tab.

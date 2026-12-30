@@ -67,8 +67,8 @@ private enum GitConfirmSeverity: String {
     /// uncommitted edits in N files", etc.).
     let reason: String
     let severity: String
-    /// Optional list of paths affected — when non-empty, rendered
-    /// as a scrollable monospace block. Phase 3g only passes paths
+    /// Optional list of paths affected — when non-empty, each is
+    /// shown whole (`ExactAct`). Phase 3g only passes paths
     /// for stage / unstage / discard; commit-amend skips it.
     let paths: [String]
     /// The tree the act lands in, and the pane's own wording of it, when known.
@@ -76,6 +76,9 @@ private enum GitConfirmSeverity: String {
 
     let onConfirm: () -> Void
     let onCancel: () -> Void
+
+    /// The list was opened; set from outside only by the snapshot harness.
+    @State var isOpen = false
 
     private var sev: GitConfirmSeverity { GitConfirmSeverity(severity) }
 
@@ -103,7 +106,7 @@ private enum GitConfirmSeverity: String {
     }
 
     private var reasonBlock: some View {
-        Text(context?.text.map { "\(reason)\n\n\($0.message)" } ?? reason)
+        Text(ActText.visible(context?.text.map { "\(reason)\n\n\($0.message)" } ?? reason))
             .font(MarvinFont.body)
             .foregroundStyle(MarvinTheme.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
@@ -124,29 +127,20 @@ private enum GitConfirmSeverity: String {
             Text("Paths (\(paths.count))")
                 .font(MarvinFont.detail.weight(.semibold))
                 .foregroundStyle(MarvinTheme.textMuted)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(paths, id: \.self) { p in
-                        Text(p)
-                            .font(MarvinFont.code)
-                            .foregroundStyle(MarvinTheme.textMuted)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(MarvinSpace.m)
-            }
-            // As tall as the list, up to about six rows, then it scrolls.
-            .frame(height: min(CGFloat(paths.count) * 17 + 16, 120))
-            .background(
-                RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
-                    .fill(MarvinTheme.elevated)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
-                            .stroke(MarvinTheme.border, lineWidth: 1)
-                    )
-            )
+            ExactAct(parts: [files], isOpen: $isOpen, label: "The files", fill: MarvinTheme.elevated, cap: 300)
+        }
+    }
+
+    private var files: SupervisorActPart { GitConfirmPolicy.files(paths) }
+    /// A list that is cut holds the button back until it was opened.
+    private var locked: Bool { !isOpen && !paths.isEmpty && ActParts([files]).isCut }
+
+    @ViewBuilder private var confirmButton: some View {
+        if locked {
+            Button("Read All of It First…") { isOpen = true }
+                .help("You can say yes once all of it was on the screen.")
+        } else {
+            ConsentButton(context?.text?.confirmLabel ?? sev.actionLabel(for: actionVerb), for: [actionVerb] + paths) { onConfirm() }
         }
     }
 
@@ -168,13 +162,11 @@ private enum GitConfirmSeverity: String {
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     )
-                Button(context?.text?.confirmLabel ?? sev.actionLabel(for: actionVerb)) { onConfirm() }
-                    .tint(MarvinTheme.danger)
+                confirmButton.tint(MarvinTheme.danger)
             } else {
                 Button("Cancel") { onCancel() }
                     .keyboardShortcut(.cancelAction)
-                Button(context?.text?.confirmLabel ?? sev.actionLabel(for: actionVerb)) { onConfirm() }
-                    .keyboardShortcut(.defaultAction)
+                confirmButton.keyboardShortcut(.defaultAction)
             }
         }
     }

@@ -8,21 +8,25 @@ use marvin_files::notices::{
 };
 use marvin_followups::supervisor::acts::{HumanOnlyAct, classify_human_only_act};
 use marvin_followups::supervisor::ledger::digest_args;
-use marvin_sessions::secrets::contains_secret_shape;
+use marvin_sessions::secrets::{contains_secret_shape, redact_secrets};
 use marvin_turns::confirms::Rule;
 use serde_json::{Value, json};
 
+use super::mandated::Wanted;
 use super::{
     Confirmed, Outgoing, UNWRITTEN, Verbs, escalation_code, head, new_id, outcome_reply, put,
     text_arg, trimmed_arg,
 };
 use crate::facts::cold_tab_note;
-use crate::inbox::{Draft, build_raw_act};
+use crate::inbox::{Draft, build_raw_act, raw_act};
+use crate::mandate::Raw;
+use crate::ordinary::Tree;
+use crate::perform::Act;
 use crate::policy::{
     self, GroundRef, Outcome, evaluate_cancel, evaluate_confirm, evaluate_notice, evaluate_send,
     question_heuristic, rank,
 };
-use crate::util::str_of;
+use crate::util::{str_of, to_you};
 
 /// What a settled line carries besides the outcome.
 #[derive(Default)]
@@ -274,7 +278,7 @@ impl Verbs {
                 "send",
                 &json!({"marvinSessionId": tab, "message": message, "kind": kind}),
             );
-            draft.recommendation = json!({"actionId": "perform", "text": o.reason});
+            draft.recommendation = json!({"actionId": "perform", "text": to_you(&o.reason)});
             draft.act = json!({"type": "send", "sessionId": tab, "text": message, "kind": kind,
                 "grounds": o.grounds});
             draft
@@ -367,7 +371,7 @@ impl Verbs {
             let mut draft = card(None, "scope", o);
             draft.raw_act =
                 build_raw_act("post_notice", &json!({"text": cleaned, "ttlHours": hours}));
-            draft.recommendation = json!({"actionId": "perform", "text": o.reason});
+            draft.recommendation = json!({"actionId": "perform", "text": to_you(&o.reason)});
             draft.act = json!({"type": "notice", "text": cleaned, "ttlHours": ttl});
             draft
         };
@@ -544,7 +548,12 @@ impl Verbs {
             &pending.input,
             cwd,
             row["tree"]["mode"].as_str(),
+            pending.foreign,
         );
+        // A foreign server's tool is a card for the user, not a refusal; only
+        // the card of a touched turn is refused.
+        let touched = pending.rule == Some(Rule::SupervisorTouched);
+        let user_only = pending.user_only && (touched || !pending.foreign);
         // A path in a tree that is gone classifies as nothing: the user's.
         let gone = cwd.is_empty() || !Path::new(cwd).is_dir();
         let refs = GroundRef::list(args.get("grounds"));
@@ -554,7 +563,7 @@ impl Verbs {
                 delegation: delegation.as_deref(),
                 target_is_supervisor: false,
                 raised_by: pending.rule,
-                user_only: pending.user_only || gone,
+                user_only: user_only || gone,
                 act: act.as_ref(),
                 grounds: &refs,
                 ctx,
@@ -584,15 +593,45 @@ impl Verbs {
                 }
                 _ => {}
             }
-            draft.raw_act = build_raw_act(&pending.tool, &pending.input);
+            draft.raw_act = raw_act(&pending.tool, &pending.input, pending.foreign);
             draft.linked_confirm = json!({"sessionId": tab, "turnId": turn, "toolUseId": tool_use,
                 "raisingRule": pending.rule.map(Rule::as_str)});
-            let text = message.map_or_else(|| o.reason.clone(), str::to_string);
-            draft.recommendation = json!({"actionId": decision, "text": head(&text, 500)});
+            let text = message.map_or_else(|| to_you(&o.reason), str::to_string);
+            draft.recommendation =
+                json!({"actionId": decision, "text": head(&redact_secrets(&text), 500)});
             draft.act = json!({"type": "confirm", "turnId": turn, "toolUseId": tool_use});
             draft
         };
         if outcome.decision != "act" {
+            let mut lines = target.clone();
+            lines["argsDigest"] = digest.clone().into();
+            let done = self
+                .under_mandate(Wanted {
+                    verb: "confirm",
+                    tab: Some(&tab),
+                    raw: Raw::Card {
+                        rule: pending.rule,
+                        tool: &pending.tool,
+                        input: &pending.input,
+                        tree: Tree {
+                            cwd,
+                            mode: row["tree"]["mode"].as_str(),
+                        },
+                    },
+                    grounds: &outcome.grounds,
+                    shown: raw_act(&pending.tool, &pending.input, pending.foreign),
+                    act: Act::Confirm {
+                        turn: turn.clone(),
+                        tool_use: tool_use.clone(),
+                        allow,
+                        message: message.map(str::to_string),
+                    },
+                    extra: lines,
+                })
+                .await;
+            if let Some(reply) = done {
+                return reply;
+            }
             let draft = item(&outcome);
             return self.settle("confirm", &tab, &digest, &outcome, extra(None), Some(draft));
         }

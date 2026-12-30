@@ -8,13 +8,15 @@ use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use marvin_base::{fsx, js};
+use marvin_base::fsx;
+use marvin_turns::answer::Hand;
+use marvin_turns::pending::EXTERNAL;
 use serde_json::{Map, Value, json};
 
 use crate::Supervisor;
-use crate::util::{append_line, read_lines, str_of};
+use crate::util::{append_line, read_lines, str_of, too_long};
 
-pub const MAX_USER_MESSAGE_CHARS: usize = 4_000;
+pub const MAX_USER_MESSAGE_CHARS: usize = 16_000;
 pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 3_750_000;
 pub const KEEP_ATTACHMENTS_FOR_LAST: usize = 100;
@@ -191,6 +193,9 @@ fn read_message(m: &Value) -> Option<Value> {
     if !refs.is_empty() {
         out.insert("refs".into(), refs.into());
     }
+    if from == "user" && m["author"] == EXTERNAL {
+        out.insert("author".into(), EXTERNAL.into());
+    }
     if from == "user" {
         let attachments = read_attachments(&m["attachments"]);
         if !attachments.is_empty() {
@@ -247,9 +252,12 @@ impl Supervisor {
     }
 
     fn prune_attachments(&self, project: &str) {
-        let Some(dir) = self.dir(project).map(|d| d.join("attachments")) else {
+        let Some(own) = self.dir(project) else { return };
+        let dir = own.join("attachments");
+        // Read as no messages, every image would go.
+        if fsx::read_text(&own.join("messages.jsonl")).is_err() {
             return;
-        };
+        }
         let keep: Vec<String> = self
             .list_messages(project, Some(KEEP_ATTACHMENTS_FOR_LAST))
             .iter()
@@ -275,6 +283,21 @@ impl Supervisor {
         text: &str,
         images: &[Image],
     ) -> Result<Value, String> {
+        self.add_message_from(project, text, images, Hand::Unkeyed)
+    }
+
+    /// `from` stays "user", which is the side of the conversation; `author`
+    /// says when it was another program.
+    pub fn add_message_from(
+        &self,
+        project: &str,
+        text: &str,
+        images: &[Image],
+        hand: Hand,
+    ) -> Result<Value, String> {
+        if let Some(why) = too_long("the message", text, MAX_USER_MESSAGE_CHARS) {
+            return Err(why);
+        }
         let mut written: Vec<PathBuf> = Vec::new();
         let made = (|| {
             let mut attachments = Vec::new();
@@ -297,8 +320,11 @@ impl Supervisor {
                 "id": uuid::Uuid::new_v4().to_string(),
                 "at": self.now_iso(),
                 "from": "user",
-                "text": js::slice_to(text, MAX_USER_MESSAGE_CHARS),
+                "text": text,
             });
+            if hand == Hand::External {
+                message["author"] = EXTERNAL.into();
+            }
             if !attachments.is_empty() {
                 message["attachments"] = attachments.into();
             }
@@ -322,13 +348,16 @@ impl Supervisor {
         items: &[String],
         refs: &[Value],
     ) -> Result<Value, String> {
+        if let Some(why) = too_long("the reply", text, MAX_USER_MESSAGE_CHARS) {
+            return Err(why);
+        }
         let origin = wake.and_then(|(_, o)| read_origin(o));
         let refs = read_refs(&Value::from(refs.to_vec()));
         let mut message = json!({
             "id": uuid::Uuid::new_v4().to_string(),
             "at": self.now_iso(),
             "from": "supervisor",
-            "text": js::slice_to(text, MAX_USER_MESSAGE_CHARS),
+            "text": text,
         });
         if origin.as_ref().is_some_and(|o| o["kind"] == "follow") {
             message["kind"] = "report".into();

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::jobs::{Jobbed, alive, until};
 use marvin_followups::jobs::INTERRUPTED_JOB_REPORT_WINDOW_MS;
+use marvin_followups::machine::{Limits, Reading};
 use marvin_sessions::meta::{Seed, read_session_meta, update_session_meta, upsert_session_meta};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -56,6 +57,32 @@ async fn a_job_is_held_to_the_floor_of_the_shell() {
     assert!(j.ledger_ids().is_empty());
 }
 
+/// In the sandbox a job reads the skills folder of its turn, and no other in
+/// the data folder.
+#[tokio::test]
+async fn a_sandboxed_job_reads_the_skills_of_its_turn() {
+    let j = Jobbed::new();
+    std::fs::write(j.data.0.join("sandbox.json"), r#"{"enabled":true}"#).unwrap();
+    for name in ["core-skills", "core-skills-1a2b"] {
+        std::fs::create_dir_all(j.data.0.join(name)).unwrap();
+        std::fs::write(j.data.0.join(name).join("text"), format!("of {name}\n")).unwrap();
+    }
+    let work = tempfile::tempdir().unwrap();
+    j.start_with(
+        &format!(
+            "cat {0}/core-skills-1a2b/text; cat {0}/core-skills/text",
+            j.root
+        ),
+        "t",
+        json!({"cwd": work.path(), "skillsDir": format!("{}/core-skills-1a2b", j.root)}),
+    );
+    let rec = j.next_fire().await;
+    let prompt = rec.text("prompt").unwrap();
+    assert!(prompt.contains("of core-skills-1a2b"), "{prompt}");
+    assert!(prompt.contains("Operation not permitted"), "{prompt}");
+    assert!(!prompt.contains("of core-skills\n"), "{prompt}");
+}
+
 #[tokio::test]
 async fn a_long_output_keeps_head_and_tail_and_names_the_cut() {
     let j = Jobbed::new();
@@ -76,6 +103,18 @@ async fn success_steps_the_effort_down_and_failure_does_not() {
     let other = Jobbed::new();
     other.start_with("exit 2", "fail", ceiling);
     assert_eq!(other.next_fire().await.text("effort"), None);
+}
+
+/// Whose the turn was that started the job, for the turn that it starts.
+#[tokio::test]
+async fn a_jobs_turn_is_told_whose_the_first_one_was() {
+    let marks = json!({"supervisorTouched": "answer", "external": true, "fromTurn": "t1"});
+    let j = Jobbed::new();
+    j.start_with("true", "ok", marks.clone());
+    let record = j.next_fire().await;
+    for (key, value) in marks.as_object().unwrap() {
+        assert_eq!(record.0.get(key), Some(value), "{:?}", record.0);
+    }
 }
 
 #[tokio::test]
@@ -292,4 +331,52 @@ async fn a_ledger_with_a_null_row_is_left_alone_at_boot() {
     std::fs::write(j.ledger_file(), &text).unwrap();
     assert_eq!(j.jobs.recover_interrupted(), (0, 0));
     assert_eq!(std::fs::read_to_string(j.ledger_file()).unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_mac_at_its_limit_starts_no_job() {
+    let j = Jobbed::new();
+    let machine = &j.machine;
+    let limits = |v| machine.set_limits(&Limits::read(&v).unwrap()).unwrap();
+    machine.set_reader(|| {
+        Some(Reading {
+            free_memory_pct: 12.0,
+            swap_gb: 0.0,
+            free_disk_gb: 100.0,
+            load: 1.0,
+            cores: 8.0,
+        })
+    });
+    limits(json!({"minFreeMemoryPct": 20}));
+    let refused = j.jobs.start("true", "t", j.ctx(json!({}))).unwrap_err();
+    assert!(
+        refused.error.contains("12 % of the memory"),
+        "{}",
+        refused.error
+    );
+    assert!(j.ledger_ids().is_empty());
+    limits(json!({}));
+    j.start("true");
+    j.next_fire().await;
+}
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[tokio::test]
+async fn a_job_ledger_that_cannot_be_read_is_never_replaced() {
+    let j = Jobbed::new();
+    lost(&j, "lost-4", 10 * 60_000);
+    unreadable(&j.ledger_file(), || {
+        j.jobs.start("true", "t", j.ctx(json!({}))).unwrap();
+    });
 }

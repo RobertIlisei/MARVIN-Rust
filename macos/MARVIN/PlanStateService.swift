@@ -46,7 +46,7 @@ enum PlanStateService {
         guard let url = url(projectId: projectId, sessionId: sessionId) else { return nil }
         var req = URLRequest(url: url)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await UserKey.send(req),
               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode)
         else { return nil }
         struct Envelope: Codable { let state: PlanStateWire? }
@@ -63,6 +63,6 @@ enum PlanStateService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = body
-        _ = try? await URLSession.shared.data(for: req)
+        _ = try? await UserKey.send(req)
     }
 }

@@ -68,7 +68,10 @@ public struct SessionPosture: Codable, Equatable, Sendable {
 /// `model`, and because every field is optional: a sidecar a version ahead
 /// or behind must never make the whole row undecodable.
 public struct SessionPostureWire: Decodable, Equatable, Sendable {
+    /// What the tab's last turn ran with: in Plan the advisor's.
     public let model: String?
+    /// The tab's own, which `model` is outside Plan.
+    public let executorModel: String?
     public let advisorModel: String?
     public let personality: String?
     public let permissionStrategy: String?
@@ -76,16 +79,26 @@ public struct SessionPostureWire: Decodable, Equatable, Sendable {
     public let advisorThinkingMode: String?
     public let mode: String?
 
-    public init(model: String? = nil, advisorModel: String? = nil, personality: String? = nil,
+    public init(model: String? = nil, executorModel: String? = nil, advisorModel: String? = nil,
+                personality: String? = nil,
                 permissionStrategy: String? = nil, thinkingMode: String? = nil,
                 advisorThinkingMode: String? = nil, mode: String? = nil) {
         self.model = model
+        self.executorModel = executorModel
         self.advisorModel = advisorModel
         self.personality = personality
         self.permissionStrategy = permissionStrategy
         self.thinkingMode = thinkingMode
         self.advisorThinkingMode = advisorThinkingMode
         self.mode = mode
+    }
+
+    /// The model the tab runs on outside Plan, or nil when the record does not
+    /// say: in Plan `model` alone may be the advisor's.
+    public var ownModel: String? {
+        if let own = executorModel, !own.isEmpty { return own }
+        guard let model, !model.isEmpty else { return nil }
+        return mode == "plan" && model == advisorModel ? nil : model
     }
 
     /// Fill the gaps from `base` — the local defaults — so a partial record
@@ -99,7 +112,7 @@ public struct SessionPostureWire: Decodable, Equatable, Sendable {
         }
         return SessionPosture(
             personality: trimmed(personality) ?? base.personality,
-            executorModel: trimmed(model) ?? base.executorModel,
+            executorModel: ownModel ?? base.executorModel,
             advisorModel: trimmed(advisorModel),
             permissionStrategy: trimmed(permissionStrategy) ?? base.permissionStrategy,
             mode: trimmed(mode) ?? base.mode,

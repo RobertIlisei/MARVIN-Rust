@@ -21,6 +21,10 @@ use crate::{Store, broken, num, number, round, text, texts};
 pub const MAX_TRANSCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RUNS_KEPT: usize = 60;
 const DAY_MS: f64 = 86_400_000.0;
+/// ADR-0156 rule 7: a failure in a smaller share of the sessions in which it
+/// was possible is no regression. Two failures are always more than this in up
+/// to a hundred sessions, so only a long clock is judged differently.
+pub const REGRESSED_MIN_SHARE: f64 = 0.02;
 
 /// `Math.min` and `Math.max`: `NaN` wins.
 fn least(a: f64, b: f64) -> f64 {
@@ -338,6 +342,47 @@ pub(crate) fn entries(f: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(Map::values)
 }
 
+/// Session id to the time of its last occurrence.
+fn last_times(f: &Value) -> HashMap<String, f64> {
+    let sessions = f.get("sessions").and_then(Value::as_object);
+    sessions
+        .into_iter()
+        .flatten()
+        .map(|(id, e)| (id.clone(), crate::date_ms(e.get("lastAt"))))
+        .collect()
+}
+
+/// The failure's share of the later sessions in which it was possible: those
+/// with it or with its paired success; without a pair, all of them.
+fn share_of_chances(
+    f: &Value,
+    done_right: Option<&HashMap<String, f64>>,
+    accepted: f64,
+    sessions_after: f64,
+) -> f64 {
+    let failed: HashSet<String> = last_times(f)
+        .into_iter()
+        .filter(|(_, at)| *at > accepted)
+        .map(|(id, _)| id)
+        .collect();
+    let failures = failed.len() as f64;
+    let chances = match done_right {
+        None => most(sessions_after, failures),
+        Some(right) => {
+            let only_right = right
+                .iter()
+                .filter(|(id, at)| **at > accepted && !failed.contains(*id))
+                .count();
+            failures + only_right as f64
+        }
+    };
+    if chances > 0.0 {
+        failures / chances
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn remove(f: &mut Value, keys: &[&str]) {
     if let Some(map) = f.as_object_mut() {
         for key in keys {
@@ -516,10 +561,11 @@ impl Store {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let paired = texts::get().success_pair[&kind].as_str().map(|pair| {
+            let done_right = texts::get().success_pair[&kind].as_str().map(|pair| {
                 let name = format!("{pair}{}", id.get(kind.len()..).unwrap_or_default());
-                entries(&ledger["findings"][&name]).count() as f64
+                last_times(&ledger["findings"][&name])
             });
+            let paired = done_right.as_ref().map(|d| d.len() as f64);
             let Some(findings) = object(ledger, "findings") else {
                 break;
             };
@@ -672,6 +718,8 @@ impl Store {
                     // Regressed is a rate, not one hit. With no baseline the
                     // question is whether it would be proposed today.
                     let regressed = recurrence >= 2.0
+                        && share_of_chances(f, done_right.as_ref(), accepted, sessions_after)
+                            >= REGRESSED_MIN_SHARE
                         && match rate_before {
                             None => crossed,
                             Some(before) => before == 0.0 || rate_after >= before / 2.0,

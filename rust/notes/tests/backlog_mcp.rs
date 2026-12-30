@@ -28,6 +28,7 @@ fn harness() -> Harness {
         branch: None,
         project_id: None,
         tabs: None,
+        pulled: None,
     };
     Harness {
         p,

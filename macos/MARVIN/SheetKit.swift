@@ -5,6 +5,7 @@
 // disagreed. These are thin containers over native controls: buttons stay
 // native, default and cancel actions stay with the caller.
 
+import AppKit
 import SwiftUI
 
 /// A sheet's title block: an optional symbol, the title, one explanation.
@@ -82,7 +83,7 @@ extension MarvinSheetFooter where Leading == EmptyView {
     var body: some View {
         Text(text)
             .font(MarvinFont.detail.weight(.medium).monospacedDigit())
-            .foregroundStyle(tint)
+            .foregroundStyle(MarvinTheme.onWash(tint))
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, MarvinSpace.s)
@@ -96,6 +97,10 @@ extension View {
     func marvinSheet(width: CGFloat) -> some View {
         padding(MarvinSpace.sheet).frame(width: width, alignment: .leading)
     }
+
+    /// For a `TextEditor`: no empty grey track while the text fits. With "Show
+    /// scroll bars: Always", or a mouse, it draws one from the start.
+    func hidesIdleScroller() -> some View { background(IdleScrollerHider()) }
 
     /// The padding and width of a popover.
     func marvinPopover(width: CGFloat) -> some View {
@@ -114,6 +119,74 @@ extension View {
                 .strokeBorder(MarvinTheme.controlBorder.opacity(0.5), lineWidth: 0.5)
         )
     }
+}
+
+/// SwiftUI has no word for this: `.scrollIndicators(.never)` also takes the bar
+/// of a long text away. This view lies behind the editor and sets AppKit's own switch.
+private struct IdleScrollerHider: NSViewRepresentable {
+    final class Behind: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            reach()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        /// A turn later: the editor beside it is not in the window yet.
+        func reach() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let root = self.window?.contentView else { return }
+                let here = self.convert(NSPoint(x: self.bounds.midX, y: self.bounds.midY), to: nil)
+                Self.editors(in: root).first { $0.convert($0.bounds, to: nil).contains(here) }?.autohidesScrollers = true
+            }
+        }
+
+        private static func editors(in view: NSView) -> [NSScrollView] {
+            if let scroll = view as? NSScrollView, scroll.documentView is NSTextView { return [scroll] }
+            return view.subviews.flatMap(editors)
+        }
+    }
+
+    func makeNSView(context: Context) -> Behind { Behind() }
+    func updateNSView(_ view: Behind, context: Context) { view.reach() }
+}
+
+/// Gives the scroll view it lies in a bar that floats over the text, whatever
+/// the system setting says. A bar that takes room makes the lines break again.
+/// It has no size and never takes part in a layout: put it in the background of
+/// the content with a frame of zero.
+struct FloatingScrollBar: NSViewRepresentable {
+    final class Anchor: NSView {
+        private var heard: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let heard { NotificationCenter.default.removeObserver(heard) }
+            heard = nil
+            guard window != nil else { return }
+            reach()
+            // AppKit gives every scroll view the system's bar again after a change of the setting.
+            heard = NotificationCenter.default.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                DispatchQueue.main.async { self?.reach() }
+            }
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            reach()
+        }
+
+        func reach() {
+            guard let scroll = enclosingScrollView else { return }
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            FileViewerNSView.applyScrollerStyle(to: scroll, isDark: dark)
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) { view.reach() }
 }
 
 /// The search field at the top of a palette (Quick Open, symbols, tasks,

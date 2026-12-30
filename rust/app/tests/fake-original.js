@@ -49,7 +49,7 @@ http
         return setTimeout(() => process.exit(3), 50);
       }
       if (url.pathname === "/echo") {
-        res.writeHead(418, { "x-echo-method": req.method, "x-echo-header": req.headers["x-test"] ?? "", "set-cookie": ["a=1", "b=2"] });
+        res.writeHead(418, { "x-echo-method": req.method, "x-echo-header": req.headers["x-test"] ?? "", "x-echo-key": req.headers["x-marvin-user-key"] ?? "none", "set-cookie": ["a=1", "b=2"] });
         return res.end(body);
       }
       json(200, { ok: true });

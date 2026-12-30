@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
+use axum::http::uri::Authority;
 use axum::http::{Method, Request, Response, StatusCode, header, request};
 use axum::{Router, routing::any};
 use bytes::Bytes;
@@ -25,6 +26,7 @@ use crate::sessions;
 use crate::settings;
 use crate::turn::{self, TurnService};
 use crate::turns;
+use crate::user_key::{self, UserKey};
 
 /// Request bodies are read whole so the guard can see them; the original does
 /// the same before it looks at one.
@@ -212,12 +214,6 @@ pub const ROUTES: &[Route] = &[
         "/api/skills/enable",
         settings::enable_skills,
     ),
-    route(
-        "SKILLS_UPDATE",
-        Method::POST,
-        "/api/skills/update",
-        settings::update_skills,
-    ),
     route("PLUGINS", Method::GET, "/api/plugins", settings::plugins),
     route(
         "PLUGINS_SET",
@@ -232,10 +228,46 @@ pub const ROUTES: &[Route] = &[
         settings::install_plugin,
     ),
     route(
-        "PLUGINS_UPDATE",
+        "LIBRARY",
+        Method::GET,
+        "/api/library/updates",
+        settings::library_state,
+    ),
+    route(
+        "LIBRARY_CHECK",
         Method::POST,
-        "/api/plugins/update",
-        settings::update_plugins,
+        "/api/library/check",
+        settings::library_check,
+    ),
+    route(
+        "LIBRARY_PREVIEW",
+        Method::POST,
+        "/api/library/preview",
+        settings::library_preview,
+    ),
+    route(
+        "LIBRARY_APPLY",
+        Method::POST,
+        "/api/library/apply",
+        settings::library_apply,
+    ),
+    route(
+        "LIBRARY_BACK",
+        Method::POST,
+        "/api/library/back",
+        settings::library_back,
+    ),
+    route(
+        "LIBRARY_SOURCE",
+        Method::POST,
+        "/api/library/source",
+        settings::library_source,
+    ),
+    route(
+        "LIBRARY_PREFS",
+        Method::POST,
+        "/api/library/prefs",
+        settings::library_prefs,
     ),
     route(
         "GRAPH_QUERY",
@@ -519,6 +551,8 @@ pub enum Behind {
 pub struct App {
     pub config: Config,
     pub behind: Behind,
+    /// None: this engine cannot tell the user from another program.
+    user_key: Option<UserKey>,
     pub health: HealthState,
     /// Confirm tokens of the git routes.
     pub git_confirms: marvin_policy::git_write_confirm_registry::ConfirmRegistry,
@@ -551,7 +585,7 @@ impl App {
         }
     }
 
-    pub fn new(config: Config, behind: Behind) -> Self {
+    pub fn new(config: Config, behind: Behind, user_key: Option<UserKey>) -> Self {
         let off = ROUTES
             .iter()
             .map(|r| {
@@ -565,6 +599,9 @@ impl App {
             Behind::Rust(service) => service.engine.cost.clone(),
             Behind::Original(_) => Arc::default(),
         };
+        if let Behind::Rust(service) = &behind {
+            service.supervisor.set_keyed(user_key.is_some());
+        }
         Self {
             graph: match &behind {
                 Behind::Rust(service) => service.graph.clone(),
@@ -572,6 +609,7 @@ impl App {
             },
             config,
             behind,
+            user_key,
             health: HealthState::default(),
             git_confirms: Default::default(),
             fs_confirms: Default::default(),
@@ -696,18 +734,24 @@ pub fn json_response(status: StatusCode, value: &Value) -> Response<Body> {
     response
 }
 
-fn error(status: StatusCode, message: &str, code: &str) -> Response<Body> {
+pub(crate) fn error(status: StatusCode, message: &str, code: &str) -> Response<Body> {
     json_response(status, &json!({ "error": message, "code": code }))
 }
 
-/// Loopback peer and a loopback name, so a rebound domain cannot read it.
+/// Loopback peer and a loopback name. A page whose own name was made to lead to
+/// this machine is of one origin with the engine, so its browser would let it
+/// read every answer. The name it asks for is what tells it apart.
 fn is_local(peer: SocketAddr, parts: &request::Parts) -> bool {
     let host = parts
         .headers
         .get(header::HOST)
-        .and_then(|h| h.to_str().ok());
-    let name = host.map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name));
-    peer.ip().is_loopback() && matches!(name, Some("127.0.0.1" | "localhost" | "[::1]"))
+        .and_then(|h| h.to_str().ok()?.parse::<Authority>().ok());
+    peer.ip().is_loopback()
+        && host.is_some_and(|h| {
+            ["127.0.0.1", "localhost", "[::1]"]
+                .iter()
+                .any(|own| h.host().eq_ignore_ascii_case(own))
+        })
 }
 
 async fn handle(
@@ -715,17 +759,18 @@ async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request<Body>,
 ) -> Response<Body> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    let hand = user_key::take(app.user_key.as_ref(), &mut parts.headers);
+    parts.extensions.insert(hand);
+    if !is_local(peer, &parts) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Only from this machine",
+            "loopback-only",
+        );
+    }
     if parts.uri.path() == "/api/_rust/status" {
-        return if is_local(peer, &parts) {
-            json_response(StatusCode::OK, &app.status())
-        } else {
-            error(
-                StatusCode::FORBIDDEN,
-                "Only from this machine",
-                "loopback-only",
-            )
-        };
+        return json_response(StatusCode::OK, &app.status());
     }
     let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
         return error(
@@ -817,5 +862,10 @@ async fn handle(
         return response;
     }
 
+    if turns::is_the_users(&parts.method, parts.uri.path())
+        && let Err(why) = user_key::hand(&parts).own_if_keyed()
+    {
+        return error(StatusCode::FORBIDDEN, why, "user-only");
+    }
     app.forward(parts, body).await
 }

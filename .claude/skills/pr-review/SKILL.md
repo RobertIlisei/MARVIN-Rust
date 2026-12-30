@@ -212,7 +212,7 @@ by Garry Tan, under its MIT licence. The CRITICAL-class categories
 (SQL safety, race conditions, LLM trust, shell injection, enum
 completeness), the AUTO-FIX/ASK distinction, the confidence scale,
 and the "read outside the diff" rule for enum completeness are
-direct ports. Role-catalog framing ("you are the staff engineer")
+taken over directly. Role-catalog framing ("you are the staff engineer")
 and the subagent dispatch mechanics were stripped to honour MARVIN's
 single-assistant rule ([ADR-0001](../../../docs/decisions/0001-single-assistant.md)).
 The REVIEW.md integration is MARVIN-specific and follows the

@@ -1,15 +1,14 @@
-// LibrarySync — which project a list, a switch or an update belongs to
+// LibrarySync — which project a list or a switch belongs to
 // (Skills, Plugins).
 //
 // The panes talk to the server while the person goes on: another project opens,
-// another switch moves. Three rules keep an answer from doing harm, and they are
+// another switch moves. Two rules keep an answer from doing harm, and they are
 // here, not in the panes, so that tests can hold them:
 //
 //   - an answer counts only for the project it was asked for, while that project
 //     is open, and never over a newer answer;
 //   - switches are saved one after another, each from the state the one before it
-//     left, because a save sends the whole list of what is on;
-//   - a run of updates keeps the project it was started in to its end.
+//     left, because a save sends the whole list of what is on.
 
 import Foundation
 
@@ -118,54 +117,5 @@ public struct LibrarySync: Sendable {
     public static func elsewhere(_ project: String?, open: String?) -> String {
         guard let project, project != open else { return "" }
         return " in \((project as NSString).lastPathComponent)"
-    }
-}
-
-/// A run of updates, and the project it was started in. A skill that belongs to a
-/// project is updated in that one, whatever is open by then: another project may
-/// have one with the same name.
-public struct LibraryUpdateRun: Equatable, Sendable {
-    public let project: String?
-    public private(set) var updated = 0
-    public private(set) var failed = 0
-    /// How many went to `project` itself rather than to the shared folder.
-    private var inProject = 0
-
-    public init(project: String?) { self.project = project }
-
-    /// What to send for one skill; nil when it belongs to a project and none was open.
-    public func request(name: String, scope: String, url: String? = nil) -> [String: String]? {
-        var body = ["name": name, "scope": scope]
-        if let url, !url.isEmpty { body["url"] = url }
-        guard scope == "project-local" else { return body }
-        guard let project else { return nil }
-        body["workDir"] = project
-        return body
-    }
-
-    /// Where its result is kept. Two projects can each have a skill of that name.
-    public func key(name: String, scope: String) -> String { Self.key(name: name, scope: scope, project: project) }
-
-    public static func key(name: String, scope: String, project: String?) -> String {
-        scope == "project-local" ? "\(scope):\(project ?? ""):\(name)" : "\(scope):\(name)"
-    }
-
-    public mutating func record(worked: Bool, scope: String = "user-global") {
-        if worked { updated += 1 } else { failed += 1 }
-        if scope == "project-local" { inProject += 1 }
-    }
-
-    /// What to say at the end. It names the project if another one is open by now.
-    public func outcome(one: String, open: String?) -> (headline: String, detail: String?) {
-        var headline = failed == 0
-            ? "Updated \(updated) \(one)\(updated == 1 ? "" : "s")."
-            : "Updated \(updated), \(failed) could not be updated."
-        if inProject > 0, let project, project != open {
-            let total = updated + failed
-            let who = total == 1 ? "It belongs" : inProject == total ? "They belong"
-                : "\(inProject) of them \(inProject == 1 ? "belongs" : "belong")"
-            headline += " \(who) to \((project as NSString).lastPathComponent)."
-        }
-        return (headline, failed == 0 ? nil : "Each says why, under Could not be updated.")
     }
 }

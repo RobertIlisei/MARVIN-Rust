@@ -24,7 +24,8 @@ import MARVINLogic
     let graphCalls: Int
     let fileReadCalls: Int
 
-    @State private var estimate: ContextEstimate? = nil
+    /// The status bar's own copy, so both divide by the same window.
+    @Binding var estimate: ContextEstimate?
     @State private var loadFailed = false
 
     private var window: Int {

@@ -25,11 +25,14 @@ use marvin_runner::{AgentRunner, Parts as RunnerParts, Surroundings};
 use marvin_sessions::meta::{self, Seed};
 use marvin_settings::{Cache, Ctx, NoHttp, SystemKeychain};
 use marvin_supervisor::dispatch::{Host, Launch};
+use marvin_supervisor::inbox::{Draft, build_raw_act};
+use marvin_supervisor::perform::Hands;
 use marvin_supervisor::runtime::Runtime;
 use marvin_supervisor::verbs::live::Live;
 use marvin_supervisor::verbs::{Context, Verbs, WakeCount};
 use marvin_supervisor::{Loop, Supervisor};
 use marvin_trees::Trees;
+use marvin_turns::answer::Hand;
 use marvin_turns::engine::{Engine, Parts};
 use serde_json::{Value, json};
 
@@ -139,7 +142,8 @@ pub struct World {
     pub token: String,
     pub ahead: Arc<Ahead>,
     _runner: Arc<AgentRunner>,
-    _temp: tempfile::TempDir,
+    /// Not in a process that works on another one's folders.
+    _temp: Option<Arc<tempfile::TempDir>>,
 }
 
 impl Drop for World {
@@ -180,6 +184,16 @@ impl World {
             json!({"projects": [{"id": PROJECT, "name": "made up", "workDir": repo}]}).to_string(),
         )
         .unwrap();
+        let ground = Self::ground(&root, extra);
+        Self::open(ground, Some(Arc::new(temp)), Arc::default())
+    }
+
+    /// An engine over the folders of another process's world.
+    pub fn over(root: &Path) -> Self {
+        Self::open(Self::ground(root, &[]), None, Arc::default())
+    }
+
+    fn ground(root: &Path, extra: &[(&str, &str)]) -> Arc<Ground> {
         let text = |p: &str| root.join(p).display().to_string();
         let env: HashMap<String, String> = [
             ("PATH", std::env::var("PATH").unwrap()),
@@ -195,11 +209,25 @@ impl World {
         .map(|(k, v)| (k.to_string(), v))
         .chain(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())))
         .collect();
-        let ground = Arc::new(Ground {
-            root: root.clone(),
+        Arc::new(Ground {
+            root: root.to_path_buf(),
             env,
-        });
+        })
+    }
 
+    /// This engine goes, as when its process is killed, and another starts
+    /// over the same folders.
+    pub fn restarted(&self) -> Self {
+        self.runtime.stop();
+        for turn in self.engine.turns.live_in(PROJECT) {
+            self.engine.turns.cancel(&turn.session, "user");
+        }
+        Self::open(self.ground.clone(), self._temp.clone(), self.ahead.clone())
+    }
+
+    fn open(ground: Arc<Ground>, temp: Option<Arc<tempfile::TempDir>>, ahead: Arc<Ahead>) -> Self {
+        let root = ground.root.clone();
+        let text = |p: &str| root.join(p).display().to_string();
         let data = DataDir(root.join("data"));
         let locks = Locks::default();
         let glue = Arc::new(Glue::default());
@@ -209,7 +237,6 @@ impl World {
             glue.clone(),
             locks.clone(),
         );
-        let ahead = Arc::new(Ahead::default());
         let clock: Arc<dyn Clock> = ahead.clone();
         let followups = Followups::new(data.clone(), text("home"), clock, trees.clone());
         let _ = glue.0.set(Arc::downgrade(&followups));
@@ -293,6 +320,30 @@ impl World {
         self.runtime.snapshot(PROJECT)
     }
 
+    /// Every card of a new tab has these, whoever asked for the tab.
+    pub fn is_a_tab_card(&self, shown: &Value) {
+        let head = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(self.repo())
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let tree = json!({"baseRef": head(&["symbolic-ref", "--short", "HEAD"]),
+            "baseSha": head(&["rev-parse", "HEAD"]), "mode": "worktree"});
+        assert_eq!(shown["tree"], tree, "{shown}");
+        let posture = shown["posture"].as_object().unwrap();
+        let keys: Vec<&str> = posture.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["model", "modelLabel", "effort", "strategy", "mode"]);
+        assert!(posture.values().all(Value::is_string), "{shown}");
+        assert!(shown["wider"].is_array(), "{shown}");
+        let known = shown.get("notCompared").expect("whether it was compared");
+        assert!(known.is_null() || known.is_string(), "{shown}");
+        assert!(shown["delegation"].is_string(), "{shown}");
+        assert!(shown["requestedBy"]["kind"].is_string(), "{shown}");
+    }
+
     pub fn start_supervisor(&self, extra: Value) {
         let mut body = json!({"projectId": PROJECT, "action": "start"});
         for (k, v) in extra.as_object().unwrap() {
@@ -312,6 +363,14 @@ impl World {
     /// A tab of the shared checkout, as the chat route leaves one.
     pub fn tab(&self, id: &str, strategy: &str) {
         self.tab_with(id, strategy, &[]);
+    }
+
+    /// The user's first message of a tab, as the chat route records it.
+    pub fn begun(&self, id: &str) {
+        let line = json!({"type": "turn.user", "at": "2027-01-15T08:00:00.000Z",
+            "message": "Repair the counter"});
+        marvin_sessions::transcript::append_session_turn(&self.engine.data, PROJECT, id, &line)
+            .unwrap();
     }
 
     pub fn tab_with(&self, id: &str, strategy: &str, patch: &[(&str, Option<Value>)]) {
@@ -336,7 +395,7 @@ impl World {
 
     /// A turn of a tab, started as a scheduled one, left running.
     pub fn turn(&self, session: &str, message: &str) {
-        let record = json!({"id": format!("w-{session}"), "marvinSessionId": session,
+        let record = json!({"id": format!("w-{session}-{message}"), "marvinSessionId": session,
             "projectId": PROJECT, "cwd": self.repo(), "workDir": self.repo(),
             "model": "claude-opus-5-5", "advisorModel": null, "personality": "marvin",
             "permissionStrategy": "gated", "thinkingMode": "high",
@@ -363,6 +422,21 @@ impl World {
             .iter()
             .filter(|l| l["verb"] == verb && (code.is_empty() || l["reasonCode"] == code))
             .count()
+    }
+
+    /// The entries of the ledger's route.
+    pub fn log(&self) -> Vec<Value> {
+        let query = Query::of(Some(&format!("projectId={PROJECT}&limit=500")));
+        let reply = self.supervisor.ledger_get(Some(&self.token), &query);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        body["entries"].as_array().unwrap().clone()
+    }
+
+    /// Whom the route names for the lines of a verb.
+    pub fn actors(&self, verb: &str) -> Vec<Value> {
+        let mut log = self.log();
+        log.retain(|e| e["verb"] == verb);
+        log.iter().map(|e| e["actor"].clone()).collect()
     }
 
     pub fn dump(&self) -> String {
@@ -407,6 +481,47 @@ impl World {
         }
     }
 
+    /// The user's click on a card for a standing merge or for the queue's guard.
+    /// Not over the route, which starts the loops as well.
+    pub fn allow(&self, tool: &str, queue: Value) {
+        let kind = queue["kind"].as_str().unwrap().to_string();
+        let shown = if kind == "merge" {
+            &queue["proposal"]
+        } else {
+            &queue
+        };
+        let mut draft = Draft::new(None, "queue", json!({"code": "human-only"}), "shadow");
+        draft.raw_act = build_raw_act(tool, shown);
+        draft.act = json!({"type": "queue", "what": kind});
+        draft.queue = queue;
+        let item = self.supervisor.add_inbox_item(PROJECT, draft).unwrap();
+        let hands = Hands {
+            supervisor: self.supervisor.clone(),
+            project: PROJECT.into(),
+            work_dir: self.repo().display().to_string(),
+            token: Some(self.token.clone()),
+            hand: Hand::User,
+            under: None,
+        };
+        let id = item["id"].as_str().unwrap();
+        tokio::task::block_in_place(|| {
+            let edits = json!({});
+            let act = self
+                .supervisor
+                .act_on_item(PROJECT, id, "approve", &edits, &hands);
+            tokio::runtime::Handle::current().block_on(act)
+        })
+        .map_err(|f| f.error)
+        .unwrap();
+    }
+
+    pub fn guard(&self, command: &str) {
+        self.allow(
+            "propose_guard",
+            json!({"kind": "guard", "command": command}),
+        );
+    }
+
     pub async fn approve(&self, kind: &str) -> Value {
         let item = self
             .supervisor
@@ -420,11 +535,22 @@ impl World {
         let body = json!({"projectId": PROJECT, "id": item["id"], "actionId": action});
         let reply = self
             .supervisor
-            .inbox_post(Some(&self.token), body.to_string().as_bytes())
+            .inbox_post(Some(&self.token), Hand::User, body.to_string().as_bytes())
             .await;
         let said: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply.status, 200, "{said}\n{}", self.dump());
         said
+    }
+}
+
+/// Where a child process of a crash test dies.
+pub const DIE_AT: &str = "MARVIN_TEST_DIE_AT";
+
+pub fn die_at(step: &str) {
+    if std::env::var(DIE_AT).is_ok_and(|at| at == step) {
+        // Not `abort`, for which the system writes a report each time.
+        let me = nix::unistd::Pid::this();
+        nix::sys::signal::kill(me, nix::sys::signal::Signal::SIGKILL).unwrap();
     }
 }
 
@@ -438,6 +564,9 @@ impl marvin_trees::World for Glue {
             .and_then(std::sync::Weak::upgrade)
             .and_then(|f| f.engine())
             .is_some_and(|e| e.turns.get(session).is_some_and(|t| !t.ended()))
+    }
+    fn step(&self, name: &str) {
+        die_at(name);
     }
     fn job_running(&self, _: &str) -> Option<String> {
         None
@@ -487,7 +616,9 @@ pub fn answering_wake(covered: bool) -> Value {
         steps.push(supervise("s1", "answer", input, true));
     } else {
         for n in 0..3 {
-            steps.push(supervise(&format!("s{n}"), "answer", input.clone(), false));
+            let mut step = supervise(&format!("s{n}"), "answer", input.clone(), false);
+            step["mcp_server"] = json!({"name": "marvin-supervise", "source": "user"});
+            steps.push(step);
         }
     }
     steps.push(json!({"say": "Done."}));

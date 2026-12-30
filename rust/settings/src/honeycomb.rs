@@ -385,7 +385,6 @@ pub struct Probe {
     /// that accepted the key.
     pub found: Option<(String, Value)>,
     pub attempts: Vec<Value>,
-    pub last: Option<ProbeFail>,
 }
 
 /// `probeHoneycombKey`: the clusters in order.
@@ -393,7 +392,6 @@ pub fn probe(ctx: &Ctx, key: &Secret, candidates: &[&str]) -> Probe {
     let mut out = Probe {
         found: None,
         attempts: Vec::new(),
-        last: None,
     };
     for api_url in candidates.iter().filter(|u| is_valid_api_url(u)) {
         match probe_at(ctx, key, api_url) {
@@ -419,46 +417,10 @@ pub fn probe(ctx: &Ctx, key: &Secret, candidates: &[&str]) -> Probe {
                 ));
                 return out;
             }
-            Err(fail) => {
-                out.attempts.push(fail.attempt(api_url));
-                out.last = Some(fail);
-            }
+            Err(fail) => out.attempts.push(fail.attempt(api_url)),
         }
     }
     out
-}
-
-/// The result as the original's `HoneycombProbeResult`.
-pub fn probe_result(probe: &Probe) -> Value {
-    if let Some((api_url, payload)) = &probe.found {
-        return json!({
-            "ok": true,
-            "apiUrl": api_url,
-            "team": payload["team"],
-            "environment": payload["environment"],
-            "apiKeyAccess": payload["api_key_access"],
-        });
-    }
-    let all_unauthorized = probe.attempts.iter().all(|a| a["status"] == 401);
-    let last = probe.last.as_ref();
-    let kind = if all_unauthorized {
-        "unauthorized"
-    } else if last.is_some_and(|l| l.status.is_none()) {
-        "network-error"
-    } else {
-        "upstream-error"
-    };
-    let mut out = Map::new();
-    out.insert("ok".into(), false.into());
-    out.insert("error".into(), kind.into());
-    if let Some(status) = last.and_then(|l| l.status) {
-        out.insert("status".into(), status.into());
-    }
-    if let Some(detail) = last.map(|l| &l.detail).filter(|d| !d.is_empty()) {
-        out.insert("detail".into(), detail.clone().into());
-    }
-    out.insert("attempts".into(), probe.attempts.clone().into());
-    Value::Object(out)
 }
 
 /// The success body of the test route; `None` where the original throws.

@@ -365,6 +365,111 @@ async fn diff_of(reads: Reads<'_>, cwd: &str, parsed: &CommitCommand) -> Result<
     })
 }
 
+/// How git lists changes for `numstat`, whatever the repository's config says.
+const NUMSTAT: [&str; 5] = ["--numstat", "-z", "-M", "--no-ext-diff", "--no-relative"];
+
+/// The changes of a `--numstat -z` answer, of one commit or of many: for each
+/// file `added<tab>deleted<tab>name`, and a rename has its two names after it.
+fn numstat(out: &str) -> ShipDiff {
+    let mut files = Names::default();
+    let mut moved = Names::default();
+    let mut changed_lines: u64 = 0;
+    let mut all = fields(out);
+    while let Some(field) = all.next() {
+        let mut columns = field.splitn(3, '\t');
+        for _ in 0..2 {
+            let n = columns.next().map_or(0, leading_int);
+            changed_lines = changed_lines.saturating_add(n);
+        }
+        match columns.next().unwrap_or_default() {
+            "" => {
+                moved.add(all.next().unwrap_or_default());
+                files.add(all.next().unwrap_or_default());
+            }
+            name => files.add(name),
+        }
+    }
+    let mut moved_from = moved.list;
+    moved_from.retain(|f| !files.seen.contains(f));
+    ShipDiff {
+        files: files.list,
+        changed_lines,
+        moved_from,
+    }
+}
+
+/// What `tip` as a whole changes beside `target`.
+pub(crate) async fn beside(
+    reads: Reads<'_>,
+    dir: &str,
+    target: &str,
+    tip: &str,
+) -> Result<ShipDiff, Stop> {
+    let range = format!("{target}...{tip}");
+    let mut args = vec!["diff"];
+    args.extend(NUMSTAT);
+    args.extend([range.as_str(), "--"]);
+    Ok(numstat(&reads.git(dir, &args, 4000).await?))
+}
+
+/// What the commits up to `tip` bring that `seen` did not have. A commit that
+/// was only moved, as a rebase does, brings nothing, and neither does what the
+/// refs in `known` have. Of a merge only what was changed by hand counts.
+pub(crate) async fn since(
+    reads: Reads<'_>,
+    dir: &str,
+    seen: &str,
+    tip: &str,
+    known: &[String],
+) -> Result<ShipDiff, Stop> {
+    let parents = async |of: &str| {
+        let of = format!("{of}^{{commit}}");
+        reads
+            .git(dir, &["log", "-1", "--format=%P", &of, "--"], 4000)
+            .await
+    };
+    // The one before can be gone, or there was none: then everything is new.
+    let before = match seen {
+        "" => None,
+        seen => match parents(seen).await {
+            Ok(before) => Some(before),
+            Err(Stop::Git(Some(_))) => None,
+            Err(stop) => return Err(stop),
+        },
+    };
+    let mut args = vec!["-c", "log.showRoot=true"];
+    let range;
+    if before.is_some() && before == Some(parents(tip).await?) {
+        // The same commit, amended.
+        args.push("diff");
+        args.extend(NUMSTAT);
+        args.extend([seen, tip]);
+    } else {
+        range = match before {
+            Some(_) => format!("{seen}...{tip}"),
+            None => tip.to_string(),
+        };
+        args.push("log");
+        args.extend(NUMSTAT);
+        args.extend([
+            "--format=",
+            "--no-show-signature",
+            "--diff-merges=remerge",
+            "--ignore-missing",
+        ]);
+        if before.is_some() {
+            args.extend(["--cherry-pick", "--right-only"]);
+        }
+        args.push(&range);
+        if !known.is_empty() {
+            args.push("--not");
+            args.extend(known.iter().map(String::as_str));
+        }
+    }
+    args.push("--");
+    Ok(numstat(&reads.git(dir, &args, 4000).await?))
+}
+
 /// Runs of names that fit on one command line.
 fn batches<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'a [&'a str]> {
     let mut rest = names;

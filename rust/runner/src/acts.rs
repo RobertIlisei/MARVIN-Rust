@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use marvin_policy::mcp_words::mcp_tool_words;
 use marvin_policy::metered_ci::classify_metered_ci_risk;
 use marvin_policy::policy::{PLAYWRIGHT_SERVER_KEY, is_trusted_mcp_name};
 use marvin_policy::shared_tree::classify_shared_tree_risk;
@@ -163,16 +164,19 @@ fn shell_write_targets(command: &str) -> Vec<String> {
 }
 
 /// `boundary` is the ship-review gate's path list (P4). A command this reader
-/// cannot read is a human-only act.
+/// cannot read is a human-only act. `foreign`: the server of an MCP tool is not
+/// MARVIN's, whatever it is called.
 pub fn human_only_act(
     tool: &str,
     input: &Value,
     cwd: &str,
     own_worktree: bool,
+    foreign: bool,
     boundary: impl Fn(&str) -> Option<String>,
 ) -> Option<Act> {
     if tool.starts_with("mcp__") {
         return match tool {
+            _ if foreign => act(mcp_tool_words(tool, input, true)),
             "mcp__marvin-control__worktree_merge" => act("merge a worktree branch"),
             "mcp__marvin-control__worktree_remove" => act("remove a worktree"),
             _ if is_trusted_mcp_name(tool)
@@ -180,7 +184,7 @@ pub fn human_only_act(
             {
                 None
             }
-            _ => act(format!("{tool} (a server MARVIN did not register)")),
+            _ => act(mcp_tool_words(tool, input, true)),
         };
     }
     let text = |key: &str| input.get(key).filter(|v| !v.is_null());
