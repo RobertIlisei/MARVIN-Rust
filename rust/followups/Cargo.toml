@@ -26,7 +26,7 @@ regex = "1"
 # MIT OR Apache-2.0.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # MIT OR Apache-2.0. The ledger's argument digest.
-sha2 = "0.10"
+sha2 = "0.11"
 # MIT: timers, jobs' processes and their output.
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 # MIT OR Apache-2.0. Ids of wakeups, jobs and ledger entries.
