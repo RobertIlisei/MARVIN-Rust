@@ -705,7 +705,7 @@ dependencies = [
 name = "marvin-context"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "form_urlencoded",
  "marvin-base",
  "marvin-claude",
@@ -963,7 +963,7 @@ dependencies = [
 name = "marvin-supervisor"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "marvin-base",
  "marvin-claude",
  "marvin-files",

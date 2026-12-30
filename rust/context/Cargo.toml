@@ -24,7 +24,7 @@ marvin-practice = { path = "../practice" }
 # MIT/Apache-2.0: project tags, active skills, models.
 marvin-settings = { path = "../settings" }
 # MIT/Apache-2.0: the code navigation launcher's argument.
-base64 = "0.22"
+base64 = "0.23"
 # MIT/Apache-2.0: the original's regular expressions.
 regex = "1"
 # MIT/Apache-2.0: swapping two folders in one step.
@@ -39,7 +39,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "process", "io-util", "time", "macros"] }
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "test-util"] }
 

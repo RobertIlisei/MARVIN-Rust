@@ -32,7 +32,7 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync
 # MIT OR Apache-2.0. Ids.
 uuid = { version = "1", features = ["v4"] }
 # MIT OR Apache-2.0. An attached image.
-base64 = "0.22"
+base64 = "0.23"
 
 [dev-dependencies]
 marvin-practice-loop = { path = "../practice/loop" }
