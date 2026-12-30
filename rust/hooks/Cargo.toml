@@ -30,7 +30,7 @@ indexmap = "2"
 # MIT/Apache-2.0: the original's regular expressions.
 regex = "1"
 # MIT: the one pattern that needs lookahead.
-fancy-regex = "0.14"
+fancy-regex = "0.21"
 # MIT/Apache-2.0: JSON, keys in the order written.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # MIT: git children, their time limits and the cap of four.
