@@ -20,7 +20,7 @@ marvin-sessions = { path = "../sessions" }
 marvin-trees = { path = "../trees" }
 marvin-turns = { path = "../turns" }
 # MIT OR Apache-2.0. Signals to a job's process group.
-nix = { version = "0.31", features = ["fs", "signal", "user"] }
+nix = { version = "0.32", features = ["fs", "signal", "user"] }
 # MIT OR Apache-2.0. The original's regular expressions.
 regex = "1"
 # MIT OR Apache-2.0.

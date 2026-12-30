@@ -20,7 +20,7 @@ marvin-settings = { path = "../settings" }
 marvin-trees = { path = "../trees" }
 marvin-turns = { path = "../turns" }
 # MIT. Process groups, a live pid and free disk space.
-nix = { version = "0.31", features = ["fs", "signal"] }
+nix = { version = "0.32", features = ["fs", "signal"] }
 # MIT OR Apache-2.0. The original's regular expressions.
 regex = "1"
 # MIT OR Apache-2.0.

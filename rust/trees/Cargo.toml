@@ -13,7 +13,7 @@ marvin-notes = { path = "../notes" }
 marvin-policy = { path = "../policy" }
 marvin-sessions = { path = "../sessions" }
 # MIT OR Apache-2.0. Disk space, "is that process alive", file times.
-nix = { version = "0.31", features = ["fs", "signal", "user"] }
+nix = { version = "0.32", features = ["fs", "signal", "user"] }
 # MIT OR Apache-2.0. The original's regular expressions.
 regex = "1"
 # MIT OR Apache-2.0.
