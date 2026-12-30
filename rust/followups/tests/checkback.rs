@@ -33,6 +33,33 @@ fn flags_a_check_back_promise() {
     }
 }
 
+/// The tab waits for the user there; the user's answer is the next turn.
+#[test]
+fn a_promise_that_waits_for_the_users_word_is_none_to_come_back() {
+    for text in [
+        "The table is ready. I'll run the import just before this commit, when you say go.",
+        "I'll finish the second half once you have picked a colour.",
+        "I'll report back after you confirm the list.",
+        "Two files are left. When you say go, I'll check them in one step.",
+        "I'll continue with the labels as soon as you're happy with the first one.",
+        "I'll test the printer in the hall on your go-ahead.",
+    ] {
+        assert_eq!(detect(text), None, "{text}");
+    }
+    // Something else than the user's word is waited for as well, or a time is
+    // named.
+    for text in [
+        "I'll check back when the import completes, or when you say stop.",
+        "I'll check back in 10 minutes, or once you write.",
+        "I'll look again when your import completes.",
+    ] {
+        assert!(detect(text).is_some(), "{text}");
+    }
+    // The next sentence is judged for itself.
+    let both = "I'll run the import when you say go. I'll check back once the copy is done.";
+    assert_eq!(found(both).quote, "I'll check back once the copy is done.");
+}
+
 #[test]
 fn defaults_to_five_minutes_without_a_time() {
     assert_eq!(found("I'll check back once it's done.").delay_seconds, 300);

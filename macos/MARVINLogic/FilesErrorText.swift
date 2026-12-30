@@ -38,7 +38,7 @@ public enum FilesErrorText {
         "path-escapes-cwd": "This file is outside the project and cannot be shown.",
         "symlink-escapes-cwd": "This file is outside the project and cannot be shown.",
         "symlink-rejected": "This path is a symbolic link, which MARVIN does not follow.",
-        "not-found": "This file does not exist (any more).",
+        "not-found": "This file or folder does not exist (any more).",
         "is-directory": "This is a folder, not a file.",
         "cwd-not-registered": "This project is not registered with MARVIN, so its files cannot be shown.",
     ]

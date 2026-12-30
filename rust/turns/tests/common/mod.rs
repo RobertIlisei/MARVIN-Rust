@@ -131,6 +131,7 @@ impl Bench {
             project: PROJECT.into(),
             kind,
             by_supervisor,
+            external: false,
         })
     }
 

@@ -102,6 +102,12 @@ import SwiftUI
                 Button("Collapse All") { collapsedFiles = Set(grouped.map(\.file)) }
                 Button("Expand All") { collapsedFiles.removeAll() }
                 Divider()
+                if let root = bridge.projectWorkDir {
+                    Toggle("Use This Project's Own Programs", isOn: ownPrograms(root))
+                        .help("Lets checkers and language servers run programs that "
+                            + "came with this project. Turn it on only for a project you trust.")
+                    Divider()
+                }
                 ForEach(service.discovered) { runner in
                     Text("\(runner.toolchain.id) — \(relative(runner.directory))")
                 }
@@ -119,6 +125,17 @@ import SwiftUI
         .padding(.horizontal, 10)
         .padding(.vertical, 3)
         .background(MarvinTheme.background)
+    }
+
+    private func ownPrograms(_ root: String) -> Binding<Bool> {
+        Binding(
+            get: { ProjectPrograms.allowed(root) },
+            set: { on in
+                ProjectPrograms.setAllowed(on, for: root)
+                LSPService.shared.restart(root: root)
+                service.refresh(workDir: root)
+            }
+        )
     }
 
     private var runningLabel: String {

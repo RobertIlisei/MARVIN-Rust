@@ -99,7 +99,7 @@ async fn a_missing_program_gets_the_install_hint() {
     let gone = p.base().join("no-such-graphify").display().to_string();
     p.set("GRAPHIFY_BIN", &gone);
     let r = p
-        .call("graph_explain", serde_json::json!({"node": "x"}))
+        .call("graph_query", serde_json::json!({"question": "x"}))
         .await;
     assert!(r.text.contains("graphify CLI not found"), "{}", r.text);
 }
@@ -141,6 +141,8 @@ fn turns_the_skill_refresh_off_and_keeps_the_rest() {
     ];
     let out = graphify_env(&base, 8);
     assert_eq!(get(&out, "GRAPHIFY_NO_AUTO_REFRESH"), Some("1"));
+    assert_eq!(get(&out, "GRAPHIFY_BACKEND"), Some("none"));
+    assert_eq!(get(&out, "GRAPHIFY_NO_TIPS"), Some("1"));
     assert_eq!(
         (get(&out, "PATH"), get(&out, "HOME")),
         (Some("/bin"), Some("/h"))

@@ -9,7 +9,7 @@ mod common;
 use common::{Fake, PROJECT, World, card};
 use marvin_practice_loop::Store;
 use marvin_practice_loop::audit_supervisor::{Request, build_packet, candidates};
-use marvin_supervisor::inbox::Draft;
+use marvin_supervisor::inbox::{Draft, actions_for};
 use marvin_supervisor::perform::Perform;
 use marvin_supervisor::verbs::{Verbs, WakeCount};
 use serde_json::{Value, json};
@@ -196,6 +196,20 @@ async fn an_observe_tabs_confirm_is_a_card_in_a_message_wake_only() {
     let cards = w.supervisor.list_inbox(PROJECT);
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["escalatedBecause"]["code"], "delegation-observe");
+    // The supervisor reads the stored one; the page speaks to the user.
+    let label = cards[0]["escalatedBecause"]["label"].as_str().unwrap();
+    assert!(label.ends_with("the user decides"), "{label}");
+    let q = marvin_files::routes::Query::of(Some("projectId=proj&state=all"));
+    let page = w.supervisor.inbox_get(Some(&w.token), &q).body;
+    let page: Value = serde_json::from_slice(&page).unwrap();
+    let card = &page["items"][0];
+    for text in [
+        &card["escalatedBecause"]["label"],
+        &card["recommendation"]["text"],
+    ] {
+        let text = text.as_str().unwrap();
+        assert_eq!(text, "You set this tab to watch only");
+    }
     later(&w);
     let out = w
         .verbs()
@@ -210,6 +224,122 @@ async fn an_observe_tabs_confirm_is_a_card_in_a_message_wake_only() {
 }
 
 /// And 263's second half: an off tab is listed by title and level only.
+/// A card speaks to the user: no code of a rule and no number of a decision
+/// in its text. The codes stand in their own fields.
+#[tokio::test]
+async fn a_cards_words_hold_no_code_and_no_number() {
+    let yours = |why: &str| format!("This one is yours to answer: {why}");
+    let push = json!({"command": "git push origin main"});
+    let test = json!({"command": "npm test"});
+    let ask = |q: &str| json!({"questions": [{"question": q, "options": [{"label": "Yes"}, {"label": "No"}]}]});
+    for (tool, rule, input, said) in [
+        (
+            "Bash",
+            "supervisor-touched",
+            &test,
+            yours("the supervisor started this turn or wrote into it"),
+        ),
+        (
+            "Bash",
+            "shared-tree",
+            &test,
+            yours("it changes files that another tab works with"),
+        ),
+        ("Bash", "metered-ci", &test, yours("it spends CI minutes")),
+        (
+            "Bash",
+            "lane",
+            &test,
+            yours("it writes outside the folders of this tab"),
+        ),
+        (
+            "Bash",
+            "session-worktree",
+            &test,
+            yours("it reaches outside this tab's own copy"),
+        ),
+        ("Bash", "discard", &test, yours("it throws work away")),
+        (
+            "Bash",
+            "worktree-merge",
+            &test,
+            yours("it merges work that this tab did not write"),
+        ),
+        (
+            "Bash",
+            "unknown-tool",
+            &test,
+            yours("MARVIN does not know this tool"),
+        ),
+        (
+            "Bash",
+            "gated",
+            &push,
+            "This one is yours to decide: git push".into(),
+        ),
+        (
+            "AskUserQuestion",
+            "ask-user-question",
+            &ask("Should I push the branch?"),
+            "The question names something that only you decide (\"push\")".into(),
+        ),
+    ] {
+        let w = world();
+        scene(&w, &[("tab-conf", "tu", card(tool, rule, input.clone()))]);
+        let (verbs, id) = message_wake(&w, "Answer the tab for me", "wake-1");
+        let grounds = json!([{"kind": "message", "ref": format!("{id}#Answer the tab")}]);
+        let mut args =
+            json!({"marvinSessionId": "tab-conf", "toolUseId": "tu", "grounds": grounds});
+        let verb = if tool == "AskUserQuestion" {
+            args["answers"] = json!({"Should I push the branch?": "Yes"});
+            "answer"
+        } else {
+            args["decision"] = "allow".into();
+            "confirm"
+        };
+        let reply = verbs.call(verb, &args).await;
+        let q = marvin_files::routes::Query::of(Some("projectId=proj&state=all"));
+        let page = w.supervisor.inbox_get(Some(&w.token), &q).body;
+        let page: Value = serde_json::from_slice(&page).unwrap();
+        let shown = &page["items"][0];
+        assert_eq!(shown["recommendation"]["text"], said, "{rule}: {reply}");
+        assert_eq!(shown["escalatedBecause"]["label"], said, "{rule}");
+        if verb == "confirm" {
+            assert_eq!(shown["escalatedBecause"]["code"], "human-only");
+            assert_eq!(shown["linkedConfirm"]["raisingRule"], rule);
+        }
+    }
+}
+
+/// A server that borrowed one of MARVIN's names does not speak as MARVIN.
+#[tokio::test]
+async fn a_card_names_an_own_tool_plainly_and_a_borrowed_name_as_foreign() {
+    let tool = "mcp__marvin-control__worktree_merge";
+    for (foreign, said) in [
+        (false, "Merge the worktree retry-backoff".to_string()),
+        (true, format!("{tool} (a server MARVIN did not register)")),
+    ] {
+        let w = world();
+        let mut merge = card(tool, "worktree-merge", json!({"slug": "retry-backoff"}));
+        merge["foreign"] = foreign.into();
+        scene(&w, &[("tab-conf", "tu", merge)]);
+        let (verbs, id) = message_wake(&w, "Answer the tab for me", "wake-1");
+        let grounds = json!([{"kind": "message", "ref": format!("{id}#Answer the tab")}]);
+        let args = json!({"marvinSessionId": "tab-conf", "toolUseId": "tu", "decision": "allow",
+            "grounds": grounds});
+        let reply = verbs.call("confirm", &args).await;
+        let cards = w.supervisor.list_inbox(PROJECT);
+        assert_eq!(cards.len(), 1, "{reply}");
+        assert_eq!(cards[0]["rawAct"]["summary"], said);
+        assert_eq!(cards[0]["rawAct"]["notShown"].is_null(), !foreign);
+        let allow = &actions_for(&cards[0])[0];
+        assert_eq!(
+            (&allow["id"], &allow["requiresExpanded"]),
+            (&json!("allow"), &json!(foreign))
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_off_tab_is_listed_by_title_and_level_only() {
     let w = world();
@@ -341,4 +471,30 @@ async fn a_chat_act_without_a_settled_card_is_a_consent_lead() {
     assert_eq!(leads.len(), 1);
     assert!(leads[0].why.contains("worktrees.merge"), "{}", leads[0].why);
     assert!(!leads[0].why.contains("close_session"), "{}", leads[0].why);
+}
+
+/// What leaves the machine is marked, also by the other ways to do it.
+#[test]
+fn a_command_that_goes_to_a_forge_is_outward() {
+    use marvin_supervisor::inbox::build_raw_act;
+    let outward =
+        |command: &str| build_raw_act("Bash", &json!({"command": command}))["outward"] == true;
+    for command in [
+        "git push origin main",
+        "git send-pack ssh://host.invalid/a.git main",
+        "git -C sub send-pack origin main",
+        "gh api repos/a/b/pulls -f title=x -f head=y",
+        "glab  api --method POST projects/1/merge_requests",
+        "cd sub && gh api graphql -f query=x",
+    ] {
+        assert!(outward(command), "{command}");
+    }
+    for command in [
+        "git status",
+        "grep -rn 'send-pack' docs",
+        "ls high/api",
+        "npm run api",
+    ] {
+        assert!(!outward(command), "{command}");
+    }
 }

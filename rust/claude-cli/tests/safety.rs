@@ -1,6 +1,6 @@
 //! What the real program did when something failed, as recorded. A renewed
 //! recording that breaks one of these changes what the engine may rely on
-//! (research/claude-protocol.md, section 4a).
+//! (PROTOCOL.md, section 4a).
 
 use std::path::Path;
 

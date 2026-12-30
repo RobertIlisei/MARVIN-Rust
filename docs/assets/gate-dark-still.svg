@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 252" role="img" aria-labelledby="t d">
+<title id="t">Three tool calls at the gate</title>
+<desc id="d">Reading a file runs. Editing a file waits until you allow it. A force push is refused.</desc>
+<style>
+  text { font: 14px -apple-system, "SF Pro Text", "Segoe UI", Helvetica, Arial, sans-serif; fill: #D4D4D4 }
+  .code { font: 14px ui-monospace, "SF Mono", Menlo, Consolas, monospace }
+  .quiet { fill: #ABABAB } .ok { fill: #6BD18F } .ask { fill: #F0A94E } .no { fill: #FF8D80 }
+  .end { text-anchor: end } .mid { text-anchor: middle }
+</style>
+<g class="a1">
+  <text class="quiet" x="2" y="28">Permissions: asks first</text>
+  <text class="mid" x="380" y="28">Gate</text>
+  <text class="quiet end" x="758" y="28">Your project</text>
+  <path d="M380 38v10" stroke="#737373" stroke-width="2"/>
+  <path d="M380 98v18" stroke="#737373" stroke-width="2"/>
+  <path d="M380 166v18" stroke="#737373" stroke-width="2"/>
+  <path d="M380 234v10" stroke="#737373" stroke-width="2"/>
+  <rect x="2" y="48" width="300" height="50" rx="5" fill="none" stroke="#2B2B2B"/>
+  <rect x="2" y="116" width="300" height="50" rx="5" fill="none" stroke="#2B2B2B"/>
+  <rect x="2" y="184" width="300" height="50" rx="5" fill="none" stroke="#2B2B2B"/>
+  <path class="a2" opacity="0" d="M380 48v50" stroke="#737373" stroke-width="2"/>
+  <g class="a3" transform="translate(456 0)">
+  <rect x="2" y="48" width="300" height="50" rx="5" fill="#262626" stroke="#737373"/>
+  <text class="code" x="16" y="69">Read UsageLedger.swift</text>
+  <text class="quiet a4" opacity="0" x="16" y="88">only reads</text>
+  <text class="ok a5" x="16" y="88">runs</text>
+  </g>
+  <path class="a6" opacity="0" d="M380 116v50" stroke="#737373" stroke-width="2"/>
+  <g class="a7" transform="translate(456 0)">
+  <rect x="2" y="116" width="300" height="50" rx="5" fill="#262626" stroke="#737373"/>
+  <text class="code" x="16" y="137">Edit UsageLedger.swift</text>
+  <text class="quiet a8" opacity="0" x="16" y="156">changes a file</text>
+  <text class="ask a9" opacity="0" x="16" y="156">asks you</text>
+  <text class="ok a10" x="16" y="156">you allowed it, so it runs</text>
+  </g>
+  <g class="a11" opacity="0">
+  <text x="458" y="146">Allow this edit?</text>
+  <rect x="608" y="126" width="64" height="30" rx="5" fill="none" stroke="#737373"/>
+  <text class="mid" x="640" y="146">Deny</text>
+  <rect x="682" y="126" width="64" height="30" rx="5" fill="none" stroke="#6BD18F"/>
+  <rect class="a12" x="682" y="126" width="64" height="30" rx="5" fill="#6BD18F"/>
+  <text class="mid ok" x="714" y="146">Allow</text>
+  </g>
+  <path class="a13" d="M380 184v50" stroke="#FF8D80" stroke-width="4"/>
+  <g class="a14" transform="translate(66 0)">
+  <rect x="2" y="184" width="300" height="50" rx="5" fill="#262626" stroke="#737373"/>
+  <text class="code" x="16" y="205">git push --force</text>
+  <text class="quiet a15" opacity="0" x="16" y="224">rewrites shared history</text>
+  <text class="no a16" x="16" y="224">refused, with the reason</text>
+  </g>
+</g>
+</svg>

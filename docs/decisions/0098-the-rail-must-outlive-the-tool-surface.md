@@ -1,137 +1,33 @@
-# ADR-0098 — The graphify-first rail must outlive the tool surface
+# ADR-0098 — A rule about searching covers the shell, and an agent's tools are checked by name
 
-- **Status:** Accepted
-- **Date:** 2026-08-30
-- **Related:** [ADR-0097](./0097-verify-against-what-runs.md) (the CLI upgrade that exposed this), [ADR-0060](./0060-graph-drift-nudge-rearm-graphify-first.md) + [ADR-0083](./0083-graph-drift-rail-rearms-and-escalates.md) (the rail being repaired), [ADR-0079](./0079-subagent-tool-rename-and-rails.md) (the same class, first time), Golden Rule 7
+**Status:** Accepted · **Date:** 2026-08-30
 
 ## Context
 
-ADR-0097 moved MARVIN from CLI **2.1.113** to **2.1.251**. That fixed the
-plan-usage bars. It also, silently, removed two tools.
-
-Probing both bundled CLIs directly — no MARVIN configuration involved:
-
-```
-CLI 2.1.113 → Grep: True   Glob: True
-CLI 2.1.251 → Grep: False  Glob: False
-```
-
-`Grep` and `Glob` are **gone from the main agent's tool surface**, not
-deferred: `ToolSearch` answered `select:Grep,Glob` with *"No matching
-deferred tools found"*, twice in one session. MARVIN's own config is
-innocent — `disallowedTools` carries only `ScheduleWakeup`.
-
-The visible symptom was mild. MARVIN told the user:
-
-> *"I couldn't load a grep tool in this session (only Read + graph tools
-> available), so question 4 is answered methodologically rather than with a
-> fresh sweep."*
-
-Honest, and a downgraded answer.
-
-**The invisible symptom is the reason for this ADR.** Golden Rule 7's
-mechanical enforcement — `checkGraphifyFirst`, `checkGraphDrift`,
-`checkGraphDriftDeny`, and the drift tally — keyed on `Read`, `Grep`, and
-`Glob`. There was no `Bash` branch, deliberately: `Bash` is mostly
-implementation, and the rails were written to never interrupt work. With
-`Grep`/`Glob` gone, **searching moves to `Bash`, where the rail cannot see
-it**. Measured across every session in the four hours after the upgrade:
-
-| | |
-|---|---|
-| Bash calls | 18 |
-| …search-shaped (`rg`/`grep`/`find`) | **15 (83 %)** |
-| `graph_*` calls in the same window | **2** |
-
-That is "grep and pray" — the exact failure Golden Rule 7 exists to
-eliminate — routing around the mechanism built to stop it. The rule did not
-change, the rule's enforcement quietly stopped applying, and nothing said so.
-
-This is ADR-0079's lesson a second time. There, five guards matched the
-literal `"Task"` and went dead when the tool was renamed `Agent`. Here, four
-guards match the literal `"Grep"`/`"Glob"` and went dead when the tools were
-removed. **A rail keyed on tool names is only as durable as the vendor's tool
-names**, and the tool surface is not ours.
+The rules that ask for the knowledge graph first look at search calls. Whether a session has `Grep` and `Glob`, or searches with `rg` and `find` through `Bash`, depends on the version of the `claude` program and its settings. If the rules only know the search tools, they stop working when the tools go away, without an error. In the same way, an agent definition that names a tool that is not there gives an agent that cannot search.
 
 ## Decision
 
-**1. A search-shaped `Bash` call is a structural search.** `bashSearchTarget`
-classifies it, and the tally, the head-of-turn deny, the drift nudge and the
-drift deny all treat it exactly as they treated `Grep`.
-
-**2. The classifier is conservative, because the false positive is worse than
-the bug.** Denying a test run would be a far greater harm than a missed
-search. Two rules do the work:
-
-- **A search binary must lead its list segment's FIRST pipeline stage.**
-  Splitting is on `&&`, `||`, `;` and newline — never on `|`. The pipe *is*
-  the distinction: `rg "x" src | head` searches the tree, while
-  `make smoke 2>&1 | grep FAIL` filters command output. A leading `cd` and
-  env assignments are skipped, since that is the shape MARVIN actually writes.
-- **The search root must resolve inside `cwd`**, matching what the `Grep`
-  branch already required.
-
-  The first version split on `|` as well, which made a filter
-  indistinguishable from a search — `cat foo | rg x` classified as a search.
-  A test written specifically for that case caught it before it shipped, and
-  is kept.
-
-**3. One predicate, not four copies.** `isStructuralSearch(ctx, toolName,
-toolInput)` is the single place that answers "is this the act Golden Rule 7
-governs", used by both drift rails. The next tool-surface change lands in one
-function instead of four.
-
-**4. Tell the model the truth.** `personality.ts` and the scout brief in
-`sdk-runner.ts` said *"Grep and Glob are second-line tools"* — naming tools
-that do not exist, which is how the session burned two `ToolSearch` calls
-before giving up. They now say this CLI has no `Grep`/`Glob`, that
-`ToolSearch` cannot recover them, that search is a `Bash` call, and that the
-rail denies it exactly as it denied `Grep`.
-
-`policy.ts` keeps its `Grep`/`Glob` entries. They are inert today and correct
-again the moment upstream restores the tools.
+1. **A shell search is a search.** A `Bash` command that searches or reads source files in the project counts like `Grep` or `Read` in the graph rules: graph first, the reminder after 7 new files, and the refusal after 25 ([ADR-0060](./0060-graph-drift-nudge-rearm-graphify-first.md), [ADR-0083](./0083-graph-drift-rail-rearms-and-escalates.md), [ADR-0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md)).
+   - Search programs: `rg`, `ripgrep`, `grep`, `egrep`, `fgrep`, `ack`, `ag`, `find`, `fd`. Reading programs: `cat`, `nl`, `less`, `more`, `bat`, `head`, `tail`, `sed`, `awk`.
+2. **It is careful about what it counts.** Only the first command of a pipe counts, so filtering another program's output is free. A target outside the project, an excluded folder and a file that is not source do not count.
+3. **`Grep` and `Glob` stay in the rules and in the gate.** They are read-only tools and may come back at any time.
+4. **An agent that must search names its search tools.** The scout and the advisor list `Grep` and `Glob`; a subagent gets them only when its own list has them.
+5. **The names are tested.** A test compares the gate's tables with the list of tools of the `claude` program, so that every built-in tool is classified. Another test checks the tools of each registered agent.
 
 ## Consequences
 
-- Golden Rule 7 is enforced again on the route searches actually take.
-- The drift budget counts `Bash` searches, so the ADR-0083 escalation ladder
-  measures reality rather than a tool nobody can call.
-- **A test run can never be denied by this rail** — pinned by the negative
-  cases, which are the assertions that matter most here.
-- The standing lesson, third time (ADR-0079, ADR-0097, here): **verify against
-  the surface that decides, and re-verify it after any upgrade.** A CLI bump
-  is not a neutral act; it can add tools, rename them, or take them away, and
-  every guard keyed on a literal name is a guard that can go quiet.
+- The graph rules do not depend on how a session searches.
+- The reader of commands is a text rule. A search inside a script, or through an interpreter, is not counted.
+- The list of built-in tools in the test is a copy. It has to be renewed with each new version of the `claude` program.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `bashSearchTarget` classifies search-shaped Bash, rooted in `cwd`
-- [x] Wired into the tally, `checkGraphifyFirst`, `checkGraphDrift`,
-      `checkGraphDriftDeny` via one `isStructuralSearch` predicate
-- [x] Filters (`… | grep`), out-of-tree searches, and ordinary work Bash are
-      NOT denied — pinned by assertion
-- [x] Prompt text corrected in `personality.ts` + the scout brief
-- [x] 9 new assertions; 1018 vitest, typecheck clean
-- [ ] Not in scope: restoring a first-class search tool (e.g. registering an
-      MCP `grep`). `Bash` + `rg` works and the rail now covers it; a new tool
-      is a bigger change than this repair.
+- `rust/hooks/src/bash_search.rs`: `classify_bash_source_access`. `rust/hooks/src/design.rs`: `is_structural_search`, `check_graphify_first`, `check_graph_drift`, `check_graph_drift_deny`. Tests: `rust/hooks/tests/bash.rs`, `rust/hooks/tests/design.rs`.
+- `rust/runner/src/agents.json`. Test: `the_scout_and_the_advisor_can_search` in `rust/runner/tests/originals.rs`.
+- `rust/policy/tests/constants.rs`: `every_builtin_the_sdk_ships_is_classified`.
 
-## Addendum — 2026-12-28: scouts and advisors had no search at all
+## Alternatives not taken
 
-A scout or advisor was left with `Read`, the graph and `ToolSearch`: its
-definition refused `Bash`, the scout brief told it to search with `Bash`, and it
-had no `Grep` / `Glob`. Measured on the bundled 2.1.354, with a local scripted
-API in place of the model:
-
-- A subagent with no `tools` list inherits the main session's surface. With
-  `Bash` in it, that has no `Grep` / `Glob`.
-- A definition that **names** them in `tools` gets them, and the main session's
-  tools stay as they were. A query with no `Bash` of its own (the supervisor)
-  or with a `tools` list (the auditor) already has them.
-- The inherited surface also gave scouts and advisors `WebSearch`,
-  `SendMessage` and `Agent` through `ToolSearch`, stopped only by the gate.
-
-**Decision.** `scout` and `advisor` are given a list (`readerTools`): `Read`,
-`Grep`, `Glob`, `LSP`, `Skill`, `ToolSearch` and the turn's MCP servers except
-`marvin-control`. `Bash` stays refused. The gate is unchanged and still denies
-every mutation from a subagent; graphify-first counts their searches as before.
+- **Force the search tools on in every session:** the rules would still depend on one setting.
+- **Refuse shell searches:** they are often the right tool, once the graph was asked.

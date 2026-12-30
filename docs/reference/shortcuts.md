@@ -92,8 +92,9 @@ Confirm cards and question sheets use `⌘↩` for the main action, and `Esc` to
 | Keys | Action |
 |---|---|
 | `⌃⌥⌘S` | Show the Supervisor workspace |
+| `⌃⌥⌘.` | Stop everything |
 | `⌃⌥⌘P` | Pause / resume |
-| `⌃⌥⌘K` | Kill |
+| `⌃⌥⌘K` | Kill this wake |
 | `⌥⌘J` | Go to the next escalation |
 
 ## Lists and panes (when focused)

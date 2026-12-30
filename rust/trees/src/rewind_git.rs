@@ -349,6 +349,7 @@ impl Trees {
             &[],
         )
         .await?;
+        let foreign = self.under_a_foreign_filter(root, &listed, until).await?;
         let mut seen = HashSet::new();
         let (mut take, mut gone, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
         let mut total = 0;
@@ -357,7 +358,7 @@ impl Trees {
             if rel.ends_with('/') || is_marvin_state_path(rel) {
                 continue;
             }
-            if is_secret_path(rel) {
+            if is_secret_path(rel) || foreign.contains(rel) {
                 excluded.push(rel.to_string());
                 continue;
             }
@@ -400,6 +401,43 @@ impl Trees {
             head,
             excluded,
         })
+    }
+
+    /// The files of `listed` under a filter that only the repository names. No
+    /// snapshot is a reason to run it, and without it git would keep a file in a
+    /// form that the user's git never stores.
+    async fn under_a_foreign_filter(
+        &self,
+        root: &str,
+        listed: &str,
+        until: Until,
+    ) -> Result<HashSet<String>, String> {
+        let mut command = self.git().command("git", root);
+        command.arg("update-index");
+        for name in GIT_PLACES {
+            command.env_remove(name);
+        }
+        let filters = marvin_base::repo_programs::filters_left_out(command.as_std())
+            .map_err(|e| e.to_string())?;
+        if filters.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let call = Call {
+            input: listed.as_bytes(),
+            timeout: until.left()?,
+            ..Call::default()
+        };
+        let said = self
+            .snap_git(root, &["check-attr", "-z", "--stdin", "filter"], call)
+            .await?;
+        let said: Vec<&str> = said.split('\0').collect();
+        Ok(said
+            .as_chunks()
+            .0
+            .iter()
+            .filter(|[_, _, filter]| filters.contains(*filter))
+            .map(|[path, ..]| path.to_string())
+            .collect())
     }
 
     async fn update_refs(&self, root: &str, input: String) -> Result<(), String> {

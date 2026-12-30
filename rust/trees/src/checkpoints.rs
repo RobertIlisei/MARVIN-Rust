@@ -73,7 +73,18 @@ impl Store {
 
     fn read(&self) -> Option<Manifest> {
         let raw = read_small(&self.manifest().to_string_lossy(), MAX_MANIFEST)?;
-        let Value::Object(value) = json::parse(&raw)? else {
+        Self::manifest_of(json::parse(&raw)?)
+    }
+
+    /// What a new pre-image is added to. A manifest that cannot be read names
+    /// pre-images that would be forgotten.
+    fn read_to_change(&self) -> Result<Option<Manifest>, String> {
+        let whole = |v: &Value| v["files"].is_object() && v["cwd"].is_string();
+        Ok(fsx::read_to_change(&self.manifest(), whole)?.and_then(Self::manifest_of))
+    }
+
+    fn manifest_of(value: Value) -> Option<Manifest> {
+        let Value::Object(value) = value else {
             return None;
         };
         let cwd = value.get("cwd")?.as_str()?.to_string();
@@ -84,7 +95,7 @@ impl Store {
     fn write(&self, m: &Manifest) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let text = json::stringify_pretty(&Value::Object(m.value.clone()));
-        fsx::keep_unreadable(&self.manifest(), |v| v["files"].is_object());
+        fsx::keep_unreadable(&self.manifest(), |v| v["files"].is_object())?;
         fsx::write_atomic(&self.manifest(), text)
     }
 
@@ -290,7 +301,7 @@ impl Trees {
             return Ok(()); // outside the workspace: the file sandbox's matter
         }
         self.with_store(key, |store| {
-            let mut m = store.read().unwrap_or_else(|| Manifest {
+            let mut m = store.read_to_change()?.unwrap_or_else(|| Manifest {
                 cwd: root.clone(),
                 value: json!({"cwd": root, "files": {}})
                     .as_object()

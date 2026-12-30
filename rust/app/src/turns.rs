@@ -26,19 +26,33 @@ const TURN_ROUTES: &[&str] = &[
     "/api/proxy/openrouter/*",
     "/api/supervisor",
     "/api/supervisor/inbox",
+    "/api/supervisor/decided",
+    "/api/supervisor/commands",
+    "/api/supervisor/grants",
+    "/api/supervisor/machine",
+    "/api/supervisor/reminders",
+    "/api/supervisor/report",
+    "/api/supervisor/mandates",
     "/api/supervisor/merge",
     "/api/supervisor/message",
+    "/api/supervisor/pull",
     "/api/supervisor/queue",
+    "/api/supervisor/templates",
+    "/api/supervisor/web",
 ];
 
 /// What installs, updates, moves or removes something under `~/.claude`.
-const SHARED_WRITES: [&str; 6] = [
+const SHARED_WRITES: [&str; 10] = [
     "/api/skills/park",
     "/api/skills/scaffold",
     "/api/skills/add",
-    "/api/skills/update",
     "/api/plugins/install",
-    "/api/plugins/update",
+    "/api/library/check",
+    "/api/library/preview",
+    "/api/library/apply",
+    "/api/library/back",
+    "/api/library/source",
+    "/api/library/prefs",
 ];
 pub const SHARED_REFUSAL: &str = "Skills and plugins are shared with the normal MARVIN. Manage \
     these in MARVIN.";
@@ -90,6 +104,18 @@ pub fn is_turn_request(method: &Method, path: &str) -> bool {
             Some(base) => path == base || path.starts_with(&format!("{base}/")),
             None => path == *route,
         })
+}
+
+/// What the original would record as the user's own answer or setting whoever
+/// sent it, because it knows of no key.
+pub fn is_the_users(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let path = format!("{}/", normalise(path));
+    ["/api/confirm/", "/api/supervisor/"]
+        .iter()
+        .any(|base| path.starts_with(base))
 }
 
 fn read(file: &Path) -> Option<Value> {

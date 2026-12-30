@@ -8,8 +8,8 @@ use marvin_base::js;
 use marvin_base::paths::DataDir;
 use marvin_claude::{HookCallback, hook};
 use marvin_hooks::{
-    Arrivals, BacklogFacts, CloseFacts, DesignCtx, Effect, Marks, Mode, Nested, SessionFacts,
-    TurnFacts, TurnSetup, WorkflowGap,
+    Arrivals, BacklogFacts, CloseFacts, DesignCtx, Effect, Loaded, Marks, Mode, Nested,
+    SessionFacts, TurnFacts, TurnSetup, WorkflowGap,
 };
 use marvin_practice::Rules;
 use marvin_sessions::meta::{read_session_meta, update_session_meta};
@@ -106,9 +106,12 @@ struct Turn {
     heard: Mutex<Heard>,
     /// Kept beside the context, so that they can be read while a hook runs.
     counts: Mutex<GraphCounts>,
+    loaded: Mutex<Loaded>,
     /// The project and session ids, when the turn has both.
     ids: Option<(String, String)>,
     seeded_now: bool,
+    /// What the first message says and was not read, told in its turn.
+    unread: Option<String>,
 }
 
 struct Held {
@@ -128,6 +131,7 @@ impl Hooks for Design {
             .then(|| (start.project.clone(), start.session.clone()));
         let session = Some(start.session.clone()).filter(|s| !s.is_empty());
         let mut seeded_now = false;
+        let mut unread = None;
         if let Some((project, sid)) = &ids {
             let record = |checklist: marvin_notes::plans::seed::Checklist| {
                 shared.metas.update_meta(
@@ -137,16 +141,26 @@ impl Hooks for Design {
                         "steps": checklist.steps, "seededAt": checklist.seeded_at}}),
                 );
             };
-            let seeded = marvin_notes::plans::seed::seed_turn_spine(
-                data,
-                project,
-                sid,
-                &start.message,
-                &start.turn,
-                record,
-            );
-            seeded_now = seeded.seeded;
-            seed_skills(&shared, project, sid, start);
+            let seed = || {
+                marvin_notes::plans::seed::seed_turn_spine(
+                    data,
+                    project,
+                    sid,
+                    &start.message,
+                    match (start.by_supervisor, start.external) {
+                        (true, _) => Some("supervisor"),
+                        (false, true) => Some("external"),
+                        (false, false) => None,
+                    },
+                    &start.turn,
+                    record,
+                )
+            };
+            // A rule that is off neither makes a plan nor remembers a list.
+            if rule_on(&shared, start, "builtin:plan-spine") {
+                seeded_now = seed().seeded;
+            }
+            unread = read_brief(&shared, project, sid, start);
         }
         let env = |name: &str| std::env::var(name).ok();
         let ctx = DesignCtx::new(TurnSetup {
@@ -173,19 +187,40 @@ impl Hooks for Design {
             arrivals: Mutex::default(),
             heard: Mutex::default(),
             counts: Mutex::default(),
+            loaded: Mutex::default(),
             ids,
             seeded_now,
+            unread,
         })))
     }
 }
 
-/// The brief's skills, recorded once, at the session's first message.
-fn seed_skills(shared: &Shared, project: &str, session: &str, start: &TurnStart) {
-    let Some(meta) = shared.metas.read_meta(project, session) else {
-        return;
-    };
-    if meta.get("skills").is_some_and(|s| !s.is_null()) {
-        return;
+/// Whether one of MARVIN's working rules is on in the turn's project.
+fn rule_on(shared: &Shared, start: &TurnStart, id: &str) -> bool {
+    let project = marvin_base::projects::slugify_work_dir(&start.work_dir);
+    !shared.rules.gate(&project, id).off
+}
+
+fn skill_rules_on(shared: &Shared, start: &TurnStart) -> bool {
+    ["builtin:skills-named", "builtin:skills-first"]
+        .iter()
+        .any(|id| rule_on(shared, start, id))
+}
+
+/// What the session's first message says, recorded once. The answer is what the
+/// model is told about it in this turn.
+fn read_brief(shared: &Shared, project: &str, session: &str, start: &TurnStart) -> Option<String> {
+    let with = (
+        skill_rules_on(shared, start),
+        rule_on(shared, start, "builtin:plan-spine"),
+    );
+    if with == (false, false) {
+        return None;
+    }
+    let meta = shared.metas.read_meta(project, session)?;
+    let has = |key: &str| meta.get(key).is_some_and(|s| !s.is_null());
+    if has("skills") || has("briefUnread") {
+        return None;
     }
     let first_turn = shared
         .metas
@@ -194,21 +229,35 @@ fn seed_skills(shared: &Shared, project: &str, session: &str, start: &TurnStart)
         .and_then(|file| marvin_sessions::listing::scan_session_summary(&file).ok())
         .is_some_and(|s| s.turn_count.as_deref() == Some("1"));
     if !first_turn {
-        return;
+        return None;
     }
-    let at = js::now_iso();
-    let Some(skills) = brief::record(&start.message, Path::new(&start.work_dir), &at) else {
-        return;
+    let work_dir = Path::new(&start.work_dir);
+    let installed = |name: &str| {
+        let mut out = false;
+        shared.surroundings.with(&mut |settings| {
+            out = marvin_settings::brief::installed(settings, project, work_dir, name);
+        });
+        out
     };
-    let count = |k: &str| skills[k].as_array().map_or(0, Vec::len);
-    let line = json!({"kind": "skills.seed", "turnId": start.turn,
-        "count": count("required"), "first": count("first")});
-    if shared
-        .metas
-        .update_meta(project, session, json!({"skills": skills}))
-    {
-        telemetry::log(line);
+    let read = brief::first_message(&start.message, work_dir, &js::now_iso(), with, installed);
+    let mut patch = Map::new();
+    if let Some(skills) = &read.skills {
+        patch.insert("skills".into(), skills.clone());
     }
+    if let Some(unread) = read.unread {
+        patch.insert("briefUnread".into(), unread);
+    }
+    if !patch.is_empty()
+        && shared
+            .metas
+            .update_meta(project, session, Value::Object(patch))
+        && let Some(skills) = &read.skills
+    {
+        let count = |k: &str| skills[k].as_array().map_or(0, Vec::len);
+        telemetry::log(json!({"kind": "skills.seed", "turnId": start.turn,
+            "count": count("required"), "first": count("first")}));
+    }
+    read.note
 }
 
 fn plan_state(shared: &Shared, ids: Option<&(String, String)>) -> Option<Value> {
@@ -240,6 +289,7 @@ impl Turn {
                     handle.block_on(self.shared.marks.hydrate_skill_runs(&held.ctx, &run));
                 }
             }
+            held.ctx.loaded = *lock(&self.loaded);
             let mut work = Some(work);
             let mut out = None;
             self.shared.surroundings.with(&mut |settings| {
@@ -311,6 +361,11 @@ impl Turn {
         ));
         self.apply(ctx, &answer.effects);
         answer.output
+    }
+
+    fn after_call(&self, ctx: &mut DesignCtx, rt: &Handle, input: &Value) {
+        let effects = rt.block_on(marvin_hooks::after_call(ctx, &self.shared.marks, input));
+        self.apply(ctx, &effects);
     }
 
     fn stop(&self, ctx: &mut DesignCtx, settings: &Ctx<'_>, input: &Value) -> Value {
@@ -428,9 +483,27 @@ impl Turn {
         if !closing.ok || !marvin_sessions::ending::has_scope_met(&closing.final_text) {
             return Closed::default();
         }
+        // The program ends a turn after 8 refusals in a row. What was refused
+        // is not done because of it.
+        if ctx.close_refused {
+            telemetry::log(json!({"kind": "turn.close.forced", "turnId": self.start.turn}));
+            return Closed {
+                scope_rejected: true,
+            };
+        }
+        let on = |id: &str| rule_on(&self.shared, &self.start, id);
+        // Nothing asked for this claim and nothing checks it, so it says
+        // nothing about the work (ADR-0158).
+        if !on("builtin:scope-met") {
+            return Closed {
+                scope_rejected: true,
+            };
+        }
+        let decisions = on("builtin:decisions");
         let unticked: Vec<String> = closing
             .edited_adrs
             .iter()
+            .filter(|_| decisions)
             .filter(|path| {
                 std::fs::read_to_string(path)
                     .is_ok_and(|t| marvin_hooks::scope_of_done_entirely_unticked(&t))
@@ -451,7 +524,7 @@ impl Turn {
             .as_ref()
             .and_then(|s| s["plans"].as_array())
             .is_none_or(Vec::is_empty);
-        if let Some(checklist) = checklist.filter(|_| no_plans) {
+        if let Some(checklist) = checklist.filter(|_| no_plans && on("builtin:plan-spine")) {
             let (steps, plan) = (&checklist["steps"], checklist["planId"].as_str());
             let plan = plan.unwrap_or_default();
             open.push(format!(
@@ -466,6 +539,7 @@ impl Turn {
             open_conditions: ctx.advisor_conditions.clone().unwrap_or_default(),
             untagged_close: untagged,
             own_consequences: follow_up
+                .filter(|_| on("builtin:backlog-care"))
                 .map(|f| rt.block_on(f.own_consequences(closing)))
                 .unwrap_or_default(),
         };
@@ -532,6 +606,7 @@ impl TurnRules for TurnHooks {
         let mut hooks = vec![on_event(&self.0, "PostToolUse", |t, ctx, _, rt, input| {
             let answer = rt.block_on(marvin_hooks::post_tool_use(ctx, input));
             t.apply(ctx, &answer.effects);
+            t.after_call(ctx, rt, input);
             answer.output
         })];
         // The original registers four; this one does the work of all of them.
@@ -543,9 +618,9 @@ impl TurnRules for TurnHooks {
         vec![on_event(
             &self.0,
             "PostToolUseFailure",
-            |_, ctx, _, _, input| {
-                marvin_hooks::tool_failed(ctx, input);
-                Value::Object(Map::new())
+            |t, ctx, _, rt, input| {
+                t.after_call(ctx, rt, input);
+                marvin_hooks::tool_failed(ctx, input)
             },
         )]
     }
@@ -556,24 +631,39 @@ impl TurnRules for TurnHooks {
         })]
     }
 
+    fn rule_on(&self, id: &str) -> bool {
+        rule_on(&self.0.shared, &self.0.start, id)
+    }
+
     fn spine_reminder(&self) -> Option<String> {
+        if !rule_on(&self.0.shared, &self.0.start, "builtin:plan-spine") {
+            return None;
+        }
         let state = plan_state(&self.0.shared, self.0.ids.as_ref())?;
         marvin_notes::plans::seed::seeded_spine_reminder(&state, self.0.seeded_now)
     }
 
     fn skills_reminder(&self) -> Option<String> {
-        let (project, session) = self.0.ids.as_ref()?;
-        let meta = self.0.shared.metas.read_meta(project, session)?;
-        let work_dir = Path::new(&self.0.start.work_dir);
-        let mut out = None;
-        self.0.shared.surroundings.with(&mut |settings| {
-            out = brief::reminder(settings, &meta, project, work_dir);
-        });
-        out
+        let owed = || {
+            if !skill_rules_on(&self.0.shared, &self.0.start) {
+                return None;
+            }
+            let (project, session) = self.0.ids.as_ref()?;
+            let meta = self.0.shared.metas.read_meta(project, session)?;
+            let work_dir = Path::new(&self.0.start.work_dir);
+            let mut out = None;
+            self.0.shared.surroundings.with(&mut |settings| {
+                out = brief::reminder(settings, &meta, project, work_dir);
+            });
+            out
+        };
+        let told: Vec<String> = self.0.unread.clone().into_iter().chain(owed()).collect();
+        (!told.is_empty()).then(|| told.join(" "))
     }
 
-    fn oriented<'a>(&'a self, query: &'a str) -> BoxFuture<'a, ()> {
+    fn oriented<'a>(&'a self, query: &'a str, answer: &'a str) -> BoxFuture<'a, ()> {
         let input = json!({"query": query});
+        let answer = Value::from(answer);
         Box::pin(async move {
             let ran = self
                 .0
@@ -583,6 +673,8 @@ impl TurnRules for TurnHooks {
                     let effects = rt.block_on(marvin_hooks::record_allowed_tool(
                         ctx, marks, ORIENTING, &input,
                     ));
+                    // The files it names are places the graph pointed to.
+                    marvin_hooks::note_graph_answer(ctx, ORIENTING, &answer);
                     t.apply(ctx, &effects);
                 })
                 .await;
@@ -592,6 +684,10 @@ impl TurnRules for TurnHooks {
                 ));
             }
         })
+    }
+
+    fn loaded(&self, init: &Value) {
+        *lock(&self.0.loaded) = Loaded::read(init);
     }
 
     fn graph_counts(&self) -> GraphCounts {

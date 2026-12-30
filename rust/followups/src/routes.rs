@@ -11,6 +11,8 @@ use marvin_files::routes::{Query, body_of, trimmed};
 use marvin_notes::plans::{seed, state as plan_state};
 use marvin_sessions::posture::{self, Actor, ModelLookup, Outcome};
 use marvin_sessions::{meta, recovery};
+use marvin_turns::answer::Hand;
+use marvin_turns::pending::EXTERNAL;
 use marvin_turns::registry::Event;
 use serde_json::{Map, Value, json};
 
@@ -22,7 +24,7 @@ use crate::supervisor::ledger::digest_args;
 const TOKEN_REFUSAL: &str = "notice routes need the per-boot capability token (ADR-0131)";
 const MAX_POSTURE_BODY: usize = 8 * 1024;
 const MAX_NOTICE_BODY: usize = 8 * 1024;
-const MAX_RESUME_PROMPT: usize = 4000;
+const MAX_RESUME_PROMPT: usize = 16_000;
 const GROUND_KINDS: [&str; 6] = ["plan", "dod", "adr", "memory", "charter", "file"];
 
 pub(crate) fn done(step: Step<Reply>) -> Reply {
@@ -67,10 +69,10 @@ impl Followups {
     pub(crate) fn work_dir(&self, project: &str) -> Step<String> {
         let found = marvin_files::projects::get_project(&self.data, &Value::from(project));
         match found {
-            Err(_) => stop(Reply::thrown()),
+            Err(why) => Err(why.into()),
             Ok(record) => match record.and_then(|r| r["workDir"].as_str().map(str::to_string)) {
                 Some(dir) => Ok(dir),
-                None => stop(Reply::error(404, "unknown project")),
+                None => stop(Reply::error(404, marvin_base::projects::UNKNOWN_PROJECT)),
             },
         }
     }
@@ -147,7 +149,7 @@ impl Followups {
                 "projectId and marvinSessionId are required",
             )?;
             let Some(record) = self.meta(&project, &session)? else {
-                return stop(Reply::error(404, "unknown session"));
+                return stop(Reply::error(404, marvin_base::projects::NO_CONVERSATION));
             };
             let had = record.get("attention").is_some_and(|a| !a.is_null());
             if had {
@@ -190,6 +192,7 @@ impl Followups {
     pub async fn posture_put(
         &self,
         token: Option<&str>,
+        hand: Hand,
         body: &[u8],
         lookup: &(dyn Fn(&str) -> Option<posture::ModelCost> + Sync),
     ) -> Reply {
@@ -207,9 +210,14 @@ impl Followups {
         if project.is_empty() || session.is_empty() {
             return Reply::error(400, "projectId and marvinSessionId are required");
         }
+        // An engine without a key cannot tell who asks: every client is the user.
+        let user = match hand.own_if_keyed() {
+            Ok(()) => Actor::User,
+            Err(_) => Actor::External,
+        };
         let actor = match body.get("actor") {
-            None => Actor::User,
-            Some(Value::String(a)) if a == "user" => Actor::User,
+            None => user,
+            Some(Value::String(a)) if a == "user" => user,
             Some(Value::String(a)) if a == "supervisor" => Actor::Supervisor,
             Some(_) => return Reply::error(400, "actor must be \"user\" or \"supervisor\""),
         };
@@ -325,13 +333,14 @@ impl Followups {
         }
     }
 
-    /// A turn that takes a cut-off session up again. Refused as the route
-    /// refuses: (status, code, message).
+    /// A turn that takes a cut-off session up again, `external` when another
+    /// program asks for it. Refused as the route refuses: (status, code, message).
     pub async fn resume_session(
         &self,
         project: &str,
         session: &str,
         prompt: Option<&str>,
+        external: bool,
     ) -> Result<(), (u16, &'static str, String)> {
         let no = |status, code, why: &str| Err((status, code, why.to_string()));
         if self.turn_live(session) {
@@ -360,9 +369,12 @@ impl Followups {
             self.clock.now_ms(),
         )
         .map_err(|why| (500, "unreadable", why.to_string()))?;
-        let Value::Object(wakeup) = wakeup else {
+        let Value::Object(mut wakeup) = wakeup else {
             return no(500, "unreadable", "no resume record");
         };
+        if external {
+            wakeup.insert(EXTERNAL.into(), true.into());
+        }
         drop(
             self.wakeups
                 .fire_now(marvin_turns::host::WakeupRecord(wakeup))
@@ -372,7 +384,7 @@ impl Followups {
     }
 
     /// `POST /api/sessions/resume`.
-    pub async fn resume_post(&self, body: &[u8]) -> Reply {
+    pub async fn resume_post(&self, hand: Hand, body: &[u8]) -> Reply {
         let step: Step<_> = (|| {
             let body = body_of(body, "invalid JSON body")?;
             let project = field(&body, "projectId")?;
@@ -384,7 +396,13 @@ impl Followups {
             )?;
             self.work_dir(&project)?;
             let prompt = string_field(&body, "prompt");
-            let prompt = js::slice_to(&prompt, MAX_RESUME_PROMPT);
+            let long = js::len(&prompt);
+            if long > MAX_RESUME_PROMPT {
+                let why = format!(
+                    "the prompt is {long} characters long; the limit is {MAX_RESUME_PROMPT}"
+                );
+                return stop(Reply::error(400, &why));
+            }
             Ok((project, session, prompt))
         })();
         let (project, session, prompt) = match step {
@@ -392,7 +410,11 @@ impl Followups {
             Err(reply) => return *reply,
         };
         let prompt = (!prompt.is_empty()).then_some(prompt.as_str());
-        match self.resume_session(&project, &session, prompt).await {
+        let external = hand == Hand::External;
+        match self
+            .resume_session(&project, &session, prompt, external)
+            .await
+        {
             Ok(()) => Reply::json(202, &json!({"queued": true})),
             Err((status, code, error)) => {
                 Reply::json(status, &json!({"error": error, "code": code}))
@@ -401,7 +423,7 @@ impl Followups {
     }
 
     /// `POST /api/sessions/sync`.
-    pub async fn sync_post(&self, body: &[u8]) -> Reply {
+    pub async fn sync_post(&self, hand: Hand, body: &[u8]) -> Reply {
         let step: Step<_> = (|| {
             let body = body_of(body, "invalid JSON body")?;
             let project = field(&body, "projectId")?;
@@ -420,7 +442,7 @@ impl Followups {
         };
         match self
             .trees
-            .sync_with_target(&project, &session, &work_dir)
+            .sync_with_target(&project, &session, &work_dir, hand == Hand::External)
             .await
         {
             Ok(out) => Reply::json(
@@ -440,10 +462,9 @@ impl Followups {
         let Some(body) = marvin_files::routes::json_body(body) else {
             return Reply::error(400, "body must be JSON");
         };
-        let merged = match plan_state::read_plan_state(&self.data, &project, &session) {
-            Ok(before) if !before.is_null() => seed::merge_client_plan_state(&before, &body),
-            _ => body,
-        };
+        let before =
+            plan_state::read_plan_state(&self.data, &project, &session).unwrap_or_default();
+        let merged = seed::merge_client_plan_state(&before, &body);
         match plan_state::write_plan_state(&self.data, &project, &session, &merged) {
             Ok(()) => Reply::ok(&json!({"ok": true})),
             Err(why) => Reply::error(400, &why),
@@ -468,6 +489,8 @@ impl Followups {
                     "reason",
                     "createdAt",
                     "fireAt",
+                    // Set while the tab waits for a place under the limit.
+                    "placeSince",
                 ] {
                     if let Some(v) = w.0.get(key) {
                         row.insert(key.into(), v.clone());
@@ -543,7 +566,7 @@ impl Followups {
                 self.clock.now_ms(),
             );
             match added {
-                Err(_) => stop(Reply::thrown()),
+                Err(why) => stop(Reply::error(500, &why.to_string())),
                 Ok(Err(refused)) => Ok(Reply::json(
                     if refused == marvin_files::notices::Refusal::Full {
                         409
@@ -568,7 +591,7 @@ impl Followups {
             let retired = !id.is_empty()
                 && match marvin_files::notices::retire_notice(&work_dir, &id, self.clock.now_ms()) {
                     Ok(retired) => retired,
-                    Err(_) => return stop(Reply::thrown()),
+                    Err(why) => return stop(Reply::error(500, &why.to_string())),
                 };
             if !retired {
                 return stop(Reply::error(404, &format!("no live notice \"{id}\"")));
@@ -582,7 +605,7 @@ impl Followups {
         let found = marvin_base::projects::validate_project_cwd(&self.data, query.get("workDir"));
         let work_dir = match found {
             Ok(dir) => dir,
-            Err((status, error)) => return Reply::error(status, error),
+            Err((status, error)) => return Reply::error(status, &error),
         };
         let Ok(snap) = marvin_notes::backlog::live::hub().snapshot(&work_dir) else {
             return Reply::thrown();
@@ -671,12 +694,12 @@ pub fn audit_auto(ctx: &Ctx, query: &Query) -> Reply {
         );
     };
     let root = match marvin_files::fs_sandbox::check_fs_path(ctx, &cwd, &cwd, true, true) {
-        Err(_) => return Reply::thrown(),
+        Err(why) => return *Box::<Reply>::from(why),
         Ok(Ok(found)) => found.absolute_path,
         Ok(Err(no)) => {
             return Reply::json(
                 400,
-                &json!({"error": format!("cwd is not a usable project root: {}", no.detail),
+                &json!({"error": marvin_files::fs_sandbox::describe(no.error, &cwd),
                         "code": no.error.code()}),
             );
         }

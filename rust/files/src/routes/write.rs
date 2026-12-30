@@ -43,15 +43,24 @@ fn filled<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
 fn project_root(ctx: &Ctx, cwd: &str) -> Step<String> {
     match fs_sandbox::check_fs_path(ctx, cwd, cwd, true, true)? {
         Ok(check) => Ok(check.absolute_path),
-        Err(e) => stop(Reply::error(400, e.error.code())),
+        Err(e) => stop(fs_sandbox::refused(400, e.error, cwd)),
     }
+}
+
+fn taken(target: &str) -> Reply {
+    let reason = format!("There is a file or folder with this name already: {target}");
+    Reply::json(409, &json!({"error": "exists", "reason": reason}))
 }
 
 /// A path that must pass, with the refusal's field named.
 fn named(ctx: &Ctx, cwd: &str, target: &str, must_exist: bool, field: &str) -> Step<CheckOk> {
     match fs_sandbox::check_fs_path(ctx, cwd, target, must_exist, true)? {
         Ok(check) => Ok(check),
-        Err(e) => stop(Reply::error(400, &format!("{field}: {}", e.error.code()))),
+        Err(e) => {
+            let error = format!("{field}: {}", e.error.code());
+            let reason = fs_sandbox::describe(e.error, target);
+            stop(Reply::json(400, &json!({"error": error, "reason": reason})))
+        }
     }
 }
 
@@ -236,7 +245,7 @@ fn create_step(ctx: &Ctx, confirms: &FsConfirms, token: Option<&str>, body: &[u8
                 SandboxError::IoError => 500,
                 _ => 400,
             };
-            return Ok(Reply::error(status, e.error.code()));
+            return Ok(fs_sandbox::refused(status, e.error, target));
         }
     };
     let path = check.absolute_path;
@@ -258,8 +267,8 @@ fn create_step(ctx: &Ctx, confirms: &FsConfirms, token: Option<&str>, body: &[u8
     Ok(match done {
         Ok(()) => Reply::ok(&json!({ "ok": true, "path": path })),
         Err((e, syscall)) => match nodefs::code(&e) {
-            Some("EEXIST") => Reply::error(409, "exists"),
-            Some("ENOENT") => Reply::error(404, "parent-not-found"),
+            Some("EEXIST") => taken(target),
+            Some("ENOENT") => fs_sandbox::refused(404, SandboxError::ParentNotFound, target),
             _ => io_error(nodefs::thrown(&e, syscall, &[&path])),
         },
     })
@@ -321,13 +330,17 @@ fn save_step(ctx: &Ctx, confirms: &FsConfirms, token: Option<&str>, body: &[u8])
             } else {
                 400
             };
-            return Ok(Reply::error(status, e.error.code()));
+            return Ok(fs_sandbox::refused(status, e.error, target));
         }
     };
     let path = check.absolute_path;
     let missing = !check.exists;
     if missing && has_dangling_link(&root, &path) {
-        return Ok(Reply::error(400, "symlink-rejected"));
+        return Ok(fs_sandbox::refused(
+            400,
+            SandboxError::SymlinkRejected,
+            target,
+        ));
     }
     let bytes = Value::from(content.len());
     let op = if missing {
@@ -359,7 +372,7 @@ fn save_step(ctx: &Ctx, confirms: &FsConfirms, token: Option<&str>, body: &[u8])
         }
         // Checked again: what the folders resolve to now is what gets written.
         if let Err(e) = fs_sandbox::check_fs_path(ctx, &root, target, false, false)? {
-            return Ok(Reply::error(400, e.error.code()));
+            return Ok(fs_sandbox::refused(400, e.error, target));
         }
         // Exclusive: fails rather than overwrite, and does not follow a link.
         if let Err(e) = write_file(&path, content.as_bytes(), true) {
@@ -420,7 +433,7 @@ fn rename_step(ctx: &Ctx, confirms: &FsConfirms, token: Option<&str>, body: &[u8
     gate(confirms, &op, &root, token)?;
     // Only the case-only rename just confirmed may land on what is there.
     if exists && !(from.to_lowercase() == to.to_lowercase() && from != to) {
-        return Ok(Reply::error(409, "exists"));
+        return Ok(taken(&to));
     }
     Ok(match fs::rename(&from, &to) {
         Ok(()) => Reply::ok(&json!({ "ok": true, "from": from, "to": to })),
@@ -630,7 +643,7 @@ fn upload_step(ctx: &Ctx, content_type: Option<&str>, body: &[u8]) -> Step<Reply
     let dest = match fs_sandbox::check_fs_path(ctx, &root, dest, true, true)? {
         Ok(check) if check.is_directory => check.absolute_path,
         Ok(_) => return Ok(Reply::error(400, "destDir: not a directory")),
-        Err(e) => return Ok(Reply::error(400, &format!("destDir: {}", e.error.code()))),
+        Err(e) => return Ok(fs_sandbox::refused(400, e.error, dest)),
     };
     let files: Vec<(&str, &[u8])> = form
         .iter()

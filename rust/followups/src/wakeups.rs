@@ -20,6 +20,9 @@ use crate::clock::Clock;
 use crate::supervisor::ledger::Ledger;
 use crate::{lock, warn};
 
+/// Who had a hand in the turn that armed a follow-up (`marvin_turns::supervisor`).
+pub(crate) const WHOSE: [&str; 3] = ["supervisorTouched", "external", "fromTurn"];
+
 pub const MIN_DELAY_SECONDS: i64 = 60;
 pub const MAX_DELAY_SECONDS: i64 = 86_400;
 pub const MAX_PENDING_PER_SESSION: usize = 5;
@@ -47,6 +50,14 @@ pub trait Host: Send + Sync {
     fn start(&self, record: WakeupRecord) -> BoxFuture<'_, Option<TurnDone>>;
 }
 
+/// Who may start a turn beside the ones that run (step 4.2 of the mandate
+/// plan). The user's own messages never ask.
+pub trait Places: Send + Sync {
+    /// For each tab of `line`, the one that waits the longest first, whether
+    /// it may start. `starting` has its place already and does not run yet.
+    fn granted(&self, project: &str, starting: &[String], line: &[String]) -> Vec<bool>;
+}
+
 /// Why none was armed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -71,6 +82,25 @@ pub struct ArmStats {
     pub dropped: usize,
 }
 
+/// A wakeup that was given a place.
+enum Placed {
+    /// Its turn is being started: project and session.
+    Starting(String, String),
+    /// It ran. Kept for one that had waited: a second timer of it may still
+    /// come.
+    Started,
+}
+
+fn starting(placed: &HashMap<String, Placed>, project: &str) -> Vec<String> {
+    placed
+        .values()
+        .filter_map(|p| match p {
+            Placed::Starting(of, session) if of == project => Some(session.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 type Step = Box<dyn Fn(&str) + Send + Sync>;
 
 struct Inner {
@@ -86,6 +116,9 @@ struct Inner {
     last_machine: Mutex<HashMap<String, i64>>,
     armed: AtomicBool,
     step: OnceLock<Step>,
+    places: OnceLock<Arc<dyn Places>>,
+    /// Wakeups that were given a place, by id.
+    placed: Mutex<HashMap<String, Placed>>,
 }
 
 #[derive(Clone)]
@@ -95,6 +128,10 @@ pub struct Wakeups {
 
 fn id_of(record: &WakeupRecord) -> &str {
     record.text("id").unwrap_or_default()
+}
+
+fn has_id(row: &Value, id: &str) -> bool {
+    row.is_object() && row["id"].as_str().unwrap_or_default() == id
 }
 
 fn number(record: &WakeupRecord, key: &str) -> Option<i64> {
@@ -107,6 +144,14 @@ pub fn is_job_done(record: &WakeupRecord) -> bool {
     record
         .text("reason")
         .is_some_and(|r| r.starts_with(JOB_DONE_REASON_PREFIX))
+}
+
+/// Since when it waits for a place.
+const PLACE_SINCE: &str = "placeSince";
+
+/// Since when its turn could have started.
+fn due_since(record: &WakeupRecord) -> Option<i64> {
+    number(record, PLACE_SINCE).or_else(|| number(record, "fireAt"))
 }
 
 fn by_supervisor(record: &WakeupRecord) -> bool {
@@ -129,6 +174,8 @@ impl Wakeups {
                 last_machine: Mutex::default(),
                 armed: AtomicBool::new(false),
                 step: OnceLock::new(),
+                places: OnceLock::new(),
+                placed: Mutex::default(),
             }),
         }
     }
@@ -136,6 +183,11 @@ impl Wakeups {
     /// Once, when the engine stands.
     pub fn set_host(&self, host: Arc<dyn Host>) {
         let _ = self.inner.host.set(host);
+    }
+
+    /// Once: the limits on how many tabs work at a time.
+    pub fn set_places(&self, places: Arc<dyn Places>) {
+        let _ = self.inner.places.set(places);
     }
 
     /// The named points of a firing (the crash test).
@@ -173,7 +225,7 @@ impl Wakeups {
         else {
             return Vec::new();
         };
-        // The original throws on a null row and runs none of the file.
+        // A file with an empty row runs nothing.
         if all.iter().any(Value::is_null) {
             return Vec::new();
         }
@@ -183,57 +235,51 @@ impl Wakeups {
             .collect()
     }
 
-    fn write(&self, project: &str, records: &[WakeupRecord]) -> Result<(), String> {
+    /// The rows a change starts from. A row that is not a record stays in
+    /// them; a file that cannot be read may hold wakeups and is an error.
+    fn rows_to_change(&self, project: &str) -> Result<Vec<Value>, String> {
+        let path = self
+            .file(project)
+            .ok_or_else(|| format!("unsafe projectId: {project}"))?;
+        let held = fsx::read_to_change(&path, |v| v["wakeups"].is_array())?;
+        let rows = held
+            .and_then(|mut v| v["wakeups"].as_array_mut().map(std::mem::take))
+            .unwrap_or_default();
+        if rows.iter().any(Value::is_null) {
+            return Err(format!(
+                "{} holds an empty record, so nothing was changed",
+                path.display()
+            ));
+        }
+        Ok(rows)
+    }
+
+    fn write(&self, project: &str, rows: &[Value]) -> Result<(), String> {
         let path = self
             .file(project)
             .ok_or_else(|| format!("unsafe projectId: {project}"))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| fsx::node_error(&e, "mkdir", dir))?;
         }
-        // A file that is there and cannot be understood is put aside, not
-        // written over. A row that is not a record stays in it.
-        let mut all: Vec<Value> = Vec::new();
-        if let Ok(text) = fsx::read_text(&path) {
-            match json::parse(&text).and_then(|mut v| match v.get_mut("wakeups")?.take() {
-                Value::Array(rows) => Some(rows),
-                _ => None,
-            }) {
-                Some(rows) if rows.iter().any(Value::is_null) => {
-                    return Err("Cannot read properties of null (reading 'id')".into());
-                }
-                Some(rows) => all.extend(rows.into_iter().filter(|r| !r.is_object())),
-                None => {
-                    let aside = path.with_extension("json.unreadable");
-                    let _ = std::fs::rename(&path, &aside);
-                    warn(&format!(
-                        "[wakeup-scheduler] {} could not be read; kept as {}",
-                        path.display(),
-                        aside.display()
-                    ));
-                }
-            }
-        }
-        all.extend(records.iter().map(|r| Value::Object(r.0.clone())));
-        fsx::write_atomic(&path, json::stringify_pretty(&json!({ "wakeups": all })))
+        fsx::write_atomic(&path, json::stringify_pretty(&json!({ "wakeups": rows })))
     }
 
     /// With the files' lock held.
     fn persist_held(&self, record: &WakeupRecord) -> Result<(), String> {
         let project = record.text("projectId").unwrap_or_default();
-        let mut all = self.read(project);
-        all.retain(|w| id_of(w) != id_of(record));
-        all.push(record.clone());
-        self.write(project, &all)
+        let mut rows = self.rows_to_change(project)?;
+        rows.retain(|row| !has_id(row, id_of(record)));
+        rows.push(Value::Object(record.0.clone()));
+        self.write(project, &rows)
     }
 
     fn unpersist_held(&self, project: &str, id: &str) -> Result<bool, String> {
-        let mut all = self.read(project);
-        let before = all.len();
-        all.retain(|w| id_of(w) != id);
-        if all.len() == before {
+        if !self.read(project).iter().any(|w| id_of(w) == id) {
             return Ok(false);
         }
-        self.write(project, &all)?;
+        let mut rows = self.rows_to_change(project)?;
+        rows.retain(|row| !has_id(row, id));
+        self.write(project, &rows)?;
         Ok(true)
     }
 
@@ -332,6 +378,9 @@ impl Wakeups {
         );
         copy("prompt", true);
         copy("reason", true);
+        for key in WHOSE {
+            copy(key, true);
+        }
         record.insert("createdAt".into(), js::iso(now).into());
         record.insert("fireAt".into(), (now + delay * 1000).into());
         record.insert("depth".into(), depth.into());
@@ -377,6 +426,8 @@ impl Wakeups {
         }
         let mut again = record.clone();
         again.0.insert("preempted".into(), true.into());
+        again.0.shift_remove(PLACE_SINCE);
+        lock(&self.inner.placed).remove(id_of(record));
         again.0.insert("deferrals".into(), 0.into());
         again.0.insert(
             "fireAt".into(),
@@ -419,19 +470,20 @@ impl Wakeups {
             let _held = lock(&self.inner.files);
             for project in self.project_ids() {
                 let all = self.read(&project);
-                let count = all.len();
-                let kept: Vec<WakeupRecord> = all
-                    .into_iter()
-                    .filter(|w| {
+                let (kept, late): (Vec<WakeupRecord>, Vec<WakeupRecord>) =
+                    all.into_iter().partition(|w| {
                         number(w, "fireAt")
                             .is_none_or(|at| now.saturating_sub(at) <= STALE_AFTER_MS)
-                    })
-                    .collect();
-                stats.dropped += count - kept.len();
-                if kept.len() != count
-                    && let Err(why) = self.write(&project, &kept)
-                {
-                    warn(&format!("[wakeup-scheduler] {project}: {why}"));
+                    });
+                stats.dropped += late.len();
+                if !late.is_empty() {
+                    let written = self.rows_to_change(&project).and_then(|mut rows| {
+                        rows.retain(|row| !late.iter().any(|w| has_id(row, id_of(w))));
+                        self.write(&project, &rows)
+                    });
+                    if let Err(why) = written {
+                        warn(&format!("[wakeup-scheduler] {project}: {why}"));
+                    }
                 }
                 survivors.extend(kept);
             }
@@ -448,6 +500,11 @@ impl Wakeups {
     }
 
     fn arm(&self, record: WakeupRecord) {
+        self.arm_if(record, |_| true);
+    }
+
+    /// `may` is asked whether the record has a timer now.
+    fn arm_if(&self, record: WakeupRecord, may: impl FnOnce(bool) -> bool) {
         let id = id_of(&record).to_string();
         let now = self.inner.clock.now_ms();
         let wait = number(&record, "fireAt").map_or(0, |at| at.saturating_sub(now).max(0));
@@ -458,6 +515,9 @@ impl Wakeups {
         // The map is held until the handle is in it, so the task cannot look
         // for itself too early.
         let mut timers = lock(&self.inner.timers);
+        if !may(timers.contains_key(&id)) {
+            return;
+        }
         let task = self.inner.runtime.spawn(async move {
             tokio::time::sleep(wait).await;
             {
@@ -484,12 +544,18 @@ impl Wakeups {
         self.defer(record, busy)
     }
 
+    /// The last machine turn of the tab began less than a minute ago.
+    fn too_soon(&self, session: &str) -> bool {
+        let now = self.inner.clock.now_ms();
+        lock(&self.inner.last_machine)
+            .get(session)
+            .is_some_and(|last| now - last < MIN_MACHINE_TURN_SPACING_MS)
+    }
+
     pub(crate) fn defer(&self, record: &WakeupRecord, busy: bool) -> bool {
         let session = record.text("marvinSessionId").unwrap_or_default();
         let now = self.inner.clock.now_ms();
-        let too_soon = lock(&self.inner.last_machine)
-            .get(session)
-            .is_some_and(|last| now - last < MIN_MACHINE_TURN_SPACING_MS);
+        let too_soon = self.too_soon(session);
         let rewinding = self.inner.host.get().is_some_and(|h| h.rewinding(session));
         if !busy && !too_soon && !rewinding {
             return false;
@@ -538,6 +604,138 @@ impl Wakeups {
         true
     }
 
+    /// True when the record must not be started now: all places are taken and
+    /// it waits on disk, or another timer of it has started it already.
+    fn wait_for_place(&self, record: &WakeupRecord) -> bool {
+        let (Some(places), Some(host)) = (self.inner.places.get(), self.inner.host.get()) else {
+            return false;
+        };
+        let project = record.text("projectId").unwrap_or_default();
+        let session = record.text("marvinSessionId").unwrap_or_default();
+        let id = id_of(record);
+        let now = self.inner.clock.now_ms();
+        let held = lock(&self.inner.files);
+        let mut placed = lock(&self.inner.placed);
+        if placed.contains_key(id) {
+            return true;
+        }
+        let mut line: Vec<(i64, String, String)> = self
+            .read(project)
+            .iter()
+            .filter(|w| {
+                let other = w.text("marvinSessionId").unwrap_or_default();
+                due_since(w).is_some_and(|at| at <= now)
+                    && id_of(w) != id
+                    && !placed.contains_key(id_of(w))
+                    // It cannot start now, so it keeps nobody waiting.
+                    && !host.busy(other)
+                    && !host.rewinding(other)
+            })
+            .map(|w| {
+                let session = w.text("marvinSessionId").unwrap_or_default();
+                (due_since(w).unwrap_or(now), id_of(w).into(), session.into())
+            })
+            .collect();
+        let since = due_since(record).map_or(now, |at| at.min(now));
+        line.push((since, id.into(), session.into()));
+        line.sort();
+        let starting = starting(&placed, project);
+        let waiting: Vec<String> = line.iter().map(|(_, _, session)| session.clone()).collect();
+        let granted = places.granted(project, &starting, &waiting);
+        let mine = line.iter().position(|(_, other, _)| other == id);
+        if mine.and_then(|at| granted.get(at)) == Some(&true) {
+            placed.insert(id.into(), Placed::Starting(project.into(), session.into()));
+            return false;
+        }
+        drop(placed);
+        let mut later = record.clone();
+        later.0.insert(PLACE_SINCE.into(), since.into());
+        later
+            .0
+            .insert("fireAt".into(), (now + FIRE_DEFER_BACKOFF_MS).into());
+        if let Err(why) = self.persist_held(&later) {
+            warn(&format!(
+                "[wakeup-scheduler] {id} could not be saved: {why}"
+            ));
+        }
+        drop(held);
+        self.arm(later);
+        true
+    }
+
+    /// The start is over: the turn runs, and counts by itself, or there is none.
+    fn leave_place(&self, record: &WakeupRecord, runs: bool) {
+        let waited = record.0.contains_key(PLACE_SINCE);
+        let mut placed = lock(&self.inner.placed);
+        if placed.remove(id_of(record)).is_none() {
+            return;
+        }
+        if runs && waited {
+            placed.insert(id_of(record).into(), Placed::Started);
+        }
+        drop(placed);
+        if !runs {
+            self.place_freed(record.text("projectId").unwrap_or_default());
+        }
+    }
+
+    /// The tabs of a project whose turn is being started, and those that wait
+    /// for a place, each with the time it waits since, the longest first.
+    pub fn places(&self, project: &str) -> (Vec<String>, Vec<(String, i64)>) {
+        let _held = lock(&self.inner.files);
+        let waiting = self
+            .line(project)
+            .iter()
+            .filter(|w| !lock(&self.inner.placed).contains_key(id_of(w)))
+            .filter_map(|w| {
+                let session = w.text("marvinSessionId")?.to_string();
+                Some((session, number(w, PLACE_SINCE)?))
+            })
+            .collect();
+        (starting(&lock(&self.inner.placed), project), waiting)
+    }
+
+    fn line(&self, project: &str) -> Vec<WakeupRecord> {
+        let mut line: Vec<_> = self
+            .read(project)
+            .into_iter()
+            .filter(|w| w.0.contains_key(PLACE_SINCE))
+            .collect();
+        line.sort_by_key(|w| (number(w, PLACE_SINCE), id_of(w).to_string()));
+        line
+    }
+
+    /// A turn of the project ended, or its limits changed: who waits for a
+    /// place asks again now, and so does the report of a job that ended while
+    /// its tab was working. Without this word they ask after the usual delay.
+    pub fn place_freed(&self, project: &str) {
+        let now = self.inner.clock.now_ms();
+        let _held = lock(&self.inner.files);
+        for mut record in self.line(project) {
+            if !lock(&self.inner.placed).contains_key(id_of(&record)) {
+                record.0.insert("fireAt".into(), now.into());
+                self.arm(record);
+            }
+        }
+        let Some(host) = self.inner.host.get() else {
+            return;
+        };
+        for mut record in self.read(project) {
+            let session = record.text("marvinSessionId").unwrap_or_default();
+            if record.0.contains_key("deferrals")
+                && !record.0.contains_key(PLACE_SINCE)
+                && is_job_done(&record)
+                && !host.busy(session)
+                && !host.rewinding(session)
+                && !self.too_soon(session)
+            {
+                record.0.insert("fireAt".into(), now.into());
+                // Without a timer it is being started already.
+                self.arm_if(record, |waits| waits);
+            }
+        }
+    }
+
     /// A machine turn of this tab has begun.
     pub fn note_machine_turn(&self, session: &str) {
         let now = self.inner.clock.now_ms();
@@ -550,7 +748,7 @@ impl Wakeups {
             return;
         };
         // Still on disk, so the next start fires it.
-        if host.stopping() || self.defer_if_busy(&record) {
+        if host.stopping() || self.defer_if_busy(&record) || self.wait_for_place(&record) {
             return;
         }
         self.step("wakeup.firing");
@@ -560,6 +758,7 @@ impl Wakeups {
             // What stays on disk would fire again, so it is not started now.
             if let Err(why) = self.unpersist_held(project, id_of(&record)) {
                 warn(&format!("[wakeup-scheduler] {}: {why}", id_of(&record)));
+                lock(&self.inner.placed).remove(id_of(&record));
                 return;
             }
         }
@@ -569,6 +768,7 @@ impl Wakeups {
 
     async fn start(&self, host: Arc<dyn Host>, record: WakeupRecord) -> Option<TurnDone> {
         let done = host.start(record.clone()).await;
+        self.leave_place(&record, done.is_some());
         // The engine began to stop in between: nothing was started.
         if done.is_none() && host.stopping() {
             self.enqueue(record);
@@ -592,7 +792,7 @@ impl Wakeups {
             }
             return None;
         }
-        if self.defer_if_busy(&record) {
+        if self.defer_if_busy(&record) || self.wait_for_place(&record) {
             return None;
         }
         self.start(host, record).await

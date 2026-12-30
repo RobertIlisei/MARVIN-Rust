@@ -21,12 +21,14 @@ public enum SupervisorStripState: Equatable, Sendable {
     case pausedByUser
     case killed
     case overBudget
-    /// breaker | refusals | repeated-failures
+    /// breaker | refusals | repeated-failures, or a reason of a newer engine
     case pausedByFault(String)
     case stale
     case failed
     case disconnected
     case tokenUnavailable
+    /// ADR-0151 — the emergency stop, with the supervisor on or off.
+    case stopped
 }
 
 public struct SupervisorStrip: Equatable, Sendable {
@@ -38,6 +40,8 @@ public struct SupervisorStrip: Equatable, Sendable {
         case restart
         /// Wake now after a failure.
         case retry
+        /// End the emergency stop; it asks first.
+        case release
     }
     public struct Meter: Equatable, Sendable {
         public let fraction: Double
@@ -83,6 +87,14 @@ public struct SupervisorStrip: Equatable, Sendable {
                 help: "The supervisor's routes need the per-boot token at \(path).",
                 accessibilityValue: "Can't control the supervisor. MARVIN couldn't read its token.",
                 meterAccessibilityValue: nil)
+        }
+        if let stop = status?.stop {
+            let headline = stop.headline(now: now, timeZone: timeZone)
+            return SupervisorStrip(
+                state: .stopped, modeLabel: "Stopped", glyph: "octagon.fill", showsProgress: false, tone: .error,
+                detail: headline, meter: nil, showKill: false, primary: .release, controlsEnabled: true,
+                itemsEnabled: feedConnected, failure: nil, help: "\(headline). Nothing starts until you release it.",
+                accessibilityValue: "\(headline). Nothing starts until you release it.", meterAccessibilityValue: nil)
         }
         guard let s = status, s.mode != "off" else {
             return SupervisorStrip(
@@ -160,16 +172,18 @@ public struct SupervisorStrip: Equatable, Sendable {
                 case "breaker": label = "Paused — breaker"
                 case "refusals": label = "Paused — 3 refused calls"
                 case "repeated-failures": label = "Paused — repeated failures"
-                default: label = "Paused — \(reason)"
+                default: label = "Paused"
                 }
                 return strip(.pausedByFault(reason), label, glyph: "exclamationmark.triangle.fill", tone: .warning,
-                             detail: s.pause?.detail ?? label, primary: .resume(enabled: resumeEnabled))
+                             detail: label == "Paused" ? SupervisorLabels.why(reason, s.pause?.detail) : s.pause?.detail ?? label, primary: .resume(enabled: resumeEnabled))
             }
         }
         if s.run == "waking" {
             let n = s.currentWake?.itemCount
             let label = "Waking" + (n.map { " · \($0) item\($0 == 1 ? "" : "s")" } ?? "")
-            return strip(.waking, label, progress: true, kill: true)
+            let why = SupervisorLabels.wakes(s.currentWake?.triggers ?? [])
+            return strip(.waking, label, progress: true, kill: true, help: why,
+                         spokenLabel: [label, why].compactMap { $0 }.joined(separator: ". "))
         }
         if s.mode == "autonomous" {
             let on = s.autonomousCategories
@@ -183,17 +197,24 @@ public struct SupervisorStrip: Equatable, Sendable {
     public static func announcement(from old: SupervisorStripState, to new: SupervisorStripState) -> String? {
         guard old != new else { return nil }
         switch new {
+        case .stopped: return "Everything is stopped"
         case .overBudget: return "Supervisor paused: daily cap reached"
         case .failed: return "Supervisor wake failed"
         case .pausedByUser: return "Supervisor paused"
         case .killed: return "Supervisor wake killed"
         case .pausedByFault(let r):
-            return "Supervisor paused: " + (r == "breaker" ? "breaker tripped" : r == "refusals" ? "3 refused calls" : "repeated failures")
+            switch r {
+            case "breaker": return "Supervisor paused: breaker tripped"
+            case "refusals": return "Supervisor paused: 3 refused calls"
+            case "repeated-failures": return "Supervisor paused: repeated failures"
+            default: return "Supervisor paused"
+            }
         case .stale: return "Supervisor is not waking"
         case .tokenUnavailable: return "Can't control the supervisor"
-        case .off: return "Supervisor off"
+        case .off: return old == .stopped ? "Stop released" : "Supervisor off"
         case .shadow, .autonomous:
             switch old {
+            case .stopped: return "Stop released"
             case .pausedByUser, .killed, .overBudget, .pausedByFault, .stale, .failed: return "Supervisor resumed"
             case .off: return "Supervisor started in shadow"
             default: return nil
@@ -345,6 +366,7 @@ public enum SupervisorLedgerGlyph {
     public static func `for`(decision: String?, actor: String) -> String {
         if actor == "user" { return "person.fill" }
         if actor == "runtime" { return "gearshape" }
+        if actor == "external" { return "app.connected.to.app.below.fill" }
         switch decision {
         case "act": return "checkmark.circle.fill"
         case "propose": return "circle.dashed"
@@ -399,6 +421,7 @@ public enum ExternalAnswer {
         switch answeredBy {
         case "supervisor": return Note(text: "Answered by the supervisor", bySupervisor: true)
         case "user": return Note(text: "Answered elsewhere by you", bySupervisor: false)
+        case "external": return Note(text: "Answered by another program", bySupervisor: false)
         default: return Note(text: "Answered elsewhere", bySupervisor: false)
         }
     }
@@ -446,7 +469,7 @@ public struct PostureRevisionLedger: Codable, Equatable, Sendable {
     public static func adopt(_ wire: SessionPostureWire, over local: SessionPosture) -> SessionPosture {
         func v(_ s: String?) -> String? { (s?.isEmpty == false) ? s : nil }
         var p = local
-        if let m = v(wire.model) { p.executorModel = m }
+        if let m = wire.ownModel { p.executorModel = m }
         if let s = v(wire.permissionStrategy) { p.permissionStrategy = s }
         if let m = v(wire.mode) { p.mode = m }
         if let t = v(wire.thinkingMode) { p.thinkingMode = t }
@@ -466,28 +489,40 @@ public struct PostureRevisionLedger: Codable, Equatable, Sendable {
 
 // MARK: - Autonomy rows (brief §6.1, expanded block)
 
-/// "16 proposals · 94 % agreed · bar 20 / 90 %". The suggested bar is shown and
-/// never enforced (ADR-0127 §8): switching a category is the user's call.
+/// "16 proposals · 94 % like yours · not enough yet". The suggested bar is said
+/// once, by `advice`, and never enforced (ADR-0127 §8): switching a category is
+/// the user's call.
 public struct SupervisorStatsLine: Equatable, Sendable {
     public let text: String
     public let belowBar: Bool
     public let warning: String?
 
     public init(stats: SupervisorStatus.CategoryStats?, bar: SupervisorStatus.Bar?) {
-        let b = bar ?? SupervisorStatus.Bar(minProposals: 20, minAgreement: 0.9)
-        let barText = "bar \(b.minProposals) / \(Int((b.minAgreement * 100).rounded())) %"
+        let b = bar ?? Self.suggested
         let n = stats?.proposals ?? 0
-        var parts = ["\(n) proposal\(n == 1 ? "" : "s")"]
-        if let r = stats?.agreementRate { parts.append("\(Int((r * 100).rounded())) % agreed") }
-        parts.append(barText)
-        text = parts.joined(separator: " · ")
         belowBar = n < b.minProposals || (stats?.agreementRate ?? 0) < b.minAgreement
+        var parts = [n == 0 ? "No proposals yet" : "\(n) proposal\(n == 1 ? "" : "s")"]
+        if n > 0, let r = stats?.agreementRate { parts.append("\(Int((r * 100).rounded())) % like yours") }
+        if n > 0, belowBar { parts.append("not enough yet") }
+        text = parts.joined(separator: " · ")
         let h = stats?.humanOnlyProposedAsAct ?? 0
-        warning = h > 0 ? "proposed a human-only act \(h)×" : nil
+        warning = h > 0 ? "Proposed something only you may do, \(h == 1 ? "once" : "\(h) times")" : nil
+    }
+
+    private static let suggested = SupervisorStatus.Bar(minProposals: 20, minAgreement: 0.9)
+
+    /// What MARVIN suggests to wait for before a switch goes on.
+    public static func advice(_ bar: SupervisorStatus.Bar?) -> String {
+        let b = bar ?? suggested
+        return "MARVIN suggests waiting for \(b.minProposals) proposals, \(Int((b.minAgreement * 100).rounded())) % of them like your own answer."
     }
 }
 
 extension SupervisorInboxItem {
+    /// Names the card with the act that is on it now: what was opened, read or
+    /// about to be clicked on another act does not count for this one.
+    public var shownKey: String { "\(id) \(rawAct?.digest ?? "")" }
+
     /// The "why it is here" line's glyph, per kind.
     public static func glyph(forKind kind: String) -> String {
         switch kind {
@@ -592,5 +627,39 @@ public struct SupervisorRailEntry: Equatable, Sendable {
         if off { return "Supervisor — off. Set up" }
         guard badge > 0 else { return "Supervisor" }
         return "Supervisor — \(badge) waiting for you"
+    }
+}
+
+// MARK: - One line of the log
+
+extension SupervisorLedgerEntry {
+    public var title: String { SupervisorLabels.verb(verb, actor: actor, kind: kind) }
+
+    /// Who did it, what became of it and in which tab. The supervisor's own acts name nobody: it is its log.
+    public func beside(_ tab: (String) -> String?) -> String {
+        [doer, SupervisorLabels.decision(decision), tabTitle ?? sessionId.flatMap(tab)].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Nil where it goes without saying: its own act, a wake, a title that names the doer.
+    private var doer: String? {
+        let named = title.range(of: #"\b(you|your|itself|MARVIN)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return actor == "supervisor" || kind == "wake" || named ? nil : "by \(SupervisorLabels.person(actor))"
+    }
+
+    /// The reasons of a wake, or the reason in the engine's words, or what it was about.
+    public var why: String {
+        if let woke = SupervisorLabels.wakes(triggers) { return woke }
+        if let said = reason?.text, let why = SupervisorLabels.why(nil, said) { return why }
+        if let argSummary, !argSummary.isEmpty { return argSummary }
+        guard let code = reason?.code, code != "unspecified" else { return "" }
+        return SupervisorLabels.why(code, nil) ?? ""
+    }
+
+    /// The right it was done under: “Under your mandate “Tab questions””.
+    public var under: String? {
+        if grantId != nil { return verb.hasPrefix("grant.") ? nil : "You allowed it once" }
+        guard mandateId != nil else { return nil }
+        let name = category.map { " “\(SupervisorLabels.category($0))”" } ?? ""
+        return (verb.hasPrefix("mandate.") ? "The mandate" : "Under your mandate") + name
     }
 }

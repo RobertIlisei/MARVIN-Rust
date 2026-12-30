@@ -1,6 +1,6 @@
 # ADRs + per-project memory
 
-Two persistent layers that live in the user's project and survive across MARVIN sessions, git clones, and time. Together with the knowledge graph, they form the **three-layer ramification stack** — how MARVIN stops month-8 changes from silently breaking month-2 decisions.
+Two persistent layers that live in the user's project and survive across MARVIN sessions, git clones, and time. Together with the knowledge graph, they form the **three-layer ramification stack** — how MARVIN keeps a later change from silently breaking an earlier decision.
 
 ## The three layers
 
@@ -18,7 +18,7 @@ The graph is covered in [Graphify integration](./graphify-integration.md). This 
 
 A short Markdown file capturing *why* a design decision was made. Usually 1-3 pages. Written once, at decision time. Read by every future MARVIN session before that area gets touched.
 
-ADRs persist decisions that **structural analysis cannot see**. The graph can tell you that `lib/auth.ts` is imported by 12 files. It *cannot* tell you "we chose tenant isolation via RLS, not middleware, because a 2025-Q4 incident with realm leakage across request handlers forced the decision."
+ADRs persist decisions that **structural analysis cannot see**. The graph can tell you that an auth module is imported by 12 files. It *cannot* tell you "we isolate tenants in the database, not in middleware, because a request handler once leaked one tenant's data to another."
 
 ### Template
 
@@ -26,7 +26,7 @@ ADRs persist decisions that **structural analysis cannot see**. The graph can te
 # ADR-0042 — Short imperative decision statement
 
 **Status:** Accepted (or: Proposed, Superseded by ADR-0051, Deprecated)
-**Date:** 2026-04-19
+**Date:** YYYY-MM-DD
 **Deciders:** <names>, MARVIN
 
 ## Context
@@ -67,7 +67,7 @@ Two surfaces, same answer from different angles.
 
 **What MARVIN uses at turn time:** the triggers, anti-triggers and template are
 in the `marvin:adr` skill
-([`core-skills.ts`](../../sidecar/packages/runtime/src/core-skills.ts)). They
+([`core_skills.rs`](../../rust/context/src/core_skills.rs)). They
 cover foundational choices, public API shape, persistent data, security
 boundaries, default models, new MCP servers, cross-cutting constraints,
 superseding an ADR, and any decision you call ADR-worthy.
@@ -102,18 +102,20 @@ MARVIN's own ADRs are at [`docs/decisions/`](../decisions/). MARVIN's decisions-
 A **curated durable-facts layer**: `<workDir>/.marvin/memory.md` is a
 one-line-per-fact **index**, and each fact is a small file under
 `<workDir>/.marvin/memory/<slug>.md` (frontmatter `name` / `description` /
-`type`). Plain Markdown. It is written **only through the `remember` tool**; the
+`type` / `date`, and `source` when one was given). Plain Markdown. It is written **only through the `remember` tool**; the
 gate refuses a direct write. `remember` writes the fact file, rebuilds the index,
 **supersedes by name** (not blind append), caps length, and **rejects
-activity/status content**. `recall` searches it.
+activity/status content**. `recall` searches it: a rare word counts more than a
+common one, and the name more than the text. The answer says how many facts were
+searched.
 
 Memory captures **gotchas, invariants, hard constraints, "we decided Y because
 Z was broken" items, and external facts of record** that the next session can't
 re-derive from ADRs, git, or the changelog. It does NOT hold what you
 implemented (→ git/changelog), decisions (→ ADR), or verification/commit status
-(ephemeral). An earlier append-everything model let a real project's memory.md
-balloon to 419 KB / ~99 % redundant — the cause of the [context-budget
-fix](../decisions/0041-project-graph-lifecycle-and-context-budget.md).
+(ephemeral). An activity log
+would grow until it no longer fits the model's context and would say little that
+git does not.
 
 ### Format
 
@@ -131,11 +133,42 @@ fix](../decisions/0041-project-graph-lifecycle-and-context-budget.md).
 name: Tenant id is realm not org
 description: carried over from 2023 migration, too expensive to rename
 type: project
+source: docs/adr/0007-tenants.md
+date: 2026-03-14
 ---
 
 Tenant id is `realm`, not `org` — a 2023-migration carryover that's too
 expensive to rename now. Anything keying on tenant must use `realm`.
 ```
+
+Only `name` and `description` are needed. The engine sets `date`, and notes under
+`files` which existing files the fact names.
+
+### A fact shows up when it is needed (ADR-0157)
+
+- On the first read or edit of a file in a turn, the facts that name that file
+  appear beside the result; on an edit also the facts that name its folder.
+- When a command fails, the facts that name a file or an identifier from the
+  command or its error appear.
+
+At most three facts at a time, each once in a turn, one line per fact. They are
+marked as data that may be out of date, and they never refuse anything. A fact is
+therefore worth more when it names the file it is about.
+
+### What was tried
+
+`remember` with `type: tried` records an approach, how it ended (`worked`,
+`did-not-work`, `partly`) and what it was tried for. A later session sees that it
+failed before it tries the same again. A project holds at most 40 of them, and a
+second attempt replaces the first, so this does not become a log.
+
+### Check again
+
+A fact is marked "check again" in `recall` and in reminders when a file it named
+is gone or has mostly changed since the fact was written. The index marks files
+that are gone. Nothing is deleted. The text a fact replaced is kept under
+`.marvin/memory/history/`, the last five versions, outside the index and the
+search.
 
 ### What belongs in memory vs an ADR
 
@@ -172,7 +205,7 @@ See [Isolation contract](./isolation-contract.md) for the full rationale.
 
 MARVIN says what is missing and can propose first ADRs from what it finds. It
 writes them only when you agree. See
-[`workflow-health.ts`](../../sidecar/packages/project-context/src/workflow-health.ts).
+[`health.rs`](../../rust/context/src/health.rs).
 
 ## Reading the files elsewhere
 

@@ -60,6 +60,7 @@ enum OverhaulFixtures {
         WorktreeEntry(slug: slug, path: "\(SurfaceFixtures.project)/.marvin/worktrees/\(slug)", branch: "marvin/\(slug)",
                       base: "main", task: task, state: state, commits: commits, filesChanged: commits * 3, dirty: false,
                       checkoutPresent: true, mergedInto: state == "merged" ? "main" : nil,
+                      mergeNote: slug == "usage-ledger" ? "This project merges CHANGELOG.md with its own program. MARVIN does not run it to look ahead, so the real merge may go differently." : nil,
                       lastCommitAt: "2026-11-02T10:00:00Z", added: commits * 41, removed: commits * 7)
     }
 
@@ -108,11 +109,15 @@ enum OverhaulFixtures {
         ]
     }
 
+    private static let manyPaths = ["packages/client/src/transport/a-very-long-folder-name/and-another-one-inside-it/retry-policy-with-a-long-name.ts", "docs/notes\u{202E}dm.txt"]
+        + (1...12).map { "src/screens/part-\($0).tsx" }
+
     private static let practiceFinding = #"""
     {"id":"ship.unreviewed","kind":"ship.unreviewed","polarity":"failure","state":"proposed","firstSeen":"2026-10-12T09:00:00Z",
      "lastSeen":"2026-10-27T17:00:00Z","sessions":{"s1":{"count":2,"cost":0.4,"lastAt":"2026-10-27T17:00:00Z","detail":"Committed CI changes with no review"}},
      "distinctSessions":4,"costTotal":1.62,"rate":0.31,"value":0.74,"dismissReason":null,"fixNote":null,"ruleId":null,
-     "sessionsAfter":null,"recurrenceAfter":null,"unit":"session","template":true}
+     "sessionsAfter":null,"recurrenceAfter":null,"unit":"session","template":true,
+     "say":"Changes to sensitive files, such as CI, credentials or migrations, were committed without a review.","places":["prompt","nudge","deny","file"],"recommended":"deny"}
     """#
 
     private static let practiceRule = #"""
@@ -120,6 +125,11 @@ enum OverhaulFixtures {
      "tier":"nudge","message":"Re-present the plan with milestone 1 as a thin slice through every layer.","status":"active",
      "scope":{"projectId":"prj_atlas"},"metrics":{"fired":7,"lastFiredAt":"2026-10-26T12:00:00Z","bypasses":1},
      "acceptedAt":"2026-10-14T09:00:00Z","updatedAt":"2026-10-20T09:00:00Z","suggestGlobal":false,"confirmedIn":2}
+    """#
+
+    private static let practiceWorking = #"""
+    {"id":"builtin:ship-review","say":"Large changes, and changes to sensitive files, are reviewed before a commit.","on":true,"tier":"deny",
+     "builtTier":"deny","passes":"twice","canAlways":true,"brake":"always","message":null,"fired":12,"bypasses":0}
     """#
 
     private static let practiceFit = #"""
@@ -167,6 +177,9 @@ enum OverhaulFixtures {
             fixed("onboarding-key-missing", "Onboarding: the API key, none yet", [900], height: 640) { OnboardingView(startAtKey: true) },
             live("welcome", "Welcome: project picker", [900], height: 640) { WelcomeView() },
             fixed("welcome-empty", "Welcome: no projects yet", [900], height: 640) { WelcomeView() },
+            fixed("welcome-problem", "Welcome: the list of projects is damaged", [900], height: 640) {
+                WelcomeView(shownProblem: "The list of projects is damaged (/Users/demo/.marvin/projects.json). Open a project to begin a new list; the damaged file is kept beside it.")
+            },
             live("about", "About window", [420]) { AboutView() },
             fixed("update-prompt", "Update available sheet", [460, 560]) {
                 UpdatePromptView(decision: UpdateDecision(updateAvailable: true, current: "1.1.7", latest: "1.2.0"),
@@ -198,6 +211,12 @@ enum OverhaulFixtures {
             fixed("git-confirm-danger", "Git confirm sheet: force push", [520]) {
                 GitConfirmSheet(actionVerb: "Force-push", reason: "Rewrites the remote branch; other clones will diverge.",
                                 severity: "danger", paths: [], onConfirm: {}, onCancel: {})
+            },
+            fixed("git-confirm-many", "Git confirm sheet: a long list, how much is missing, and no Discard yet", [520]) {
+                GitConfirmSheet(actionVerb: "Discard", reason: "Overwrites uncommitted edits in 14 files.", severity: "danger", paths: manyPaths, onConfirm: {}, onCancel: {})
+            },
+            fixed("git-confirm-many-open", "The same, opened: every path whole", [520]) {
+                GitConfirmSheet(actionVerb: "Discard", reason: "Overwrites uncommitted edits in 14 files.", severity: "danger", paths: manyPaths, onConfirm: {}, onCancel: {}, isOpen: true)
             },
             live("git-ref-picker", "Branch / ref picker", [620]) { GitRefPickerSheet(cwd: SurfaceFixtures.project) },
             fixed("rewind-sheet", "Rewind to here sheet", [520]) {
@@ -240,7 +259,7 @@ enum OverhaulFixtures {
             live("popover-context", "Status bar: context detail", [340]) {
                 ContextDetailPopover(resident: 118_000, billable: 9_400, workDir: SurfaceFixtures.project,
                                      model: "claude-opus-5", reportedWindow: 200_000, personality: "marvin",
-                                     graphCalls: 31, fileReadCalls: 74)
+                                     graphCalls: 31, fileReadCalls: 74, estimate: .constant(nil))
             },
             fixed("popover-file-history", "Editor: file history popover", [360]) {
                 FileHistoryPopover(commits: commits, isLoading: false)
@@ -268,7 +287,9 @@ enum OverhaulFixtures {
                     content: "---\nname: pr-review\n---\n\n# Pre-landing review\n\n- Read the diff.\n- Name every boundary path.\n"))
             },
             live("skills-source-sheet", "Skills: set source sheet", [520]) {
-                SkillsPane().bindSourceSheet(.init(name: "pr-review", scope: "user-global", project: nil))
+                LibraryAddressSheet(
+                    desk: LibraryUpdateDesk(one: "skill", model: LibraryUpdatesModel(seed: LibraryState(), project: nil)),
+                    row: LibraryRow(id: "skill:pr-review", name: "pr-review", state: .yours), project: nil)
             },
         ]
         if let s = decode(SkillsIndexResponse.DiscoveredSuggestion.self, suggestion) {
@@ -278,6 +299,11 @@ enum OverhaulFixtures {
         }
         if let f = decode(PracticeFinding.self, practiceFinding) {
             out.append(live("practice-fixed-sheet", "Practice: mark fixed sheet", [460]) { PracticePane().fixedSheet(f) })
+            if let d = decode(PracticeDraft.self, practiceDraft) {
+                out.append(live("practice-draft-approve-sheet", "Practice: a drafted message that becomes a rule", [520]) {
+                    PracticePane(seedDraft: d).draftSheet(findingId: f.id, rule: nil, finding: f)
+                })
+            }
             out.append(live("practice-dismiss-sheet", "Practice: dismiss sheet", [460]) { PracticePane().dismissSheet(f) })
         }
         if let r = decode(PracticeRule.self, practiceRule) {
@@ -288,8 +314,65 @@ enum OverhaulFixtures {
                 })
             }
         }
+        out += practiceRuleSheets
         if let fit = decode(PracticeFit.self, practiceFit) {
             out.append(live("practice-fit-sheet", "Practice: fit weights sheet", [460]) { PracticePane(seedFit: fit).fitSheet })
+        }
+        return out
+    }
+
+    /// The sheets of the user's own rules and of the rule set (PracticeRuleSheets.swift).
+    private static var practiceRuleSheets: [SurfaceSnapshot.Surface] {
+        func own(_ change: (inout PracticeRuleForm) -> Void) -> PracticeOwnRuleSheet {
+            var form = PracticeRuleForm()
+            change(&form)
+            return PracticeOwnRuleSheet(projectId: "prj_atlas", workDir: "/tmp/demo/Atlas", seed: form) { _ in }
+        }
+        func set(_ id: String, _ title: String, _ set: String, first: Bool = false, endsReview: Bool = false) -> SurfaceSnapshot.Surface {
+            SurfaceSnapshot.Surface(id, title, .populated, widths: [500], settleMs: 1200, prepareEachAppearance: true,
+                                    prepare: { PaneKitFixtures.practiceEndsReview = endsReview }) {
+                AnyView(PracticeSetSheet(projectId: "prj_atlas", set: set, first: first, ownRules: first ? 0 : 4) { _ in })
+            }
+        }
+        let text = "Never edit generated files; change the template in tools/templates instead."
+        var out = [
+            live("practice-own-rule-sheet", "Practice: new rule, empty", [480]) { own { _ in } },
+            live("practice-own-rule-filled", "Practice: new rule, a stop that a skill lifts", [480]) {
+                own { $0.text = text; $0.paths = "src/generated/**"; $0.skills = "pr-review" }
+            },
+            live("practice-own-rule-gives-way", "Practice: new rule, a stop that gives way", [480]) {
+                own { $0.text = "Ask before a release is tagged."; $0.moment = .command; $0.command = "git tag" }
+            },
+            live("practice-own-rule-advice", "Practice: new rule, only advice", [480]) {
+                own { $0.text = "Answer in short sentences."; $0.moment = .always }
+            },
+            set("practice-set-sheet", "Practice: change the working rules", "template"),
+            set("practice-set-ends-review", "Practice: a choice that ends the review before a commit", "blank", endsReview: true),
+            set("practice-set-first", "Practice: the question at the first project", "template", first: true),
+            live("practice-try-result", "Practice: try a rule, the result", [460]) {
+                PracticeTryView(seed: .init(days: 30, watched: true, fired: 14, sessions: 6, read: 38, inWindow: 41, complete: false, estimate: true, examples: [
+                    .init(sessionId: "s1", at: "2026-10-27T17:00:00Z", tool: "Edit", what: "src/generated/client/RetryPolicy.swift"),
+                    .init(sessionId: "s2", at: "2026-10-26T09:00:00Z", tool: "Edit", what: "src/generated/models/Order.swift"),
+                ])) { throw CancellationError() }.marvinSheet(width: 460)
+            },
+        ]
+        let before = "# Atlas\n\nRun the tests with make test.\n"
+        let after = before + "\n<!-- marvin:practice:start -->\n## Working rules\n\n- \(text)\n<!-- marvin:practice:end -->\n"
+        func line(_ before: String, _ after: String, exists: Bool = true) -> PracticeLine {
+            .init(file: "AGENTS.md", path: "/tmp/demo/Atlas/AGENTS.md", exists: exists, mtime: 1, line: text, already: before == after, before: before, after: after)
+        }
+        for (id, title, remove, l) in [
+            ("practice-line-sheet", "Practice: write a line into the project's file", false, line(before, after)),
+            ("practice-line-new-file", "Practice: the project has no such file yet", false, line("", String(after.dropFirst(before.count + 1)), exists: false)),
+            ("practice-line-remove", "Practice: take the line out", true, line(after, before)),
+            ("practice-line-nothing", "Practice: the file already says it", false, line(after, after)),
+        ] {
+            out.append(live(id, title, [520]) {
+                PracticeLineSheet(projectId: "prj_atlas", workDir: "/tmp/demo/Atlas", text: text, remove: remove, line: l) {}
+            })
+        }
+        if let w = decode(PracticeWorkingRule.self, practiceWorking) {
+            out.append(live("practice-working-sheet", "Practice: edit the message of one of MARVIN's rules", [460]) { PracticePane().workingMessageSheet(w) })
         }
         return out
     }
@@ -302,6 +385,7 @@ enum OverhaulFixtures {
             m.messages = SurfaceFixtures.transcript
             m.queuedMessages = []
             m.lastError = nil
+            m.lastSentMessage = nil
             m.transientNotice = nil
             m.pendingConfirms = []
             setUp(m, b)
@@ -311,12 +395,28 @@ enum OverhaulFixtures {
     private static var chatStrips: [SurfaceSnapshot.Surface] {
         [
             chatStrip("chat-pane-empty", "Chat pane: a new tab, nothing said") { m, _ in m.messages = [] },
-            chatStrip("chat-pane-error", "Chat pane: stream error banner") { m, _ in
-                m.lastError = "The connection to the model was lost after 40 s. Your message was kept."
+            chatStrip("chat-pane-error", "Chat pane: the last turn failed, seen in a tab opened again") { m, _ in
+                m.show(TurnFailure(error: "The connection to the model was lost after 40 s. Your message was kept."))
+            },
+            chatStrip("chat-pane-account", "Chat pane: the tab belongs to another account, and the button that sends anyway") { m, _ in
+                m.show(TurnFailure(error: "This session was started with another account or key than the one you use now.", code: AccountSwitch.code))
+                m.lastSentMessage = "Now add the retry test."
+            },
+            chatStrip("chat-pane-error-runtime", "Chat pane: a wakeup's turn failed — whose it was, and no Retry") { m, _ in
+                m.show(TurnFailure(error: "The connection to the model was lost after 40 s.", author: "runtime"))
+                m.lastSentMessage = "Now add the retry test."
+            },
+            chatStrip("chat-pane-account-supervisor", "Chat pane: the supervisor's turn was refused for another account — no button that sends") { m, _ in
+                m.show(TurnFailure(error: "x", code: AccountSwitch.code, author: "supervisor"))
+                m.lastSentMessage = "Now add the retry test."
             },
             chatStrip("chat-pane-notice", "Chat pane: notice banner (failure)") { m, _ in
                 m.transientNotice = "Could not merge: the branch has a conflict in SyncService.swift."
                 m.transientNoticeIsFailure = true
+            },
+            chatStrip("chat-pane-compacting", "Chat pane: the program summarises the conversation so far") { m, _ in
+                m.isSending = true
+                m.isCompacting = true
             },
             chatStrip("chat-pane-confirm", "Chat pane: a confirm waiting in the tray") { m, _ in
                 if let c = SurfaceFixtures.bashConfirm { m.pendingConfirms = [c] }
@@ -329,6 +429,7 @@ enum OverhaulFixtures {
             fixed("chat-attachments", "Composer: attachment chips", [520, 900]) {
                 ChatAttachmentsBar(attachments: .constant(attachments)).padding(12)
             },
+            fixed("chat-closed-session", "Chat tray: the session on screen was closed elsewhere", [320, 520]) { ClosedSessionStrip {} },
             live("chat-mode-toolbar", "Composer: mode toolbar", [520]) { ChatModeToolbar().padding(12) },
             live("chat-agents-footer", "Composer: agents footer", [520, 900]) { ChatAgentsFooter().padding(12) },
             fixed("chat-changes-strip", "Chat: agent changes strip", [520, 900]) {
@@ -342,7 +443,12 @@ enum OverhaulFixtures {
         func msg(_ id: String, _ role: ChatRole, _ blocks: [ChatBlock]) -> ChatMessage {
             ChatMessage(id: id, role: role, blocks: blocks, isStreaming: false, createdAt: at)
         }
+        var resumed = msg("v3", .user, [.text(id: "v3t", text: "Go on where the restart cut you off. Look at the last step first.")])
+        resumed.author = "runtime"
+        var program = msg("v4", .user, [.text(id: "v4t", text: "The nightly run is done. Please look at the two failures.")])
+        program.author = "external"
         return [
+            resumed, program,
             msg("v1", .user, [.text(id: "v1t", text: "[scheduled wakeup — background job done: gated docs commit]\nexit code 0")]),
             msg("v2", .assistant, [.orphanToolResult(id: "v2o", toolUseId: "use-9", output: "3 files changed", isError: false),
                                    .thinking(id: "v2k", text: "", redacted: true),
@@ -386,10 +492,10 @@ enum OverhaulFixtures {
                                                               detail: "$5.00 of $5.00 spent today.", verb: "raise_cap"),
                     onClose: {})
             },
-            fixed("sup-guard-sheet", "Supervisor: set the guard command", [520]) {
+            fixed("sup-guard-sheet", "Supervisor: set the guard command", [460]) {
                 SupervisorGuardSheet(current: "make disk-ok", onClose: {}, onReview: { _ in })
             },
-            fixed("sup-merge-sheet", "Supervisor: allow merging when a gate passes", [520]) {
+            fixed("sup-merge-sheet", "Supervisor: allow merging when a gate passes", [460]) {
                 SupervisorMergeSheet(replacing: false, onClose: {}, onReview: { _ in })
             },
             fixed("sup-charter-sheet", "Supervisor: charter", [600], height: 560) {

@@ -8,6 +8,7 @@
 // total down and derive the transcript remainder.
 
 import Foundation
+import MARVINLogic
 
 /// Response shape of `GET /api/context`.
 struct ContextEstimate: Codable, Sendable, Equatable {
@@ -62,12 +63,10 @@ final class ContextService {
 
         var req = URLRequest(url: comps.url!)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard
-            let http = response as? HTTPURLResponse,
-            (200..<300).contains(http.statusCode)
-        else {
-            throw URLError(.badServerResponse)
+        let (data, response) = try await UserKey.send(req)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            throw ChatServiceError.httpStatus(http.statusCode, body: String(data: data, encoding: .utf8))
         }
         return try JSONDecoder().decode(ContextEstimate.self, from: data)
     }

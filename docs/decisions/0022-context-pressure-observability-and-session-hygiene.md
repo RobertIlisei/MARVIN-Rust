@@ -1,295 +1,64 @@
-# ADR-0022 — Context-pressure observability + session-hygiene nudges
+# ADR-0022 — The user sees how full the context is, and logic is kept apart from views
 
-**Status:** Accepted
-**Date:** 2026-05-06
-**Deciders:** @robertilisei, MARVIN
-**Extends:** [ADR-0017 — Phase 2 chat native](./0017-phase-2-chat-native.md),
-[ADR-0021 — WebView removal](./0021-webview-removal-fully-native-swift.md)
+**Status:** Accepted · **Date:** 2026-05-06
 
 ## Context
 
-The user has been running long-lived chat sessions (14+ turns, ~7.2 MB JSONL,
-~145K cache_read tokens per inference step). Each Sonnet decision now takes
-50–100 s where the same step on a fresh session takes 5–15 s. The bottleneck
-is inference latency on cumulative cache reads, not anything in MARVIN's
-runtime — the sidecar idles at 0 % CPU during the wait.
+Each request of a long session makes the model walk everything the session has collected. The more there is, the slower and the more expensive every step gets. Without a sign of this, a slow session looks like a broken app, and nothing suggests that a fresh session would help.
 
-A read of Anthropic's official guidance (compaction docs, context-engineering
-cookbook, Agent SDK type defs at v0.2.113) clarifies the design space:
+The `claude` program compacts a session by itself when its window fills up. MARVIN does not need a second policy for that. What it needs is to show the load and to offer the fresh start at the right moment, which is the end of a piece of work.
 
-1. **Server-side compaction is the recommended primary strategy** for long
-   conversations — `compact_20260112` beta on the raw Messages API. Default
-   trigger 150 K tokens, customizable instructions for what to preserve.
-2. **For code agents specifically, `clear_tool_uses_20250919` is the larger
-   lever than compaction.** The cookbook's research-agent example (96 % of
-   context = file reads — almost exactly MARVIN's shape) shows clearing
-   alone drops peak from 335 K → 173 K; compaction alone 335 K → 169 K;
-   the combo lands at 100–150 K steady state.
-3. **The Claude Agent SDK we use already runs compaction internally.**
-   Confirmed by inspecting `@anthropic-ai/claude-agent-sdk@0.2.113` type
-   definitions: there is no `contextManagement` knob in `Options`, but the
-   SDK exposes `PreCompact` / `PostCompact` hook events and an
-   `SDKStatus = 'compacting'` value. The SDK owns the policy; we observe.
-4. **Anthropic's own Claude Code pattern is "session per logical task"** —
-   `/compact` is a stopgap during one task, `/clear` between tasks.
-   Auto-compact at 95 % capacity is a safety net, not the primary strategy.
-
-What's broken in MARVIN today:
-
-- The user has zero visibility into context pressure. They feel slowness but
-  can't see *why*, and there's no signal to switch sessions.
-- The "New" button in the chat header exists but isn't surfaced as the
-  remediation for slowness — it reads as a destructive reset.
-- The SDK-side compaction events fire silently; the user sees a 30-second
-  pause during compaction with no explanation.
-- `<workDir>/.marvin/memory.md` is the cross-session persistence layer
-  Anthropic recommends, and MARVIN already injects it via
-  `buildProjectContext`, but there's no UI signal that this is happening
-  and no encouragement to write to it at scope-end.
-
-What we cannot do at this layer:
-
-- Configure compaction trigger thresholds — the Agent SDK doesn't expose
-  the underlying `context_management` config. Reaching it would require
-  rewriting the agent loop on the raw Messages API. Not worth the scope.
-- Enable `clear_tool_uses_20250919` independently. Same constraint.
+The rules that decide such things (which band, which text, is the work finished) are small and easy to get wrong. In a view they cannot be tested without starting the app.
 
 ## Decision
 
-We add **observability + nudges** at the layer the SDK exposes, rather than
-attempting to control compaction policy ourselves. Four moves:
+### 1. Logic without a view lives in `MARVINLogic`
 
-### 1. PreCompact / PostCompact hook subscription → UI status
+1. Everything in the app that decides, parses, formats or counts and does not need a view, a window or the main actor goes into the library `macos/MARVINLogic/`. The code calls this "pure (ADR-0022)". The views in `macos/MARVIN/` call it.
+2. `macos/MARVINTests/` tests that library. It is a plain program that is run with `swift run MARVINTests` and answers with its exit code, because the Command Line Tools alone do not link the test frameworks of Xcode.
 
-Subscribe to the SDK's `PreCompact` and `PostCompact` hook events.
-Surface them as transient UI state on a **parallel bridge field**, not
-by overloading `marvinState`:
+### 2. The status bar shows the context load
 
-- Add `MarvinBridge.compactionPhase: "idle" | "compacting"`. Compaction
-  can interleave with an in-flight tool turn (the SDK fires PreCompact
-  inside an assistant turn), so `thinking` and `compacting` are not
-  mutually exclusive — collapsing both onto `marvinState` would break
-  the brain-profile state machine.
-- On `PreCompact` → `compactionPhase = "compacting"` + a thin banner
-  above the input ("Compacting earlier turns…"). Brain profile reads
-  the new field as a modifier on top of the existing `marvinState`.
-- On `PostCompact` → `compactionPhase = "idle"`, log a one-line
-  message-list system row noting bytes freed (if the event payload
-  exposes it).
-- **Failure modes.** If PreCompact fires but PostCompact never does
-  (turn errors mid-compaction, sidecar dies), `compactionPhase` would
-  stick. Reset paths: clear in the sidecar's `runTurn` `finally`
-  block; clear on `turn.error` SSE; clear on transport disconnect in
-  the macOS app. Treat the field as turn-scoped — no carry-over.
+1. **The number is what the model walks in each request:** `cache_read_input_tokens` plus `input_tokens` of the latest answer. `cache_creation_input_tokens` is not added. It is shown apart, as new in this turn.
+2. **The window is the real one.** It is taken from what the `claude` program reports for the model ([ADR-0087](./0087-newest-claude-cli-and-reported-context-window.md)), then from the engine's answer, and only then guessed from the model's name.
+3. **The bands are shares of the window:** healthy below 20 %, climbing below 40 %, high below 70 %, critical from there. High and critical also carry a warning sign, so the colour is not the only signal.
+4. **The bands inform, they do not limit.** Nothing is stopped or cleared because of them.
+5. **A click opens the details,** with the button "Reset context for next message". It gives the next message a fresh `claude` session. The chat stays, and the choice can be taken back before the message is sent.
+6. The counters belong to the session that is shown. They start empty when another session is selected.
+7. **The session feed carries the same for every tab.** A row of `GET /api/sessions/watch` has `context`: the tokens, the window, the band by the shares of rule 3, and whether the program is compacting now. While a turn runs, `session.context` on the project's feed says it when the band or the compacting changes. The engine takes it from the events of the turn as they pass and keeps the last value on the session's record, so no conversation is read again for it. The context of a subagent is its own and does not count. There, full means where the program compacts the conversation, which comes long before the window of a model with a million tokens is used up.
 
-Implementation: extend the existing `Options.hooks` dict alongside the
-`PreToolUse` design hooks (commit `a4f633c`).
+### 3. At scope met the app offers the next step
 
-### 2. Context-pressure indicator in the bottom status bar
+1. MARVIN ends finished work with the hidden marker `<!-- marvin:scope-met -->`. The app looks for that marker and not for the wording around it, and does not show it. A message that says that the scope is not met does not count.
+2. When the turn has ended, a strip above the input offers "Mark Reviewed", and "Review Changes" when there is a diff. Its menu has "Save Session Note", "Start Fresh Next Turn" (⌘⇧N, a new tab in the same project) and "Audit Session".
+3. Nothing in the strip happens by itself. A follow-up on the same work is normal.
 
-`AppStatusBar` gets a new segment showing live context usage for the
-active turn. The metric we display is **resident context size** — the
-tokens the model walks each turn, which is what drives latency. That is
-`cache_read_input_tokens + input_tokens` from the latest assistant
-cli.event's `usage`. We **do not add** `cache_creation_input_tokens` —
-those are bytes the model is *writing* to cache for next turn, not
-bytes it is reading this turn, so adding them double-counts on turns
-that re-cache.
+### 4. A session note is not a memory
 
-Hover tooltip splits the figure: `ctx 142K (driving latency) · 8K new
-this turn (billable)`. Format in the bar: `ctx 142K` with a colour
-ramp tuned for Sonnet 4.x's 200K window and the user's reported pain
-point at ~145K:
-
-| Range | Colour | Hint on hover |
-|---|---|---|
-| < 40 K | tertiary | "Context healthy" |
-| 40 K – 80 K | secondary | "Climbing — long sessions slow" |
-| 80 K – 140 K | orange | "High — decisions getting slow" |
-| ≥ 140 K | red | "Approaching limit — start a new session" |
-
-The numbers are informational, not enforcement. The user sees the tax
-growing in real time and decides when to switch sessions. The bands
-are an initial guess based on the user's reported 50–100s decisions at
-~145K — tune downward in week 1 of real usage if they prove too lax.
-
-### 3. Session-hygiene nudge tied to the `Scope met:` close pattern
-
-The personality's Phase 7 close is a deterministic marker emitted on
-every real-work turn end. Two refinements over a naive regex on the
-rendered text:
-
-- **Detection.** Extend the personality close to emit a structured
-  sentinel — an HTML comment `<!-- marvin:scope-met -->` immediately
-  after the prose `**Scope met:**` block. Zero visual weight, but
-  trivial to detect by exact substring match. This decouples the
-  affordance from personality wording drift; if a future personality
-  rewrite says "Scope satisfied:" the sentinel still fires.
-- **Two affordances, not one.** When detected, render a chip strip
-  below the latest message:
-  - `Save to memory.md` — opens a one-line append composer
-    pre-filled with a one-sentence summary of the scope (extracted
-    from the `**Scope met:**` block). Writes to
-    `<workDir>/.marvin/memory.md` via existing file write path.
-  - `Start fresh next turn (⌘⇧N)` — calls `model.clear()`
-    (preserves cwd / project; next user message lands on a fresh
-    `marvinSessionId`).
-
-`model.clear()` does not lose memory.md context — `buildProjectContext`
-re-reads memory.md from disk on every first turn of a new session. The
-"Save to memory.md" affordance exists because Scope-met without a
-memory-write means the just-completed scope's learnings are gone after
-clear; offering both buttons makes the persistence choice explicit.
-
-We deliberately don't *auto*-clear on Scope-met; the user might want a
-follow-up on the same scope. The nudge is opt-in click.
-
-### 4. Verify + document memory.md continuity
-
-`buildProjectContext` already injects `<workDir>/.marvin/memory.md` into
-every system prompt. This satisfies Anthropic's "memory tool" recommendation
-in spirit (file-backed cross-session persistence). Read-only audit:
-
-- Confirm the injection still fires after the personality trim
-  (commits `176496a` / `9b39645`).
-- Add a one-line entry to the bottom-bar context indicator's hover text
-  ("memory.md auto-loaded · click to view") so the user can see the
-  layer is active.
-- Document this in CLAUDE.md so future sessions don't re-derive it.
+"Save Session Note" adds one line to `.marvin/session-notes.md` in the project. Durable facts go through `remember` and nowhere else ([ADR-0042](./0042-memory-as-durable-facts.md)).
 
 ## Consequences
 
-**Positive**
-- User sees context pressure in real time and can self-manage session
-  lifecycle. Steady-state latency drops (5–15 s decisions) when the user
-  starts fresh sessions for new logical tasks.
-- Compaction pauses become explicable rather than mysterious 30-second
-  freezes. Reduces the "MARVIN is broken" perception during normal
-  long-session behaviour.
-- Aligns with Anthropic's official "session per logical task" pattern.
-- All work stays at the SDK observability layer — no fork down to the raw
-  Messages API, no shadow agent loop.
+- The user can tell a slow session from a stuck one, and can act.
+- A user who ignores the bands keeps the slow session. That is accepted.
+- While the `claude` program compacts, a row above the input says so, and so does the input bar when the pane is wide enough. It goes when the program goes on or the turn ends.
+- The engine knows the state of the other tabs too (rule 2.7). The rows of the Sessions pane say it from high on, in the words and the colour of the status bar, and so does the tooltip of a tab. Below that they say nothing.
+- For a model that has not reported its window yet, the first band can be based on a guess.
+- The rule of `MARVINLogic` costs a second file for many views. In return the test program covers the decisions without a window.
 
-**Negative / trade-offs**
-- The user-facing context indicator is informational only. We don't
-  enforce — a user who ignores the indicator and keeps typing will still
-  hit the slow steady state. Acceptable: matches Anthropic's own pattern
-  in Claude Code (the `/compact` and `/clear` commands are user-driven).
-- Adds ~3 new source files (a `compaction-bridge.ts` for hook → bridge
-  state, a Swift `ContextIndicator.swift`, and a Swift `ScopeMetNudge.swift`).
-  Modest surface, clearly scoped.
-- Detection of `**Scope met:**` is regex-based and could miss edge cases
-  (the model writes `Scope satisfied:` instead). We accept the false
-  negatives — the nudge is opt-in convenience; worst case it doesn't
-  appear and the user uses the existing New button.
+## Where it is enforced
 
-**Follow-ups created**
-- If after a few weeks of usage we still see steady-state pain on a
-  single session, evaluate dropping below the Agent SDK to the raw
-  Messages API for `clear_tool_uses_20250919`. Tracked as a roadmap
-  candidate, not a commitment.
-- The colour-ramp thresholds are a guess; tune them after a session of
-  real usage data.
+- `macos/Package.swift`: the targets `MARVINLogic` and `MARVINTests`.
+- `macos/MARVINLogic/ContextUsage.swift`, `macos/MARVIN/ContextUsageBridge.swift`, `macos/MARVIN/AppStatusBar.swift`, `macos/MARVIN/ContextDetailPopover.swift`: the load, the bands and the details.
+- `macos/MARVINLogic/ScopeMetDetector.swift`, `macos/MARVINLogic/ScopeMetSummary.swift`, `macos/MARVIN/ChatPreviewView.swift` (`scopeMetVisible`, `scopeMetChipStrip`): the strip.
+- `macos/MARVIN/MemoryLog.swift`: the session note.
+- `macos/MARVINLogic/Compaction.swift`, `macos/MARVIN/ChatPreviewView.swift` (`isCompacting`): the row while the program compacts.
+- `macos/MARVINLogic/ContextUsage.swift` (`SessionContextLoad`), `macos/MARVIN/SessionsPane.swift` (`contextMark`): the rows of the Sessions pane.
+- `rust/sessions/src/context_load.rs`, `rust/turns/src/orch.rs`, `rust/followups/src/watch.rs`: rule 2.7. Tests: `rust/turns/tests/context_load.rs`, `a_row_says_how_full_the_tabs_context_is` in `rust/followups/tests/routes.rs`.
+- Tests in `macos/MARVINTests/main.swift`: `context-tokens`, `context-band`, `compaction`, `scope-met`.
 
-## Alternatives considered
+## Alternatives not taken
 
-- **Drop below the Agent SDK to use the raw Messages API directly**
-  (giving us `context_management.edits`). Rejected: rewriting the entire
-  agent loop, MCP server orchestration, hook system, and confirm registry
-  is many ADRs of work and forks us off the SDK upgrade path. Anthropic
-  ships SDK improvements monthly; staying on the SDK is the right
-  long-term bet.
-- **Auto-clear the session at every `Scope met:` close.** Rejected: too
-  aggressive — the user often wants follow-up on the same scope. Surfacing
-  the option is enough.
-- **Fixed token-budget cap that hard-stops the turn.** Rejected: the SDK's
-  own auto-compaction handles the safety floor, and a hard stop in the
-  middle of a turn is worse UX than a slow turn that completes.
-- **Compaction telemetry to Honeycomb only, no UI indicator.** Rejected
-  *as exclusive choice*: the user pays the latency cost in real time;
-  they need to see the signal in the same surface where they feel the
-  pain. We will, however, ship Honeycomb instrumentation **alongside**
-  the UI (every other observability surface in MARVIN is wired to
-  Honeycomb — keeping that consistent). Events: `compaction.pre`,
-  `compaction.post` with `tokens_freed` attribute, `context.band`
-  transitions (green/yellow/orange/red).
-- **Thin shim that intercepts a subset of long-running turns through
-  `clear_tool_uses` via JSONL post-processing or a custom
-  system-prompt directive that the SDK respects.** Rejected for now:
-  this is a smaller version of the raw-Messages-API rewrite, but it
-  still requires reasoning about JSONL turn boundaries and SDK resume
-  semantics, and the SDK does not document a directive surface for
-  client-side context editing. Tracked as a roadmap candidate
-  alongside the full rewrite — revisit if the observability+nudges
-  path proves insufficient after a few weeks of real usage.
-
-## Scope of Done
-
-- [ ] Sidecar publishes `PreCompact` / `PostCompact` events on the SSE
-  stream as `cli.event` envelopes (or a new dedicated SSE event type),
-  carrying `phase: "compacting" | "compacted"` and any token-savings
-  payload the SDK provides. `compactionPhase` resets in the `runTurn`
-  `finally` block and on `turn.error`.
-- [ ] `MarvinBridge.compactionPhase` accepts `"idle" | "compacting"` as
-  a parallel field to `marvinState`. Brain profile reads it as a modifier
-  (visible: chat shows a thin banner during compaction; brain animation
-  shifts profile without losing the underlying `thinking` / `idle`
-  state).
-- [ ] `AppStatusBar` renders a context-pressure segment that reads
-  `ctx <N>K` (= `cache_read_input_tokens + input_tokens` from the
-  latest assistant cli.event), updates after every assistant
-  cli.event, and applies the four-band colour ramp (40/80/140K). Hover
-  tooltip splits the figure into "driving latency" vs "billable this
-  turn".
-- [ ] Personality emits the `<!-- marvin:scope-met -->` sentinel after
-  the `**Scope met:**` block in Phase 7. When the latest assistant
-  text contains the sentinel, the chat shows a chip strip with **two**
-  affordances: `Save to memory.md` (opens a one-line append composer)
-  and `Start fresh next turn (⌘⇧N)` (calls `model.clear()`).
-- [ ] `buildProjectContext` memory.md injection verified working
-  post-personality-trim; CLAUDE.md updated with one paragraph documenting
-  the cross-session persistence flow.
-- [ ] Honeycomb instrumentation: `compaction.pre`, `compaction.post`
-  (with `tokens_freed`), `context.band` transition events emitted from
-  the sidecar.
-- [ ] Manual smoke test in dev: run a session past 80K tokens to
-  observe band transition; force a long session to observe the
-  `compacting` phase visibly. Both paths exercised before marking the
-  ADR Accepted.
-- [ ] Tests (named):
-  1. `context-tokens.swift` — token-sum helper returns
-     `cache_read + input` (and explicitly does NOT add
-     `cache_creation`).
-  2. `context-band.swift` — band classifier returns the correct
-     enum at boundary values (39_999 / 40_000 / 80_000 / 140_000).
-  3. `scope-met-detector.swift` — sentinel detection matches
-     `<!-- marvin:scope-met -->`, ignores plain prose.
-  4. `compaction-events.test.ts` (vitest) — sidecar SSE
-     compaction-event parser produces correct envelopes from
-     PreCompact / PostCompact hook payloads.
-  5. `compaction-reset.test.ts` (vitest) — `compactionPhase` resets
-     when `runTurn` errors after PreCompact but before PostCompact.
-  6. `bridge-compaction.swift` — bridge state machine reaches
-     `compactionPhase = "compacting"` on PreCompact SSE and resets
-     on `turn.error`.
-
-## Related
-
-- Files this will touch:
-  - `sidecar/src/app/api/chat/route.ts` — SSE compaction events
-  - `sidecar/packages/runtime/src/sdk-runner.ts` — register hook callbacks
-  - `macos/MARVIN/AppStatusBar.swift` — context indicator segment
-  - `macos/MARVIN/Bridge.swift` — `marvinState = "compacting"` plumbing,
-    cumulative cache-token field
-  - `macos/MARVIN/ChatPreviewView.swift` — Scope-met nudge detection
-  - `macos/MARVIN/ChatService.swift` — parse new SSE event type
-  - `macos/MARVIN/BrainProfile.swift` — `compacting` profile (or alias)
-  - `CLAUDE.md` — memory.md continuity paragraph
-- Graphify nodes (after the next `/graphify .`): `AppStatusBar`,
-  `MarvinBridge`, `ChatService.runTurn`, `runAgent` Options.hooks
-- Supersedes / superseded by: none
-- External references:
-  - [Anthropic — Compaction](https://platform.claude.com/docs/en/build-with-claude/compaction)
-  - [Anthropic Cookbook — Context engineering](https://platform.claude.com/cookbook/tool-use-context-engineering-context-engineering-tools)
-  - SDK type defs: `node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts`
-    (search `PreCompactHookInput`, `SDKStatus`)
+- Clear the session at every scope met: the user often continues on the same work.
+- Stop a turn above a fixed number of tokens: a slow turn that finishes is better than one cut in the middle, and the program's own compaction is the safety net.
+- Test the logic through the views: slow, and it needs a running app.

@@ -51,6 +51,28 @@ public struct SessionTreeWire: Codable, Equatable, Sendable {
     }
 }
 
+/// The rule behind a waiting card (`Rule` in `rust/turns/src/confirms.rs`), in plain words.
+public enum ConfirmRule {
+    /// An ordinary permission: its own reason says enough.
+    public static let ordinary = "gated"
+
+    /// Nil for a rule of a newer engine: then its own reason has to do.
+    public static func words(_ rule: String) -> String? { all[rule] }
+
+    private static let all = [
+        "gated": "This tab asks before it acts.",
+        "ask-user-question": "The tab has a question for you.",
+        "shared-tree": "This changes the folder that another tab works in too.",
+        "metered-ci": "This costs CI minutes.",
+        "lane": "This writes outside the part of the folder that the tab was given.",
+        "session-worktree": "This reaches outside the tab's own folder.",
+        "supervisor-touched": "The supervisor had a part in this turn, so only you can allow it.",
+        "discard": "This throws work away.",
+        "worktree-merge": "This merges work that is not the tab's own.",
+        "unknown-tool": "MARVIN does not know this tool.",
+    ]
+}
+
 public struct PendingConfirmInfo: Decodable, Equatable, Sendable {
     public let turnId: String
     public let toolUseId: String
@@ -58,6 +80,10 @@ public struct PendingConfirmInfo: Decodable, Equatable, Sendable {
     public let since: String?
     /// ADR-0112 — one line of what is asked, so a Needs-you row can answer inline.
     public let excerpt: String?
+    /// Whether `excerpt` is the whole act. Only the engine can tell: it folds lines and leaves out other input.
+    public let whole: Bool?
+    /// The rule that asks (`ConfirmRule`).
+    public let raisedBy: String?
     public let reason: String?
     /// ADR-0127 §5 — only the user may resolve it (a supervisor-touched turn).
     public let userOnly: Bool?
@@ -66,14 +92,30 @@ public struct PendingConfirmInfo: Decodable, Equatable, Sendable {
     public let supervisorProposal: SupervisorProposalWire?
     public let proposalRevealed: Bool?
 
+    /// The tool in plain words. `userOnly: false` also says that no other server borrowed a name of MARVIN's.
+    public var toolLabel: String { ToolLabel.plain(toolName, foreign: userOnly != false) }
+
+    /// Whether the row shows all that one click would allow. An engine that does not say it has not said yes.
+    public var showsAll: Bool { whole == true && excerpt?.isEmpty == false }
+
+    /// Why it waits: the rule in plain words, then the engine's own reason.
+    public var why: [String] {
+        let own = [reason].compactMap { $0 }.filter { !$0.isEmpty }
+        guard let raisedBy, raisedBy != ConfirmRule.ordinary else { return own }
+        if let words = ConfirmRule.words(raisedBy) { return [words] + own }
+        return own.isEmpty ? ["The rule “\(SupervisorLabels.readable(raisedBy))” asks. This version of the app does not know it."] : own
+    }
+
     public init(turnId: String, toolUseId: String, toolName: String, since: String? = nil,
-                excerpt: String? = nil, reason: String? = nil, userOnly: Bool? = nil,
+                excerpt: String? = nil, whole: Bool? = nil, raisedBy: String? = nil, reason: String? = nil, userOnly: Bool? = nil,
                 supervisorProposal: SupervisorProposalWire? = nil, proposalRevealed: Bool? = nil) {
         self.turnId = turnId
         self.toolUseId = toolUseId
         self.toolName = toolName
         self.since = since
         self.excerpt = excerpt
+        self.whole = whole
+        self.raisedBy = raisedBy
         self.reason = reason
         self.userOnly = userOnly
         self.supervisorProposal = supervisorProposal
@@ -158,7 +200,7 @@ public enum SessionActivityState: String, Codable, Sendable, Equatable {
 public enum SessionFeedEvent: Equatable, Sendable {
     case registered(sessionId: String, turnId: String, kind: String?, startedAt: Double)
     case ended(sessionId: String, turnId: String, outcome: TurnOutcome, costUsd: Double?)
-    case confirmPending(sessionId: String, turnId: String, toolUseId: String, toolName: String)
+    case confirmPending(sessionId: String, card: PendingConfirmInfo)
     /// `answeredBy` (milestone 4 of ADR-0127): `user` or `supervisor`; nil on a
     /// timeout, an unwind, or a sidecar that predates it.
     case confirmResolved(sessionId: String, turnId: String, toolUseId: String, answeredBy: String? = nil, decision: String? = nil)
@@ -167,6 +209,8 @@ public enum SessionFeedEvent: Equatable, Sendable {
     /// ADR-0127 M6 — the tab's posture changed through the API; re-read its
     /// watch row and adopt it (ADR-0108 amendment).
     case posture(sessionId: String, revision: Int, source: String)
+    /// ADR-0022 — the band or the compacting of the tab's context changed.
+    case context(sessionId: String, load: SessionContextLoad)
     /// The stream attached (`announce.attached`, sent first on connect). Says
     /// nothing about any session: the registry reads it as "the feed is up",
     /// so an all-idle project is not shown as reconnecting; the ledger ignores it.
@@ -194,6 +238,7 @@ public enum SessionFeedEvent: Equatable, Sendable {
     private struct Posture: Decodable {
         let marvinSessionId: String; let postureRevision: Int; let postureSource: String
     }
+    private struct Context: Decodable { let marvinSessionId: String; let context: SessionContextLoad }
 
     /// Decode one SSE frame. nil = not a feed event (heartbeats, an unknown name) or malformed data. Never throws: a bad
     /// frame must not tear down a stream that every other tab depends on.
@@ -211,7 +256,9 @@ public enum SessionFeedEvent: Equatable, Sendable {
             return .ended(sessionId: e.marvinSessionId, turnId: e.turnId, outcome: outcome, costUsd: e.costUsd)
         case "confirm.pending":
             guard let p = try? d.decode(Pending.self, from: data) else { return nil }
-            return .confirmPending(sessionId: p.marvinSessionId, turnId: p.turnId, toolUseId: p.toolUseId, toolName: p.toolName)
+            // The event is the row of the snapshot. One that cannot be read whole still says that a card waits.
+            let card = (try? d.decode(PendingConfirmInfo.self, from: data)) ?? PendingConfirmInfo(turnId: p.turnId, toolUseId: p.toolUseId, toolName: p.toolName)
+            return .confirmPending(sessionId: p.marvinSessionId, card: card)
         case "confirm.resolved":
             guard let r = try? d.decode(Resolved.self, from: data) else { return nil }
             return .confirmResolved(sessionId: r.marvinSessionId, turnId: r.turnId, toolUseId: r.toolUseId, answeredBy: r.answeredBy, decision: r.decision)
@@ -224,6 +271,9 @@ public enum SessionFeedEvent: Equatable, Sendable {
         case "session.posture":
             guard let p = try? d.decode(Posture.self, from: data) else { return nil }
             return .posture(sessionId: p.marvinSessionId, revision: p.postureRevision, source: p.postureSource)
+        case "session.context":
+            guard let c = try? d.decode(Context.self, from: data) else { return nil }
+            return .context(sessionId: c.marvinSessionId, load: c.context)
         default:
             return nil
         }
@@ -234,9 +284,9 @@ public enum SessionFeedEvent: Equatable, Sendable {
         switch self {
         case .attached:
             return ""
-        case .registered(let s, _, _, _), .ended(let s, _, _, _), .confirmPending(let s, _, _, _),
+        case .registered(let s, _, _, _), .ended(let s, _, _, _), .confirmPending(let s, _),
              .confirmResolved(let s, _, _, _, _), .tree(let s, _), .activity(let s, _, _, _),
-             .posture(let s, _, _):
+             .posture(let s, _, _), .context(let s, _):
             return s
         }
     }
@@ -326,12 +376,14 @@ public struct SessionWatchRowWire: Decodable, Equatable, Sendable {
         public let mergedInto: String?
         /// The main checkout's current branch — what a merge lands on. Never the tab's own branch.
         public let target: String?
+        /// Why the engine cannot say whether it is merged already, in its words.
+        public let mergeNote: String?
         public init(slug: String, branch: String, state: String, commits: Int, dirty: Bool,
                     base: String? = nil, behind: Int? = nil, closed: Bool? = nil, mergedInto: String? = nil,
-                    target: String? = nil) {
+                    target: String? = nil, mergeNote: String? = nil) {
             self.slug = slug; self.branch = branch; self.state = state; self.commits = commits; self.dirty = dirty
             self.base = base; self.behind = behind; self.closed = closed; self.mergedInto = mergedInto
-            self.target = target
+            self.target = target; self.mergeNote = mergeNote
         }
     }
 
@@ -358,6 +410,8 @@ public struct SessionWatchRowWire: Decodable, Equatable, Sendable {
     public let cost: Cost?
     public let title: String?
     public let updatedAt: String?
+    /// When the session was closed, by whichever client. nil for an open one, and from an older engine.
+    public let closedAt: String?
     /// ADR-0108 — the posture this session's turns last ran with, so a tab
     /// restored from disk (or opened on another machine) comes back with the
     /// mode, models and gate it had rather than the app-wide defaults.
@@ -371,10 +425,12 @@ public struct SessionWatchRowWire: Decodable, Equatable, Sendable {
     public let postureSource: String?
     /// ADR-0127 brief §10.4 — the tab's delegation and what the supervisor did to it.
     public let supervisor: SessionSupervisorWire?
+    /// ADR-0022 — nil before the tab's first answer.
+    public let context: SessionContextLoad?
 
     public static func decodeSnapshot(_ data: Data) -> [SessionWatchRowWire]? {
-        struct Envelope: Decodable { let rows: [SessionWatchRowWire] }
-        return (try? JSONDecoder().decode(Envelope.self, from: data))?.rows
+        struct Envelope: Decodable { let rows: ReadableList<SessionWatchRowWire> }
+        return (try? JSONDecoder().decode(Envelope.self, from: data))?.rows.items
     }
 
     /// ADR-0130 addendum — when the sidecar process that answered started (ISO), so the app can say

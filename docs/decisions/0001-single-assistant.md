@@ -1,101 +1,52 @@
-# ADR-0001 — Single assistant, not an agent team
+# ADR-0001 — MARVIN is one assistant, not a team of agents
 
-**Status:** Accepted — camp 2's rejection partially superseded by [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) (2026-10-30)
-**Date:** 2026-04-17
-**Deciders:** @robertilisei, MARVIN (single-assistant session)
+**Status:** Accepted · **Date:** 2026-04-17
 
 ## Context
 
-In 2025 and early 2026, "AI coding agent" tools broadly split into two camps:
+Coding tools follow one of two shapes: one assistant in a loop with the user, or a set of role agents (product, lead, engineer, tester) that pass work to each other through tickets or a board. Code work is sequential. Each step depends on decisions made before it, and every handoff loses part of them. The next agent fills the gap with a guess, and later agents build on it.
 
-1. **Single-assistant.** One Claude/GPT session in a user↔AI loop. Examples: Claude Code, Cursor chat, Aider.
-2. **Multi-agent orchestrations.** A supervisor-agent dispatches role-agents (PO, tech-lead, engineers, QA, devops) that hand off through a "tickets" or "kanban" data layer. Examples: several open-source frameworks, some startup products.
-
-MARVIN is being rebuilt from scratch at `~/marvin/` after a prior multi-agent prototype ("the previous project") hit recurring quality problems. Before committing to a shape, we did a research pass on 2026 multi-agent coding literature (Google, UIUC, Microsoft, Anthropic Research).
-
-The published findings are direct and uncomfortable for the multi-agent camp:
-
-- On sequential coding tasks, multi-agent autonomy degrades quality **up to ~70%** vs a single capable assistant.
-- Flat-topology "bag of agents" setups **amplify error rates 17×** through context-loss failures at every handoff.
-- The dominant failure mode: an agent downstream of a handoff lacks the context of the upstream decision, makes a plausible-looking-but-wrong assumption, and subsequent agents compound the error.
-
-The failure mode is structural: sequential code work is exactly where handoff tax hurts most. Every step depends on decisions made earlier; every handoff loses fidelity.
+A short helper that reads, or gives an opinion, and returns to the one assistant does not have this problem. Neither do several sessions that a user runs side by side.
 
 ## Decision
 
-**MARVIN is a single-assistant pair-programming tool.** One Claude session, one continuous context, one user↔AI loop.
-
-The workflow stages (intake, discovery, impact analysis, architecture, plan, implement, verify, ship) are **phases one assistant moves through in one conversation**, not peers that hand off. See [The 8-phase workflow](../concepts/eight-phase-workflow.md).
+1. **One assistant.** A tab is one `claude` session with one continuous context, in one loop with the user. The stages of the work (understand, discover, impact, decide, plan, implement, verify, ship) are steps of that one conversation, not agents that hand over.
+2. **Not allowed:** role catalogues, handoff pipelines, a flat group of peer agents, a board as the source of truth, a task list that agents pull from by themselves, and parallel implementation on shared state. No exception below changes this.
+3. **The exceptions are this closed list.** A subagent is started by the main session for one bounded task, and its report returns to the main session, which owns the answer.
+   - **Advisor:** a read-only second opinion on a hard decision ([ADR-0007](./0007-advisor-as-subagent-pattern.md), [ADR-0033](./0033-advisor-registered-agent-per-role-effort.md)).
+   - **Scout:** read-only research ([ADR-0014](./0014-scout-subagents-read-only.md)).
+   - **Claude Code's own agents** `Explore`, `Plan` and `general-purpose`, read-only like every subagent ([ADR-0080](./0080-background-subagents-and-builtin-readonly-agents.md)).
+   - **Dynamic workflows:** read-only fan-out for an audit, a survey or discovery, and only when the user chose it ([ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md)).
+   - **Plugin agents:** from plugins the user enabled for the project, read-only, and their dispatch asks ([ADR-0054](./0054-plugin-agents-read-only-hooks-stay-stripped.md)).
+   - **Graph extractor:** may write files under `graphify-out/` and nowhere else ([ADR-0058](./0058-parallel-graph-extraction-scoped-write-subagent.md)).
+   - **Implementer:** may write only inside the one git worktree MARVIN made for it. The result is a branch, and the user decides whether it is merged ([ADR-0081](./0081-implementer-subagents-on-isolated-worktrees.md)).
+4. **No subagent changes the main working tree.** The permission gate enforces this on every call that carries an agent id ([ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md)). It does not depend on what the prompt says.
+5. **A new subagent type needs a decision record.** The list above is not a precedent for more.
+6. **Several tabs are allowed.** A user who runs several sessions, each with its own worktree or in a shared checkout under its rules, runs several single assistants ([ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md), [ADR-0102](./0102-multiple-sessions-one-worktree.md)). A tab never opens, starts, briefs or messages another tab on its own.
+7. **The supervisor is not a subagent.** A user may run one supervisor for a project's tabs. The engine wakes it; no tab can start or brief it. It has no write tools and cannot start agents. It never assigns a task to several tabs or splits one between them. It acts only through policy-checked commands, within limits the user set ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md), [ADR-0128](./0128-the-user-talks-to-the-supervisor.md)).
+   - A supervisor's message is never the user's consent.
+   - The user can give it a mandate: named categories of acts it may approve in one project, under conditions, until a date. Such an approval reaches a tab only as the answer to a card or a change of its mode, is marked as the supervisor's, and covers that act alone. What no mandate can cover is listed in [ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md).
+8. **The session auditor reports to the user only.** The engine starts it. It is read-only, cannot start agents, and enforces nothing ([ADR-0059](./0059-session-auditor-runtime-dispatched-read-only.md)).
 
 ## Consequences
 
-**Positive:**
+- Decisions made early in a task stay in the context until it ends, and there is one narrative to follow when something goes wrong.
+- The user can correct the work while it happens.
+- Two parts of one feature are built one after the other, unless they are independent enough for an implementer in its own worktree.
+- A task that does not fit in one context has to be split by the user or by the plan.
+- If the main session stops, there is no second agent that takes over.
 
-- No handoff tax. Decisions made in Intake propagate verbatim to Ship.
-- The user is a continuous overwatch. Course corrections happen in real time, not after a kanban-mediated delay.
-- One context window, so:
-  - Cache hits accumulate across phases of a single feature.
-  - Tool-result memory persists — grep results from Discovery don't get lost by Architecture.
-- Failure modes become comprehensible. When MARVIN is wrong, there's one narrative to debug, not six interacting agents.
+## Where it is enforced
 
-**Negative:**
+- `rust/policy/src/gate.rs`: `classify_tool_call`, the subagent rule. `rust/policy/src/policy.rs`: `SANCTIONED_SUBAGENT_TYPES`, the types that start without asking; `marvin_tool_refusal`.
+- `rust/runner/src/agents.json`: the subagents MARVIN registers.
+- `rust/context/src/texts.rs`: `CORE_BEHAVIOR`, the "Subagents" section of the prompt. `rust/context/tests/personality.rs` checks its key sentences.
+- `rust/supervisor/src/gate.rs`: `DISALLOWED_TOOLS`, the supervisor's tools. `rust/practice/loop/src/audit.rs`: `disallowed_tools`, the auditor's.
+- Rule 2 is held by the prompt and by the absence of such features. No check looks for a board or a role catalogue.
 
-- Cannot trivially parallelize within a single feature. If two independent sub-tasks could be done concurrently by two agents, MARVIN must serialize them.
-- Scope ceiling per turn. Very large features that exceed the context window need to be split into multiple turns — MARVIN cannot offload the complexity to a separate agent.
-- Single failure point. If the main Claude call hangs or errors mid-stream, the turn ends. There's no "backup agent" to take over.
-- Culturally unfashionable in 2025/2026. Users coming from multi-agent tools may initially expect MARVIN to "spin up a QA agent" and be surprised by the refusal.
+## Alternatives not taken
 
-**Narrow escape hatch — subagent delegation:**
-
-MARVIN spawns subagents via Claude Code's native `Task` tool, but only for:
-
-- **Breadth-first exploration** — search 40 files for a pattern in parallel.
-- **Bulk independent work** — summarize 20 chat transcripts.
-- **Context relief** — offload a large read whose result matters but whose intermediate reasoning doesn't.
-
-Subagents do NOT make design decisions, write code the main thread hasn't reviewed, or dispatch through kanban. See `personality.ts` `CORE_BEHAVIOR` → "Subagent delegation" for the exact rules.
-
-## Alternatives considered
-
-### Multi-agent, hierarchical (CEO → PO → tech-lead → engineers)
-
-*What it is:* A supervisor dispatches role-specialized agents that hand off through a structured data layer (tickets, specs, PRs).
-
-*Why plausible:* Mirrors how human software teams organize. Intuitively, "giving each agent a specialty" should improve output quality.
-
-*Why rejected:* The research disagrees sharply. The intuition breaks down because agents don't have tenure at their specialty — the "tech-lead agent" isn't actually a better tech-lead than the "engineer agent" when both are GPT-4 turbo. You pay the handoff tax without earning specialization benefit.
-
-### Multi-agent, flat ("bag of agents")
-
-*What it is:* Multiple peer agents work on the same problem concurrently, merging or voting on results.
-
-*Why plausible:* Parallelism. Ensemble-like robustness.
-
-*Why rejected:* Worst of the three per the 2026 research — 17× error amplification. Voting/merging layers introduce additional failure modes (agents optimizing for the voting rule rather than the original task).
-
-### Single assistant with automatic "handoff to self" between phases
-
-*What it is:* Pretend there are multiple agents but run them in sequence on the same model, passing a structured summary between phases.
-
-*Why plausible:* Preserves workflow discipline.
-
-*Why rejected:* The "structured summary" is a handoff. You've re-introduced context loss at every phase boundary. Better to let the model manage its own working memory within one continuous context.
-
-### No workflow structure at all (pure chat)
-
-*What it is:* Single assistant, but no mandated phase progression. Let the model decide.
-
-*Why plausible:* Maximum flexibility.
-
-*Why rejected:* Pair-programming sessions without structure degrade into "vibes coding" — diffs without blast-radius analysis, features without migration plans, shipped code without ADRs. The 8-phase workflow isn't dogma; it's a forcing function for the kind of rigor we want. See [The 8-phase workflow](../concepts/eight-phase-workflow.md).
-
-## Related
-
-- [Single assistant — narrative](../concepts/single-assistant.md) — the explanatory version of this decision.
-- [The 8-phase workflow](../concepts/eight-phase-workflow.md) — what replaces "multiple agents."
-- [`personality.ts` CORE_BEHAVIOR](../../sidecar/packages/runtime/src/personality.ts) — where this is encoded in MARVIN's system prompt.
-- [CLAUDE.md Golden Rule 1](../../CLAUDE.md) — the same claim stated as a repo-level rule.
-
-## Amendment (2026-10-30, [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)) — camp 2, partially superseded
-
-This ADR's rejection of a supervising model *at all* is superseded. A user-started supervisor session may watch a project's tabs, answer their questions within limits the user sets, and steer them with messages tagged as its own. What this ADR measured and rejected stands: role decomposition, handoff pipelines, Kanban-as-source-of-truth, and splitting one sequential task across agents. Under ADR-0127 every tab is still one assistant with one continuous context; the supervisor never assigns or splits work, writes nothing itself, and every consent-shaped decision stays with the user.
+- **A hierarchy of role agents:** the roles are the same model with a different prompt, so the handoffs cost quality and bring no expertise.
+- **Peer agents that vote or merge:** errors multiply, and the merge step adds its own.
+- **One model that hands a summary to itself between phases:** the summary is a handoff too.
+- **No workflow at all:** changes would be made without an impact check, a plan or a recorded decision.

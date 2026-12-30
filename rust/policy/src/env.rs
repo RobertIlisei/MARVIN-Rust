@@ -11,7 +11,8 @@ use crate::{js, posix};
 pub struct PolicyEnv {
     /// `os.homedir()`.
     pub home: String,
-    /// `process.cwd()`, used to resolve a relative path.
+    /// Where a relative path starts: the engine's own folder, or the session's
+    /// for the rules that ask about one call.
     pub cwd: String,
     /// The port the sidecar serves on (see [`sidecar_port`]).
     pub sidecar_port: String,

@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use marvin_base::projects::slugify_work_dir;
 use marvin_base::{js, json};
 use marvin_practice::{Note, Rules};
 use marvin_settings::brief::{self, Sessions};
@@ -30,6 +31,8 @@ fn skills(meta: &Value) -> Option<&Value> {
 
 pub(crate) struct FirstFacts {
     pub missing: Vec<String>,
+    /// Those that are not installed.
+    pub gone: Vec<String>,
     pub blocks: f64,
     pub strict: bool,
 }
@@ -50,11 +53,9 @@ pub(crate) fn skills_first_facts(
     }
     let gone = brief::unavailable(ctx, project_id, work_dir, &not_run);
     let missing: Vec<String> = not_run.into_iter().filter(|n| !gone.contains(n)).collect();
-    if missing.is_empty() {
-        return None;
-    }
     Some(FirstFacts {
         missing,
+        gone,
         blocks: skills
             .get("firstBlocks")
             .and_then(Value::as_f64)
@@ -101,6 +102,26 @@ fn note_skill_run(sessions: &dyn Sessions, pid: &str, sid: &str, name: &str, at:
     sessions.update_meta(pid, sid, Value::Object(p));
 }
 
+/// A review covers what there is, so it also makes up for the one that an
+/// earlier commit lacked.
+fn note_review(sessions: &dyn Sessions, pid: &str, sid: &str, skill: &str, commit: &str) {
+    let Some(meta) = sessions.read_meta(pid, sid) else {
+        return;
+    };
+    let mut p = Map::new();
+    let mut left = list(meta.get("unreviewed"));
+    if left.iter().any(|name| name == skill) {
+        left.retain(|name| name != skill);
+        p.insert("unreviewed".into(), left.into());
+    }
+    if !commit.is_empty() {
+        let mut reviewed = meta.get("reviewed").map_or_else(Map::new, json::spread);
+        reviewed.insert(skill.into(), commit.into());
+        p.insert("reviewed".into(), Value::Object(reviewed));
+    }
+    sessions.update_meta(pid, sid, Value::Object(p));
+}
+
 /// Writes what the effects record: the session meta and the rule counters.
 /// Audit and telemetry records are the caller's.
 pub fn apply(
@@ -110,9 +131,14 @@ pub fn apply(
     work_dir: &Path,
     rules: &Rules,
 ) {
+    let project = session.map_or_else(
+        || slugify_work_dir(&work_dir.to_string_lossy()),
+        |(project, _)| project.to_string(),
+    );
     for effect in effects {
         if let Effect::RuleFired { id, bypass } = effect {
-            rules.note(id, if *bypass { Note::Bypass } else { Note::Fired });
+            let kind = if *bypass { Note::Bypass } else { Note::Fired };
+            rules.note(&project, id, kind);
             continue;
         }
         let Some((pid, sid)) = session else {
@@ -129,6 +155,15 @@ pub fn apply(
                     sessions.update_meta(pid, sid, patch("lastEditAt", at.as_str().into()));
                 }
             }
+            Effect::Unreviewed(skills) => {
+                if let Some(meta) = sessions.read_meta(pid, sid) {
+                    let mut all = list(meta.get("unreviewed"));
+                    all.extend(skills.iter().cloned());
+                    all.sort();
+                    all.dedup();
+                    sessions.update_meta(pid, sid, patch("unreviewed", all.into()));
+                }
+            }
             Effect::EditedPaths(rels) => {
                 profiles::note_edited(sessions, pid, sid, work_dir, rels, &now, false);
             }
@@ -141,6 +176,9 @@ pub fn apply(
             Effect::ProfileCloseBlock => profiles::note_block(sessions, pid, sid, true),
             Effect::WaiverRequests(requests) => {
                 profiles::note_waivers(sessions, pid, sid, requests, &now);
+            }
+            Effect::Reviewed { skill, commit } => {
+                note_review(sessions, pid, sid, skill, commit);
             }
             Effect::RuleFired { .. } | Effect::Audit { .. } | Effect::Telemetry(_) => {}
         }

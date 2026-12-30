@@ -14,7 +14,7 @@ use marvin_base::paths::DataDir;
 use marvin_runner::Surroundings;
 use marvin_runner::brief::{self, SkillsBrief};
 use marvin_runner::design::Design;
-use marvin_runner::parts::{Hooks, TurnStart};
+use marvin_runner::parts::{Closing, Hooks, TurnStart};
 use marvin_sessions::meta::read_session_meta;
 use marvin_sessions::transcript::append_session_turn;
 use marvin_settings::{Cache, Ctx, NoHttp, SystemKeychain, slash};
@@ -106,6 +106,15 @@ impl World {
 
     /// The start of a turn with `message`, as the runner starts it.
     fn turn(&self, session: &str, message: &str) -> Arc<dyn marvin_runner::parts::TurnRules> {
+        self.turn_by(session, message, false)
+    }
+
+    fn turn_by(
+        &self,
+        session: &str,
+        message: &str,
+        by_supervisor: bool,
+    ) -> Arc<dyn marvin_runner::parts::TurnRules> {
         let work = self.work.display().to_string();
         Design::new(self.data.clone(), self.around.clone()).turn(&TurnStart {
             project: "p".into(),
@@ -119,6 +128,8 @@ impl World {
             advisor_model: String::new(),
             resume: None,
             oriented_earlier: false,
+            by_supervisor,
+            external: false,
         })
     }
 
@@ -423,8 +434,13 @@ fn an_old_record_and_a_skill_the_project_cannot_invoke() {
         slash::save(ctx, "p", &captured, "2026-01-02T03:04:05.006Z");
     });
     let left = w.turn("r2", "go on").skills_reminder().unwrap();
+    let (owed, absent) = left.split_once(" Skills this brief named that").unwrap();
     assert!(
-        !left.contains("zzz-gone") && left.contains("`pr-review`"),
+        !owed.contains("zzz-gone") && owed.contains("`pr-review`"),
+        "{left}"
+    );
+    assert!(
+        absent.contains("not installed: `zzz-gone`") && absent.contains("final message"),
         "{left}"
     );
     assert!(!left.contains("before your first change"), "{left}");
@@ -505,4 +521,271 @@ async fn a_turns_design_hooks_are_judged_in_the_order_they_were_asked() {
         .await
         .expect("still waiting for a call that was given up")
         .unwrap();
+}
+
+/// A checklist in the supervisor's message is not the user's brief.
+#[test]
+fn a_plan_knows_whose_message_seeded_it() {
+    let w = World::new();
+    for (session, by_supervisor, want) in
+        [("a", false, Value::Null), ("b", true, json!("supervisor"))]
+    {
+        w.session(session, json!({}));
+        w.turn_by(session, "1. first thing\n2. second thing", by_supervisor);
+        let state = marvin_notes::plans::state::read_plan_state(&w.data, "p", session).unwrap();
+        let plan = &state["plans"][0];
+        assert_eq!((&plan["seeded"], &plan["seededBy"]), (&json!(true), &want));
+    }
+}
+
+/// What the program says it loaded reaches the rules of its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graph_that_did_not_start_lets_the_read_by() {
+    let w = World::new();
+    let graph = w.work.join("graphify-out");
+    std::fs::create_dir_all(&graph).unwrap();
+    std::fs::write(graph.join("graph.json"), r#"{"nodes":[],"links":[]}"#).unwrap();
+    w.session("s", json!({}));
+    let read = json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "r",
+        "tool_input": {"file_path": w.work.join("src/a.ts")}});
+    let rules = w.turn("s", "go on");
+    let answer = rules.design()(read.clone(), None).await.unwrap();
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+    rules.loaded(&json!({"tools": ["Read", "Agent", "TodoWrite"],
+        "mcp_servers": [{"name": "marvin-graph", "status": "failed"}]}));
+    let answer = rules.design()(read, None).await.unwrap();
+    let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(told.unwrap().contains("did not start"), "{answer}");
+}
+
+/// The program ends a turn whose close was refused 8 times in a row. The
+/// claim of its last text is not taken for done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_that_was_refused_to_the_end_is_not_done() {
+    let w = World::new();
+    w.session("s", json!({}));
+    let rules = w.turn("s", "## Steps\n\n1. write a\n2. write b\n3. read both\n");
+    let met = "All of it.\n\n**Scope met:** done.\n<!-- marvin:scope-met -->";
+    let stop = |text: &str, active: bool| {
+        let input = json!({"hook_event_name": "Stop", "stop_hook_active": active,
+            "last_assistant_message": text});
+        rules.stop()[0](input, None)
+    };
+    for n in 0..9 {
+        let answer = stop(met, n > 0).await.unwrap();
+        assert_eq!(answer["decision"], "block", "{n}: {answer}");
+    }
+    let closing = |text: &str| Closing {
+        ok: true,
+        final_text: text.into(),
+        ..Closing::default()
+    };
+    assert!(rules.close(closing(met), None).await.scope_rejected);
+    // No claim, nothing to turn down.
+    let open = "Step 1 is still open.";
+    assert_eq!(stop(open, true).await.unwrap()["decision"], Value::Null);
+    assert!(!rules.close(closing(open), None).await.scope_rejected);
+}
+
+/// ADR-0158: the record of the reviews is kept from what each call left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_no_check_saw_is_on_the_sessions_record() {
+    let w = World::new();
+    w.session("s1", json!({}));
+    let sh = |command: &str| {
+        let done = std::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&w.work)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{command}");
+    };
+    sh(
+        "git init -q && git config user.name t && git config user.email t@example.invalid \
+        && git commit -q --allow-empty -m one",
+    );
+    let event = |event: &str, tool: &str, input: &Value| {
+        json!({"hook_event_name": event, "tool_name": tool, "tool_input": input,
+            "tool_use_id": "tu"})
+    };
+    let commit = "mkdir -p .github/workflows; echo a >> .github/workflows/a.yml; git add -A; \
+                  git commit -qm x";
+    // A script: nothing in the command says that it commits.
+    let input = json!({"command": "./ship"});
+    for ended in ["PostToolUse", "PostToolUseFailure"] {
+        let rules = w.turn("s1", "x");
+        let (pre, after, failed) = (rules.design(), rules.after_tool(), rules.after_failure());
+        pre(event("PreToolUse", "Bash", &input), None)
+            .await
+            .unwrap();
+        sh(commit);
+        let hook = if ended == "PostToolUse" {
+            &after[0]
+        } else {
+            &failed[0]
+        };
+        hook(event(ended, "Bash", &input), None).await.unwrap();
+        let unreviewed = || w.meta("s1")["unreviewed"].clone();
+        assert_eq!(unreviewed(), json!(["pr-review", "security-audit"]));
+        for skill in ["pr-review", "security-audit"] {
+            let input = json!({"skill": skill});
+            pre(event("PreToolUse", "Skill", &input), None)
+                .await
+                .unwrap();
+            assert_ne!(unreviewed(), json!([]));
+            after[0](event("PostToolUse", "Skill", &input), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(unreviewed(), json!([]));
+        assert_eq!(w.meta("s1")["reviewed"].as_object().unwrap().len(), 2);
+    }
+}
+
+/// The first turn's reminder, what was recorded, and what the tab's record
+/// says was not read.
+fn started(w: &World, session: &str, message: &str) -> (String, Value, Value) {
+    w.session(session, json!({}));
+    w.said(session, message);
+    let told = w.turn(session, message).skills_reminder();
+    let meta = w.meta(session);
+    (
+        told.unwrap_or_default(),
+        meta["skills"]["required"].clone(),
+        meta["briefUnread"].clone(),
+    )
+}
+
+#[test]
+fn names_without_backticks_count_when_they_are_installed() {
+    let w = World::new();
+    for name in ["quill-check", "quill-test"] {
+        let dir = w.around.home.join(".claude/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("---\nname: {name}\ndescription: x\n---\nx\n");
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    let (told, required, unread) = started(
+        &w,
+        "all",
+        "Do it.\nSkills first: quill-test\nSkills: quill-check, quill-test (at the end).\n",
+    );
+    assert_eq!(required, json!(["quill-check", "quill-test"]));
+    assert_eq!(w.meta("all")["skills"]["first"], json!(["quill-test"]));
+    assert!(unread.is_null() && !told.contains("not counted"), "{told}");
+
+    let (told, required, unread) = started(
+        &w,
+        "some",
+        "Skills: `quill-check`, quill-tset, Quill-Test\n",
+    );
+    assert_eq!(required, json!(["quill-check"]));
+    assert_eq!(unread, json!({"skills": "quill-tset, Quill-Test"}));
+    assert!(
+        told.contains("not counted: `quill-tset`, `Quill-Test`"),
+        "{told}"
+    );
+    assert!(told.contains("not yet used: `quill-check`"), "{told}");
+
+    let (told, required, unread) = started(&w, "prose", "Skills: whatever is needed\n");
+    assert!(required.is_null());
+    assert_eq!(unread, json!({"skills": "whatever is needed"}));
+    assert!(told.contains("whatever is needed"), "{told}");
+    // Once.
+    w.said("prose", "go on");
+    assert_eq!(w.turn("prose", "go on").skills_reminder(), None);
+
+    for message in ["Skills: none\n", "Skills: `quill-check` (full)\n", "a task"] {
+        assert!(started(&w, "quiet", message).2.is_null(), "{message}");
+        std::fs::remove_file(w.data.session_file("p", "quiet").unwrap()).unwrap();
+    }
+}
+
+/// The ways people write the line. `true`: `quill-test` is a start skill.
+#[test]
+fn the_skills_line_is_read_however_it_is_written() {
+    let w = World::new();
+    for name in ["quill-check", "quill-test"] {
+        let dir = w.around.home.join(".claude/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("---\nname: {name}\ndescription: x\n---\nx\n");
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    let forms = [
+        ("Skills: `quill-check`, `quill-test`", false),
+        ("Skills: quill-check, quill-test", false),
+        ("Skills: `quill-check`, `quill-test` (first)", true),
+        ("Skills: quill-check, quill-test (first)", true),
+        ("Skills: quill-check, quill-test (first).", true),
+        (
+            "Skills: quill-check, `quill-test` (run it first, then go on);",
+            true,
+        ),
+        (
+            "Skills: `quill-check` (at the end), `quill-test` (full, twice).",
+            false,
+        ),
+        (
+            "Skills: quill-check (at the end), quill-test (full, twice).",
+            false,
+        ),
+        ("Skills: `quill-check`, `quill-test`.", false),
+        ("Skills: quill-check, quill-test.", false),
+        ("Skills: `quill-check`, `quill-test`;", false),
+        ("Skills: quill-check; quill-test;", false),
+        ("Skills: quill-check and quill-test", false),
+        ("Skills: `quill-check`,\n`quill-test`", false),
+        (
+            "Skills: quill-check,\n  quill-test (first).\nThen build it.",
+            true,
+        ),
+        ("**Skills:** `quill-check`, `quill-test`", false),
+        ("**Skills:** quill-check, quill-test.", false),
+        ("**Skills**: quill-check, quill-test (first)", true),
+        ("- skills: quill-check, quill-test", false),
+        (
+            "Skills: quill-check, quill-test,\nSkills first: quill-test",
+            true,
+        ),
+        (
+            "Skills first: quill-check (x),\nquill-test\nSkills: quill-check, quill-test",
+            true,
+        ),
+    ];
+    for (at, (line, first)) in forms.into_iter().enumerate() {
+        let session = format!("form-{at}");
+        let (told, required, unread) = started(&w, &session, &format!("Do it.\n\n{line}\n"));
+        let mut names: Vec<&str> = required
+            .as_array()
+            .map_or(Vec::new(), |r| r.iter().filter_map(Value::as_str).collect());
+        names.sort_unstable();
+        assert_eq!(names, ["quill-check", "quill-test"], "{line}");
+        assert!(
+            unread.is_null() && !told.contains("not counted"),
+            "{line}: {told}"
+        );
+        let start = w.meta(&session)["skills"]["first"].to_string();
+        assert_eq!(start.contains("quill-test"), first, "{line}: {start}");
+    }
+    // The next line is no list when the one before it was finished.
+    let (_, required, _) = started(&w, "over", "Skills: `quill-check`\nquill-test, and go\n");
+    assert_eq!(required, json!(["quill-check"]));
+}
+
+#[test]
+fn steps_that_are_no_numbered_list_are_told() {
+    let w = World::new();
+    let (told, _, unread) = started(&w, "steps", "Build it.\n[1] the parser\n[2] the tests\n");
+    assert_eq!(unread, json!({"steps": 2}));
+    assert!(told.contains("`TodoWrite`"), "{told}");
+    for message in [
+        "Build it.\n1. the parser\n2. the tests\n",
+        "See [1] for the reason.\n",
+        "[scheduled wakeup] go on\n[1] a\n[2] b\n",
+    ] {
+        let (told, _, unread) = started(&w, "fine", message);
+        assert!(unread.is_null() && !told.contains("TodoWrite"), "{told}");
+        std::fs::remove_file(w.data.session_file("p", "fine").unwrap()).unwrap();
+    }
 }

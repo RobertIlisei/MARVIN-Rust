@@ -60,7 +60,7 @@ public enum ErrorText {
         // Nearly every request goes to the engine on this Mac; name the host
         // only for the few that leave it.
         let host = error.failingURL?.host
-        let remote = host.flatMap { ["127.0.0.1", "localhost", "::1"].contains($0) ? nil : $0 }
+        let remote = host == "127.0.0.1" ? nil : host
         switch error.code {
         case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
             return "You appear to be offline. Check the network and try again."

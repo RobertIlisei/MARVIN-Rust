@@ -10,9 +10,7 @@
 // writes them after every mutation so views get one consistent update.
 
 import Foundation
-#if MARVIN_RUST
 import MARVINLogic
-#endif
 
 @MainActor
 @Observable
@@ -21,6 +19,8 @@ final class ProjectsService {
 
     private(set) var projects: [BridgeProject] = []
     private(set) var activeProjectId: String? = nil
+    /// Why the engine has no list to give, in its words. Nil when all is well.
+    private(set) var problem: String?
 
     private init() {
         Task { await load() }
@@ -45,10 +45,10 @@ final class ProjectsService {
         var req = request("\(ServerConfig.baseURLString)/api/projects", method: "POST")
         req.httpBody = data
 #if MARVIN_RUST
-        let (answer, resp) = try await URLSession.shared.data(for: req)
+        let (answer, resp) = try await UserKey.send(req)
         if ForeignProject.refused(resp, answer) { return await ForeignProject.offerCopy(of: workDir) }
 #else
-        let (_, resp) = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await UserKey.send(req)
 #endif
         try checkHTTP(resp)
         FileViewerModel.shared.forget(unsaved)
@@ -63,7 +63,7 @@ final class ProjectsService {
             "\(ServerConfig.baseURLString)/api/projects?id=\(id)",
             method: "DELETE"
         )
-        let (_, resp) = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await UserKey.send(req)
         try checkHTTP(resp)
         FileViewerModel.shared.forget(unsaved)
         await load()
@@ -85,11 +85,26 @@ final class ProjectsService {
         let body = try JSONSerialization.data(withJSONObject: ["id": id])
         var req = request("\(ServerConfig.baseURLString)/api/projects/active", method: "PUT")
         req.httpBody = body
-        let (_, resp) = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await UserKey.send(req)
         try checkHTTP(resp)
     }
 
+    /// Reads the list again, once its file can be read.
+    func reload() async { await load() }
+
     // MARK: - Private
+
+    /// The engine's list. A record that cannot be read, or a damaged note of
+    /// which project was open last, is no reason to lose the others.
+    func list() async throws -> (projects: [BridgeProject], active: String?, problem: String?) {
+        let (data, resp) = try await UserKey.send(request("\(ServerConfig.baseURLString)/api/projects"))
+        try checkHTTP(resp)
+        struct Project: Decodable { let id: String; let name: String?; let workDir: String }
+        struct Wire: Decodable { let projects: ReadableList<Project> }
+        let all = try JSONDecoder().decode(Wire.self, from: data).projects.items
+        return (all.map { BridgeProject(id: $0.id, name: $0.name ?? ($0.workDir as NSString).lastPathComponent, workDir: $0.workDir) },
+                SupervisorJSON.parse(data)?["active"].text, SupervisorJSON.parse(data)?["problem"].words)
+    }
 
     /// Load the project list from the sidecar with exponential backoff.
     /// Attempt 0 = immediate, attempts 1/2/3 = 1s/2s/4s delays.
@@ -100,26 +115,14 @@ final class ProjectsService {
             try? await Task.sleep(for: .seconds(delaySecs))
         }
         do {
-            let req = request("\(ServerConfig.baseURLString)/api/projects")
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            try checkHTTP(resp)
-
-            struct Wire: Codable {
-                struct Project: Codable {
-                    let id: String; let name: String; let workDir: String
-                }
-                let projects: [Project]; let active: String?
-            }
-            let parsed = try JSONDecoder().decode(Wire.self, from: data)
-            let loaded = parsed.projects.map {
-                BridgeProject(id: $0.id, name: $0.name, workDir: $0.workDir)
-            }
+            let (loaded, active, problem) = try await list()
+            self.problem = problem
             projects = loaded
-            activeProjectId = parsed.active
-            MarvinBridge.shared.applyProjectsLoad(projects: loaded, activeId: parsed.active)
-            NSLog("[ProjectsService] loaded \(loaded.count) projects, active=\(parsed.active ?? "none")")
+            activeProjectId = active
+            MarvinBridge.shared.applyProjectsLoad(projects: loaded, activeId: active)
+            NSLog("[ProjectsService] loaded \(loaded.count) projects, active=\(active ?? "none")")
             // ADR-0021 M3: start/restart pollers for the active project.
-            if let activeId = parsed.active,
+            if let activeId = active,
                let activeProj = loaded.first(where: { $0.id == activeId }) {
                 CostService.shared.onProjectChanged(to: activeId)
                 BranchService.shared.onProjectChanged(to: activeProj.workDir)

@@ -57,7 +57,7 @@ import SwiftUI
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(tint.opacity(0.18)))
-                    .foregroundStyle(tint)
+                    .foregroundStyle(MarvinTheme.onWash(tint))
             }
         }
         .contentShape(Rectangle())

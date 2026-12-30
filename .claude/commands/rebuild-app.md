@@ -1,28 +1,17 @@
 ---
-description: Rebuild MARVIN.app from source and reinstall to ~/Applications.
+description: Build MARVIN.app from this working tree.
 ---
 
-Rebuild and reinstall MARVIN.app — the full ritual that turns the
-working tree into a running desktop app. Use after sidecar or macOS
-changes you want to see in the installed app, or to recover from a
-stale bundle (e.g. the native-binary symlink that bit us 2026-05-22).
+Build the app from the working tree, for example to see a change in `macos/` or
+`rust/` in the running app.
 
-Run `bin/marvin install-macos-app --bundled` and stream its log to the
-chat. That subcommand:
-
-1. Runs `pnpm build` (if the standalone tree is stale).
-2. Runs `scripts/bundle-sidecar.sh` to assemble
-   `MARVIN.app/Contents/Resources/{node,sidecar}`. The bundler restores
-   the pnpm sibling symlinks Next's tracer drops and trims cross-arch
-   sharp libvips variants before sealing the bundle.
-3. Boots the bundled tree on a probe port and hits `/api/health` —
-   fails loudly if anything regressed.
-4. Copies the verified `.app` into `~/Applications/MARVIN.app`.
-
-If the installed app runs the Rust engine (built with
-`scripts/build-rust-app.sh --replace`), the command refuses: it would put the
-Node engine back. Say so and stop; see `rust/REPLACE.md`.
-
-After it lands, suggest `bin/marvin status` so the user can see the
-new build picked up. If `--launchd` is wanted (auto-start at login),
-the user can add the flag themselves; default is one-shot install.
+1. Run `scripts/build-rust-app.sh --replace` and show its log. It needs Xcode,
+   `xcodegen`, a Rust toolchain and the `claude` program at the version the
+   engine names. If it says that program is missing, set `MARVIN_CLAUDE_PACKAGE`
+   as described in [local setup](../../docs/development/local-setup.md).
+2. The result is `macos/build-replace/MARVIN.app`. The script installs nothing.
+3. Tell the user where the app is. Putting it into `~/Applications` replaces the
+   app they use, and it can only be done while MARVIN is closed. Ask before you
+   do it, and never quit MARVIN for them.
+4. After they have started it, check `curl -s localhost:3030/api/health` and name
+   the version it reports.

@@ -221,7 +221,12 @@ fn a_rows_plan_and_skills() {
         .collect();
     let state = json!({"plans": [{"id": "old", "steps": []}, {"id": "a", "steps": steps, "seeded": true}], "activePlanId": "a", "lastTodoAt": "2026-01-01T00:00:00.000Z"});
     write_plan_state(&data, "p", "s", &state).unwrap();
-    let want = json!({"done": 1, "total": 3, "open": 1, "lastTodoAt": "2026-01-01T00:00:00.000Z", "seeded": true});
+    let mut want = json!({"done": 1, "total": 3, "open": 1, "lastTodoAt": "2026-01-01T00:00:00.000Z", "seeded": true});
+    assert_eq!(plan_progress(&data, "p", "s"), Some(want.clone()));
+    let mut state = state;
+    state["plans"][1]["seededBy"] = "supervisor".into();
+    write_plan_state(&data, "p", "s", &state).unwrap();
+    want["seededBy"] = "supervisor".into();
     assert_eq!(plan_progress(&data, "p", "s"), Some(want));
     let names = |all: &[&str]| all.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
     let got = skill_progress(

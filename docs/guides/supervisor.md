@@ -1,10 +1,50 @@
 # The supervisor
 
-The supervisor is a MARVIN session that watches the other tabs of one project for you. It answers a tab's questions when the answer is already decided, nudges a tab that stalled inside its approved plan, narrows a tab's posture, and answers ordinary permission cards. Everything else, it brings to you. It never stands in for your consent.
+The supervisor is a MARVIN session that watches the other tabs of one project for you. It answers a tab's questions when the answer is already decided, nudges a tab that stalled inside its approved plan, narrows a tab's posture, and answers ordinary permission cards. Everything else, it brings to you. What it says is never your consent.
 
-The decision behind it is [ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md). The build plan is [`docs/plans/supervisor.md`](../plans/supervisor.md).
+The decisions behind it are [ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md) and, for acting on your behalf, [ADR-0151](../decisions/0151-a-mandate-lets-the-supervisor-act-for-the-user.md).
 
-> **Status.** The engine, the routes and the verbs are built, and so is the native surface (milestones 1–7). Since 2026-10-31 it is **one workspace** ([brief §13](../design/supervisor-brief.md)): the **binoculars** button in the activity rail (or ⌃⌥⌘S, *Supervisor: Show Workspace*) opens it. The routes stay available for driving it from a Claude Code session in your terminal.
+> **State.** Watching, answering, the conversation, the approved queue and the standing merge work in the app. Mandates, one-time permissions, notes, the default for new tabs, the emergency stop, everything under [several targets and groups](#several-targets-groups-and-conflicts), named commands, investigation tabs, the web helper and the daily report are in the app as well, but have not been used on a real project yet. What is still open is in the [plan](../plans/supervisor-mandate.md).
+
+## Who decides what
+
+Every act the supervisor proposes ends in one of three places.
+
+```mermaid
+flowchart TD
+    act["The supervisor wants to act"] --> stop{"Paused, stopped or<br/>at the daily cap?"}
+    stop -- yes --> nothing["Nothing happens"]
+    stop -- no --> level{"Does the tab's<br/>delegation allow it?"}
+    level -- no --> card["A card for you"]
+    level -- yes --> kind{"What kind of act?"}
+    kind -- "Answer, nudge, narrow a posture,<br/>ordinary permission card" --> cat{"Did you switch this<br/>category to autonomous?"}
+    cat -- no --> shadow["Recorded as a proposal"]
+    cat -- yes --> does["It acts and records it"]
+    kind -- "Plan, finished work, closing a merged tab,<br/>opening a tab, additive migration, model" --> man{"Is there a valid<br/>mandate for it?"}
+    man -- no --> card
+    man -- "in shadow" --> shadow2["Recorded, and a card for you"]
+    man -- yes --> does
+    kind -- "Anything on the 'never' list" --> card
+    card --> click["Your click performs the act as you"]
+```
+
+| Alone, once you switched the category on | Under a mandate | Never |
+|---|---|---|
+| Answer a question when the answer is already written down | Approve a tab's plan | Production, deploys, the main line, release tags |
+| Send a nudge inside the approved plan | Accept finished work and close the tab; the branch is kept, not merged | Deleting or rewriting stored data, throwing work away |
+| Narrow a tab's posture, cancel a runaway turn | Close a tab whose branch is merged and whose folder is clean | Money, contracts, credentials |
+| Answer an ordinary permission card | Open tabs and approve queue entries, with no wider settings than the latest tab that MARVIN knows you began | Switching a check off |
+| | Answer cards for plain file changes, `git add` and `git commit` | Its own rights, budget and limits |
+| | Allow a new migration script that only adds; running it stays yours | |
+| | Change a tab's model and effort | |
+
+**A mandate** is a category you allow in one project, under conditions, until a date: at most 90 days and 200 acts a day. It starts in shadow. You approve it with a click on a card that shows exactly what it allows; text is never enough. It is kept in MARVIN's data folder, never in the repository. An act under a mandate is recorded as the supervisor's, with the mandate, the reason and the evidence, and never as yours.
+
+**A one-time permission** allows one exact act, in one tab, once, for at most 24 hours. It can cover most of the "never" column, but not switching off a check or changing the supervisor's own rights.
+
+**The emergency stop** ends the supervisor's wake, the merge pass and its test, and holds the queue. It survives a restart.
+
+The routes for these are in the [API reference](../reference/api.md#supervisor).
 
 ## Where things live
 
@@ -12,11 +52,12 @@ The decision behind it is [ADR-0127](../decisions/0127-a-supervisor-session-over
 |---|---|
 | The conversation with the supervisor | The workspace's centre — the wide area that shows "No file open" otherwise |
 | Its state: idle, waking, paused, at the cap, failed | The **Brain** at the top of the right column, which describes the supervisor while the workspace is open ("SUPERVISOR" over the state, then what it watches and follows). Close the workspace and the Brain describes your selected tab again. |
-| Which tabs it watches, and how far it may go on each | The right column's **Tabs** (the default). Each tab row in the Sessions pane keeps its delegation glyph too. |
-| What it did | The right column's **Log** |
-| Autonomy per category with its agreement stats, charter, daily cap and spend, model, personality, Disable | The right column's **Settings** |
+| Which tabs it watches, and how far it may go on each | The right column's **Work** (the default). Each tab row in the Sessions pane keeps its delegation glyph too. |
+| What it decided for you, with the reason, the exact act and undo | The right column's **Today**; every line of its log is behind **Log** there |
+| What it may do: mandates, permissions for one act, the four switches, the level of new tabs | The right column's **Rights** |
+| Charter, daily cap and spend, model, personality, Disable | The right column's **Settings** |
 | **What needs you** | The Sessions pane's *Needs you*, as before — the one inbox. The workspace header's "N for you" takes you there (⌥⌘J). A card a reply raised also shows under that reply; settling either settles both. |
-| Pause, Kill, Resume | The workspace header, and the one-line **Supervisor** status at the top of the Sessions pane (Kill appears there while a wake runs). ⌃⌥⌘P / ⌃⌥⌘K from anywhere. |
+| Stop everything, Pause, Resume | The workspace header, and the one-line **Supervisor** status at the top of the Sessions pane. ⌃⌥⌘. stops everything and ⌃⌥⌘P pauses, from anywhere. While everything is stopped, a panel under the header says what was stopped and has **Release…**. *Kill This Wake* (⌃⌥⌘K) is in the header's ⋯ menu. |
 | Set up | The rail button or the pane's *Set up…* line, while it is off: the workspace opens on the set-up form. It has no default button — Return does nothing there. |
 
 Opening the workspace selects the Sessions pane, so *Needs you* is beside you. Choosing a file in Files or Search, selecting a tab in the Sessions pane, or a card's ⋯ › *Open tab* closes it; a file you open from inside it (a ground's `file:line`) opens under it, with a **Show** link. Disabling the supervisor closes it.
@@ -27,7 +68,7 @@ The supervisor ships **off**. You start it per project, and it starts in **shado
 
 ```bash
 TOKEN=$(cat ~/.marvin/supervisor/token)
-curl -s -X POST localhost:3030/api/supervisor \
+curl -s -X POST 127.0.0.1:3030/api/supervisor \
   -H "x-marvin-client: 1" -H "x-marvin-supervisor-token: $TOKEN" -H "content-type: application/json" \
   -d '{"projectId":"<id>","action":"start","charter":"What I want from this project…","capUsd":10,
        "delegations":[{"sessionId":"<tab>","level":"answer-questions"}]}'
@@ -58,7 +99,7 @@ You switch a category to autonomous yourself, one at a time: `questions`, `nudge
 
 ## Its personality
 
-The supervisor speaks in one of the tabs' three voices, **Ultron**, **MARVIN** or **Neutral**, picked under **Settings › Personality**. It starts in the app's default, Ultron. The voice is a style layer only: its rules, its authority and every refusal are the same in all three, and a test holds the prompt to that.
+The supervisor speaks in one of the tabs' three voices, **Ultron**, **MARVIN** or **Neutral**, picked under **Settings › Personality**. It starts with Ultron. The voice is a style layer only: its rules, its authority and every refusal are the same in all three, and a test holds the prompt to that.
 
 - The voice is for its conversation with you and its reports. What it sends into a tab, its answers to a tab's questions and the recommendation on a card stay plain and instructional.
 - In no voice may it pressure you, flatter you toward a click, or word a card to steer your decision.
@@ -92,22 +133,56 @@ it, each only after your gate command exits 0 in a scratch worktree.
 
 - Set on a card that shows the target, the gate command, holds and expiry. It
   lasts at most 14 days and you can **Revoke** it at any time.
+- The gate runs in the merged copy, so it runs the tests and scripts of the branch
+  as you. The branch may have changed them.
+- It counts only while the card you approved, the ledger and the file agree. If
+  not, nothing merges and a card tells you why; approve it again to go on. The
+  queue's guard command works the same way.
 - Only tabs that closed scope-met with a clean tree qualify. A conflict goes
   back to the tab.
-- Holds keep matching paths out until a time window.
+- Holds keep matching paths out until a time window. They are asked again right
+  before the branch moves, also when the test took hours.
 - It never pushes, tags, opens a merge request or starts CI.
 - The supervisor can only hold or release a branch.
+- A branch is called bad only when the target passes without it and the branch
+  fails alone, twice. Its tab is told once. The branch is tested again after a new
+  commit, when the test changes, or when you choose **Retry**.
+- When the target fails its own test without any branch, the record says so and
+  no tab is told. Each branch still gets one test, because the repair is a branch too.
+- A branch that fails once and then passes is merged, and the ledger names the
+  test as unsteady.
 
-Decision: [ADR-0134](../decisions/0134-a-standing-merge-authorisation-behind-the-gate.md).
+### Several targets, groups and conflicts
+
+Each of these is part of the card you approve. Without it, the merge works as
+described above.
+
+- **More targets.** Each has its own card, test, time limit and expiry, and you
+  can end one without the others. A tab's branch goes to the branch it was cut
+  from. With several targets, a branch that none of them claims is left to you.
+- **From one line to another.** A target can take the commits of other branches,
+  for example the fixes on a release. That is an ordinary merge commit, tested
+  like a tab's branch.
+- **Groups.** Up to 20 branches share one test. When a group fails, it is halved
+  until one branch is left. A command of your project can name the branch
+  instead; that branch is then tested alone.
+- **Conflict scripts.** You approve a committed script of the project and the files
+  it may settle. It runs only when every conflicting file is on its list, in the
+  scratch copy, without network, git or MARVIN's data. A changed text is not run.
+  A script that changes any other file is stopped until you approve it again.
+- **Priority.** A branch you mark goes first and alone.
+
+Decisions: [ADR-0134](../decisions/0134-a-standing-merge-authorisation-behind-the-gate.md),
+[ADR-0153](../decisions/0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md).
 
 ## What is always yours
 
-The supervisor never performs these, at any level and in any posture. It brings them to you instead. The two exceptions above are yours too: the queue and the standing merge act only on what you approved, and the runtime does the acting.
+The supervisor brings these to you at any delegation level and in any posture. There are three exceptions, and each is something you approved beforehand: the queue, the standing merge, and a [mandate](#who-decides-what) for the parts of 3, 5, 6 and 7 that a mandate can cover.
 
 1. **Integration and money:** merging, merge-all, Prepare MR, pushing, opening or merging a request, starting CI.
 2. **Containment:** the shared-checkout HEAD-moving confirm, a tab reaching into the main checkout, lane confirms.
 3. **Discarding work:** rejecting changes, dropping a worktree that holds work, closing a tab.
-4. **Boundary paths:** auth, credentials, CI configuration, `.env`, sudoers, migrations.
+4. **Boundary paths:** auth, credentials, CI configuration, `.env`, sudoers, migrations. A mandate can cover writing a migration script that only adds.
 5. **Widening a posture:** gated → auto → full, Ask or Plan → Agent, a pricier model, more effort.
 6. **Scope:** approving a plan, or changing a tab's DoD or scope.
 7. **Topology:** opening a tab.
@@ -122,6 +197,9 @@ Everything the supervisor may not do lands in the escalation inbox, `GET /api/su
 - the supervisor's **recommendation**, beside the act and never in place of it;
 - its grounds, and why it is here;
 - for a merge, a `git merge-tree` preview: clean, behind, or the files that would conflict;
+- for a merge, Merge all, Prepare MR, a drop or a close, the commits it is about. If a
+  branch or its target moves before you click, nothing is done, you are told what changed,
+  and the card shows how it stands now;
 - the actions you can take, with their labels.
 
 Your click on the act is the consent. `POST /api/supervisor/inbox {id, actionId}` performs the act **as you**: an answer is recorded as yours, a confirm is yours, a merge is local and unpushed. An item resolves itself when you answer its question or confirm in the tab. A finished tab left idle gets one item offering to close it and keep its branch. That is reversible, so it is a single click.
@@ -158,7 +236,7 @@ The session auditor can review the supervisor: `POST /api/audit {"target":"super
 
 ## The token, and what it does not protect against
 
-The supervisor's routes need a per-boot token, written to `~/.marvin/supervisor/token` (mode 0600). It is never put in a turn's environment, and the gate refuses a tab's tool call that names MARVIN's control routes or the supervisor's data directory.
+The supervisor's routes need a per-boot token, written to `~/.marvin/supervisor/token` (mode 0600). It is never put in a turn's environment, and the gate refuses a tab's tool call that names one of MARVIN's routes or the supervisor's data directory.
 
 What that does **not** stop, stated plainly:
 

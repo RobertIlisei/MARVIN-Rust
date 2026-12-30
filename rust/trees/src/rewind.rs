@@ -438,13 +438,27 @@ impl Trees {
     fn read_rewind(&self, tab: &Tab) -> Option<Manifest> {
         let path = self.rewind_file(tab)?;
         let raw = paths::read_small(&path.to_string_lossy(), MAX_MANIFEST)?;
-        let value = json::parse(&raw)?;
+        Self::rewind_of(&json::parse(&raw)?)
+    }
+
+    /// What a change starts from. A file that cannot be read names snapshots
+    /// that would be forgotten.
+    fn rewind_to_change(&self, tab: &Tab) -> Result<Option<Manifest>, String> {
+        let Some(path) = self.rewind_file(tab) else {
+            return Ok(None);
+        };
+        let whole = |v: &Value| v["intervals"].is_array();
+        let held = marvin_base::fsx::read_to_change(&path, whole)?;
+        Ok(held.as_ref().and_then(Self::rewind_of))
+    }
+
+    fn rewind_of(value: &Value) -> Option<Manifest> {
         if value.get("version").and_then(Value::as_f64) != Some(1.0) {
             return None;
         }
         Some(Manifest {
-            root: text(&value, "root").to_string(),
-            common_dir: text(&value, "commonDir").to_string(),
+            root: text(value, "root").to_string(),
+            common_dir: text(value, "commonDir").to_string(),
             intervals: value.get("intervals")?.as_array()?.clone(),
             missing: value
                 .get("missing")
@@ -458,7 +472,7 @@ impl Trees {
         let file = self
             .rewind_file(tab)
             .ok_or("invalid projectId or sessionId")?;
-        marvin_base::fsx::keep_unreadable(&file, |v| v["intervals"].is_array());
+        marvin_base::fsx::keep_unreadable(&file, |v| v["intervals"].is_array())?;
         let write = || -> std::io::Result<()> {
             if let Some(dir) = file.parent() {
                 fs::DirBuilder::new()
@@ -518,7 +532,7 @@ impl Trees {
             .collect();
         let dropped = self.with_rewind(tab, || {
             let (mut intervals, missing) = self
-                .read_rewind(tab)
+                .rewind_to_change(tab)?
                 .filter(|m| m.root == repo.0)
                 .map(|m| (m.intervals, m.missing))
                 .unwrap_or_default();
@@ -606,7 +620,7 @@ impl Trees {
     fn note_missing(&self, tab: &Tab, repo: &(String, String), turn_id: &str, why: String) {
         // Only the explanation is lost if this fails.
         let _ = self.with_rewind(tab, || {
-            let mut m = self.read_rewind(tab).unwrap_or_else(|| Manifest {
+            let mut m = self.rewind_to_change(tab)?.unwrap_or_else(|| Manifest {
                 root: repo.0.clone(),
                 common_dir: repo.1.clone(),
                 intervals: Vec::new(),
@@ -851,7 +865,7 @@ impl Trees {
             .await?;
         let foreign = self.foreign_job_in(&repo.0, &tab.session_id);
         let written = self.with_rewind(tab, || {
-            let Some(mut m) = self.read_rewind(tab) else {
+            let Some(mut m) = self.rewind_to_change(tab)? else {
                 return Ok(false);
             };
             let Some(at) = mine(&m) else { return Ok(false) };

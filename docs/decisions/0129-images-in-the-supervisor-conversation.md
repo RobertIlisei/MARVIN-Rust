@@ -1,52 +1,33 @@
-# ADR-0129 — Images in the Supervisor conversation: the user's input, never consent, never a ground
+# ADR-0129 — Images in the supervisor conversation
 
-- **Status:** Accepted (2026-10-31)
-- **Amends:** [ADR-0128](./0128-the-user-talks-to-the-supervisor.md) §2 (what the user's words are) and §7 (guardrails)
-- **Related:** [ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) §5–§6
+**Status:** Accepted · **Date:** 2026-10-31
 
 ## Context
 
-The Supervisor tab (ADR-0128, milestone 7) shipped with a text-only composer. The user tried it and could not paste a screenshot: "I can't copy paste images to the supervisor chat." The main chat sends a pasted image as an `@/abs/path.png` token, and the agent reads it with `Read`. The supervisor cannot use that path. Its `Read` refuses everything outside the project and its own data directory (`supervisor-dispatch.ts`, `readRefusal`), and its wake sent the model a plain string.
+A screenshot often says more than a sentence. The supervisor cannot open a file outside the project ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) §2), so an image has to reach it as part of the message. An image can also carry a planted "approved" or a visible password.
 
 ## Decision
 
-**An image the user attaches in the Supervisor tab reaches the supervisor model as image content. Like text, it is the user's input and never consent. Unlike text, it is never a ground.**
+An image the user attaches in the supervisor conversation reaches the model as image content. Like text it is never consent. Unlike text it is never a ground.
 
-1. **Route.** `POST /api/supervisor/message` accepts `images: [{mediaType, data}]`:
-   - at most 4 images per message;
-   - PNG or JPEG only, and the decoded bytes must match the declared type;
-   - each image at most 3.75 MB decoded;
-   - the body is measured in bytes.
-
-   Text may be empty when at least one image is present. The ledger line counts the images and their size.
-2. **Storage.**
-   - **Where:** `supervisorDir(projectId)/attachments/<uuid>.<png|jpg>`, file mode 0600 and directory mode 0700, under the data dir and never in the repository.
-   - **Ids:** minted by the server, never taken from the request body.
-   - **Write order:** every file is written before the message line; on any failure the files written so far are deleted.
-   - **What the record holds:** `{id, mediaType, bytes}` and no path. `listMessages` drops any record whose id is not a UUID or whose type is off the list.
-3. **The single-machine assumption.** `GET` adds an absolute `path` to each attachment, so the app can draw it in the bubble and open it in Quick Look. This is sound because the app and the sidecar run as the same user on the same machine, and the capability token already grants the whole conversation. A remote client would need a bytes route instead.
-4. **Retention.**
-   - Attachment files survive while one of the last 100 messages names them; 100 is the window `GET` shows. Each new user message prunes the rest, orphans included.
-   - In the app, a pasted image is saved to `~/.marvin/attachments` for its chip, and that copy is deleted once the route returns 200.
-5. **The wake.**
-   - A message wake that carries images sends one streaming user message: the packet text, then the images as base64 image blocks. It uses `turn-input.ts`'s channel, which the result closes.
-   - Only the wake's own messages' images are attached. A rotated session's conversation history stays text.
-   - A wake attaches at most 8 images. The packet names any it left out, so none is dropped silently.
-   - **Image continuity lasts one SDK session.** Images cost about 1.5–3K tokens each and push a session toward rotation sooner.
-6. **Never consent, never a ground.**
-   - ADR-0128 §2.3 is unchanged: no input, in any form, resolves a confirm, a question or an act.
-   - A `message:` ground must quote the message's **text** verbatim (`resolveGround`). An image-only message therefore cannot ground an act or a `new_session` request, and neither can the supervisor's description of what an image shows.
-   - The packet tells the supervisor so, and tells it to ask the user for words.
-7. **Secrets.** A screenshot of a terminal is the common way a key leaks, and the text scan alone does not see one. The app runs on-device text recognition (Vision) on each image before it sends. The route then runs `containsSecretShape` on that recognised text and refuses the message if it matches; the text is never stored or forwarded. **What this does not cover:** the check is the app's. A client holding the token could skip it, and recognition misses some text. It reduces the risk and does not remove it.
+1. **What is accepted.** `POST /api/supervisor/message` takes up to 4 images per message, PNG or JPEG, each at most 3,750,000 bytes decoded. The bytes must match the declared type. The text may be empty beside an image.
+2. **Storage.** The files are in the supervisor's data folder, never in the project: folder 0700, files 0600, names made by the engine. All files are written before the message line, and removed again when that fails. The stored record holds id, type and size, and no path.
+3. **The path in the answer.** `GET` adds an absolute path for each image so that the app can draw it. That is right only because the app and the engine run as the same user on one machine.
+4. **Retention.** An image is kept while one of the last 100 messages names it. The next user message removes the others.
+5. **The wake.** Only the images of the wake's own messages are sent, at most 4 per wake. The packet names any that were left out. Older messages reach a new session as text only.
+6. **Never consent, never a ground.** A message ground quotes the message's text ([ADR-0128](./0128-the-user-talks-to-the-supervisor.md) §2). A message with an image and no words can therefore ground no act and start no follow, and neither can the supervisor's description of what the image shows.
+7. **Secrets.** The app reads the text in the image on the device and sends it along. The engine refuses the message when that text, or the message, is shaped like a secret. The recognised text is not stored. The recognition is the app's: another client can leave it out, and it misses some text.
+8. **Other files** dropped into the composer are sent as a project path in backticks, so that reading them passes the supervisor's own read check.
 
 ## Consequences
 
-- The tab's composer reuses the main chat's paste, drop and chip components. Non-image files travel as backticked project-relative paths, never as `@path` tokens, so whatever the CLI does with an `@` mention cannot bypass the supervisor's read check.
-- Replies render as Markdown with every link removed (`MarkdownView(inert:)`), as ADR-0128 §3 already required.
+- A message with only an image still counts as the request behind a new-tab card, because that check asks for the message and not for a quote. The user's click on the card is what opens the tab.
+- Images fill the session's context, so it is started anew sooner.
+- A remote client would need a route that serves the bytes.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] The route validates, stores and returns images; tests cover a type/bytes mismatch, too many images, a body measured in bytes, the secret refusal and the file mode.
-- [x] The wake sends the wake's own images as image blocks and names any over the cap.
-- [x] An image-only message, and an image saying "approve", resolve nothing (tests in `supervisor-m7-cards.test.ts`).
-- [x] Attachments are pruned to the last 100 messages.
+- `rust/supervisor/src/messages.rs`: `parse_images`, `add_user_message`, `prune_attachments`; `rust/supervisor/tests/port_images.rs`.
+- `rust/supervisor/src/dispatch.rs`: `MAX_IMAGES_PER_WAKE`; `rust/supervisor/tests/port_engine.rs` (`over_the_cap_the_packet_says_what_was_left_out`).
+- `rust/supervisor/src/routes.rs`: the secret check; `rust/supervisor/tests/decisions.rs` (`an_image_only_message_grounds_nothing`).
+- `macos/MARVIN/SupervisorImageUpload.swift`, `macos/MARVINLogic/SupervisorComposer.swift`: scaling, limits, text recognition.

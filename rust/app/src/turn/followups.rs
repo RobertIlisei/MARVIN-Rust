@@ -15,6 +15,7 @@ use marvin_settings::models;
 use super::TurnService;
 use crate::csrf;
 use crate::files::{context, response};
+use crate::user_key::hand;
 
 fn token(parts: &request::Parts) -> Option<String> {
     parts
@@ -108,7 +109,7 @@ pub async fn resume_post(
     body: Bytes,
 ) -> Response<Body> {
     guarded!(parts);
-    whole(async move { service.followups.resume_post(&body).await }).await
+    whole(async move { service.followups.resume_post(hand(&parts), &body).await }).await
 }
 
 pub async fn sync_post(
@@ -117,15 +118,15 @@ pub async fn sync_post(
     body: Bytes,
 ) -> Response<Body> {
     guarded!(parts);
-    whole(async move { service.followups.sync_post(&body).await }).await
+    whole(async move { service.followups.sync_post(hand(&parts), &body).await }).await
 }
 
-/// The window saves its plan without the client header.
 pub async fn plans_put(
     service: Arc<TurnService>,
     parts: request::Parts,
     body: Bytes,
 ) -> Response<Body> {
+    guarded!(parts);
     response(service.followups.plans_put(&query(&parts), &body))
 }
 
@@ -156,7 +157,12 @@ pub async fn posture_put(
             .collect();
         service
             .followups
-            .posture_put(token(&parts).as_deref(), &body, &lookup_in(costs))
+            .posture_put(
+                token(&parts).as_deref(),
+                hand(&parts),
+                &body,
+                &lookup_in(costs),
+            )
             .await
     })
     .await

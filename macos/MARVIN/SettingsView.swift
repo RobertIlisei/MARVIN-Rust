@@ -162,6 +162,12 @@ import SwiftUI
             note("A tab on its own branch works in a separate git worktree cut from your current HEAD, so several tabs can work at once without touching each other's files. Off: new tabs share your checkout. The + menu beside the tabs offers either; the chip in the header switches a tab later.")
         }
 
+#if !MARVIN_RUST
+        Section("Skills and plugins") {
+            LibraryUpdatesSettingsRow()
+        }
+#endif
+
         Section("Browser") {
             Toggle("Browser tools for MARVIN", isOn: $playwrightEnabled)
             note("On: MARVIN can navigate, take snapshots and click in a real browser, asking before it acts. Off (default): it only takes one-off screenshots from the command line. Running arbitrary browser code is always refused.")

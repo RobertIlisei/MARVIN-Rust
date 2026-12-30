@@ -6,6 +6,7 @@
 // untracked, or the file is clean.
 
 import Foundation
+import MARVINLogic
 
 enum DiffLineStatus {
     case added      // line exists only in working copy (green)
@@ -22,18 +23,7 @@ struct DiffGutterService {
 
     private static func run(path: String, workDir: String) -> [Int: DiffLineStatus] {
         let rel = relativePath(path, to: workDir)
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = ["-C", workDir, "diff", "HEAD", "--unified=0", "--", rel]
-        proc.currentDirectoryURL = URL(fileURLWithPath: workDir)
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
-        do { try proc.run() } catch { return [:] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0,
-              let output = String(data: data, encoding: .utf8) else { return [:] }
+        guard let output = ProjectGit.output(["diff", "HEAD", "--unified=0", "--", rel], in: workDir) else { return [:] }
         return parseHunks(output)
     }
 

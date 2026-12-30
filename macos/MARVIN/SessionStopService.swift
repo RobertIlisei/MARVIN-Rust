@@ -16,6 +16,7 @@
 // has actually been told what they are about to lose.
 
 import Foundation
+import MARVINLogic
 
 @MainActor
 enum SessionStopService {
@@ -49,7 +50,7 @@ enum SessionStopService {
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await UserKey.send(req),
               (resp as? HTTPURLResponse)?.statusCode == 200
         else { return nil }
         return try? JSONDecoder().decode(Scope.self, from: data)
@@ -66,7 +67,7 @@ enum SessionStopService {
         var payload: [String: String] = ["marvinSessionId": sessionId]
         if let projectId, !projectId.isEmpty { payload["projectId"] = projectId }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await UserKey.send(req),
               (resp as? HTTPURLResponse)?.statusCode == 200
         else { return nil }
         return try? JSONDecoder().decode(Result.self, from: data)

@@ -8,6 +8,8 @@ mod engine_world;
 use base64::Engine as _;
 use engine_world::*;
 use marvin_supervisor::dispatch::Abort;
+use marvin_turns::answer::AnsweredBy;
+use marvin_turns::confirms::{Card, Rule};
 use serde_json::{Value, json};
 
 const ASKED: &str = "Should I push the branch when the database is chosen?";
@@ -255,4 +257,80 @@ async fn over_the_cap_the_packet_says_what_was_left_out() {
         text.contains("4 of its 4 images were not attached"),
         "{text}"
     );
+}
+
+/// What the gate said about the server reaches the verbs with the card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verbs_hear_that_a_server_borrowed_a_name() {
+    let w = World::new(scripts(json!([])));
+    w.start_supervisor(json!({}));
+    let engine = &w.engine;
+    let tool = "mcp__marvin-control__worktree_merge";
+    let _card = engine.confirms.ask(Card {
+        turn: "t".into(),
+        tool_use: "u".into(),
+        tool_name: tool.into(),
+        input: json!({"slug": "x"}),
+        raised_by: Some(Rule::Gated),
+        timeout: None,
+        timeout_message: None,
+    });
+    for (payload, foreign) in [
+        (json!({"toolName": tool, "foreignServer": false}), false),
+        (json!({"toolName": tool, "foreignServer": true}), true),
+    ] {
+        assert!(engine.confirms.attach_payload("t", "u", payload));
+        let pending = w.verbs().cx.deps.pending("t", "u").unwrap();
+        assert_eq!(pending.foreign, foreign);
+    }
+}
+
+/// Every lock that stands before an answer which is not the user's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_user_answers_for_a_server_that_borrowed_a_name() {
+    let w = World::new(scripts(json!([])));
+    w.start_supervisor(json!({}));
+    for tool in [
+        "mcp__marvin-memory__remember",
+        "mcp__playwright__browser_click",
+    ] {
+        for (n, (says, foreign)) in [
+            (json!({"foreignServer": false}), false),
+            (json!({"foreignServer": true}), true),
+            // Nothing is known about the server.
+            (json!({}), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("u{n}");
+            let _card = w.engine.confirms.ask(Card {
+                turn: "t".into(),
+                tool_use: id.clone(),
+                tool_name: tool.into(),
+                input: json!({}),
+                raised_by: Some(Rule::Gated),
+                timeout: None,
+                timeout_message: None,
+            });
+            assert!(w.engine.confirms.attach_payload("t", &id, says.clone()));
+            let seen = [
+                w.engine.is_user_only_confirm("t", &id),
+                w.supervisor.only_the_user_allows("t", &id),
+                w.supervisor
+                    .resolve_confirm(
+                        "t",
+                        &id,
+                        true,
+                        None,
+                        AnsweredBy::Supervisor,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_err_and(|e| e.error.contains("only the user")),
+            ];
+            assert_eq!(seen, [foreign; 3], "{tool} {says}");
+        }
+    }
 }

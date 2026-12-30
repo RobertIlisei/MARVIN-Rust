@@ -35,7 +35,7 @@ pub fn resolve_changes_key(
     let check = match validate_session_cwd(ctx, Some(cwd)) {
         Ok(Ok(check)) => check,
         Ok(Err((_, error))) => return stop(Reply::error(400, error)),
-        Err(_) => return stop(Reply::thrown()),
+        Err(why) => return Err(why.into()),
     };
     // The key stays the project's, never the worktree's (ADR-0107).
     let project_id =

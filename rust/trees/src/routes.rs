@@ -31,9 +31,9 @@ fn resolve_cwd(ctx: &Ctx, cwd: Option<&Value>) -> Step<String> {
     };
     match check_fs_path(ctx, cwd, cwd, true, true) {
         Ok(Ok(check)) if check.is_directory => Ok(check.absolute_path),
-        Ok(Ok(_)) => stop(Reply::error(400, "cwd is not a directory")),
-        Ok(Err(e)) => stop(Reply::error(400, e.error.code())),
-        Err(_) => stop(Reply::thrown()),
+        Ok(Ok(_)) => stop(Reply::error(400, marvin_base::projects::NOT_A_FOLDER)),
+        Ok(Err(e)) => stop(marvin_files::fs_sandbox::refused(400, e.error, cwd)),
+        Err(why) => Err(why.into()),
     }
 }
 
@@ -195,6 +195,7 @@ async fn prepare_mr(trees: &Trees, cwd: &str, body: &Value) -> Result<Reply, Str
         push: body.get("push") == Some(&Value::Bool(true)),
         open_merge_request: body.get("openMergeRequest") == Some(&Value::Bool(true)),
         target: (!target.is_empty()).then(|| target.to_string()),
+        seen: None,
         prepare: Some(prepare),
     };
     let out = trees.prepare_merge_request(cwd, input).await?;

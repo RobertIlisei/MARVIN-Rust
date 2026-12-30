@@ -1,6 +1,6 @@
-//! Copied from the original by `rust/hooks/gen_texts.py`. Do not edit.
+//! What the practice rules say to the model.
 
-pub(crate) const PROMPT_BLOCK: &str = "## Practice rules (ADR-0105)\n\nRules the user accepted from measured repeat failures in this project's own sessions. They are MUSTs, not suggestions.\n\n";
+pub(crate) const PROMPT_BLOCK: &str = "## Practice rules (ADR-0105)\n\nRules the user wrote or accepted. They are MUSTs, not suggestions.\n\n";
 pub(crate) const SEED_GRAPH_FIRST: &str = "The first Read / Grep / Glob / search of a turn is refused until a graph_* call has been made (ADR-0060). Native message names the file and a suggested query; edit this text only if you want to replace it.";
 pub(crate) const SEED_DRIFT: &str = "After 25 novel source files with no graph call, the next read is refused until the graph is consulted (ADR-0083).";
 pub(crate) const SEED_ADVISOR: &str = "An Edit / Write on an auth, credential, migration, schema, CI, container or policy path is refused until an advisor consult has run this turn (ADR-0007). Native message names the path and the exact dispatch.";

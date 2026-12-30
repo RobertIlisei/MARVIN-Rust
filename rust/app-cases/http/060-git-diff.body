@@ -1,1 +1,0 @@
-{"path":"src/main.txt","mode":"working","diff":"diff --git a/src/main.txt b/src/main.txt\nindex 7a28df3..600d48a 100644\n--- a/src/main.txt\n+++ b/src/main.txt\n@@ -2,3 +2,4 @@ alpha\n beta\n gamma\n delta\n+epsilon\n","binary":false,"truncated":false}

@@ -42,7 +42,7 @@
 //     `.process("Apple/Metal/Shaders.metal")` to `.copy(...)`. That skips the
 //     `metal` compiler (only Xcode has it); SwiftTerm compiles the shader from
 //     source at runtime.
-//  3. `$SWIFT build -Xswiftc -DMARVIN_LEGACY_SDK`  (flag enables
+//  3. `SWIFT=$SWIFT ../scripts/app-for-checks.sh -Xswiftc -DMARVIN_LEGACY_SDK`  (flag enables
 //     LegacySDKShims.swift; the sources carry explicit @MainActor for the 14.4 SDK).
 //  4. `MARVIN_PORT=39031 MARVIN_SNAPSHOT_VIEW=all MARVIN_SNAPSHOT_OUT=/tmp/surfaces .build/debug/MARVIN`
 //  5. Tests: `$SWIFT run -Xswiftc -DMARVIN_LEGACY_SDK MARVINTests`
@@ -208,7 +208,7 @@ enum SurfaceSnapshot {
                 guard let ask = SurfaceFixtures.askQuestion else { return nil }
                 return AnyView(AskQuestionSheet(request: ask, onSubmit: { _ in }, onSkip: {}))
             },
-            Surface("chat-input", "Chat input (idle with draft, sending)", .fixture, widths: [520, 900]) {
+            Surface("chat-input", "Chat input (idle with draft, sending)", .fixture, widths: [325, 420, 520, 900]) {
                 AnyView(VStack(spacing: 12) {
                     ChatInputFixture(text: SurfaceFixtures.draft, isSending: false)
                     ChatInputFixture(text: "", isSending: true)
@@ -256,6 +256,14 @@ enum SurfaceSnapshot {
             }
             + pair("pane-sessions", "Left pane: Sessions", widths: paneWidths, height: paneHeight,
                    empty: "no live sessions registered", prepare: seedSessions) { AnyView(SessionsPane()) }
+            + [
+                Surface("pane-sessions-integrate", "Left pane: Sessions — tall enough for the branches ready to integrate", .populated, widths: paneWidths, height: 1700,
+                        prepare: seedSessions) { AnyView(SessionsPane()) },
+                Surface("pane-sessions-waits-merge", "Left pane: Sessions — a tab wants to merge work that is not its own", .populated, widths: paneWidths, height: paneHeight,
+                        prepare: { seedWaiting(SurfaceRoutesMore.merges) }) { AnyView(SessionsPane()) },
+                Surface("pane-sessions-waits-folded", "Left pane: Sessions — a line that is not the whole act, for a rule the app does not know", .populated,
+                        widths: paneWidths, height: paneHeight, prepare: { seedWaiting(SurfaceRoutesMore.folded) }) { AnyView(SessionsPane()) },
+            ]
             + pair("pane-skills", "Left pane: Skills", widths: paneWidths, height: paneHeight) { AnyView(SkillsPane()) }
             + pair("pane-plugins", "Left pane: Plugins", widths: paneWidths, height: paneHeight) { AnyView(PluginsPane()) }
             + pair("pane-practice", "Left pane: Practice — Findings", widths: paneWidths, height: paneHeight) {
@@ -395,6 +403,18 @@ enum SurfaceSnapshot {
                                            attachments: [ChatAttachment(kind: .image(absPath: SurfaceSupervisorFixtures.sampleImagePath)),
                                                          ChatAttachment(kind: .file(absPath: "/tmp/project/src/http/retry.ts"))]))
             },
+            Surface("sup-chat-from-program", "Supervisor chat — a message that another program sent", .fixture, widths: [260, 420], height: 640) {
+                AnyView(SupervisorChatView(model: SurfaceSupervisorFixtures.foreignChatModel()))
+            },
+            Surface("chat-links", "Chat: links in a text and in a table; one whose words name another address", .fixture, widths: [520]) {
+                AnyView(MarkdownView(text: """
+                Read [the guide](https://example.org/guide), then sign in at [https://example.com](https://example.org/login).
+
+                | Page | Address |
+                |---|---|
+                | Setup | [example.com](https://example.org/setup) |
+                """, fillWidth: true).padding(16))
+            },
             Surface("sup-chat-reply-markdown", "Supervisor tab ADR-0129 — a sent image in the bubble; the reply as inert Markdown (list, code, a link shown as text)", .fixture, widths: [260, 420], height: 640) {
                 AnyView(SupervisorChatView(model: SurfaceSupervisorFixtures.imageChatModel(reply: SurfaceSupervisorFixtures.markdownReply)))
             },
@@ -449,6 +469,8 @@ enum SurfaceSnapshot {
         return chat + topBar + statusBar + cost + panes + editor + comments + backlog + settings + live + supervisor + railAndBanner + SurfaceSessionsFleet.surfaces + SurfaceSourceControlSurfaces.surfaces()
             + OverhaulFixtures.surfaces
             + PaneKitFixtures.surfaces
+            + SupervisorPageFixtures.surfaces + SupervisorWorkFixtures.surfaces + SupervisorCareFixtures.surfaces
+            + ExactActFixtures.surfaces
     }
 
     // MARK: - Per-surface preparation
@@ -457,7 +479,23 @@ enum SurfaceSnapshot {
     /// by three sidecar requests. Start it against the stand-in and wait for
     /// the ledger, the integration preview and the feed.
     @MainActor
-    private static func seedSessions() {
+    private static func seedWaiting(_ card: String) {
+        SurfaceRoutesMore.waiting = card
+        seedPane()
+        let registry = SessionRegistry.shared
+        registry.refreshStates()
+        spin(until: { registry.ledger.entries.values.contains { $0.pendingConfirms.values.contains { card.contains("\"\($0.raisedBy ?? "?")\"") } } }, timeout: 4)
+    }
+
+    @MainActor
+    static func seedSessions() {
+        SurfaceRoutesMore.waiting = SurfaceRoutesMore.pushes
+        seedPane()
+    }
+
+    /// The pane asks again when it appears, so the card stays until the next seed.
+    @MainActor
+    private static func seedPane() {
         let projectId = "prj_atlas"
         UserDefaults.standard.set(SurfaceRoutesMore.openIds, forKey: "marvin.chatTabs.\(projectId)")
         SurfaceFixtures.populateBridge(MarvinBridge.shared)
@@ -559,6 +597,11 @@ enum SurfaceSnapshot {
         // MARVIN_PORT=<free port> (see the header).
         guard ServerConfig.port != 3030 || env["MARVIN_SNAPSHOT_ALLOW_LIVE"] == "1" else {
             fail("refusing to run against port 3030 (a live sidecar). Set MARVIN_PORT to a free port.")
+            return true
+        }
+
+        if let complaint = BuiltForSDK.complaint {
+            fail(complaint)
             return true
         }
 

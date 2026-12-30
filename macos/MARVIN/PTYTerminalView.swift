@@ -150,10 +150,26 @@ import SwiftUI
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         func scrolled(source: TerminalView, position: Double) {}
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            if let url = URL(string: link) { NSWorkspace.shared.open(url) }
+            guard let url = URL(string: link) else { return }
+            LinkOpener.open(url, asks: hidesAddress(link, in: source.getTerminal()))
         }
         func bell(source: TerminalView) { NSSound.beep() }
+        /// A program can print words that carry an address of their own.
+        private func hidesAddress(_ link: String, in terminal: Terminal) -> Bool {
+            (0..<terminal.rows).contains { row in
+                (0..<terminal.cols).contains {
+                    terminal.link(at: .screen(Position(col: $0, row: row)), mode: .explicitOnly) == link
+                }
+            }
+        }
+        /// Asked for by a printed sequence. Only right after the user's own key
+        /// or click in this terminal: a file that is merely shown must not
+        /// decide what is pasted next.
         func clipboardCopy(source: TerminalView, content: Data) {
+            let focused = NSApp.isActive && source.window?.isKeyWindow == true && source.window?.firstResponder === source
+            let since = [CGEventType.keyDown, .leftMouseDown]
+                .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+            guard TerminalEnvironment.mayFillClipboard(isFocused: focused, sinceInput: since) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setData(content, forType: .string)
         }

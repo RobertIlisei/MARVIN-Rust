@@ -65,11 +65,6 @@ struct PaneLibraryFact: Identifiable {
     /// A caution, with its glyph.
     var caution = false
     var id: String { label }
-
-    /// A repository address without the part every address has.
-    static func address(_ url: String) -> String {
-        url.hasPrefix("https://") ? String(url.dropFirst(8)) : url
-    }
 }
 
 struct PaneLibraryItem: Identifiable {
@@ -88,6 +83,10 @@ struct PaneLibraryItem: Identifiable {
     var updateLine: String? = nil
     /// The same as a sentence, in the detail.
     var updateSentence: String? = nil
+    /// Its update is read before it is installed, so "Update All" leaves it out.
+    var wantsALook = false
+    /// Where it seems to come from, while no source is recorded.
+    var proposalLine: String? = nil
     var busy = false
     var onToggle: ((Bool) -> Void)? = nil
     /// Under the switch in the detail, or in its place when there is none.
@@ -130,6 +129,8 @@ struct PaneLibraryModel {
     var checkable = 0
     var checkedAt: Date? = nil
     var checking = false
+    /// MARVIN looks for new versions by itself once a day.
+    var looks = true
     /// "Update all" is at entry `done` of `total`.
     var bulk: (done: Int, total: Int)? = nil
     /// The last refresh failed, so the list shows what was read before it.
@@ -140,6 +141,8 @@ struct PaneLibraryModel {
     var onRefresh: () -> Void = {}
     var onCheck: () -> Void = {}
     var onUpdateAll: ([String]) -> Void = { _ in }
+    /// Look in a repository for what has no source; nil where nothing needs one.
+    var onCompare: (() -> Void)? = nil
     var onDismissNotice: () -> Void = {}
 }
 
@@ -333,7 +336,11 @@ struct PaneLibraryModel {
 #endif
             PaneOverflowMenu(label: "More actions for \(words.many)") {
                 Button("Check for Updates", action: check)
-                    .disabled(model.checking || model.bulk != nil || model.checkable == 0)
+                    .disabled(model.checking || model.bulk != nil || installedCount == 0)
+                if let onCompare = model.onCompare {
+                    Button("Compare with a Repository…", action: onCompare)
+                        .help("Name a repository, and MARVIN proposes it as the source of the \(words.many) it holds.")
+                }
                 Button("Refresh", action: model.onRefresh)
                     .help("Read the installed \(words.many) from disk again. It does not look upstream.")
             }
@@ -398,10 +405,12 @@ struct PaneLibraryModel {
         if model.bulk != nil {
             ProgressView().controlSize(.small).scaleEffect(0.7).accessibilityLabel("Updating")
         } else {
+            let going = model.items.filter { ids.contains($0.id) && !$0.wantsALook }.count
             PaneActionButton(
-                title: filtering ? "Update These \(ids.count)" : "Update All", role: .filled,
-                help: "Fetch the newest version of each \(words.one) in this group from its recorded source.",
-                disabled: model.checking || model.items.contains(where: \.busy)
+                title: going == ids.count ? (filtering ? "Update These \(ids.count)" : "Update All") : "Update \(going) of \(ids.count)", role: .filled,
+                help: going == ids.count ? "Install the newest version of each \(words.one) in this group, one after another."
+                    : "The others deserve a look first. Open What's New on each.",
+                disabled: going == 0 || model.checking || model.items.contains(where: \.busy)
             ) { model.onUpdateAll(ids) }
         }
     }
@@ -427,16 +436,21 @@ struct PaneLibraryModel {
         HStack(spacing: PaneSpace.standard) {
             if model.checking {
                 ProgressView().controlSize(.small).scaleEffect(0.7)
-                Text("Checking \(model.checkable) source\(model.checkable == 1 ? "" : "s")…")
+                Text("Looking for new versions…")
             } else {
-                if let at = model.checkedAt { Text("Checked at \(at.formatted(date: .omitted, time: .shortened))") }
+                if let at = model.checkedAt { Text("Checked \(Self.when(at))") }
                 Button(model.checkedAt == nil ? "Check for Updates" : "Check Again", action: check)
                     .rowChip(.neutral)
-                    .disabled(model.bulk != nil || model.checkable == 0)
+                    .disabled(model.bulk != nil)
             }
         }
         .font(PaneFont.hint)
         .foregroundStyle(MarvinTheme.textMuted)
+    }
+
+    /// "at 14:32", or "on 2 Oct 2026" when that was another day.
+    private static func when(_ at: Date) -> String {
+        Calendar.current.isDateInToday(at) ? "at \(at.formatted(date: .omitted, time: .shortened))" : "on \(at.formatted(date: .abbreviated, time: .omitted))"
     }
 
     // MARK: Empty tabs
@@ -486,7 +500,7 @@ struct PaneLibraryModel {
         case .upToDate(let n):
             PaneEmptyView(
                 state: PaneEmptyState(headline: "Everything is up to date",
-                                      hint: "\(n) \(n == 1 ? words.one : words.many) checked\(model.checkedAt.map { " at " + $0.formatted(date: .omitted, time: .shortened) } ?? "").",
+                                      hint: "\(n) \(n == 1 ? words.one : words.many) checked\(model.checkedAt.map { " " + Self.when($0) } ?? "").",
                                       symbol: "checkmark.circle"),
                 actionTitle: "Check Again", action: check)
         }
@@ -576,7 +590,9 @@ struct PaneLibraryModel {
         let waiting = LibraryPlan.waitingCount(entries)
         let without = installedCount - model.checkable
         overviewText(waiting == 1 ? "1 update available" : waiting > 0 ? "\(waiting) updates available" : "Updates", [
-            "An update replaces the installed copy with the newest one from the address it came from. MARVIN looks for updates only when you ask.",
+            "MARVIN shows what a new version changes before it replaces the installed copy, and keeps the copy it replaced.",
+            model.looks ? "It looks once a day at the addresses your \(words.many) came from. A look installs nothing."
+                : "It looks for new versions only when you ask. Settings has a switch for a daily look.",
         ])
         if without > 0 {
             Text("\(count(without)) \(without == 1 ? "has" : "have") no recorded address, so MARVIN cannot check \(without == 1 ? "it" : "them").")
@@ -688,6 +704,8 @@ struct PaneLibraryModel {
     private var line: (text: String, tint: Color)? {
         if tab == .updates {
             if let why = entry.failure { return (why, MarvinTheme.danger) }
+            if let why = entry.silence { return (why, MarvinTheme.textMuted) }
+            if entry.proposed { return item.proposalLine.map { ($0, MarvinTheme.textMuted) } }
             if entry.update != .done { return item.updateLine.map { ($0, MarvinTheme.textMuted) } }
         }
         switch mark {

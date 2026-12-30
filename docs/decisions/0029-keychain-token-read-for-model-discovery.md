@@ -1,122 +1,52 @@
-# ADR-0029 — Read the Claude Code Keychain token for live model discovery + tier-based model defaults
+# ADR-0029 — The Claude Code login token is read only to list the models
 
-**Status:** Accepted — 2026-05-28
-**Related:** [ADR-0015](./0015-auto-mode-policy-floor-and-audit-log.md) (auth/policy surfaces), the model-discovery layer (`packages/runtime/src/models.ts`)
+**Status:** Accepted · **Date:** 2026-05-28
 
 ## Context
 
-MARVIN already had live model discovery: `listModels()` queries Anthropic's
-`/v1/models` REST endpoint and returns the catalogue, falling back to a small
-hardcoded `FALLBACK_MODELS` list only when no credential is reachable. The
-Settings → Model Picker calls `/api/models` on open, so newly-shipped models
-were *supposed* to appear without a code change.
+MARVIN shows the models that the user's sign-in can use, and picks the newest one of a tier. The list comes from the provider and needs a credential. A user who signed in with `claude auth login` has neither an API key nor a token variable; on macOS the token is in the login keychain, in the entry of Claude Code. Without it such a user sees a built-in list that gets old.
 
-On 2026-05-28, Opus 4.8 shipped. It did **not** appear in MARVIN's picker —
-the dialog showed the **"fallback list"** badge and only Opus 4.7 / Sonnet 4.6
-/ Haiku 4.5.
-
-### Root cause (verified)
-
-The user authenticates in **host-credentials** mode (`~/.marvin/auth-config.json`
-→ `mode: "cli"`; ran `claude auth login`). In that mode the OAuth token lives
-in the macOS Keychain (item `Claude Code-credentials`), **not** in
-`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` env vars and **not** in an
-on-disk `~/.claude/.credentials.json`.
-
-`models.ts → buildAuthHeaders()` only ever read env vars. With none set it
-returned `null`, so `listModels()` short-circuited to `FALLBACK_MODELS` —
-a hardcoded list that goes stale the instant a new model ships. The live
-`/v1/models` call **never happened** in the default logged-in-Mac case.
-
-A second, related defect: even with discovery fixed, `resolveRuntimeMode()`
-(sdk-runner) and `defaultModel()` (claude-cli) hardcoded `claude-opus-4-7`
-etc. as the *defaults*. So a new model would appear in the picker but MARVIN
-would keep defaulting to the old one until the user manually switched.
+The token gives access to the user's account. Reading it is allowed for this one purpose only.
 
 ## Decision
 
-Two changes, both removing version-pinned model ids from the hot path.
+**What is read, and when**
 
-### 1. Read the Keychain OAuth token in host-credentials mode
+1. **Only the entry `Claude Code-credentials`, only on macOS, only through the `security` command,** and from it only `claudeAiOauth.accessToken`. At most 5 seconds and 1 MB. macOS may ask the user, and the user may refuse.
+2. **The keychain is the last source.** The order is: the key stored in MARVIN, `CLAUDE_CODE_OAUTH_TOKEN` (only a value that starts with `sk-ant-oat`), `ANTHROPIC_API_KEY`, the keychain.
+3. **`MARVIN_USE_HOST_CREDENTIALS=0` forbids it.** The keychain is then not read, unless the user chose "Claude CLI" in Settings.
+4. **Only for the model list.** The token is not given to a turn, a tool, a project or any other request. The `claude` program reads its own sign-in.
 
-`auth.ts` gains `readHostOAuthToken()`: on darwin, shell out to
-`security find-generic-password -s "Claude Code-credentials" -w`, parse the
-JSON, return `claudeAiOauth.accessToken` (skipping a clearly-expired token).
-Cached in-process for 5 min so we don't re-prompt the Keychain on every call.
+**How it is kept**
 
-`models.ts → buildAuthHeaders()` now resolves credentials in the same order
-as `getAnthropicAuth()`: UI-configured API key → env OAuth → env API key →
-**Keychain host token**. The Keychain branch is the gap this ADR closes.
+5. **In memory only, for at most 5 minutes.** It is never written to disk and never logged. An expired token is not used. A 401 or 403 answer drops it at once.
+6. **A secret does not print.** It has a type of its own whose debug text is `Secret(..)`. An error never contains what was sent, and a credential that is not a valid header value is refused without being quoted.
+7. **It goes only to `https://api.anthropic.com/v1/models`,** as `Authorization: Bearer` with `anthropic-version: 2023-06-01`. A normal key goes as `x-api-key`. With OpenRouter the user's OpenRouter key goes to `https://openrouter.ai/api/v1/models`.
+8. **When it fails, nothing breaks.** No entry, no permission, expired or unreadable: MARVIN uses the next source and says in the list what is wrong and that `claude auth login` helps.
 
-This is the same credential the SDK already uses for every turn — we are not
-introducing a new secret, only reading an existing one from a new call site.
+**The list**
 
-### 2. Tier-based model defaults — no hardcoded version ids
-
-`models.ts` gains `newestOfTier(models, tier)` (live beats fallback, then
-newest `createdAt`), `latestForTier(tier)` (async, through a 10-min TTL cache
-over `listModels`), and `fallbackNewestOfTier(tier)` (sync, static-list only).
-
-- `resolveRuntimeMode(mode)` is now **async** and resolves the newest live
-  Opus (solo) / newest Sonnet + Opus (advisor) via `latestForTier`.
-- `defaultModel()` derives its last-resort from `fallbackNewestOfTier("opus")`
-  rather than carrying its own literal.
-- `project-skill-discoverer.ts` uses `latestForTier("sonnet")`.
-- The picker presets' solo/advisor detectors match by **tier** (`/opus/i`,
-  `/sonnet/i`) during the loading moment instead of comparing hardcoded ids.
-
-The single remaining hardcoded list is `FALLBACK_MODELS` in `models.ts` — the
-sanctioned "last known good" used only when discovery is fully unavailable
-(offline, or the Keychain prompt declined). It carries one entry per tier.
-
-## Why the Keychain read is acceptable
-
-- **Not a new secret.** The token already exists and is already used by the
-  SDK every turn. We read it; we don't mint, store, or transmit it anywhere
-  beyond the `api.anthropic.com/v1/models` call it was issued for.
-- **Sidecar runs as the user.** The node process owns the same Keychain ACL
-  context as the `claude` CLI. macOS shows a one-time "allow access" prompt
-  the first time node (vs the CLI) reads the item; "Always Allow" makes it
-  silent thereafter.
-- **Never load-bearing.** `readHostOAuthToken()` returns `null` on any
-  failure and every caller falls back gracefully. A declined prompt degrades
-  to the fallback list with an honest error string — it never blocks a turn
-  (the SDK handles turn auth independently of this path).
-- **Darwin-only, host-credentials-only.** Non-mac platforms and API-key/env
-  modes never touch the Keychain.
+9. **A request for the list never waits for the network.** It gets the last list, else the stored one, else the built-in one. A list is fresh for 10 minutes; after a failure the next try is 60 seconds later; one refresh runs at a time, on its own thread, at most 10 pages in 6 seconds.
+10. **A list belongs to a sign-in.** It is kept under a digest of the credential, in memory only. After a change of the sign-in nobody sees the list of the other one.
+11. **The last live list is stored in `model-list.json`** in the data folder, without anything of the sign-in. It is used only when it fits the active provider, its entries never count as live, and an unreadable file is set aside. Model ids are checked, because they become an argument of a program: at most 200 characters, the first a letter or digit, then only letters, digits and `._:/[]-`.
+12. **`GET /api/models` says where the list is from:** `anthropic-api` or `fallback`.
 
 ## Consequences
 
-**Positive**
-- Opus 4.8 (and every future model) appears in the picker automatically in
-  the default Mac login mode — no release, no code change.
-- MARVIN auto-defaults to the newest Opus/Sonnet by tier; no version id to
-  bump across four files when a model ships.
-- One source of truth for offline fallbacks (`FALLBACK_MODELS`).
+- A user with only a Claude login sees the models of the account.
+- macOS can show a keychain question. Refusing it costs only the live list.
+- The format of the keychain entry belongs to Claude Code. If it changes, the list falls back and the message says so.
+- A request that carries a credential follows no redirect. Every header counts as a credential unless it is on a short list of plain ones, so a new header cannot be forgotten. When the provider moves the address of the list, the built-in list is used.
 
-**Negative / mitigated**
-- One-time macOS Keychain prompt the first time the sidecar reads the item.
-  *Mitigated:* "Always Allow" makes it permanent; documented in the error
-  string the picker surfaces on a declined/failed read.
-- OAuth bearer tokens against `/v1/models` — assumes the Claude Code OAuth
-  scope is accepted by the models endpoint. *Mitigated:* the pre-existing
-  code already bet on this for env-OAuth tokens; on a 401 we fall back to the
-  static list with a truthful error rather than failing silently.
-- `resolveRuntimeMode` is now async — one `await` added at its sole runtime
-  caller (`/api/chat`). *Mitigated:* typechecked; the TTL cache keeps it off
-  the per-turn latency path after the first resolve.
+## Where it is enforced
 
-**Reversibility**
-Fully reversible. Deleting `readHostOAuthToken` + its call site reverts to the
-env-only behaviour (host-credentials users go back to the fallback list).
-Reverting `resolveRuntimeMode` to sync literals restores the pinned defaults.
+- `rust/settings/src/lib.rs`: `SystemKeychain`, `Secret`. The trait `Keychain` keeps tests away from the real one.
+- `rust/settings/src/auth.rs`: `read_host_token`, `forget_host_token`, `host_login_blocked`.
+- `rust/settings/src/models.rs`: `auth_headers`, `list_models_cached`. `rust/app/src/settings.rs`: the HTTP client.
+- Tests: `rust/settings/tests/auth.rs`, `rust/settings/tests/model_list.rs`.
 
-## Scope of Done
+## Alternatives not taken
 
-- [x] `readHostOAuthToken()` reads + caches the Keychain token on darwin.
-- [x] `buildAuthHeaders()` uses UI-key → env → Keychain resolution order.
-- [x] `newestOfTier` / `latestForTier` / `fallbackNewestOfTier` added with the live-beats-fallback rule, pinned by tests.
-- [x] `resolveRuntimeMode` async + tier-resolved; sole caller awaits it.
-- [x] `defaultModel()` + skill-discoverer + picker presets de-hardcoded.
-- [x] Runtime typecheck clean; tier tests + module-load tests pass.
-- [ ] Live `/api/models` returns Opus 4.8 with `source: "anthropic-api"` after the user approves the one-time Keychain prompt (user-verified interactively).
+- **Only the built-in list:** wrong with every new model.
+- **Ask the user for an API key as well:** somebody who is signed in would have to create a second credential only to see a list.
+- **Keep the token on disk to avoid the question:** a second copy of an account credential.

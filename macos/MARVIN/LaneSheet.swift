@@ -17,6 +17,7 @@ import SwiftUI
                 message: "One repo-relative path per line. Edits outside the lane and HEAD-moving git commands ask first, in every permission mode.")
             TextEditor(text: $text)
                 .font(MarvinFont.code)
+                .hidesIdleScroller()
                 .frame(minHeight: 120)
                 .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.card).stroke(MarvinTheme.border, lineWidth: 1))
             MarvinSheetFooter {

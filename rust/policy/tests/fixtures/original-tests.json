@@ -5536,7 +5536,7 @@
  },
  {
   "file": "runtime/tests/can-use-tool-dispatch.test.ts",
-  "name": "unknown dispatch tool is gated, not blanket-allowed (ADR-0088) > an ordinary unknown tool is still blanket-allowed — the canary is narrow",
+  "name": "unknown dispatch tool is gated, not blanket-allowed (ADR-0088) > an ordinary unknown tool asks, without the dispatch canary",
   "recorded": true
  },
  {

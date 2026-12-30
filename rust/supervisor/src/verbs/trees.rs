@@ -7,10 +7,15 @@ use marvin_sessions::posture::{self, Direction, Patch};
 use marvin_sessions::secrets::contains_secret_shape;
 use serde_json::{Value, json};
 
-use super::{MAX_MESSAGE_CHARS, UNWRITTEN, Verbs, head, new_id, put, text_arg, trimmed_arg};
-use crate::facts::{facts_summary, scope_contradictions};
+use super::mandated::Wanted;
+use super::{MAX_MESSAGE_CHARS, UNWRITTEN, Verbs, head, new_id, text_arg, trimmed_arg};
+use crate::facts::{facts_summary, scope_contradictions, with_reviews};
 use crate::inbox::{Draft, build_raw_act};
-use crate::util::str_of;
+use crate::mandate::Raw;
+use crate::perform::{Act, NewTab};
+use crate::policy::Said;
+use crate::tab_card::tab_card;
+use crate::util::{str_of, too_long};
 
 fn slugs_of(args: &Value) -> Vec<String> {
     args["slugs"]
@@ -39,7 +44,7 @@ impl Verbs {
     }
 
     /// The card is raised and then the line says so.
-    fn carded(
+    pub(super) fn carded(
         &self,
         verb: &str,
         tab: Option<&str>,
@@ -175,6 +180,11 @@ impl Verbs {
             input["push"] = push.into();
             input["openMergeRequest"] = request.into();
         }
+        let mut act = input.clone();
+        act["type"] = "worktrees".into();
+        act["op"] = op.into();
+        // Before the preview: what moves between the two is found at the click.
+        self.note_commits(&mut act, &mut input).await;
         let raw_act = build_raw_act(&verb, &input);
         let preview = match op {
             "drop" => Value::Null,
@@ -205,9 +215,6 @@ impl Verbs {
         };
         draft.recommendation = json!({"actionId": "perform", "text": text});
         draft.grounds = grounds.clone();
-        let mut act = input;
-        act["type"] = "worktrees".into();
-        act["op"] = op.into();
         draft.act = act;
         let reason = format!("{label} (ADR-0127 §4) — it is in the user's inbox with a preview");
         let extra =
@@ -215,7 +222,22 @@ impl Verbs {
         self.carded(&verb, None, draft, &reason, extra).0
     }
 
-    fn close_draft(&self, row: &Value, worktree: &str, text: &str, grounds: Vec<Value>) -> Draft {
+    /// Puts the commits a card is made on into its act and into what it shows.
+    async fn note_commits(&self, act: &mut Value, shown: &mut Value) {
+        let seen = self.cx.deps.seen(act.clone()).await;
+        if !seen.is_null() {
+            shown["seen"] = seen.clone();
+            act["seen"] = seen;
+        }
+    }
+
+    async fn close_draft(
+        &self,
+        row: &Value,
+        worktree: &str,
+        text: &str,
+        grounds: Vec<Value>,
+    ) -> Draft {
         let tab = str_of(row, "marvinSessionId");
         let kind = match worktree {
             "keep" => "scope",
@@ -230,25 +252,72 @@ impl Verbs {
         let because = human("human-only", "Closing a tab is the user's act", rule);
         let mut draft = Draft::new(Some(tab), kind, because, "shadow");
         draft.tab_title = row["title"].clone();
-        draft.raw_act = build_raw_act(
-            "close_session",
-            &json!({"marvinSessionId": tab, "worktree": worktree}),
-        );
+        let mut input = json!({"marvinSessionId": tab, "worktree": worktree});
+        let mut act = json!({"type": "close", "sessionId": tab, "worktree": worktree});
+        self.note_commits(&mut act, &mut input).await;
+        draft.raw_act = build_raw_act("close_session", &input);
         let text = head(text, 500);
         let text = if text.is_empty() {
             "Close this tab".into()
         } else {
             text
         };
+        let text = if worktree == "discard" {
+            text
+        } else {
+            with_reviews(text, row)
+        };
         draft.recommendation = json!({"actionId": "perform", "text": text});
         draft.grounds = grounds;
-        draft.act = json!({"type": "close", "sessionId": tab, "worktree": worktree});
+        draft.act = act;
         if worktree == "keep"
             && let Some(at) = self.cx.deps.scope_met_at(tab).filter(|a| !a.is_empty())
         {
             draft.dedupe_key = Some(format!("close:{tab}:{at}"));
         }
         draft
+    }
+
+    /// Closes the tab under a mandate, if one covers it. A tab the user asked
+    /// to have followed is reported to them first.
+    async fn close_under(
+        &self,
+        verb: &str,
+        row: &Value,
+        worktree: &str,
+        grounds: &[Value],
+        extra: Value,
+    ) -> Option<String> {
+        let tab = str_of(row, "marvinSessionId");
+        let project = &self.cx.project;
+        let follows = self
+            .supervisor
+            .list_follows(project, Some("open"), Some(tab));
+        if !follows.is_empty() {
+            return None;
+        }
+        let met = self.cx.deps.scope_met_at(tab);
+        self.under_mandate(Wanted {
+            verb,
+            tab: Some(tab),
+            raw: Raw::Close {
+                row,
+                worktree,
+                scope_met: met.is_some_and(|at| !at.is_empty()),
+            },
+            grounds,
+            shown: build_raw_act(
+                "close_session",
+                &json!({"marvinSessionId": tab, "worktree": worktree}),
+            ),
+            act: Act::Close {
+                session: tab.into(),
+                worktree: worktree.into(),
+                seen: None,
+            },
+            extra,
+        })
+        .await
     }
 
     pub(super) async fn close_session(&self, args: &Value) -> String {
@@ -277,13 +346,19 @@ impl Verbs {
             let extra = json!({"argsDigest": digest});
             return self.note(verb, Some(&tab), "drop", "rate-limit", &why, extra);
         }
+        let row = self.cx.deps.reviewed(row).await;
         let grounds = self.grounds(args, Some(&row));
-        let draft = self.close_draft(
-            &row,
-            worktree,
-            &text_arg(args, "recommendation"),
-            grounds.clone(),
-        );
+        let lines = json!({"argsDigest": digest});
+        if let Some(reply) = self
+            .close_under(verb, &row, worktree, &grounds, lines)
+            .await
+        {
+            return reply;
+        }
+        let text = text_arg(args, "recommendation");
+        let draft = self
+            .close_draft(&row, worktree, &text, grounds.clone())
+            .await;
         let reason =
             "closing a tab is the user's act (ADR-0127 §4, ADR-0111) — it is in the user's inbox";
         let extra = json!({"argsDigest": digest, "grounds": grounds, "argSummary": format!("close {worktree}")});
@@ -313,7 +388,10 @@ impl Verbs {
             let why = "the tab has not claimed its scope met — there is no claim to review";
             return self.refuse(verb, Some(&tab), "no-scope-met", why, &digest);
         }
-        if text.is_empty() || js::len(&text) > MAX_MESSAGE_CHARS {
+        if let Some(why) = too_long("the review", &text, MAX_MESSAGE_CHARS) {
+            return self.refuse(verb, Some(&tab), "text", &why, &digest);
+        }
+        if text.is_empty() {
             let why = format!("the review needs 1–{MAX_MESSAGE_CHARS} characters");
             return self.refuse(verb, Some(&tab), "text", &why, &digest);
         }
@@ -337,14 +415,25 @@ impl Verbs {
             let extra = json!({"argsDigest": digest});
             return self.note(verb, Some(&tab), "drop", "rate-limit", &why, extra);
         }
+        let row = if verdict == "ready" {
+            self.cx.deps.reviewed(row).await
+        } else {
+            row
+        };
         let grounds = self.grounds(args, Some(&row));
+        if verdict == "ready" {
+            let lines = json!({"argsDigest": digest, "review": head(&text, 500)});
+            if let Some(reply) = self.close_under(verb, &row, "keep", &grounds, lines).await {
+                return reply;
+            }
+        }
         let draft = if verdict == "ready" {
             let text = format!(
                 "{} — the runtime read: {}",
                 head(&text, 300),
                 facts_summary(&row)
             );
-            self.close_draft(&row, "keep", &text, grounds.clone())
+            self.close_draft(&row, "keep", &text, grounds.clone()).await
         } else {
             let because = human(
                 "human-only",
@@ -407,7 +496,10 @@ impl Verbs {
             return " The tab has no worktree of its own, so there is no branch to merge — say so in your report.".into();
         };
         let slugs = vec![str_of(w, "slug").to_string()];
-        let raw_act = build_raw_act("worktrees.merge", &json!({"slugs": slugs}));
+        let mut act = json!({"type": "worktrees", "op": "merge", "slugs": slugs});
+        let mut input = json!({"slugs": slugs});
+        self.note_commits(&mut act, &mut input).await;
+        let raw_act = build_raw_act("worktrees.merge", &input);
         let because = human(
             "human-only",
             "Integration is the user's act",
@@ -419,7 +511,7 @@ impl Verbs {
         draft.recommendation = json!({"actionId": "perform",
             "text": "You asked for this merge when the tab was done; its scope review says it is ready."});
         draft.grounds = grounds.to_vec();
-        draft.act = json!({"type": "worktrees", "op": "merge", "slugs": slugs});
+        draft.act = act;
         draft.origin = json!({"kind": "follow", "followId": id});
         let at = self.cx.deps.scope_met_at(tab).unwrap_or_default();
         draft.dedupe_key = Some(format!("follow-merge:{id}:{at}"));
@@ -457,9 +549,10 @@ impl Verbs {
             return refuse("off", "the supervisor is off");
         }
         let request = (!request_id.is_empty())
-            .then(|| self.cx.deps.user_request(&request_id))
-            .flatten();
-        let Some((asked_at, _)) = request else {
+            .then(|| self.cx.deps.message(&request_id))
+            .flatten()
+            .filter(|m| !m.external);
+        let Some(Said { at: asked_at, .. }) = request else {
             return refuse(
                 "no-request",
                 "a new tab is proposed only on the user's own request — cite the id of their message (ADR-0127 §4 item 7)",
@@ -473,7 +566,19 @@ impl Verbs {
                 i["act"]["type"] == "new-tab"
                     && i["act"]["requestId"] == request_id.as_str()
                     && (i["state"] == "open" || i["state"] == "resolved")
-            });
+            })
+            // Or a mandate opened it, or was about to.
+            || self
+                .supervisor
+                .followups
+                .ledger
+                .read(&self.cx.project, None, None)
+                .iter()
+                .any(|l| {
+                    l["verb"] == verb
+                        && l["requestId"] == request_id.as_str()
+                        && (l["kind"] == "intent" || l["decision"] == "act")
+                });
         if used {
             return refuse(
                 "request-used",
@@ -486,7 +591,17 @@ impl Verbs {
                 "a new tab always gets a fresh worktree — never the shared checkout or an existing tree (ADR-0122)",
             );
         }
-        if first.is_empty() || js::len(&first) > MAX_MESSAGE_CHARS {
+        let first = match first.as_str() {
+            "" => first,
+            task => match self.first_text(args.get("template"), task) {
+                Ok(text) => text,
+                Err(why) => return refuse("template", &why),
+            },
+        };
+        if let Some(why) = too_long("the first message", &first, MAX_MESSAGE_CHARS) {
+            return refuse("text", &why);
+        }
+        if first.is_empty() {
             return refuse(
                 "text",
                 &format!("the first message needs 1–{MAX_MESSAGE_CHARS} characters"),
@@ -521,11 +636,12 @@ impl Verbs {
         };
         let posture = crate::queue::patched_posture(&base["posture"], &patch);
         let lookup = posture::lookup_in(self.cx.deps.model_costs().await);
-        let wider: Vec<&str> = posture::classify_posture_change(&base["posture"], &patch, &lookup)
-            .iter()
-            .filter(|c| c.direction == Direction::Widen)
-            .map(|c| c.field)
-            .collect();
+        let wider: Vec<String> =
+            posture::classify_posture_change(&base["posture"], &patch, &lookup)
+                .iter()
+                .filter(|c| c.direction == Direction::Widen)
+                .map(|c| c.field.to_string())
+                .collect();
         let grounds = self.grounds(args, None);
         let mut input = json!({"firstMessage": first, "tree": "worktree",
             "posture": serde_json::to_value(&patch).unwrap_or_default()});
@@ -535,24 +651,38 @@ impl Verbs {
             act["title"] = title.clone().into();
         }
         let raw_act = build_raw_act(verb, &input);
-        let model = str_of(&posture, "model").to_string();
-        let text = |key: &str, none: &str| match posture.get(key) {
-            None | Some(Value::Null) => none.to_string(),
-            Some(v) => crate::util::show(v),
+        let tab = NewTab {
+            key: format!("request:{request_id}"),
+            first_message: first.clone(),
+            title: Some(title.clone()).filter(|t| !t.is_empty()),
+            posture: posture.clone(),
+            grounds: grounds.clone().into(),
+            ledger_id: None,
+            edited_by_user: false,
+            delegation: "answer-questions".into(),
+            kind: None,
+            follow: Some((until.into(), request_id.clone())),
+            pull: None,
         };
-        let mut new_tab = json!({"firstMessage": first,
-            "tree": {"baseRef": base["baseRef"], "baseSha": base["baseSha"], "mode": "worktree"}});
-        let mut shown = json!({});
-        put(&mut shown, "model", posture.get("model").cloned());
-        shown["modelLabel"] = self.cx.deps.model_label(&model).await.into();
-        shown["effort"] = text("thinkingMode", "").into();
-        shown["strategy"] = text("permissionStrategy", "").into();
-        shown["mode"] = text("mode", "agent").into();
-        new_tab["posture"] = shown;
-        new_tab["wider"] = wider.into();
-        new_tab["requestedBy"] = json!({"kind": "user-message", "ref": request_id, "at": asked_at});
-        new_tab["delegation"] = "answer-questions".into();
-        new_tab["follow"] = json!({"until": until});
+        let done = self
+            .under_mandate(Wanted {
+                verb,
+                tab: None,
+                raw: Raw::Open {
+                    texts: &[&title, &first],
+                    wider: &wider,
+                },
+                grounds: &grounds,
+                shown: raw_act.clone(),
+                act: Act::OpenTab(Box::new(tab.clone())),
+                extra: json!({"argsDigest": digest, "requestId": request_id}),
+            })
+            .await;
+        if let Some(reply) = done {
+            return reply;
+        }
+        let model = self.cx.deps.model_label(str_of(&posture, "model")).await;
+        let by = json!({"kind": "user-message", "ref": request_id, "at": asked_at});
         let label = "Opening a tab is the user's act";
         let mut draft = Draft::new(
             None,
@@ -561,7 +691,7 @@ impl Verbs {
             "shadow",
         );
         draft.raw_act = raw_act.clone();
-        draft.new_tab = new_tab;
+        draft.new_tab = tab_card(&tab, &base, &model, &wider, &by);
         let recommendation = head(&text_arg(args, "recommendation"), 500);
         let recommendation = if recommendation.is_empty() {
             "You asked for a tab for this".to_string()

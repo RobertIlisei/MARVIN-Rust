@@ -31,7 +31,7 @@ const PAUSE_REASONS: [&str; 6] = [
     "repeated-failures",
 ];
 pub const MAX_DAILY_BUDGET_USD: f64 = 1_000.0;
-pub const MAX_CHARTER_CHARS: usize = 4_000;
+pub const MAX_CHARTER_CHARS: usize = 32_000;
 
 pub struct SupervisorState {
     data: DataDir,
@@ -143,6 +143,9 @@ fn sanitize(raw: &Value, project: &str, now: i64) -> Value {
             && ["ok", "failed", "aborted", "breaker"].contains(&outcome)
         {
             let mut kept = json!({ "wakeId": js::slice_to(id, 64), "at": at, "outcome": outcome });
+            if let Some(all) = wake.get("triggers").and_then(Value::as_array) {
+                kept["triggers"] = all.iter().filter(|t| t.is_string()).cloned().collect();
+            }
             if let Some(error) = wake.get("error")
                 && let Some(message) = error.get("message").and_then(Value::as_str)
             {
@@ -173,7 +176,8 @@ fn sanitize(raw: &Value, project: &str, now: i64) -> Value {
         base["delegation"] = Value::Object(kept);
     }
     if let Some(charter) = text("charter") {
-        base["charter"] = js::slice_to(charter, MAX_CHARTER_CHARS).into();
+        // Whole, however long: what a cut drops may be the limit it sets.
+        base["charter"] = charter.into();
     }
     if let Some(p) = text("personality").filter(|p| PERSONALITIES.contains(p)) {
         base["personality"] = p.into();
@@ -213,7 +217,7 @@ fn sanitize(raw: &Value, project: &str, now: i64) -> Value {
             "tabsUsd": number(tabs),
             "conversationUsd": number(own.min(part("conversationUsd"))),
         });
-        // The original writes `tabsUsd` before `ownUsd` here.
+        // The file lists `tabsUsd` before `ownUsd`.
         if let Some(map) = base["spend"].as_object() {
             let ordered: Map<String, Value> =
                 ["day", "usd", "tabsUsd", "ownUsd", "conversationUsd"]
@@ -289,6 +293,7 @@ impl SupervisorState {
                     &json!({
                         "kind": "control",
                         "verb": "boot",
+                        "by": "marvin",
                         "tab": null,
                         "wakeId": null,
                         "mode": state["mode"],
@@ -359,7 +364,16 @@ impl SupervisorState {
         if !is_safe_project_dir(project) {
             return Err(format!("invalid projectId: {project:?}"));
         }
+        let file = self.root().join(project).join("state.json");
         let mut states = lock(&self.states);
+        // Not taken at the start, and there: what is held is not what it says.
+        if !states.contains_key(project) && fsx::read_to_change(&file, Value::is_object)?.is_some()
+        {
+            return Err(format!(
+                "{} could not be read when MARVIN started, so nothing was changed. Restart MARVIN, then try again.",
+                file.display()
+            ));
+        }
         if state["mode"] != "off" {
             let autonomous = AUTONOMY_CATEGORIES
                 .iter()
@@ -378,12 +392,9 @@ impl SupervisorState {
         let dir = self.root().join(project);
         private_dir(&self.root())?;
         private_dir(&dir)?;
-        marvin_base::fsx::keep_unreadable(&dir.join("state.json"), Value::is_object);
-        write_private(
-            &dir.join("state.json"),
-            &format!("{}\n", json::stringify_pretty(&state)),
-        )
-        .inspect_err(|why| warn(&format!("[supervisor] state not saved: {why}")))?;
+        fsx::keep_unreadable(&file, Value::is_object)
+            .and_then(|()| write_private(&file, &format!("{}\n", json::stringify_pretty(&state))))
+            .inspect_err(|why| warn(&format!("[supervisor] state not saved: {why}")))?;
         Ok(state)
     }
 }

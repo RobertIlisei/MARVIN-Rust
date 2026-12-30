@@ -9,6 +9,8 @@ mod app;
 use app::{App, PROJECT, body, git, query, write};
 use marvin_followups::control::ControlCtx;
 use marvin_followups::graph_usage::Counts;
+use marvin_sessions::context_load::Contexts;
+use marvin_turns::registry::{Kind, NewTurn, Terminal};
 use serde_json::{Value, json};
 
 fn commit(dir: &str, file: &str) {
@@ -121,6 +123,47 @@ async fn a_row_carries_graph_usage_plan_and_skills() {
     assert_eq!(never["skills"], Value::Null);
 }
 
+/// The bands of the status bar (`context-band` in the app's tests), from what
+/// the last turn left on the record.
+#[tokio::test]
+async fn a_row_says_how_full_the_tabs_context_is() {
+    let app = App::new();
+    for (tokens, window, band) in [
+        (39_999, 200_000, "healthy"),
+        (40_000, 200_000, "climbing"),
+        (80_000, 200_000, "high"),
+        (140_000, 200_000, "critical"),
+        (140_000, 1_000_000, "healthy"),
+        (450_000, 1_000_000, "high"),
+        (750_000, 1_000_000, "critical"),
+        (150_000, 0, "critical"),
+    ] {
+        app.meta(
+            "c",
+            json!({"context": {"tokens": tokens, "window": window, "model": "m"}}),
+        );
+        let said = app.row("c", false).await["context"].clone();
+        let window = if window == 0 { 200_000 } else { window };
+        assert_eq!(
+            said,
+            json!({"tokens": tokens, "window": window, "band": band, "compacting": false})
+        );
+    }
+    // A record from before the engine knew where a turn compacts.
+    *app.engine.contexts.lock().unwrap() = Contexts::new(400_000);
+    app.meta(
+        "c",
+        json!({"context": {"tokens": 170_000, "window": 1_000_000, "model": "m"}}),
+    );
+    let said = app.row("c", false).await["context"].clone();
+    assert_eq!(
+        (&said["window"], &said["band"]),
+        (&json!(400_000), &json!("high"))
+    );
+    app.meta("none", json!({}));
+    assert_eq!(app.row("none", false).await["context"], Value::Null);
+}
+
 #[tokio::test]
 async fn a_row_that_waits_says_on_what() {
     let app = App::new();
@@ -145,6 +188,64 @@ async fn a_row_that_waits_says_on_what() {
     let row = app.row("w", false).await;
     assert_eq!(row["state"], "waiting", "{row}");
     assert!(row["waitingOn"].is_object(), "{row}");
+}
+
+/// Closed from another window, while the app still asks for the tab by its id.
+#[tokio::test]
+async fn a_closed_tab_waits_for_nobody() {
+    let app = App::new();
+    let closed_at = "2027-01-01T01:00:00.000Z";
+    let question = json!({"kind": "question", "excerpt": "Which port?", "since": closed_at});
+    app.meta(
+        "c",
+        json!({"attention": question, "closedAt": closed_at,
+               "lastTurn": {"turnId": "t", "outcome": "completed"}}),
+    );
+    let request = json!({"marvinSessionId": "c", "projectId": PROJECT, "cwd": app.repo,
+                         "delaySeconds": 600, "reason": "r", "prompt": "p",
+                         "schedulingDepth": 0});
+    app.followups.wakeups.schedule(&request).unwrap();
+
+    let row = app.row("c", false).await;
+    assert_eq!(row["attention"], Value::Null, "{row}");
+    assert_eq!(row["waitingOn"], Value::Null);
+    assert_eq!(row["supervisor"]["waitingOnOwn"], Value::Null);
+    assert_eq!(row["pending"], json!([]));
+    assert_eq!(
+        (&row["state"], &row["closedAt"]),
+        (&json!("idle"), &json!(closed_at))
+    );
+
+    // A turn that still runs in it is shown as in any other tab.
+    let turn = app.engine.turns.register(NewTurn {
+        turn: "t2".into(),
+        session: "c".into(),
+        project: PROJECT.into(),
+        kind: Kind::Human,
+        by_supervisor: false,
+        external: false,
+    });
+    let row = app.row("c", false).await;
+    assert_eq!(row["state"], "working");
+    assert!(
+        row["attention"].is_object() && row["waitingOn"].is_object(),
+        "{row}"
+    );
+    let end = Terminal {
+        name: "turn.completed",
+        data: json!({}),
+    };
+    assert!(app.engine.turns.end(&turn, end));
+
+    // The record keeps the question, so a reopened tab asks it again.
+    app.meta("c", json!({"closedAt": null}));
+    let row = app.row("c", false).await;
+    assert_eq!(
+        (&row["state"], &row["attention"]),
+        (&json!("awaiting-you"), &question)
+    );
+    assert!(row["waitingOn"].is_object(), "{row}");
+    assert!(row.get("closedAt").is_none(), "{row}");
 }
 
 #[tokio::test]
@@ -211,4 +312,40 @@ async fn a_merged_close_leaves_no_tree_behind() {
             .await
             .map(|s| s.len())
     );
+}
+
+/// The card of a supervisor passes on what it was made on (ADR-0109).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_for_a_card_ends_nothing_that_the_card_did_not_show() {
+    use marvin_trees::seen::Purpose;
+    let app = App::new();
+    for (tab, action, purpose) in [
+        ("m", "merge", Purpose::Integrate),
+        ("d", "discard", Purpose::Discard),
+    ] {
+        let tree = app.tab(tab).await;
+        let path = tree["path"].as_str().unwrap();
+        commit(path, &format!("{tab}.md"));
+        let slugs = [tree["slug"].as_str().unwrap().to_string()];
+        let now = || app.trees.seen(&app.repo, Some(&slugs), purpose);
+        let close = |seen: Value| {
+            let ask = json!({"projectId": PROJECT, "marvinSessionId": tab, "worktree": action,
+                "seen": seen});
+            let app = &app;
+            async move { app.followups.close_post(ask.to_string().as_bytes()).await }
+        };
+        let was = now().await.unwrap().value();
+        commit(path, &format!("{tab}-later.md"));
+        assert_eq!(close(json!({"target": 1})).await.status, 400);
+        let reply = close(was).await;
+        assert_eq!(reply.status, 409, "{}", body(&reply));
+        assert!(
+            body(&reply).to_string().contains("moved"),
+            "{}",
+            body(&reply)
+        );
+        assert!(std::path::Path::new(path).exists());
+        let reply = close(now().await.unwrap().value()).await;
+        assert_eq!(reply.status, 200, "{}", body(&reply));
+    }
 }

@@ -22,8 +22,10 @@ public enum LibraryUpdate: Equatable, Sendable {
     case waiting(from: String?, to: String?)
     /// Updated since the app started.
     case done
-    /// The check or the update did not work, with the server's reason.
+    /// The update did not work, with the server's reason.
     case failed(String)
+    /// Its source did not answer or has it no more. Nothing to do now.
+    case silent(String)
 }
 
 /// Something wrong with an installed entry.
@@ -43,6 +45,22 @@ public struct LibraryIssue: Equatable, Sendable {
     public var cause: String { reason.components(separatedBy: " \u{2014} ").first ?? reason }
 }
 
+/// What MARVIN does not load from a plugin (`leftOut` of the engine).
+public struct PluginLeftOut: Equatable, Sendable {
+    /// Why nothing of it is loaded; nil when only parts are left out.
+    public let whole: LibraryIssue?
+    /// "bin, monitors", without the hooks, which have a line of their own.
+    public let parts: String?
+
+    public init(_ all: [String]?) {
+        let whole = "the whole plugin: "
+        let why = all?.first { $0.hasPrefix(whole) }
+        self.whole = why.map { LibraryIssue(blocked: true, reason: String($0.dropFirst(whole.count))) }
+        let rest = (all ?? []).filter { !$0.hasPrefix(whole) && $0 != "hooks" && !$0.isEmpty }
+        parts = rest.isEmpty ? nil : rest.joined(separator: ", ")
+    }
+}
+
 public struct LibraryEntry: Equatable, Sendable {
     public enum Place: Equatable, Sendable {
         case installed(on: Bool)
@@ -60,15 +78,18 @@ public struct LibraryEntry: Equatable, Sendable {
     public let place: Place
     public let issue: LibraryIssue?
     public let update: LibraryUpdate
+    /// It has no recorded source, and MARVIN has one to propose.
+    public let proposed: Bool
 
     public init(id: String, name: String, summary: String, publisher: String = "", keywords: [String] = [],
-                place: Place, issue: LibraryIssue? = nil, update: LibraryUpdate = .none) {
+                place: Place, issue: LibraryIssue? = nil, update: LibraryUpdate = .none, proposed: Bool = false) {
         self.id = id; self.name = name; self.summary = summary; self.publisher = publisher
-        self.keywords = keywords; self.place = place; self.issue = issue; self.update = update
+        self.keywords = keywords; self.place = place; self.issue = issue; self.update = update; self.proposed = proposed
     }
 
     public var isInstalled: Bool { if case .installed = place { return true } else { return false } }
     public var isWaiting: Bool { if case .waiting = update { return true } else { return false } }
+    public var silence: String? { if case .silent(let why) = update { return why } else { return nil } }
     public var failure: String? { if case .failed(let why) = update { return why } else { return nil } }
 }
 
@@ -159,7 +180,9 @@ public enum LibraryPlan {
             return [
                 section("waiting", "Ready to update", ids { $0.isInstalled && $0.isWaiting }),
                 section("failed", "Could not be updated", ids { $0.isInstalled && $0.failure != nil }),
+                section("proposed", "Sources to confirm", ids { $0.isInstalled && $0.proposed }),
                 section("done", "Updated", ids { $0.isInstalled && $0.update == .done }),
+                section("silent", "No answer", ids { $0.isInstalled && $0.silence != nil }, collapsed: true),
             ].compactMap { $0 }
         case .browse:
             let offered = shown.filter { !$0.isInstalled }
@@ -315,19 +338,9 @@ public struct LibraryOverview: Equatable, Sendable {
     }
 }
 
-// MARK: - From the engine's words
+// MARK: - A waiting update in words
 
 extension LibraryUpdate {
-    /// One result of `/api/skills/update` or `/api/plugins/update`.
-    public static func from(status: String, error: String?, fromVersion: String? = nil, toVersion: String? = nil) -> LibraryUpdate {
-        switch status {
-        case "update-available": return .waiting(from: fromVersion, to: toVersion)
-        case "updated": return .done
-        case "up-to-date": return .none
-        default: return .failed(error ?? "The server gave no reason.")
-        }
-    }
-
     /// What a waiting update moves from and to: versions when both are known and
     /// differ, else how old the installed copy is. Never an invented version.
     public func line(fetched: String?) -> String? {

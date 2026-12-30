@@ -26,7 +26,7 @@ fn repo(files: &[&str], lines: usize) -> Project {
 }
 
 async fn ran(p: &Project, ctx: &mut DesignCtx, skill: &str) {
-    p.allowed(ctx, "Skill", json!({"skill": skill})).await;
+    p.skill(ctx, skill, true).await;
 }
 
 #[tokio::test]
@@ -283,7 +283,8 @@ async fn a_reviewable_commit_needs_the_change_impact() {
     .await;
     assert_eq!(p.bash(&mut ctx, COMMIT).await.deny, None);
 
-    // Small and docs-only commits are exempt; two refusals, then it goes on.
+    // Small and docs-only commits are exempt; a rule that gives way refuses
+    // twice, then the commit goes on.
     for (files, lines) in [
         (&["src/a.ts"][..], 5),
         (&["docs/a.md", "docs/b.md"][..], 200),
@@ -295,6 +296,7 @@ async fn a_reviewable_commit_needs_the_change_impact() {
     }
     let p = repo(&[".gitlab-ci.yml"], 3);
     p.graph();
+    p.gives_way("builtin:ship-impact");
     let mut ctx = p.ctx();
     ran(&p, &mut ctx, "pr-review").await;
     ran(&p, &mut ctx, "security-audit").await;
@@ -320,8 +322,9 @@ async fn how_long_a_review_holds() {
 }
 
 #[tokio::test]
-async fn the_cap_lets_a_commit_through_unless_it_is_on_a_boundary() {
+async fn a_review_that_gives_way_and_one_that_does_not() {
     let p = repo(&["a.ts", "b.ts", "c.ts", "d.ts"], 20);
+    p.gives_way("builtin:ship-review");
     let mut ctx = p.ctx();
     assert!(p.bash(&mut ctx, COMMIT).await.deny.is_some());
     assert!(p.bash(&mut ctx, COMMIT).await.deny.is_some());

@@ -12,7 +12,8 @@
 //   * **Anonymous, unauthenticated.** One GET a day to a public endpoint. No
 //     identifiers, nothing sent about the user or their projects.
 //   * **Silent on failure.** Offline, rate-limited, or a shape we don't
-//     understand — the answer is "say nothing", never a banner.
+//     understand — a check that MARVIN started says nothing. One that the user
+//     asked for says in one sentence why there is no answer.
 //
 // The comparison itself lives in `MARVINLogic.UpdateCheck`, tested there.
 
@@ -25,8 +26,6 @@ import MARVINLogic
 final class UpdateService {
     static let shared = UpdateService()
 
-    private static let releasesURL =
-        "https://api.github.com/repos/RobertIlisei/MARVIN/releases/latest"
     private static let lastCheckKey = "marvin.update.lastCheckAt"
     private static let skippedKey = "marvin.update.skippedVersion"
 
@@ -82,15 +81,19 @@ final class UpdateService {
         }
         return
 #else
-        guard let url = URL(string: Self.releasesURL) else { return }
+        guard let url = URL(string: MarvinRepository.latestRelease) else { return }
         var req = URLRequest(url: url)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 10
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return failed(.status((resp as? HTTPURLResponse)?.statusCode ?? 0), userInitiated)
+            }
             struct Release: Decodable { let tag_name: String? }
-            guard let tag = (try? JSONDecoder().decode(Release.self, from: data))?.tag_name else { return }
+            guard let tag = (try? JSONDecoder().decode(Release.self, from: data))?.tag_name else {
+                return failed(.unreadable, userInitiated)
+            }
             UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
             let decision = UpdateCheck.decide(current: currentVersion, latest: tag)
             let skipped = userInitiated ? nil : UserDefaults.standard.string(forKey: Self.skippedKey)
@@ -103,9 +106,14 @@ final class UpdateService {
                 )
             }
         } catch {
-            // Offline / rate-limited / unparseable — stay silent (see header).
+            failed(.notReached, userInitiated)
         }
 #endif
+    }
+
+    /// A check that MARVIN started by itself stays silent (see header).
+    private func failed(_ why: UpdateFailure, _ userInitiated: Bool) {
+        if userInitiated { MarvinBridge.shared.appendNotification(why.sentence, kind: .failure) }
     }
 
     /// Don't ask again until something newer than this ships.
@@ -119,7 +127,7 @@ final class UpdateService {
     /// Open the release page; the user upgrades with brew or the zip.
     func openReleasePage(_ version: String) {
         let tag = version.hasPrefix("v") ? version : "v\(version)"
-        if let url = URL(string: "https://github.com/RobertIlisei/MARVIN/releases/tag/\(tag)") {
+        if let url = URL(string: MarvinRepository.release(tag: tag)) {
             NSWorkspace.shared.open(url)
         }
         pending = nil

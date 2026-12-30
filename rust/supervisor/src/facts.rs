@@ -24,7 +24,7 @@ static HANDOFF: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?i-u:([A-Za-z0-9_./-]*hand-?off[A-Za-z0-9_./-]*\.md))(?-u:\b)").ok()
 });
 
-fn age_text(ms: i64) -> String {
+pub(crate) fn age_text(ms: i64) -> String {
     let min = ms.div_euclid(60_000).max(0);
     if min < 60 {
         format!("{min} min")
@@ -104,7 +104,7 @@ fn handoff_path(brief: Option<&str>) -> Option<&str> {
     (!found.starts_with('/') && !found.split('/').any(|p| p == "..")).then_some(found)
 }
 
-fn names(v: &Value) -> Vec<&str> {
+pub(crate) fn names(v: &Value) -> Vec<&str> {
     v.as_array()
         .into_iter()
         .flatten()
@@ -222,8 +222,31 @@ pub fn scope_contradictions(row: &Value) -> Vec<String> {
     out
 }
 
+/// Why the work is no reviewed work: a commit went by without the reviews it
+/// needed, whatever let it through. Of a watch row or a session's record.
+pub fn unreviewed(of: Option<&Value>) -> Option<String> {
+    let missing = of.map(names)?;
+    (!missing.is_empty()).then(|| {
+        format!(
+            "nothing reviewed its commits ({} did not run), so its state is for you to judge",
+            missing.join(", ")
+        )
+    })
+}
+
+/// `text` on a card to close a tab, with that reason beside it once.
+pub fn with_reviews(text: String, row: &Value) -> String {
+    match unreviewed(row.get("unreviewed")) {
+        Some(why) if !text.contains(&why) => {
+            format!("{}. Note: {why}.", text.trim_end_matches('.'))
+        }
+        _ => text,
+    }
+}
+
 pub fn facts_summary(row: &Value) -> String {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(unreviewed(row.get("unreviewed")));
     let wt = &row["worktree"];
     if wt.is_object() {
         parts.push(format!(

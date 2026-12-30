@@ -1,5 +1,3 @@
 /target
-/.rust-anything
-/app-cases/replay-report.md
 target/
 __pycache__/

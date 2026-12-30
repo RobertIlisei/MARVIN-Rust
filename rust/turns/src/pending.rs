@@ -16,12 +16,20 @@ pub const MAX_PENDING: usize = 20;
 /// A message older than this is sent with a note to check it still applies.
 pub const STALE_AFTER: Duration = Duration::from_secs(3 * 60);
 
+/// The `author` of a message the app did not send.
+pub const EXTERNAL: &str = "external";
+/// The `author` of what MARVIN itself puts to a tab: its wakeup, the end of its
+/// job, a resume.
+pub const RUNTIME: &str = "runtime";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub id: String,
     pub text: String,
     pub queued_at: f64,
     pub start_now: bool,
+    /// From a program that is not the app (ADR-0151).
+    pub external: bool,
 }
 
 impl Message {
@@ -32,6 +40,7 @@ impl Message {
             text: text("text").to_string(),
             queued_at: value.get("queuedAt").and_then(Value::as_f64).unwrap_or(0.0),
             start_now: json::truthy(value.get("startNow")),
+            external: text("author") == EXTERNAL,
         }
     }
 }
@@ -69,11 +78,18 @@ fn read(path: &Path) -> Vec<Value> {
     }
 }
 
+/// The records a change starts from: a file that cannot be read may hold some.
+fn to_change(path: &Path) -> Result<Vec<Value>, String> {
+    let held = fsx::read_to_change(path, |v| v["messages"].is_array())?;
+    Ok(held
+        .and_then(|mut v| v["messages"].as_array_mut().map(std::mem::take))
+        .unwrap_or_default())
+}
+
 fn write(path: &Path, messages: Vec<Value>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| fsx::node_error(&e, "mkdir", dir))?;
     }
-    fsx::keep_unreadable(path, |v| v["messages"].is_array());
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -82,10 +98,10 @@ fn write(path: &Path, messages: Vec<Value>) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| fsx::node_error(&e, "rename", &tmp))
 }
 
-/// The original throws on a null row where it reads an id, and writes nothing.
+/// With an empty row nothing is taken and nothing is written.
 fn no_null(messages: &[Value]) -> Result<(), String> {
     if messages.iter().any(Value::is_null) {
-        return Err("Cannot read properties of null (reading 'id')".into());
+        return Err("the tab's queue holds an empty record, so nothing was changed".into());
     }
     Ok(())
 }
@@ -115,6 +131,19 @@ impl Pending {
         now_ms: i64,
         start_now: bool,
     ) -> Result<Queued, String> {
+        self.enqueue_from(project, session, text, now_ms, start_now, false)
+    }
+
+    /// The same, with whose words they are.
+    pub fn enqueue_from(
+        &self,
+        project: &str,
+        session: &str,
+        text: &str,
+        now_ms: i64,
+        start_now: bool,
+        external: bool,
+    ) -> Result<Queued, String> {
         let Some(path) = path(&self.data, project, session) else {
             return Err("invalid session identity".into());
         };
@@ -122,11 +151,14 @@ impl Pending {
             return Err("empty message".into());
         }
         let _held = self.lock();
-        let mut messages = read(&path);
+        let mut messages = to_change(&path)?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut record = json!({"id": id, "text": text, "queuedAt": now_ms});
         if start_now {
             record["startNow"] = true.into();
+        }
+        if external {
+            record["author"] = EXTERNAL.into();
         }
         messages.push(record.clone());
         let over = messages.len().saturating_sub(MAX_PENDING);
@@ -156,7 +188,7 @@ impl Pending {
             return Ok(());
         };
         let mut claimed = self.lock();
-        let mut messages = read(&path);
+        let mut messages = to_change(&path)?;
         no_null(&messages)?;
         let held = messages.len();
         messages.retain(|m| id_of(m) != id);
@@ -199,7 +231,7 @@ impl Pending {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let messages = read(&path);
+        let messages = to_change(&path)?;
         no_null(&messages)?;
         let (kept, taken): (Vec<_>, Vec<_>) = messages
             .into_iter()
@@ -216,6 +248,7 @@ impl Pending {
             return Ok(());
         };
         let _held = self.lock();
+        to_change(&path)?;
         write(&path, Vec::new())
     }
 }

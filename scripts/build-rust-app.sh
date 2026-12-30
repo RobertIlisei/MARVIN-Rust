@@ -38,15 +38,16 @@ name="claude-agent-sdk-darwin-$arch"
 modules="$REPO_ROOT/node_modules" # the pnpm workspace is at the root
 CLAUDE_PACKAGE="${MARVIN_CLAUDE_PACKAGE:-}"
 if [ -z "$CLAUDE_PACKAGE" ]; then
-  for dir in "$modules/.pnpm/@anthropic-ai+$name@$sdk/node_modules/@anthropic-ai/$name" \
+  for dir in "$REPO_ROOT/vendor/claude/package" \
+             "$modules/.pnpm/@anthropic-ai+$name@$sdk/node_modules/@anthropic-ai/$name" \
              "$modules/@anthropic-ai/$name"; do
     if [ -x "$dir/claude" ]; then CLAUDE_PACKAGE="$dir"; break; fi
   done
 fi
 [ -n "$CLAUDE_PACKAGE" ] && [ -x "$CLAUDE_PACKAGE/claude" ] ||
-  fail "the claude program of SDK $sdk is not there: run 'pnpm install', or set MARVIN_CLAUDE_PACKAGE to the $name package folder"
+  fail "the claude program of SDK $sdk is not there: run scripts/fetch-claude.sh, or set MARVIN_CLAUDE_PACKAGE to the $name package folder"
 have="$(plutil -extract version raw -o - "$CLAUDE_PACKAGE/package.json" 2>/dev/null || true)"
-[ "$have" = "$sdk" ] || fail "$CLAUDE_PACKAGE is version '$have', the engine needs $sdk"
+[ "$have" = "$sdk" ] || fail "$CLAUDE_PACKAGE is version '$have', the engine needs $sdk: run scripts/fetch-claude.sh"
 # SDK 0.3.N ships Claude Code 2.1.N.
 probe="$(mktemp -d -t marvin-rust-claude)"
 says="$(HOME="$probe" "$CLAUDE_PACKAGE/claude" --version 2>/dev/null || true)"
@@ -100,12 +101,12 @@ else
   cp "$NODE" "$RESOURCES/node"
 fi
 
-# The engine, and what it looks for beside it (bundle-sidecar.sh ships the same).
+# The engine, and what it looks for beside it. The skills are those of ADOPTED in
+# rust/context/src/core_skills.rs; a test compares the two lists.
 cp "$ENGINE" "$RESOURCES/marvin-engine"
 mkdir -p "$RESOURCES/scripts" "$RESOURCES/skills"
 cp "$REPO_ROOT/scripts/build-knowledge-graph.py" "$RESOURCES/scripts/"
-skills=$(sed -n 's/^for skill in \(.*\); do$/\1/p' "$REPO_ROOT/scripts/bundle-sidecar.sh")
-for skill in $skills; do
+for skill in pr-review security-audit systematic-debugging test-driven-development verification-before-completion; do
   cp -R "$REPO_ROOT/.claude/skills/$skill" "$RESOURCES/skills/$skill"
 done
 

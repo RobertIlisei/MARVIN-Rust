@@ -7,10 +7,13 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
 
 use common::*;
 use marvin_trees::Trees;
+use marvin_trees::stop;
 use marvin_trees::worktrees::{Record, list_worktrees, text};
+use tokio::sync::watch;
 
 /// An engine with a git in front of the real one that runs `script` when the
 /// arguments match `pattern`.
@@ -86,6 +89,31 @@ async fn a_branch_check_and_a_list_that_failed_keep_the_record() {
         .unwrap();
     // The record itself, not a second one adopted from the branch name.
     assert_eq!(kept.get("task"), made.get("task"));
+}
+
+/// The user merges a finished branch while git cannot say what is uncommitted.
+#[tokio::test]
+async fn a_status_or_a_diff_that_failed_is_not_a_free_checkout() {
+    let repo = Repo::new();
+    let made = repo.tab("s-merge", None).await;
+    commit_in(text(&made, "path"), "new.txt", "new\n");
+    repo.close("s-merge");
+    write(&repo.dir, "README.md", "not committed\n");
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    for (pattern, said) in [
+        (
+            "*\"status --porcelain --no-renames\"*",
+            "uncommitted changes",
+        ),
+        ("*\"diff --name-only --no-renames\"*", "that branch changes"),
+    ] {
+        let trees = stand_in(&repo, pattern, "exit 128");
+        let out = trees.merge_worktree(&repo.dir, text(&made, "slug")).await;
+        assert!(!out.ok, "{}", out.message);
+        assert!(out.message.contains(said), "{}", out.message);
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+    }
+    assert!(repo.merge_worktree(&repo.dir, text(&made, "slug")).await.ok);
 }
 
 #[tokio::test]
@@ -194,4 +222,99 @@ async fn an_edited_file_is_never_touched() {
         assert!(!repo.read_or_detect_setup(&repo.dir).await.1);
         assert_eq!(read(&repo.dir, SETUP), text);
     }
+}
+
+/// What a program that does not want to end does, with a child of its own.
+fn stubborn(repo: &Repo) -> String {
+    let root = repo.root.path().display();
+    format!(
+        "trap '' TERM; /bin/sh -c 'trap \"\" TERM; echo $$ > {root}/child; sleep 60' & sleep 60"
+    )
+}
+
+async fn appears(path: &std::path::Path) {
+    for _ in 0..400 {
+        if fs::read_to_string(path).is_ok_and(|t| t.ends_with('\n')) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} never came", path.display());
+}
+
+fn runs(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// ADR-0151: at whatever step a stop finds it, a tree that is being made is
+/// taken back, and what ignores the polite end is killed with its children.
+#[tokio::test]
+async fn a_stop_takes_back_a_tree_that_is_being_made() {
+    let repo = Repo::new();
+    for step in [
+        "*\"rev-parse HEAD\"*",
+        "*\"worktree add\"*",
+        "*read-tree*",
+        "*update-index*",
+        "*\"hook run\"*",
+    ] {
+        let trees = stand_in(&repo, step, &stubborn(&repo));
+        let child = repo.root.path().join("child");
+        let _ = fs::remove_file(&child);
+        let stop = watch::Sender::new(false);
+        let making = stop::until_stopped(
+            stop.subscribe(),
+            trees.create_prepared_session_worktree(&repo.dir, "s-stop", None, false),
+        );
+        let (made, since) = tokio::join!(making, async {
+            appears(&child).await;
+            stop.send_replace(true);
+            Instant::now()
+        });
+        assert!(made.is_err(), "{step}");
+        assert!(since.elapsed() < Duration::from_secs(5), "{step}");
+        let pid = fs::read_to_string(&child).unwrap();
+        assert!(!runs(pid.trim()), "{step}: its child still runs");
+        assert_eq!(repo.git(&["branch", "--list", "marvin/*"]), "", "{step}");
+        assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 1, "{step}");
+        assert!(list_worktrees(&repo.dir).is_empty(), "{step}");
+        let left: Vec<_> = fs::read_dir(format!("{}/.marvin/worktrees", repo.dir))
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            !left.iter().any(|n: &std::ffi::OsString| {
+                let n = n.to_string_lossy();
+                n.starts_with("tab-") || n.contains("creating")
+            }),
+            "{step}: {left:?}"
+        );
+    }
+    repo.tab("s-stop", None).await;
+}
+
+#[tokio::test]
+async fn a_whole_step_is_not_ended_and_nothing_starts_after_a_stop() {
+    let repo = Repo::new();
+    let trees = stand_in(&repo, "*symbolic-ref*", "sleep 1; echo done; exit 0");
+    let stop = watch::Sender::new(false);
+    let begun = Instant::now();
+    let (whole, after) = stop::until_stopped(stop.subscribe(), async {
+        let one = trees.git().run(&repo.dir, &["symbolic-ref", "HEAD"]);
+        let (whole, ()) = tokio::join!(stop::whole(one), async {
+            stop.send_replace(true);
+        });
+        (
+            whole,
+            trees.git().run(&repo.dir, &["rev-parse", "HEAD"]).await,
+        )
+    })
+    .await;
+    assert_eq!(whole.unwrap(), "done");
+    assert!(begun.elapsed() >= Duration::from_secs(1));
+    assert!(after.unwrap_err().message.starts_with("stopped"));
 }

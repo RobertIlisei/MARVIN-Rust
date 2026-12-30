@@ -32,21 +32,22 @@ pub fn matches_safe_id(id: &str) -> bool {
 
 pub use marvin_base::paths::{is_safe_id, is_safe_project_dir};
 
-/// The one validation every reader applies; nothing for what is not a v1 meta.
-pub fn parse_session_meta(raw: &str) -> Result<Option<Meta>, Unreadable> {
-    let Some(value) = json::parse(raw) else {
-        return Ok(None);
-    };
-    let Value::Object(meta) = value else {
-        return Ok(None);
-    };
-    let valid = meta.get("version").and_then(Value::as_f64) == Some(1.0)
-        && json::truthy(meta.get("tree"))
-        && json::truthy(meta.get("posture"))
+/// The one validation every reader applies: a v1 meta.
+fn is_record(value: &Value) -> bool {
+    value.get("version").and_then(Value::as_f64) == Some(1.0)
+        && json::truthy(value.get("tree"))
+        && json::truthy(value.get("posture"))
         && ["workDir", "marvinSessionId", "projectId"]
             .iter()
-            .all(|k| meta.get(*k).is_some_and(Value::is_string));
-    Ok(valid.then_some(meta))
+            .all(|k| value.get(*k).is_some_and(Value::is_string))
+}
+
+/// Nothing for what is not a record.
+pub fn parse_session_meta(raw: &str) -> Result<Option<Meta>, Unreadable> {
+    match json::parse(raw).filter(is_record) {
+        Some(Value::Object(meta)) => Ok(Some(meta)),
+        _ => Ok(None),
+    }
 }
 
 /// Nothing for an unsafe id, a missing file or a damaged one.
@@ -64,6 +65,43 @@ pub fn read_session_meta(
     match fsx::read_text(&path) {
         Ok(text) => parse_session_meta(&text),
         Err(_) => Ok(None),
+    }
+}
+
+/// The record a tab's turn starts from. One that is there and cannot be read
+/// is an error: read as none, the tab would get another tree and posture.
+pub fn session_meta_to_start(
+    data: &DataDir,
+    project_id: &str,
+    session_id: &str,
+) -> Result<Option<Meta>, Unreadable> {
+    if !is_safe_project_dir(project_id) {
+        return Ok(None);
+    }
+    let Some(path) = data.session_meta_file(project_id, session_id) else {
+        return Ok(None);
+    };
+    match fsx::read_text(&path) {
+        Ok(text) => parse_session_meta(&text),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(why) => Err(Unreadable::Thrown(fsx::cannot_be_read(&path, &why))),
+    }
+}
+
+/// The key of a tab's record that names the backlog item the runtime started it
+/// for (ADR-0139).
+pub const PULLED_KEY: &str = "pulledItem";
+
+/// That item. A record that is there and cannot be read may name one, so the
+/// tab gets a name no item has.
+pub fn pulled_item(data: &DataDir, project_id: &str, session_id: &str) -> Option<String> {
+    match read_session_meta(data, project_id, session_id) {
+        Ok(Some(meta)) => meta.get(PULLED_KEY)?.as_str().map(str::to_string),
+        Ok(None) => {
+            let file = data.session_meta_file(project_id, session_id)?;
+            file.exists().then(|| "?".into())
+        }
+        Err(_) => Some("?".into()),
     }
 }
 
@@ -89,9 +127,9 @@ pub fn write_session_meta(data: &DataDir, meta: &Meta) -> Result<(), String> {
         return Err("invalid projectId or sessionId".into());
     };
     fs::create_dir_all(&dir).map_err(|e| fsx::node_error(&e, "mkdir", &dir))?;
-    marvin_base::fsx::keep_unreadable(&path, |v| {
+    fsx::keep_unreadable(&path, |v| {
         v["version"] == 1 && v["tree"].is_object() && v["posture"].is_object()
-    });
+    })?;
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -129,6 +167,7 @@ pub fn with_meta_lock<T>(project_id: &str, session_id: &str, f: impl FnOnce() ->
 }
 
 /// Create from `seed`, or merge `patch` over the record. `updatedAt` is stamped.
+/// A record that cannot be read is an error and stays as it is.
 pub fn upsert_session_meta(
     data: &DataDir,
     project_id: &str,
@@ -139,7 +178,7 @@ pub fn upsert_session_meta(
 ) -> Result<Option<Meta>, Unreadable> {
     with_meta_lock(project_id, session_id, || {
         let now = Value::from(js::iso(now_ms));
-        let next = match read_session_meta(data, project_id, session_id)? {
+        let next = match session_meta_to_start(data, project_id, session_id)? {
             Some(mut existing) => {
                 apply(&mut existing, patch);
                 existing.insert("updatedAt".into(), now);

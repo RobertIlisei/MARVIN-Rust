@@ -38,8 +38,7 @@ fn manifest(dir: &std::path::Path) -> Option<Value> {
 fn quit_after(turn_ended: bool, pause: Duration, limit: Duration) -> Option<Value> {
     let repo = Repo::new();
     repo.commit("a.txt", "a0\n");
-    write(&repo.dir, ".git/info/attributes", "*.slow filter=slow\n");
-    repo.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    repo.slow_filter(1);
     write(&repo.dir, "big.slow", "x\n");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

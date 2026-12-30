@@ -23,6 +23,8 @@ extension PaneLibraryModel {
     func sharedReadOnly() -> PaneLibraryModel {
         var model = self
         model.checkable = 0
+        model.onCompare = nil
+        model.extras["proposed"] = nil
         model.items = items.map { item in
             var item = item
             let before = item.actions.count

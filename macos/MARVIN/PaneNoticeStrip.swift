@@ -20,6 +20,8 @@ import SwiftUI
 
 @MainActor struct PaneNoticeStrip: View {
     let notice: PaneNotice
+    /// nil: all of it, when the button beside it needs a yes to what it says.
+    var detailLines: Int? = 3
     /// The one thing this outcome offers to do about itself — "Retry" after a
     /// failure, "Undo" after something reversible. One verb, never a row.
     var actionTitle: String = "Retry"
@@ -89,7 +91,7 @@ import SwiftUI
                 Text(detail)
                     .font(PaneFont.secondary)
                     .foregroundStyle(MarvinTheme.textMuted)
-                    .lineLimit(3)
+                    .lineLimit(detailLines)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(detail)
             }

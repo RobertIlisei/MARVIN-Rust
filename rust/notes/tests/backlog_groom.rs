@@ -31,6 +31,11 @@ fn item(id: &str) -> BacklogItem {
         claimed_by: String::new(),
         claimed_branch: String::new(),
         claimed_at: String::new(),
+        claimed_via: String::new(),
+        claimed_ledger: String::new(),
+        proposed: String::new(),
+        ready: false,
+        ready_reason: String::new(),
         created: days_ago(1),
         updated: days_ago(1),
     }

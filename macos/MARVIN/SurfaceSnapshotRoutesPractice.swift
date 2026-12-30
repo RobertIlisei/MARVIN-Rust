@@ -142,10 +142,10 @@ extension SurfaceRoutesMore {
 
     static let models = #"""
     { "source": "live", "models": [
-      { "id": "claude-opus-5", "displayName": "Claude Opus 5", "tier": "opus" },
+      { "id": "claude-opus-5", "displayName": "Claude Opus 5", "tier": "opus", "efforts": ["low", "medium", "high", "xhigh", "max"] },
       { "id": "claude-opus-4-8", "displayName": "Claude Opus 4.8", "tier": "opus" },
       { "id": "claude-sonnet-5", "displayName": "Claude Sonnet 5", "tier": "sonnet" },
-      { "id": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6", "tier": "sonnet" },
+      { "id": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6", "tier": "sonnet", "efforts": ["low", "medium", "high", "max"] },
       { "id": "claude-haiku-4-5", "displayName": "Claude Haiku 4.5", "tier": "haiku" } ] }
     """#
 

@@ -3,9 +3,19 @@
 
 #[path = "routes/damaged.rs"]
 mod damaged;
+#[path = "routes/each_route.rs"]
+mod each_route;
 mod guard;
+#[path = "routes/rewound.rs"]
+mod rewound;
+#[path = "routes/turn_start.rs"]
+mod turn_start;
+#[path = "routes/user_key.rs"]
+mod user_key;
+#[path = "routes/whose.rs"]
+mod whose;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -100,10 +110,24 @@ impl Drop for Door {
 }
 
 async fn start(world: &World, extra: &[(&str, &str)]) -> Door {
+    start_as(world, extra, None).await
+}
+
+/// With the user's key on its standard input, as the app starts it.
+async fn start_as(world: &World, extra: &[(&str, &str)], key: Option<&str>) -> Door {
     for _ in 0..5 {
         let port = free_port();
+        let mut command = command(world, port, extra);
+        if key.is_some() {
+            command.arg("--user-key-stdin").stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().unwrap();
+        if let Some(key) = key {
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(format!("{key}\n").as_bytes()).unwrap();
+        }
         let mut door = Door {
-            child: command(world, port, extra).spawn().unwrap(),
+            child,
             url: format!("http://127.0.0.1:{port}"),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
         };
@@ -404,7 +428,13 @@ async fn a_new_tab_writes_in_its_tree_and_a_rewind_takes_it_back() {
 /// A repository with one commit, and the engine with turns allowed and the
 /// stand-in running `steps` per script.
 async fn scripted(world: &World, scripts: Value) -> Door {
-    scripted_with(world, scripts, &[]).await
+    scripted_as(world, scripts, None).await
+}
+
+async fn scripted_as(world: &World, scripts: Value, key: Option<&str>) -> Door {
+    let env = script(world, &scripts);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    start_as(world, &env, key).await
 }
 
 async fn scripted_with(world: &World, scripts: Value, extra: &[(&str, &str)]) -> Door {
@@ -1106,6 +1136,7 @@ impl Door {
         };
         let answer = request
             .header("x-marvin-supervisor-token", token)
+            .header(user_key::HEADER, user_key::KEY)
             .send()
             .await
             .unwrap();
@@ -1131,13 +1162,14 @@ fn wake_lines(world: &World) -> usize {
 #[tokio::test]
 async fn nothing_wakes_until_the_user_starts_the_supervisor() {
     let world = world();
-    let door = scripted(
+    let door = scripted_as(
         &world,
         json!({"scripts": [
             {"name": "wake", "match": "look at the tabs",
              "steps": [{"say": "Seen."}, {"result": {}}]},
             {"name": "tab", "match": "hello", "steps": [{"say": "Hi."}, {"result": {}}]},
         ]}),
+        Some(user_key::KEY),
     )
     .await;
     door.get("/api/sessions/watch?projectId=p").await;
@@ -1179,7 +1211,7 @@ async fn nothing_wakes_until_the_user_starts_the_supervisor() {
 #[tokio::test]
 async fn with_turns_not_allowed_the_supervisor_cannot_be_started() {
     let world = world();
-    let door = start(&world, &[]).await;
+    let door = start_as(&world, &[], Some(user_key::KEY)).await;
     door.get("/api/sessions/watch?projectId=p").await;
     let (status, held) = door.supervisor(&world, None).await;
     assert_eq!(status, 200);
@@ -1188,6 +1220,329 @@ async fn with_turns_not_allowed_the_supervisor_cannot_be_started() {
     let (status, _) = door.supervisor(&world, Some(&start)).await;
     assert_eq!(status, 403);
     assert_eq!(wake_lines(&world), 0);
+}
+
+/// An engine nobody handed a key works, and nothing in it can be widened: not
+/// even a request that sends some key.
+#[tokio::test]
+async fn without_a_key_the_tabs_work_and_the_supervisor_stays_off() {
+    let world = world();
+    let hello = json!({"name": "tab", "match": "hello", "steps": [{"say": "Hi."}, {"result": {}}]});
+    let door = scripted(&world, json!({"scripts": [hello]})).await;
+    let turn = door.post("/api/chat", &message(&world, "s", "hello")).await;
+    assert!(turn.text().await.unwrap().contains("Hi."));
+    for body in [
+        json!({"projectId": "p", "action": "start"}),
+        json!({"projectId": "p", "action": "new-tabs", "level": "observe"}),
+    ] {
+        let (status, said) = door.supervisor(&world, Some(&body)).await;
+        assert_eq!((status, &said["code"]), (403, &json!("user-only")));
+    }
+    // What narrows is open.
+    let stop = json!({"projectId": "p", "action": "stop"});
+    assert_eq!(door.supervisor(&world, Some(&stop)).await.0, 200);
+    let (_, held) = door.supervisor(&world, None).await;
+    assert_eq!(held["state"]["mode"], "off", "{held}");
+}
+
+/// The default is there when the tab's first turn starts, and only "off" can be
+/// asked for by a message.
+#[tokio::test]
+async fn a_new_tab_is_watched_from_its_first_message() {
+    let world = world();
+    let hello = json!({"name": "tab", "match": "hello", "steps": [{"say": "Hi."}, {"result": {}}]});
+    let door = scripted_as(&world, json!({"scripts": [hello]}), Some(user_key::KEY)).await;
+    let set = json!({"projectId": "p", "action": "new-tabs", "level": "observe"});
+    let (status, said) = door.supervisor(&world, Some(&set)).await;
+    assert_eq!(status, 200, "{said}");
+    let left_out = |session: &str, level: &str| {
+        let mut body = message(&world, session, "hello");
+        body["delegation"] = level.into();
+        body
+    };
+    for (session, body) in [
+        ("seen", message(&world, "seen", "hello")),
+        ("out", left_out("out", "off")),
+    ] {
+        let turn = door.post("/api/chat", &body).await;
+        assert_eq!(turn.status(), 200);
+        turn.text().await.unwrap();
+        assert!(!transcript(&world, session).is_empty());
+    }
+    let raised = door.post("/api/chat", &left_out("up", "observe")).await;
+    assert_eq!(raised.status(), 400);
+    assert!(transcript(&world, "up").is_empty());
+    // A tab from before there were records was open already.
+    let folder = world.home.join(".marvin-rust/sessions/p");
+    std::fs::write(folder.join("old.jsonl"), "{\"type\":\"turn.user\"}\n").unwrap();
+    let turn = door
+        .post("/api/chat", &message(&world, "old", "hello"))
+        .await;
+    turn.text().await.unwrap();
+    let (_, held) = door.supervisor(&world, None).await;
+    assert_eq!(held["state"]["delegation"], json!({"seen": "observe"}));
+}
+
+/// A restart with no window: the supervisor goes on by itself.
+#[tokio::test]
+async fn the_supervisor_that_is_on_wakes_after_a_restart_without_a_window() {
+    let world = world();
+    let folder = world.home.join(".marvin-rust/supervisor/p");
+    std::fs::create_dir_all(&folder).unwrap();
+    let state = json!({"mode": "shadow", "projectId": "p"});
+    std::fs::write(folder.join("state.json"), state.to_string()).unwrap();
+    let left = json!({"id": "m1", "at": "2026-11-02T10:00:00.000Z", "from": "user",
+        "text": "look at the tabs"});
+    std::fs::write(folder.join("messages.jsonl"), format!("{left}\n")).unwrap();
+    let wake = json!({"name": "wake", "match": "look at the tabs",
+        "steps": [{"say": "Seen."}, {"result": {}}]});
+    let _door = scripted(&world, json!({"scripts": [wake]})).await;
+    until("the wake", || wake_lines(&world) >= 2).await;
+}
+
+/// A note is changed with the token and the user's own hand, and the wake
+/// that follows has it in its packet: the scripted program answers to nothing
+/// else.
+#[tokio::test]
+async fn a_note_the_user_wrote_is_in_the_next_wake() {
+    let world = world();
+    let wake = json!({"name": "wake", "match": "the export comes first",
+        "steps": [{"say": "Seen."}, {"result": {}}]});
+    let door = scripted_as(&world, json!({"scripts": [wake]}), Some(user_key::KEY)).await;
+    let start = json!({"projectId": "p", "action": "start"});
+    assert_eq!(door.supervisor(&world, Some(&start)).await.0, 200);
+    let note = json!({"projectId": "p", "action": "write", "name": "order",
+        "text": "the export comes first"})
+    .to_string();
+    let to = |path: &str| {
+        door.client
+            .post(door.at(path))
+            .header("x-marvin-supervisor-token", door.token(&world))
+    };
+    let route = "/api/supervisor/notes";
+    let bare = to(route).body(note.clone()).send().await.unwrap();
+    assert_eq!(bare.status(), 403);
+    let door_only = door.client.post(door.at(route));
+    let no_token = door_only.header("x-marvin-client", "1").body(note.clone());
+    assert_eq!(no_token.send().await.unwrap().status(), 403);
+    let own = to(route).header(user_key::HEADER, user_key::KEY);
+    let sent = own.header("x-marvin-client", "1").body(note);
+    assert_eq!(sent.send().await.unwrap().status(), 200);
+    let hello = json!({"projectId": "p", "text": "hello"}).to_string();
+    let sent = to("/api/supervisor/message")
+        .header("x-marvin-client", "1")
+        .body(hello);
+    assert_eq!(sent.send().await.unwrap().status(), 200);
+    let log = world.project.parent().unwrap().join("log");
+    until("the wake with the note", || {
+        std::fs::read_dir(&log).is_ok_and(|mut all| {
+            all.any(|f| {
+                f.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("wake-")
+            })
+        })
+    })
+    .await;
+}
+
+/// ADR-0158: the working rules change by the user's own hand alone. Another
+/// program has the client header at most, and an engine without a key cannot
+/// tell the two apart.
+#[tokio::test]
+async fn only_the_user_changes_the_working_rules() {
+    let world = world();
+    let blank = json!({"projectId": "p", "set": "blank", "confirm": true}).to_string();
+    let set = |door: &Door, own: bool| {
+        let request = door
+            .client
+            .post(door.at("/api/practice/set"))
+            .header("x-marvin-client", "1")
+            .body(blank.clone());
+        match own {
+            true => request.header(user_key::HEADER, user_key::KEY),
+            false => request,
+        }
+        .send()
+    };
+    {
+        let door = start(&world, &[]).await;
+        assert_eq!(set(&door, false).await.unwrap().status(), 403);
+    }
+    let door = start_as(&world, &[], Some(user_key::KEY)).await;
+    let refused = set(&door, false).await.unwrap();
+    assert_eq!(refused.status(), 403);
+    assert!(refused.text().await.unwrap().contains("user-only"));
+    for route in ["findings", "rules"] {
+        let path = format!("/api/practice/{route}");
+        let answer = door.post(&path, &json!({"projectId": "p"})).await;
+        assert_eq!(answer.status(), 403, "{route}");
+    }
+    let file = world.home.join(".marvin-rust/practice/sets.json");
+    assert!(!file.exists());
+    assert_eq!(set(&door, true).await.unwrap().status(), 200);
+    assert!(file.exists());
+}
+
+/// The look back reads every session of a project, its limits decide what the
+/// user sees, and a draft is paid for: none of it is another program's to start.
+#[tokio::test]
+async fn only_the_user_starts_the_look_back() {
+    let world = world();
+    let turns = [("MARVIN_RUST_ALLOW_TURNS", "1")];
+    let door = start_as(&world, &turns, Some(user_key::KEY)).await;
+    let own = [(user_key::HEADER, user_key::KEY)];
+    let on = json!({"config": {"enabled": true}});
+    let one = json!({"projectId": "p", "id": "x"});
+    for (path, body, answer) in [
+        ("/api/practice", &on, 200),
+        ("/api/practice/fit", &json!({"apply": true}), 200),
+        ("/api/practice/run", &one, 200),
+        ("/api/practice/draft", &one, 0),
+    ] {
+        let (status, said) = user_key::ask(&door, path, body, &[]).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (403, &json!("user-only")),
+            "{path}"
+        );
+        let (status, said) = user_key::ask(&door, path, body, &own).await;
+        assert_ne!(said["code"], "user-only", "{path}");
+        assert!(answer == 0 || status == answer, "{path} {status} {said}");
+    }
+    let file = world.home.join(".marvin-rust/practice/config.json");
+    assert!(file.exists());
+    // Reading stays open.
+    let view = door.client.get(door.at("/api/practice?projectId=p"));
+    assert_eq!(view.send().await.unwrap().status(), 200);
+}
+
+/// A project where nobody wants a working rule.
+fn blank(world: &World) {
+    let folder = world.home.join(".marvin-rust/practice");
+    std::fs::create_dir_all(&folder).unwrap();
+    let sets = json!({"version": 1, "default": {"set": "blank", "from": "template"}});
+    std::fs::write(folder.join("sets.json"), sets.to_string()).unwrap();
+}
+
+/// ADR-0158: with the hand-off rule off nobody knows whether the work is done,
+/// whatever the assistant writes. A list in the message makes no plan.
+#[tokio::test]
+async fn without_the_hand_off_rule_a_turn_only_ends() {
+    let world = world();
+    blank(&world);
+    let door = scripted(
+        &world,
+        json!({"scripts": [{"name": "q", "match": "Steps", "steps": [
+            {"tool": "Write", "id": "w1",
+             "input": {"file_path": "$CWD/a.txt", "content": "x\n"}},
+            {"say": "<!-- marvin:scope-met -->\n**Scope met:** all of it."},
+            {"result": {}}]}]}),
+    )
+    .await;
+    said(
+        &door,
+        &world,
+        "## Steps\n\n1. write a.txt\n2. write b.txt\n3. read both\n",
+    )
+    .await;
+    let done = &turns_of(&world, "s", "turn.completed")[0];
+    assert_ne!(done["scopeMet"], true, "{done}");
+    let listed = door.get("/api/wakeups?sessionId=s").await;
+    assert_eq!(listed["wakeups"], json!([]), "{listed}");
+    let watched = door.get("/api/sessions/watch?projectId=p&ids=s").await;
+    let row = &watched["rows"][0];
+    assert_ne!(row["state"], "done", "{row}");
+    assert_eq!(row["lastTurn"]["marker"], Value::Null, "{row}");
+    assert_eq!(row["plan"], Value::Null, "{row}");
+}
+
+/// ADR-0158: a close that is refused every time ends when the program has had
+/// enough, and what it claimed is not taken for done.
+#[tokio::test]
+async fn a_claim_that_was_refused_to_the_end_is_not_done() {
+    let world = world();
+    let door = scripted(
+        &world,
+        json!({"scripts": [{"name": "q", "match": "Steps", "steps": [
+            {"say": "<!-- marvin:scope-met -->\n**Scope met:** all of it."},
+            {"result": {}}]}]}),
+    )
+    .await;
+    said(
+        &door,
+        &world,
+        "## Steps\n\n1. write a.txt\n2. write b.txt\n3. read both\n",
+    )
+    .await;
+    let done = &turns_of(&world, "s", "turn.completed")[0];
+    assert_ne!(done["scopeMet"], true, "{done}");
+    let watched = door.get("/api/sessions/watch?projectId=p&ids=s").await;
+    assert_ne!(watched["rows"][0]["state"], "done", "{watched}");
+    let listed = door.get("/api/wakeups?sessionId=s").await;
+    assert_eq!(listed["wakeups"], json!([]), "{listed}");
+}
+
+/// The graph is part of MARVIN: without a working rule it is still searched
+/// before the turn and there to ask, and only the refusals are gone.
+#[tokio::test]
+async fn without_working_rules_the_graph_still_works() {
+    let world = world();
+    blank(&world);
+    let graph = world.project.join("graphify-out");
+    std::fs::create_dir_all(&graph).unwrap();
+    let nodes = json!({"directed": false, "nodes": [
+        {"id": "a", "label": "AuthService", "source_file": "src/auth.ts", "community": 0},
+        {"id": "b", "label": "loginToken", "source_file": "src/login.ts", "community": 0}],
+        "links": [{"source": "a", "target": "b", "relation": "calls"}]});
+    std::fs::write(graph.join("graph.json"), nodes.to_string()).unwrap();
+    std::fs::create_dir_all(world.project.join("src")).unwrap();
+    std::fs::write(world.project.join("src/auth.ts"), "export {}\n").unwrap();
+    let door = scripted(
+        &world,
+        json!({"scripts": [{"name": "q", "match": "AuthService", "steps": [
+            {"tool": "Read", "id": "r1", "input": {"file_path": "$CWD/src/auth.ts"}},
+            {"tool": "mcp__marvin-graph__graph_search", "id": "g1",
+             "input": {"query": "loginToken"}},
+            {"say": "Read."}, {"result": {}}]}]}),
+    )
+    .await;
+    let stream = said(&door, &world, "explain the login token of AuthService").await;
+    assert!(stream.contains("marvin.graph.preorient"), "{stream}");
+    assert!(
+        stream.contains("src/login.ts"),
+        "the graph did not answer: {stream}"
+    );
+    assert!(!stream.contains("graphify-first"), "{stream}");
+}
+
+/// Too long is said, not cut: the end of a prompt may be its condition.
+#[tokio::test]
+async fn a_resume_prompt_is_never_cut() {
+    let world = world();
+    let hello = json!({"name": "tab", "match": "hello", "steps": [{"say": "Hi."}, {"result": {}}]});
+    let on =
+        json!({"name": "on", "match": "and then stop", "steps": [{"say": "Ok."}, {"result": {}}]});
+    let door = scripted(&world, json!({"scripts": [on, hello]})).await;
+    let turn = door.post("/api/chat", &message(&world, "s", "hello")).await;
+    turn.text().await.unwrap();
+    let ask = |length: usize| {
+        json!({"projectId": "p", "marvinSessionId": "s",
+            "prompt": format!("{} and then stop", "a".repeat(length - 14))})
+    };
+    let long = door.post("/api/sessions/resume", &ask(16_001)).await;
+    assert_eq!(long.status(), 400);
+    let said = long.text().await.unwrap();
+    assert!(said.contains("16001") && said.contains("16000"), "{said}");
+    let sent = door.post("/api/sessions/resume", &ask(16_000)).await;
+    assert_eq!(sent.status(), 202);
+    until("the resumed turn", || {
+        transcript(&world, "s")
+            .iter()
+            .any(|l| l.to_string().contains("and then stop"))
+    })
+    .await;
 }
 
 /// The practice routes and the model routes beside them are answered here.
@@ -1210,14 +1565,21 @@ async fn practice_and_the_commit_message_are_answered() {
     let program = program.display().to_string();
     let ask = json!({"cwd": world.project});
 
-    let door = start(&world, &[("MARVIN_RUST_CLAUDE", &program)]).await;
+    let door = start_as(
+        &world,
+        &[("MARVIN_RUST_CLAUDE", &program)],
+        Some(user_key::KEY),
+    )
+    .await;
     let view = door.client.get(door.at("/api/practice?projectId=p"));
     assert_eq!(view.send().await.unwrap().status(), 200);
     let reports = format!("/api/audit?workDir={}", world.project.display());
     let listed = door.client.get(door.at(&reports)).send().await.unwrap();
     assert_eq!(listed.status(), 200);
     let one = json!({"projectId": "p"});
-    assert_eq!(door.post("/api/practice/run", &one).await.status(), 200);
+    let own = [(user_key::HEADER, user_key::KEY)];
+    let run = user_key::ask(&door, "/api/practice/run", &one, &own).await;
+    assert_eq!(run.0, 200, "{}", run.1);
     assert_eq!(
         door.post("/api/git/commit-message", &ask).await.status(),
         403
@@ -1736,4 +2098,223 @@ async fn a_plugin_install_cut_off_leaves_a_usable_state() {
     assert_eq!(says(&dest), "two");
     let listed = door.get(&list).await.to_string();
     assert!(listed.contains("big"), "{listed}");
+}
+
+/// The app offers "Send with This Account" on the code, not on the words.
+#[tokio::test]
+async fn a_session_of_another_account_is_refused_with_a_code() {
+    let world = world();
+    let refuses = |said: &str, why: &str| json!({"name": said, "match": said, "steps": [{"exit": 1, "stderr": why}]});
+    let account = "This session was started with an API key, and this run would send its \
+                   history using your Claude account. To continue on the current sign-in, add \
+                   --allow-account-switch";
+    let scripts = json!({"scripts": [refuses("hello", account), refuses("other", "no luck")]});
+    let door = scripted(&world, scripts).await;
+    for (said, code) in [("hello", json!("account-changed")), ("other", Value::Null)] {
+        let stream = door.post("/api/chat", &message(&world, said, said)).await;
+        let stream = stream.text().await.unwrap();
+        let told = stream.split("event: turn.error\ndata: ").nth(1);
+        let told = told.unwrap_or_else(|| panic!("no turn.error: {stream}"));
+        let told: Value = serde_json::from_str(told.lines().next().unwrap()).unwrap();
+        let kept = turns_of(&world, said, "turn.error").remove(0);
+        for error in [told, kept] {
+            assert_eq!(error["code"], code, "{error}");
+            let sentence = error["error"].as_str().unwrap();
+            let known = sentence.starts_with("This session was started with another account");
+            assert_eq!(known, !code.is_null(), "{error}");
+        }
+    }
+}
+
+/// The old conversation goes to the account signed in now, so the user has to
+/// say so, and for this turn only.
+#[tokio::test]
+async fn another_account_goes_on_with_a_session_only_at_the_users_word() {
+    let world = world();
+    let hello = json!({"name": "tab", "match": "hello", "steps": [{"say": "Hi."}, {"result": {}}]});
+    let door = scripted_as(&world, json!({"scripts": [hello]}), Some(user_key::KEY)).await;
+    let plain = message(&world, "s", "hello");
+    let first = door.post("/api/chat", &plain).await;
+    first.text().await.unwrap();
+    let before = transcript(&world, "s").len();
+    let mut body = plain.clone();
+    body["allowAccountSwitch"] = true.into();
+    let refused = door.post("/api/chat", &body).await;
+    assert_eq!(refused.status(), 403);
+    assert_eq!(transcript(&world, "s").len(), before);
+    let own = door
+        .client
+        .post(door.at("/api/chat"))
+        .header("x-marvin-client", "1")
+        .header(user_key::HEADER, user_key::KEY)
+        .body(body.to_string());
+    let turn = own.send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+    turn.text().await.unwrap();
+    let next = door.post("/api/chat", &plain).await;
+    next.text().await.unwrap();
+    let log = world.project.parent().unwrap().join("log");
+    let mut starts: Vec<(String, bool)> = std::fs::read_dir(log)
+        .unwrap()
+        .map(|f| {
+            let path = f.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            (
+                path.display().to_string(),
+                text.contains("--allow-account-switch"),
+            )
+        })
+        .collect();
+    starts.sort();
+    let given: Vec<bool> = starts.into_iter().map(|(_, given)| given).collect();
+    assert_eq!(given, [false, true, false]);
+}
+
+/// A tab merges the branch of an implementer it started; another tab's work,
+/// and what carries it, is the user's click in every posture (ADR-0081).
+#[tokio::test]
+async fn a_tab_merges_only_what_its_own_implementer_wrote() {
+    let world = world();
+    let merge = |id: &str, slug: &str| json!({"tool": "mcp__marvin-control__worktree_merge", "id": id, "input": {"slug": slug}});
+    let one = |name: &str, slug: &str| {
+        json!({"name": name, "match": format!("take {slug}"), "steps": [
+            merge("m1", slug), {"say": "Done."}, {"result": {}}]})
+    };
+    let shell = |name: &str, command: &str| {
+        json!({"name": name, "match": format!("take {name}"), "steps": [
+            {"tool": "Bash", "id": "m1", "input": {"command": command}},
+            {"say": "Done."}, {"result": {}}]})
+    };
+    let door = scripted(
+        &world,
+        json!({"scripts": [
+            {"name": "make", "match": "make a tree", "steps": [
+                {"tool": "mcp__marvin-control__worktree_create", "id": "c1", "input": {"task": "part one"}},
+                {"say": "Done."}, {"result": {}}]},
+            one("tab", "tab-a"), one("own", "own"), one("carries", "carries"),
+            one("theirs", "theirs"), one("moves", "moves"),
+            shell("shell a", "git merge -q --no-edit marvin/tab/a"),
+            shell("shell topic", "git merge -q --no-edit topic")]}),
+    )
+    .await;
+    let trees = world.project.join(".marvin/worktrees");
+    let row = |slug: &str, branch: &str, extra: Value| {
+        let mut row = json!({"slug": slug, "path": trees.join(slug), "branch": branch, "base": "main",
+            "createdAt": "2026-01-01T00:00:00.000Z", "task": "t", "state": "ready"});
+        for (k, v) in extra.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row
+    };
+    let mut rows = Vec::new();
+    for (slug, branch, extra) in [
+        (
+            "tab-a",
+            "marvin/tab/a",
+            json!({"kind": "session", "sessionId": "a"}),
+        ),
+        ("own", "marvin/own", json!({"madeBy": "b"})),
+        ("carries", "marvin/carries", json!({"madeBy": "b"})),
+        ("theirs", "marvin/theirs", json!({"madeBy": "a"})),
+        ("moves", "marvin/moves", json!({})),
+    ] {
+        let at = trees.join(slug).display().to_string();
+        git(&world, &["worktree", "add", "-q", "-b", branch, &at]);
+        if slug == "carries" {
+            git(
+                &world,
+                &["-C", &at, "merge", "-q", "--ff-only", "marvin/tab/a"],
+            );
+        }
+        std::fs::write(trees.join(slug).join(format!("{slug}.txt")), "x\n").unwrap();
+        git(&world, &["-C", &at, "add", "-A"]);
+        git(&world, &["-C", &at, "commit", "-qm", slug]);
+        rows.push(row(slug, branch, extra));
+    }
+    let registry = world.project.join(".marvin/worktrees.json");
+    std::fs::write(registry, json!({"worktrees": rows}).to_string()).unwrap();
+    let merged = |slug: &str| world.project.join(format!("{slug}.txt")).exists();
+    let answer = async |card: &Value, decision: &str| {
+        let body = json!({"turnId": card["turnId"], "toolUseId": card["toolUseId"],
+                          "decision": decision});
+        assert_eq!(door.post("/api/confirm", &body).await.status(), 200);
+    };
+
+    // The tree of an implementer names the tab that asked for it.
+    let body = message(&world, "b", "make a tree");
+    let stream = door.post("/api/chat", &body).await.text().await.unwrap();
+    let list = std::fs::read_to_string(world.project.join(".marvin/worktrees.json")).unwrap();
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let made = list["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["task"] == "part one");
+    assert_eq!(made.unwrap()["madeBy"], "b", "{stream}");
+
+    // Its own implementer's branch: no card.
+    let mut body = message(&world, "b", "take own");
+    body["permissionStrategy"] = "gated".into();
+    let stream = door.post("/api/chat", &body).await.text().await.unwrap();
+    assert!(!stream.contains("confirm.request"), "{stream}");
+    assert!(merged("own"), "{stream}");
+
+    // Everything else asks, in every posture, and a no merges nothing.
+    for (slug, strategy, why) in [
+        ("tab-a", "auto", "a chat tab"),
+        ("tab-a", "gated", "a chat tab"),
+        ("tab-a", "full", "a chat tab"),
+        ("carries", "full", "another branch"),
+        ("theirs", "auto", "did not make"),
+        ("moves", "auto", "did not make"),
+    ] {
+        let mut body = message(&world, "b", &format!("take {slug}"));
+        body["permissionStrategy"] = strategy.into();
+        let mut stream = door.post("/api/chat", &body).await;
+        let mut seen = String::new();
+        let card = next_card(&mut stream, &mut seen, 0).await;
+        let reason = card["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{slug}: {card}");
+        assert!(!merged(slug), "nothing before the answer");
+        if slug == "moves" {
+            // What was asked is not what would be merged now.
+            let at = trees.join(slug).display().to_string();
+            git(
+                &world,
+                &["-C", &at, "commit", "-q", "--allow-empty", "-m", "later"],
+            );
+            answer(&card, "allow").await;
+        } else {
+            answer(&card, "deny").await;
+        }
+        seen.push_str(&stream.text().await.unwrap());
+        assert!(!merged(slug), "{slug} {strategy}: {seen}");
+    }
+
+    // The shell gets the same card, and a branch of the user none.
+    for strategy in ["auto", "full"] {
+        let mut body = message(&world, "b", "take shell a");
+        body["permissionStrategy"] = strategy.into();
+        let mut stream = door.post("/api/chat", &body).await;
+        let mut seen = String::new();
+        let card = next_card(&mut stream, &mut seen, 0).await;
+        assert!(card["reason"].as_str().unwrap().contains("marvin/tab/a"));
+        answer(&card, "deny").await;
+        seen.push_str(&stream.text().await.unwrap());
+        assert!(!merged("tab-a"), "{seen}");
+    }
+    git(&world, &["branch", "topic"]);
+    let body = message(&world, "b", "take shell topic");
+    let stream = door.post("/api/chat", &body).await.text().await.unwrap();
+    assert!(!stream.contains("confirm.request"), "{stream}");
+
+    // The user's yes merges it.
+    let mut stream = door
+        .post("/api/chat", &message(&world, "b", "take tab-a"))
+        .await;
+    let mut seen = String::new();
+    let card = next_card(&mut stream, &mut seen, 0).await;
+    answer(&card, "allow").await;
+    seen.push_str(&stream.text().await.unwrap());
+    assert!(merged("tab-a"), "{seen}");
 }

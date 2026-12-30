@@ -188,6 +188,19 @@ pub fn parse_checklist(message: &str) -> Option<Vec<String>> {
     (run.len() >= MIN_STEPS && numbered >= MIN_STEPS).then_some(run)
 }
 
+/// How many steps a message lists as `[1] …` when no plan is read from it.
+pub fn unread_steps(message: &str) -> usize {
+    static TAGGED: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*(?:[-*+]\s+)?\[[0-9]+\]\s+\S").ok());
+    let steps = TAGGED
+        .as_ref()
+        .map_or(0, |re| re.find_iter(message).count());
+    if steps < MIN_STEPS || parse_checklist(message).is_some() {
+        return 0;
+    }
+    steps
+}
+
 static NOT_WORD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}]+").ok());
 
 /// Lowercase letters and digits, single spaces.
@@ -273,6 +286,17 @@ pub fn seed_spine_from_message(
     message: &str,
     at: &str,
 ) -> SeedResult {
+    seed_spine(data, project_id, session_id, message, at, None)
+}
+
+fn seed_spine(
+    data: &DataDir,
+    project_id: &str,
+    session_id: &str,
+    message: &str,
+    at: &str,
+    seeded_by: Option<&str>,
+) -> SeedResult {
     let Some(steps) = parse_checklist(message) else {
         return not_seeded("no checklist");
     };
@@ -318,7 +342,7 @@ pub fn seed_spine_from_message(
             json!({ "id": normalize_step_text(s), "content": s, "status": "pending", "subtasks": [] })
         })
         .collect();
-    plans.push(json!({
+    let mut plan = json!({
         "id": id,
         "title": title,
         "text": format!("# {title}\n\n## Steps\n\n{}\n", list.join("\n")),
@@ -326,7 +350,11 @@ pub fn seed_spine_from_message(
         "steps": rows,
         "seeded": true,
         "seededAt": at,
-    }));
+    });
+    if let Some(by) = seeded_by {
+        plan["seededBy"] = by.into();
+    }
+    plans.push(plan);
     let mut next = json::spread(&state);
     next.insert("plans".into(), Value::Array(plans));
     next.insert("activePlanId".into(), id.clone().into());
@@ -351,19 +379,22 @@ pub struct Checklist {
 }
 
 /// The turn runner's entry: a wakeup is never a brief. The session meta belongs
-/// to the turn machinery, so recording the checklist is handed in.
+/// to the turn machinery, so recording the checklist is handed in. `seeded_by`
+/// names whose message it is when it is not the user's.
 pub fn seed_turn_spine(
     data: &DataDir,
     project_id: &str,
     session_id: &str,
     message: &str,
+    seeded_by: Option<&str>,
     turn_id: &str,
     record: impl FnOnce(Checklist),
 ) -> SeedResult {
     if message.starts_with("[scheduled wakeup") {
         return not_seeded("wakeup");
     }
-    let result = seed_spine_from_message(data, project_id, session_id, message, &js::now_iso());
+    let at = js::now_iso();
+    let result = seed_spine(data, project_id, session_id, message, &at, seeded_by);
     if result.seeded
         && let (Some(plan_id), Some(steps)) = (&result.plan_id, &result.steps)
     {
@@ -387,7 +418,7 @@ pub fn seed_turn_spine(
 
 /// The reminder a turn carries while a seeded plan has open steps.
 pub fn seeded_spine_reminder(state: &Value, just_seeded: bool) -> Option<String> {
-    let (_, _, _, steps) = seeded_plan(state)?;
+    let (_, plan, _, steps) = seeded_plan(state)?;
     let open = steps
         .iter()
         .filter(|s| json::truthy(Some(s)) && is_open(s))
@@ -407,10 +438,13 @@ pub fn seeded_spine_reminder(state: &Value, just_seeded: bool) -> Option<String>
             format!("  [{}] {mark}{}", i + 1, content(s).unwrap_or_default())
         })
         .collect();
-    let lead = if just_seeded {
-        "MARVIN seeded this tab's plan from your checklist"
-    } else {
-        "This tab's plan was seeded from its brief"
+    let lead = match plan.get("seededBy").and_then(Value::as_str) {
+        _ if !just_seeded => "This tab's plan was seeded from its brief",
+        None => "MARVIN seeded this tab's plan from your checklist",
+        Some("supervisor") => {
+            "MARVIN seeded this tab's plan from the supervisor's checklist, not the user's"
+        }
+        Some(_) => "MARVIN seeded this tab's plan from another program's checklist, not the user's",
     };
     Some(format!(
         "## Plan spine (ADR-0124)\n{lead} \u{2014} {} steps, {open} open:\n{}\n\
@@ -571,8 +605,19 @@ pub fn auto_tick_spine(
 }
 
 /// A client's save of the spine, with what only the server knows carried over.
+/// That a plan is the user's brief, and what its steps say, is the server's
+/// alone: a step of it can be cited as the user's words.
 pub fn merge_client_plan_state(existing: &Value, incoming: &Value) -> Value {
     let object = |v: &Value| v.is_object() || v.is_array();
+    let mut incoming = incoming.clone();
+    if let Some(Value::Array(plans)) = incoming.get_mut("plans") {
+        for plan in plans.iter_mut().filter_map(Value::as_object_mut) {
+            for key in ["seeded", "seededAt", "seededBy"] {
+                plan.shift_remove(key);
+            }
+        }
+    }
+    let incoming = &incoming;
     if !object(incoming) || !object(existing) {
         return incoming.clone();
     }
@@ -607,21 +652,26 @@ pub fn merge_client_plan_state(existing: &Value, incoming: &Value) -> Value {
             }
             continue;
         };
-        let server_steps = server.get("steps").and_then(Value::as_array);
         let mut merged = json::spread(client);
-        if let Some(Value::Array(steps)) = merged.get_mut("steps") {
-            for (j, step) in steps.iter_mut().enumerate() {
-                let ticked = server_steps
-                    .and_then(|s| s.get(j))
-                    .and_then(|p| p.get("autoTicked"));
-                if let Some(ticked) = ticked
-                    && object(step)
-                {
-                    let mut with = json::spread(step);
-                    with.insert("autoTicked".into(), ticked.clone());
-                    *step = Value::Object(with);
+        if let Some(own) = server.get("steps").and_then(Value::as_array) {
+            let mut sent = match merged.get("steps") {
+                Some(Value::Array(steps)) => steps.clone(),
+                _ => Vec::new(),
+            };
+            let steps = own.iter().map(|step| {
+                let same = |s: &Value| object(s) && json::strict_eq(s.get("id"), step.get("id"));
+                let Some(at) = sent.iter().position(same) else {
+                    return step.clone();
+                };
+                let mut with = json::spread(&sent.remove(at));
+                for key in ["content", "autoTicked"] {
+                    if let Some(known) = step.get(key) {
+                        with.insert(key.into(), known.clone());
+                    }
                 }
-            }
+                Value::Object(with)
+            });
+            merged.insert("steps".into(), steps.collect());
         }
         merged.insert("seeded".into(), true.into());
         if json::truthy(server.get("seededAt"))
@@ -629,6 +679,10 @@ pub fn merge_client_plan_state(existing: &Value, incoming: &Value) -> Value {
         {
             merged.insert("seededAt".into(), at.clone());
         }
+        match server.get("seededBy") {
+            Some(by) => merged.insert("seededBy".into(), by.clone()),
+            None => merged.shift_remove("seededBy"),
+        };
         *client = Value::Object(merged);
     }
     inc.insert("plans".into(), Value::Array(plans));

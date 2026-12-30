@@ -108,6 +108,28 @@ pub fn read_git_head(cwd: &Path) -> Option<GitHead> {
     })
 }
 
+/// The id of the commit a ref names, also when it is packed. Empty for a ref
+/// that is not there.
+pub fn ref_id(common_dir: &Path, name: &str) -> String {
+    read(&common_dir.join(name)).unwrap_or_else(|| {
+        let packed = fsx::read_text(&common_dir.join("packed-refs")).unwrap_or_default();
+        let name = format!(" {name}");
+        let line = packed.lines().find_map(|line| line.strip_suffix(&name));
+        line.unwrap_or_default().to_string()
+    })
+}
+
+/// What the checkout around `cwd` is on, with the id of its commit, empty on a
+/// branch without one. Read from git's files, so it costs no process.
+pub fn head_commit(cwd: &Path) -> Option<GitHead> {
+    let top = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let mut head = read_git_head(top)?;
+    if let Some(branch) = &head.branch {
+        head.commit = ref_id(&head.common_dir, &format!("refs/heads/{branch}"));
+    }
+    Some(head)
+}
+
 /// How many files the index lists (bytes 8 to 11 of its header), or -1.
 pub fn index_entries(git_dir: &Path) -> i64 {
     let mut header = [0u8; 12];
@@ -150,6 +172,15 @@ mod tests {
             (Some("a/b"), "abc")
         );
         assert_eq!(index_entries(&head.git_dir), 7);
+        let below = dir.path().join("src/deep");
+        fs::create_dir_all(&below).expect("dirs");
+        let at = |cwd: &Path| head_commit(cwd).map(|head| head.commit);
+        assert_eq!(at(&below).as_deref(), Some("abc"));
+        fs::remove_file(git.join("refs/heads/a/b")).expect("remove");
+        assert_eq!(at(&below).as_deref(), Some(""));
+        let packed = "# pack-refs\n12 refs/heads/x/a/b\n34 refs/heads/a/b\n^56\n";
+        fs::write(git.join("packed-refs"), packed).expect("write");
+        assert_eq!(at(&below).as_deref(), Some("34"));
         fs::write(git.join("HEAD"), "0123\n").expect("write");
         assert_eq!(read_git_head(dir.path()).and_then(|h| h.branch), None);
         assert_eq!(read_git_head(Path::new("/nonexistent")), None);

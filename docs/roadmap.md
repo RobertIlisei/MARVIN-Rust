@@ -1,100 +1,99 @@
 # Roadmap
 
-What is being worked on, what comes next, and what MARVIN will not do. What
-shipped is in the [changelog](./history/CHANGELOG.md). Why it was built that way
-is in the [decisions](./decisions/README.md). The older running notes are in the
-[roadmap archive](./history/roadmap-archive.md).
+What is being built, what comes next, and what MARVIN will not do. What it can do
+today is in the [changelog](../CHANGELOG.md). Why it is built that way is in the
+[decisions](./decisions/README.md).
 
-Current release: **v1.4.5** (2026-12-27).
+There is no release yet.
 
 ## In flight
 
-Everything built for 1.4.0 is released; see the
-[changelog](./history/CHANGELOG.md#140---2026-12-27). What still has to be seen
-in daily use before it counts as done:
-
-- **Rewind** ([ADR-0144](./decisions/0144-rewind-to-a-message.md)): the dialog in
-  a running app. Messages sent into a running turn cannot be rewound to.
-- **Lighter tab worktrees** ([ADR-0143](./decisions/0143-worktrees-share-blocks-and-get-a-port-block.md)):
-  measured on a synthetic 3.7 GB repository, not yet on a real project.
-- **The sandbox** ([ADR-0150](./decisions/0150-an-opt-in-sandbox-for-the-shell-commands.md)),
-  **line comments** and **browser recordings**
-  ([ADR-0148](./decisions/0148-browser-checks-leave-a-recording.md)): proven in
-  tests and real turns, not yet in an installed app.
-- **The redesigned screens** ([ADR-0149](./decisions/0149-the-ui-standard-after-the-2026-12-overhaul.md)):
-  checked in offscreen pictures. Hover, focus, VoiceOver and the terminal's light
-  background still need a look on screen
-  ([open points](./design/ui-audit-2026-12-27.md)).
-- **Asking before unsaved text is dropped**: the alerts at quit and project switch.
-- The machine-wide graph refresh cap, the strict skill mode, the backlog "done
-  from git" rules, the tab notifications, the status-bar fleet summary, and
-  opening a linked capture from `/tmp`.
-
-Planned next, not started:
-
 - **The supervisor acts for the user** ([plan](./plans/supervisor-mandate.md),
-  [ADR-0151](./decisions/0151-a-mandate-lets-the-supervisor-act-for-the-user.md),
-  proposed): after the Rust version has replaced the original engine.
+  [ADR-0151](./decisions/0151-a-mandate-lets-the-supervisor-act-for-the-user.md)).
+  Steps 1 to 7 are built, with their screens: emergency stop, a default for new
+  tabs, notes, mandates, one-time permissions, the list of what was decided for
+  the user, and [the backlog pull](./decisions/0139-supervisor-pull-from-ready-backlog.md)
+  with separate limits for open and working tabs,
+  [commands you approve once](./decisions/0152-named-commands-the-user-approves-once.md)
+  that start by name, time or event,
+  [a merge](./decisions/0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md)
+  into several targets with groups behind one test, and
+  [an investigation tab, a web helper and a daily report](./decisions/0155-an-investigation-tab-a-web-helper-and-a-daily-report.md).
+  None of it is used on a real project yet.
+- **Practice and memory for everybody**
+  ([ADR-0156](./decisions/0156-a-practice-is-applied-by-the-user.md),
+  [ADR-0157](./decisions/0157-a-fact-shows-up-when-it-is-needed.md)): own rules, a
+  try before a rule is accepted, a line in the project's rules, and facts that
+  show up when their file is touched. Built and tested; not yet used on a real project.
+- **A first release.** What still has to be seen in daily use before it:
+  [rewind](./decisions/0144-rewind-to-a-message.md), the
+  [command sandbox](./security/command-sandbox.md),
+  [browser recordings](./guides/browser-checks.md), and a check of hover, focus
+  and VoiceOver in the running app.
+- **Pictures** of the screens the README describes in words
+  ([list](./assets/SHOTS.md)).
 
 ## Next
 
 Open work with no date. None of it is promised.
 
-**Supervisor** (details in the [plan](./plans/supervisor.md#lessons-not-built-2026-12-26)):
+**Supervisor** (step 8 of the [plan](./plans/supervisor-mandate.md))
 
-- Show which merges a project's dev site has not seen yet.
-- Show each tab's last background jobs with exit code and working directory.
+- A week beside a person: the supervisor only records what it would do, and each difference is listed. Then one category after the other is switched on.
+
+Smaller things in the same area:
+
+- Show which merges a running development site has not seen yet, from a marker the project declares.
+- Show each tab's last background jobs with exit code and folder.
 - Hold a queued brief whose files overlap a live tab's.
-- Check free memory and load before a queued brief opens.
-- Lint a proposed brief (skills line, definition of done).
-- A handover note that a later wake reads, so state survives compaction.
-- The `continue_plan` verb, deferred until the go-ahead rule has been measured
-  ([ADR-0132](./decisions/0132-the-supervisor-may-say-go-ahead-inside-the-seeded-spine.md)).
+- Check a proposed brief for a skills line, a definition of done and a plan.
+- A verb that says "go ahead" inside an approved plan, once the rule behind it has been measured ([ADR-0132](./decisions/0132-the-supervisor-may-say-go-ahead-inside-the-seeded-spine.md)).
+- Decide whether a standing merge may take a finished tab that is still open.
 
 **Sessions and worktrees**
 
-- Refuse a background command identical to one already running for the session.
-- Bound the graph snapshot folders that accumulate in tab worktrees.
-- Move the worktree reconcile off the request thread.
-- Measure what the sidecar retains over a long uptime. The memory watch and
-  automatic restart limit the damage; the cause of the growth is not yet known.
+- Show a tab that another program opened in the tab bar.
+- Refuse a background command that is already running for the session.
+- Limit the graph snapshots that collect in tab worktrees.
+- Give a tab its own graph when the project's `graphify-out/` is ignored by git ([ADR-0122](./decisions/0122-a-tab-gets-its-worktree-or-is-refused.md)).
+- Show in the Sessions pane that another tab is compacting its context.
+- Keep a message in the queue of a tab from staying there after a turn failed.
 
-**Ideas taken from NVIDIA NOCA** (read 2026-12-27, Apache-2.0)
+**Checking the work**
 
-- Tie each Definition of Done line to the tool result that proves it, and have
-  the sidecar check that the result exists before a scope-met close.
-- Let the model page back through its own transcript for details a compaction
-  dropped, marked as history rather than fresh evidence.
+- Tie each line of a definition of done to the tool result that proves it.
+- Prove that `git show HEAD` and `git diff main...HEAD` show no secret by comparing git's trees, so that a plan turn may read them ([ADR-0030](./decisions/0030-dynamic-workflows-read-only-fan-out.md)).
+- Ask about the rarer ways to move a branch or take in work: `git update-ref`, `git branch -f`, `git am`, `git apply` ([ADR-0081](./decisions/0081-implementer-subagents-on-isolated-worktrees.md)).
+- Keep one list of the names that mark a secret, instead of two.
+- A switch per project for content that the Claude account adds to a session.
+- Let the model page back through its own transcript for details a compaction dropped, marked as history and not as fresh evidence.
 
 **Models and advisor** ([ADR-0125](./decisions/0125-server-side-advisor-alongside-the-advisor-subagent.md))
 
-- Show server-side advisor consults in the subagent ledger.
+- Show server-side advisor consults in the subagent list.
 
 **Editor and platform**
 
-- Replace in Files, with a preview and confirm step.
-- More than one terminal per split (the store holds one session per project).
-- File tree on `NSOutlineView` if the SwiftUI tree crashes again
-  ([ADR-0056](./decisions/0056-file-tree-outlinegroup-crash-treewide-id.md)).
-- Session audit: progress, cancel and, later, opt-in automatic triggers
-  ([ADR-0059](./decisions/0059-session-auditor-runtime-dispatched-read-only.md)).
-- Test coverage for the SDK interaction loop and the API routes
-  ([testing](./development/testing.md)).
+- More than one terminal beside each other in one split.
+- A primary chip whose text reads at 4.5:1 in dark appearance.
+- Move through the Practice pane with the keyboard, and its long texts in a very narrow sidebar.
+- Hold long background work while the Mac runs on battery.
+- A file tree on `NSOutlineView`, if the present one proves unstable ([ADR-0056](./decisions/0056-file-tree-outlinegroup-crash-treewide-id.md)).
+- Session audit: progress, cancel and, later, automatic triggers the user switches on ([ADR-0059](./decisions/0059-session-auditor-runtime-dispatched-read-only.md)).
 
 ## Blocked
 
-- **Developer ID signing and notarization.** Needs a paid Apple Developer
-  account and CI work. Until then the app is ad-hoc signed; releases are
-  verified with minisign ([ADR-0026](./decisions/0026-release-artefact-signing-minisign.md)).
+- **Developer ID signing and notarisation.** Needs a paid Apple Developer
+  account. Until then the app is signed ad hoc.
 
 ## Not planned
 
 See the [vision](./business/vision.md) for the reasoning.
 
-- A team of agents that dispatch each other ([ADR-0001](./decisions/0001-single-assistant.md)).
-  The bounded exceptions are listed in [AGENTS.md](../AGENTS.md).
+- A team of agents that dispatch each other ([ADR-0001](./decisions/0001-single-assistant.md)). The bounded exceptions are in [AGENTS.md](../AGENTS.md).
+- A supervisor that widens its own rights, or moves from proposing to acting without the user's switch.
+- Protection against code a tab runs. It runs as the user; only the operating system could stop it.
 - Windows or Linux builds.
 - A hosted service with shared state.
 - Memory shared across projects.
-- Switching models on guessed task complexity
-  ([ADR-0002](./decisions/0002-default-to-opus-4-7.md)).
+- Switching models on guessed task complexity.

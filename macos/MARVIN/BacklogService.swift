@@ -47,12 +47,8 @@ final class BacklogService {
     static let shared = BacklogService()
 
     private let baseURL = ServerConfig.baseURL
-    private let session: URLSession
-    private init() {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
-        self.session = URLSession(configuration: config)
-    }
+    private let session = UserKey.makeSession { $0.timeoutIntervalForRequest = 20 }
+    private init() {}
 
     private struct ListResponse: Codable { let items: [BacklogItem] }
     private struct GroomResponse: Codable {
@@ -84,8 +80,8 @@ final class BacklogService {
         guard let url = comps.url else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, resp) = try await session.data(for: req)
-        try Self.ensure2xx(resp)
+        let (data, resp) = try await UserKey.send(req, over: session)
+        try Self.ensure2xx(resp, data)
         struct Wire: Decodable { let items: [BacklogItem]; let total: Int; let hasMore: Bool }
         let w = try JSONDecoder().decode(Wire.self, from: data)
         return ResolvedPage(items: w.items, total: w.total, hasMore: w.hasMore)
@@ -104,8 +100,8 @@ final class BacklogService {
 
         var req = URLRequest(url: url)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, resp) = try await session.data(for: req)
-        try Self.ensure2xx(resp)
+        let (data, resp) = try await UserKey.send(req, over: session)
+        try Self.ensure2xx(resp, data)
         return try JSONDecoder().decode(ListResponse.self, from: data).items
     }
 
@@ -125,7 +121,7 @@ final class BacklogService {
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         struct Wire: Decodable { let counts: BacklogStatusCounts }
-        guard let (data, resp) = try? await session.data(for: req),
+        guard let (data, resp) = try? await UserKey.send(req, over: session),
               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let wire = try? JSONDecoder().decode(Wire.self, from: data) else { return nil }
         return wire.counts
@@ -144,8 +140,8 @@ final class BacklogService {
         comps.queryItems = [URLQueryItem(name: "workDir", value: workDir)]
         var req = URLRequest(url: comps.url!)
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-        let (data, resp) = try await session.data(for: req)
-        try Self.ensure2xx(resp)
+        let (data, resp) = try await UserKey.send(req, over: session)
+        try Self.ensure2xx(resp, data)
         let decoded = try JSONDecoder().decode(GroomResponse.self, from: data)
         return (decoded.findings, decoded.truncated)
     }
@@ -191,8 +187,8 @@ final class BacklogService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (_, resp) = try await session.data(for: req)
-        try Self.ensure2xx(resp)
+        let (data, resp) = try await UserKey.send(req, over: session)
+        try Self.ensure2xx(resp, data)
     }
 
     /// Set an item's status (done / dismissed / doing / open).
@@ -224,7 +220,7 @@ final class BacklogService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["workDir": workDir, "id": id])
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await UserKey.send(req, over: session)
         let parsed = try? JSONDecoder().decode(PromoteResponse.self, from: data)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let url = parsed?.url, !url.isEmpty else {
@@ -242,7 +238,7 @@ final class BacklogService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await UserKey.send(req, over: session)
         // ADR-0113 — a claim refused because another tab holds the item is a
         // decision for the user (switch, or plan anyway), not a failure.
         if let http = resp as? HTTPURLResponse, http.statusCode == 409 {
@@ -251,13 +247,14 @@ final class BacklogService {
                 throw BacklogError.held(holder: h.holder ?? "another tab", sessionId: h.holderSessionId ?? "")
             }
         }
-        try Self.ensure2xx(resp)
+        try Self.ensure2xx(resp, data)
         return data
     }
 
-    private static func ensure2xx(_ resp: URLResponse) throws {
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+    private static func ensure2xx(_ resp: URLResponse, _ data: Data) throws {
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            throw ChatServiceError.httpStatus(http.statusCode, body: String(data: data, encoding: .utf8))
         }
     }
 

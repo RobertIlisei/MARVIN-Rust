@@ -1,34 +1,170 @@
-# Practice — how MARVIN learns from its own sessions
+# Practice: the rules the assistant works by
 
-Practice is the tab in the left pane with the moon icon. It is MARVIN's
-answer to a problem every AI assistant has: each session thinks it is the
-first time. A mistake made on Monday is made again on Tuesday, because nothing
-between the two sessions is looking.
+Practice is the tab in the left pane with the moon icon. It holds the rules for
+how the assistant works in a project, and it helps you find new ones.
 
-Practice looks. It is **off until you turn it on**. When on, once a night it reads the session transcripts of a project,
-counts the same failure recurring across sessions (and the same act done
-right), scores what it found, and proposes a rule when a pattern has earned
-one. You approve, dismiss, or mark it fixed. An accepted rule is then
-**enforced** — not as a line in a prompt, but at the moment the behaviour
-happens — and **measured**: the next sessions either confirm the rule held or
-show it did not.
+- **Rules.** Work with MARVIN's rules, with your own, or without any.
+- **Findings.** When the same thing goes wrong in three sessions, it appears
+  here with a rule against it. This nightly look back is **off until you turn it
+  on**.
 
-Nothing changes MARVIN's behaviour without a click from you. No model reads a
-transcript. The nightly pass is plain code.
+Nothing changes how the assistant works without a click from you, and no model
+reads your sessions.
 
-> Design and evidence: [ADR-0105](../decisions/0105-practice-loop.md). The
-> gate it generalises: [ADR-0104](../decisions/0104-ship-review-gate.md).
+> Design and evidence: [ADR-0105](../decisions/0105-practice-loop.md) (the
+> nightly loop), [ADR-0156](../decisions/0156-a-practice-is-applied-by-the-user.md)
+> (where a rule works, your own rules),
+> [ADR-0158](../decisions/0158-the-working-rules-are-the-users.md) (the choice of rules).
 
 ---
 
-## The idea in one loop
+## Choose your rules
 
-```
-sessions on disk ─▶ extractors ─▶ findings (per project) ─▶ score ─▶ proposed
-                                        ▲                                 │
-                                        │                            you approve
-                                   verification ◀── rule enforced ◀───────┘
-                                   (confirmed / regressed)
+At the first project of a new installation MARVIN asks how the assistant should
+work. You can change the answer at any time: **Rules** tab, first row, *Change…*
+
+| Choice | What it means |
+|---|---|
+| **MARVIN's rules** | The way of working MARVIN comes with: ask the code graph first, plan larger work, review before a commit, say when it is done. |
+| **Your own** | Start from MARVIN's rules or from none, then change, switch off and add. Only here can rules be changed. |
+| **No rules** | The assistant works as it likes. |
+
+Before a switch you see how many rules go on and off. Nothing is lost: your own
+rules and your changes are set aside and come back with *Your own*. Stops and
+reminders change at once; what the assistant is told changes with the next
+session.
+
+**MARVIN's protection is not in the list and is on in every choice.** It asks
+before risky commands, guards secrets, keeps each tab in its own folder, and
+leaves merging and pushing to you. The code graph is part of MARVIN too: it is
+built, refreshed and searched in every choice. Only the rules that insist on it
+can go off.
+
+Two rules have consequences elsewhere:
+
+- Without **"changes are reviewed before a commit"** nothing reviews a commit that
+  changes sign-in, credentials, CI or migrations. MARVIN asks you to confirm
+  this, and also when you let the rule stop only twice. Work that was committed
+  without the review it needed is never merged or approved by the supervisor; it
+  comes to you.
+- Without **"work ends with a line that says what is finished"** nobody knows
+  whether a tab is done. The supervisor does not merge or close it, no backlog
+  item is resolved, and the tab only shows that the turn ended.
+
+Only you can change the rules, in the app. A tab, the supervisor and other
+programs are refused.
+
+---
+
+## A stop holds, advice does not
+
+| What happens | What it is worth |
+|---|---|
+| **Stop it** | MARVIN refuses the step until the rule is met. The assistant cannot ignore this. Recommended for everything that can be checked. |
+| **Remind at the moment** | MARVIN says it when it matters. The assistant can ignore it. |
+| **Tell the assistant** | Advice at the start of a session. The assistant can ignore it. |
+| **Write it into the project's file** | Advice as one line in `AGENTS.md` or `CLAUDE.md`, for team mates and other tools too. |
+
+A stop has a brake, which you see and can choose:
+
+- **Always stop.** It gives way only when the rule is met. This is offered only
+  where MARVIN can see that it was met, for example that a skill ran. Without
+  that, a turn could hang for ever. Eight of MARVIN's rules work this way from
+  the start.
+- **Stop twice, then let it pass and record it.** The third call of the turn goes
+  through and is counted.
+
+A rule that always stops still never locks a turn up. When it cannot be met, the
+step goes through, the rule counts it as let through, and the assistant is told
+to say so: the project has no code graph or it did not start, there is no second
+model to ask, or a skill is not installed. The assistant can also always stop
+and tell you what is missing. If it insists that the work is done while a rule
+refuses that, the turn ends after eight refusals in a row, and MARVIN does not
+count the work as done.
+
+Each rule shows how often it acted and how often it let something through.
+
+The line in the project's file is shown as a change first and written by your
+click, into a marked section that MARVIN can find again. Use *Take It Out* to
+remove it. MARVIN never reads rules from the repository, so a line in a project
+that you cloned stops nothing.
+
+---
+
+## Write your own rule
+
+**More actions ▸ New Rule…** The form asks:
+
+| Field | Example |
+|---|---|
+| What the assistant is told | "Never edit generated files; change the template instead" |
+| When | a file is edited (`src/generated/**`), a command is run (`git push`), a commit is made (`db/migrations/**`), a tool is used (`WebFetch`), or no single moment |
+| Only until a skill has run | `pr-review` |
+| What happens | stop, remind, advice, or a line in the project's file |
+| Where | this project or every project |
+
+What cannot be checked, such as "write friendly comments", can only be advice.
+MARVIN can check that a skill ran, not that another command did: "run the linter
+before a commit" can stop a commit twice as a reminder, but MARVIN cannot tell
+that the linter ran.
+
+**Try it first.** *Try It on the Last 30 Days* reads this project's sessions on
+your Mac and says how often the rule would have acted, with up to five examples.
+It writes nothing and stops when you close the sheet. For commits it is an
+estimate, because a session does not always name the files.
+
+---
+
+## What MARVIN's rules are
+
+A stop or a reminder can be made firmer or softer. The last six cannot be
+checked, so they are advice.
+
+Eight stops never give way as they are built. For these you can choose *Stop
+Twice, Then Let It Pass*; the table says in brackets what that means for each.
+
+| Rule | Built as | Gives way after |
+|---|---|---|
+| Ask the code graph before reading files | stop | never (2 refusals in a turn) |
+| Ask it again after many new files | stop | never (1 refusal, until the graph is asked) |
+| Read the places the graph named, not whole files | reminder | |
+| Ask what else a change reaches before a commit that needs a review | stop | never (2 refusals in a turn) |
+| Ask a second model before editing sensitive files | stop | never (2 refusals in a turn) |
+| Answer the second model's "no" before going on | stop | 1 refusal in a turn |
+| Review before a commit | stop | never (2 refusals in a turn, on sensitive files too) |
+| Bring the checklist up to date before the next commit | stop | never (2 refusals in a turn) |
+| Work off approved steps without a stop | stop | 1 refusal in a turn |
+| Say what is finished | stop | 1 refusal in a turn |
+| Run the skills you named before closing | stop | never (2 refusals in a session) |
+| Run the skills you marked as first before the first change | stop | never (2 refusals in a session) |
+| Park work found on the way, check claimed items | stop | 2 refusals in a turn |
+| Start when your message holds the plan | reminder | |
+| Put a closing question on a card | reminder | |
+| Do not run a failed command again unchanged | reminder | |
+| Plan larger work and define "done" | advice | |
+| Write down decisions that are hard to undo | advice | |
+| Use skills at fixed moments | advice | |
+| Write the smallest change that does the job | advice | |
+| Answer briefly, result first | advice | |
+| Point out what a project still lacks | advice | |
+
+With `"strict": true` in the project's `.marvin/skills.json` the two rules about
+named skills never give way, whatever you choose here.
+
+---
+
+## How a finding comes about
+
+```mermaid
+flowchart LR
+  A["Sessions on disk"] --> B["Extractors<br/>plain code, no model"]
+  B --> C["Findings<br/>per project"]
+  C --> D["Score"]
+  D --> E["Proposed"]
+  E -->|"you approve"| F["Rule enforced"]
+  F --> G{"Next sessions"}
+  G -->|"it held"| H["Confirmed"]
+  G -->|"it kept happening"| R["Regressed"]
 ```
 
 1. **Extractors** are deterministic functions over a transcript. Each one
@@ -40,15 +176,13 @@ sessions on disk ─▶ extractors ─▶ findings (per project) ─▶ score �
    and actionability, minus decay. Three sessions, a score of 0.6 and an
    evidence share of 0.5 (recurrence, cost and rate on their own) make a
    finding **proposed**.
-4. **You decide.** Approve creates a rule. Dismiss silences it until it
-   recurs at double the count. Fixed in MARVIN says you changed MARVIN's code
-   instead.
-5. **Enforcement** happens at one of three tiers (below).
-6. **Verification** runs on the next sessions. Two recurring sessions after
-   acceptance at half the old rate or more is `regressed`; five sessions
-   below that are `confirmed`. The old rate is saved when you accept, so it
-   survives the session window. If none is left, a fix has regressed only when
-   it would be proposed again. The row shows `N of M since rule` (or `since
+4. **You decide.** Make it a rule and pick where it works, say that you solved it
+   another way, or dismiss it until it is seen in twice as many sessions.
+5. **Verification** runs on the next sessions. It is `regressed` when at least two
+   sessions after your decision show it again, at half the old rate or more, and
+   in at least 2 % of the sessions in which it could have happened. Five sessions
+   below that are `confirmed`. The old rate is saved when you decide, so it
+   survives the session window. The row shows `N of M since rule` (or `since
    fix`) so you can see the ratio behind either verdict.
 
 ---
@@ -61,23 +195,34 @@ turns out of two hundred is not five out of six.
 
 | finding | what happened | paired success |
 |---|---|---|
-| `ship.unreviewed` | a commit touching CI, credentials, sudo, shell scripts or migrations, with no review skill run this session | `ship.reviewed` |
+| `ship.unreviewed` | a commit that takes files of CI, credentials, sudo, shell scripts or migrations, with no review skill run this session. The files are the ones that `git add` named, or the ones edited since the last commit when a command takes everything | `ship.reviewed` |
 | `graph.first.skipped` | five or more source files read before the first graph query | `graph.first.followed` |
 | `turn.stalled` | a turn ended with no question and no handoff, and you typed a bare "continue" | `turn.continued` |
 | `scope.met.missing` | a turn that edited files ended without the scope-met handoff | `scope.met.present` |
 | `skill.bypassed:<name>` | a skill's folder was read by hand instead of invoking the skill | `skill.invoked` |
 | `review.ignored` | a review skill reported findings and nothing was edited afterwards | `review.acted` |
 | `plan.stale` | three or more edits under a plan whose checklist was never updated | `plan.kept` |
-| `plan.horizontal` | a plan of three or more milestones stacked by layer — each step lives in one *area* of the project and none crosses two — so nothing runs end to end until the last one lands. Areas are discovered from the project's own graph (its directories and file names), never assumed | `plan.vertical` |
+| `plan.horizontal` | a plan of three or more milestones stacked by layer — each step lives in one *area* of the project and none crosses two — so nothing runs end to end until the last one lands. Areas are discovered from the project's own graph (its directories and file names), never assumed. Only reported: nothing shows yet that such plans end worse | `plan.vertical` |
 | `command.retried` | the same failing command re-run unchanged | `command.adapted` |
+| `skill.named.unused:<name>` | a skill that a task named never ran | — |
+| `user.correction:<words>` | you typed the same short instruction in three sessions, such as "use pnpm, not npm" | — |
 | `hook.deny.repeated:<gate>` | one of MARVIN's gates refused the same thing again in the same turn | — |
 | `cache.recreated` | a turn re-created a very large prompt cache (report only) | — |
 | `error.repeated` | the same error ended two or more turns (report only) | — |
 | `turn.overbudget` | a single turn cost more than the threshold (report only) | — |
 
-**Report-only** kinds are about MARVIN's implementation or its environment,
-not a behaviour a rule can change. They surface so you can see them; they
-cannot be approved.
+**Your corrections.** Only what you typed counts, never a message of a machine or
+the supervisor, a pasted block or a long message. The words are found by fixed
+English shapes: a sentence of 3 to 16 words that starts with *never*, *always*,
+*don't*, *do not* or *avoid*, or that says to use one thing *not*, *instead of* or
+*rather than* another. Corrections in other languages or in other words are
+missed. Write those as a rule yourself.
+
+**Report-only** kinds cannot become a rule. Each one says what you can do about
+it. The two that only MARVIN's developers can act on are folded away under *About
+MARVIN itself*.
+
+A finding about a rule that is off in the project is not shown.
 
 Subagent calls are never counted. A scout that opens twenty files is doing
 its job.
@@ -98,91 +243,51 @@ its job.
 </p>
 
 
-**Header.** *Run now* reads every session that changed since the last run.
-*Backtest* re-reads everything from scratch. *Fit weights* proposes new score
-weights from outcomes (see below). The **Nightly** switch and hour control the
-schedule; the last run's summary sits underneath.
+**Header.** *Run Now* reads every session that changed since the last run. The
+menu has *New Rule*, *Working Rules* (the choice above), *Backtest*, which reads
+everything again, and *Fit Weights* (see below). The schedule is at the end of
+the list.
 
-**Findings.** Failures, most valuable first. Each row shows the state chip,
-the fingerprint, the latest detail line, and a metrics line: sessions, rate,
-total cost, when last seen. Findings below the proposal threshold and the
-confirmed or dismissed ones fold away.
+**Findings.** What went wrong, most valuable first, each as a sentence, with the
+number of sessions, the rate and when it was last seen. The internal name is in
+the detail. Findings below the proposal threshold and the ones you decided fold
+away.
 
-| chip | meaning |
+| state | meaning |
 |---|---|
 | `observed` | seen, under the threshold |
 | `proposed` | earned a rule; waiting on you |
 | `active` | rule accepted, verification running |
-| `fixed` | you changed MARVIN's code for it; verification running |
-| `regressed` | it kept happening after the rule or fix — two sessions, at half the old rate or more |
-| `confirmed` | five sessions since, below that |
+| `fixed` | solved another way; verification running |
+| `regressed` | it kept happening after the rule or the fix |
+| `confirmed` | five sessions since, and it stayed away |
 | `dismissed` | silenced, with your reason |
 | `report` | report-only kind past the threshold |
 
-Actions on a finding:
+What you can do with a finding:
 
-- **Approve** — creates a rule from the kind's template, at the template's
-  tier or one you pick, for this project or for every project.
-- **Draft message** — asks a read-only model to write the rule's wording from
-  the finding's aggregates and the head of your CLAUDE.md. One small call. You
-  edit, then approve with it or discard it. Never sees a transcript.
-- **Fixed in MARVIN** — records that you changed MARVIN's own code for this,
-  with a note. Verified exactly like a rule.
-- **Dismiss** — with a reason. Comes back if the count doubles.
-- **Escalate** — on a regressed rule, moves it one tier up and restarts the
-  clock.
+- **Make it a rule.** The places it can work at are listed, the recommended one
+  first, for this project or for every project.
+- **Try It First** — what the rule would have done in the last 30 days.
+- **Draft the Message** — asks a read-only model to write the rule's wording from
+  the finding's totals and the head of your CLAUDE.md. One small call. You edit
+  it, then accept or discard it. It never sees a session.
+- **Solved Another Way** — you changed a script, a setting or a habit. Say what.
+  It is verified exactly like a rule.
+- **Dismiss** — with a reason. It comes back if the count doubles.
+- **Make It Firmer** — on a rule that did not hold: advice becomes a reminder, a
+  reminder becomes a stop, and the check starts again.
+  A rule about something MARVIN cannot see in a call stays advice, and says so.
 
 **Working.** The paired successes: what MARVIN keeps doing right in this
 project. They are the denominators for every rate, and the evidence a rule
 held.
 
-**Rules.** Your rules and, below them, **Built-in gates**. Each row shows the
-tier, the message, and how many times it fired. *Edit* changes the tier,
-rewords the message, promotes to every project, or retires the rule. When the
-same rule is confirmed in two or more projects, a banner offers promotion.
+**Rules.** The choice for this project, your rules, and MARVIN's rules. When the
+same rule is confirmed in two or more projects, MARVIN offers to use it
+everywhere.
 
 **Runs.** The log: when, how many sessions read, what changed.
-
----
-
-## Tiers — how a rule is enforced
-
-| tier | mechanism | when to use it |
-|---|---|---|
-| **prompt** | a "Practice rules" block in every turn's system prompt | for behaviours that have no single moment to catch, like how a turn ends |
-| **nudge** | when the trigger matches a tool call, the call still runs but MARVIN sees the message before its next step | the default for most rules |
-| **deny** | the tool call is refused with the message, twice per turn, then allowed and logged | for acts that must not happen without a remedy |
-
-Two brakes protect you from a bad deny. A deny only denies when its trigger
-has a machine-checkable way to be satisfied, such as "a review skill ran this
-session"; otherwise it is enforced as a nudge. And after two refusals in one
-turn the call goes through and the bypass is counted on the rule.
-
-Measured on this repo's own history: prompt-tier rules fire close to never on
-their own, nudges help, denies hold. That ordering is why templates default to
-nudge or deny where they can.
-
----
-
-## Built-in gates
-
-MARVIN ships hand-written gates. They work whether or not Practice is on. Each is
-also a row on the Rules tab, where you can set its tier, switch it off or
-replace its message, and see how often it fired. Delete the rules file and they
-return to their native behaviour.
-
-| Gate | Native tier |
-|---|---|
-| Graph before the first structural read | deny |
-| Graph drift stop | deny |
-| Advisor before an edit on a sensitive path | deny |
-| Review before a boundary commit | deny |
-| Narrow reads after the graph | nudge |
-| Keep a seeded plan current | deny |
-| The brief is the plan (no "shall I go ahead?") | nudge |
-| A closing question reaches you (advisory) | nudge |
-| Run the skills the brief names | deny |
-| Run the start skills before the first change | deny |
 
 ---
 
@@ -215,14 +320,22 @@ changed under you.
 
 ## Where the data lives
 
-Practice is about MARVIN, not your project, so nothing is written into the
-project directory.
+Practice is about how the assistant works, not about your project, so nothing is
+written into the project directory, except a line that you add to `AGENTS.md` or
+`CLAUDE.md` yourself.
 
 ```
 ~/.marvin/practice/config.json            schedule, weights, thresholds
-~/.marvin/practice/rules.json             every rule, yours and built-in
+~/.marvin/practice/rules.json             your rules, and changes for every project
+~/.marvin/practice/sets.json              the choice of rules for each project, and your changes to MARVIN's
+~/.marvin/practice/counts.json            how often MARVIN's rules acted
 ~/.marvin/practice/<project>/ledger.json  findings, run log, watermarks
 ```
+
+A damaged rules file never costs you your rules without a word: MARVIN keeps the
+file beside the new one, and the pane says so until you remove it.
+
+There is no export, no import, and no rule comes from a repository.
 
 The API behind the pane is under `/api/practice` (see the
 [HTTP API reference](../reference/api.md)).
@@ -235,8 +348,8 @@ Nothing about the project needs calibrating: the extractors measure MARVIN's
 behaviour, not your code, and the same shapes count in every project. What is
 different is how much evidence exists.
 
-- **From the first turn:** the built-in gates, any rule you promoted to
-  global, and the score weights (shared across your projects).
+- **From the first turn:** the rules you chose for new projects, any rule you use
+  in every project, and the score weights (shared across your projects).
 - **Until three sessions exist:** no finding can propose. The Findings tab
   shows a calibration card with a sessions counter so you can see how far off
   the first proposal is.
@@ -253,23 +366,22 @@ proposal.
 
 ## A first session with it
 
-1. Open a project you have used for a while and click **Backtest**. A few
-   hundred sessions read in seconds.
-2. Read the proposals. For each, ask: is this MARVIN's behaviour, MARVIN's
-   code, or my project? Approve the first, mark the second fixed once you have
-   fixed it, dismiss the third with a reason.
-3. Turn **Nightly** on. Come back in a week. Rules that held say
-   `confirmed`; anything that did not says `regressed`, with an escalate
-   button next to it (or, for a fix, an Approve menu to try a rule instead).
+1. Write one rule you have repeated to the assistant more than once, and try it on
+   the last 30 days.
+2. Click **Backtest** in a project you have used for a while and read the
+   findings. Make one a rule, or say how you solved it, or dismiss it with a
+   reason.
+3. Turn **Run nightly** on. Come back in a week. Rules that held say `confirmed`;
+   anything that did not says `regressed`, with *Make It Firmer* next to it.
 4. Once a few outcomes exist, try **Fit weights**.
 
 ---
 
 ## What Practice will not do
 
-- It will not change a rule, a tier, or MARVIN's behaviour on its own.
-- It will not read a transcript with a model. The nightly pass is code; the
-  only model call is *Draft message*, which you trigger and which sees
-  aggregates.
+- It will not change a rule or how the assistant works on its own.
+- It will not read a session with a model. The nightly pass is code; the
+  only model call is *Draft the Message*, which you start and which sees
+  totals.
 - It will not run one model to supervise another. Rules come from counted
   evidence and your approval.

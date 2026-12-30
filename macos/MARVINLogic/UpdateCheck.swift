@@ -56,6 +56,23 @@ public struct SemanticVersion: Comparable, Equatable, CustomStringConvertible {
     }
 }
 
+/// Why a check has no answer. Said only to a user who asked for the check.
+public enum UpdateFailure: Equatable, Sendable {
+    case notReached
+    case status(Int)
+    case unreadable
+
+    public var sentence: String {
+        switch self {
+        case .notReached: return "MARVIN could not look for updates: the server could not be reached. Check the network and try again."
+        case .status(404): return "No version of MARVIN is published there yet, so there is nothing to update to."
+        case .status(403), .status(429): return "MARVIN could not look for updates: the server takes no more requests for now. Try again in an hour."
+        case .status(let code): return "MARVIN could not look for updates: the server answered with an error (\(code)). Try again later."
+        case .unreadable: return "MARVIN could not look for updates: the server's answer could not be read."
+        }
+    }
+}
+
 public struct UpdateDecision: Equatable {
     public let updateAvailable: Bool
     public let current: String

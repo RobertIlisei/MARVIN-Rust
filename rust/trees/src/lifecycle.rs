@@ -9,6 +9,8 @@ use marvin_base::{fsx, js, json};
 use marvin_policy::containment::BRANCH_PREFIX;
 use serde_json::{Value, json};
 
+use crate::git::nul_fields;
+use crate::integration::{listed, read_merge_tree};
 use crate::paths::{
     self, KEPT_PREFIX, TRASH_PREFIX, basename, canonical, exists, join, worktrees_dir,
 };
@@ -59,6 +61,13 @@ pub fn flag(record: &Record, key: &str) -> bool {
     record.get(key).and_then(Value::as_bool) == Some(true)
 }
 
+pub(crate) enum Merged {
+    Into(String),
+    /// Nobody can say without a program of the project's own; the sentence.
+    Unsure(String),
+    Not,
+}
+
 /// One record as a tool's answer names it.
 pub fn describe_worktree(w: &Record) -> String {
     let state = text(w, "state");
@@ -69,8 +78,12 @@ pub fn describe_worktree(w: &Record) -> String {
     };
     let dirty = if flag(w, "dirty") { ", dirty" } else { "" };
     let tab = if is_session(w) { " (chat tab)" } else { "" };
+    let note = match text(w, "mergeNote") {
+        "" => String::new(),
+        note => format!(" ({note})"),
+    };
     format!(
-        "{}{tab} [{state}{where_}{dirty}]: {} — {} commit(s), {} file(s) vs {} — {}",
+        "{}{tab} [{state}{where_}{dirty}]: {} — {} commit(s), {} file(s) vs {} — {}{note}",
         text(w, "slug"),
         text(w, "branch"),
         count(w, "commits"),
@@ -95,7 +108,7 @@ impl Trees {
     }
 
     /// Another ref that holds the branch's work: by ancestry, else by content.
-    pub(crate) async fn merged_into(&self, work_dir: &str, record: &Record) -> Option<String> {
+    pub(crate) async fn merged_into(&self, work_dir: &str, record: &Record) -> Merged {
         let branch = text(record, "branch");
         let holding = self
             .git()
@@ -116,7 +129,7 @@ impl Trees {
             !r.is_empty() && !r.starts_with('(') && *r != branch && !r.ends_with(&suffix)
         });
         if let Some(found) = by_ancestry {
-            return Some(found.to_string());
+            return Merged::Into(found.to_string());
         }
         let head = self
             .git()
@@ -130,6 +143,7 @@ impl Trees {
         if !targets.contains(&head) {
             targets.push(head);
         }
+        let mut unsure = Merged::Not;
         for target in targets.iter().filter(|t| !t.is_empty() && *t != branch) {
             let spec = format!("{target}^{{tree}}");
             let tree = self
@@ -139,19 +153,49 @@ impl Trees {
             if tree.is_empty() {
                 continue;
             }
-            let merged = self
-                .git()
-                .read_or(
-                    work_dir,
-                    &["merge-tree", "--write-tree", target, branch],
-                    "",
-                )
-                .await;
-            if merged.split('\n').next() == Some(tree.as_str()) {
-                return Some(target.clone());
+            let args = [
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "-z",
+                target,
+                branch,
+            ];
+            let (code, said) = self.integration_git(work_dir, &args).await;
+            let merged = said.split('\0').next().unwrap_or_default();
+            if code == 0 && merged == tree {
+                return Merged::Into(target.clone());
+            }
+            if code != 1 || !matches!(unsure, Merged::Not) {
+                continue;
+            }
+            let args = [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                &tree,
+                merged,
+            ];
+            let Ok(differ) = self.git().read(work_dir, &args).await else {
+                continue;
+            };
+            // Of a program that is not run, git may keep the target's file as it
+            // is: such a file is in conflict and does not differ.
+            let mut open = read_merge_tree(&said).conflicts;
+            open.extend(nul_fields(differ.as_bytes()));
+            open.sort();
+            open.dedup();
+            let own = self.own_program_files(work_dir, &open).await;
+            if !open.is_empty() && own.len() == open.len() {
+                unsure = Merged::Unsure(format!(
+                    "It may be merged into {target} already: all its other changes are there, and this project merges {} with its own program, which MARVIN does not run to look.",
+                    listed(&own)
+                ));
             }
         }
-        None
+        unsure
     }
 
     /// The record with everything git says about it now.
@@ -207,10 +251,10 @@ impl Trees {
             && !set(record, "finishedAt")
             && js::date_parse(text(record, "createdAt"))
                 .is_some_and(|at| ((now - at) as f64) < stale_hours * 3_600_000.0);
-        let mut merged_into = None;
+        let mut merged = Merged::Not;
         let state = if is_session(record) && !set(record, "finishedAt") {
             if commits > 0 {
-                merged_into = self.merged_into(work_dir, record).await;
+                merged = self.merged_into(work_dir, record).await;
             }
             "session"
         } else if still_running {
@@ -218,8 +262,8 @@ impl Trees {
         } else if commits == 0 && !uncounted {
             "empty"
         } else {
-            merged_into = self.merged_into(work_dir, record).await;
-            if merged_into.is_some() {
+            merged = self.merged_into(work_dir, record).await;
+            if matches!(merged, Merged::Into(_)) {
                 "merged"
             } else {
                 "ready"
@@ -258,14 +302,17 @@ impl Trees {
         }
         let mut out = record.clone();
         out.shift_remove("mergedInto");
+        out.shift_remove("mergeNote");
         out.insert("state".into(), state.into());
         out.insert("commits".into(), commits.into());
         out.insert("filesChanged".into(), files_changed.into());
         out.insert("dirty".into(), dirty.into());
         out.insert("checkoutPresent".into(), present.into());
-        if let Some(into) = merged_into {
-            out.insert("mergedInto".into(), into.into());
-        }
+        match merged {
+            Merged::Into(into) => out.insert("mergedInto".into(), into.into()),
+            Merged::Unsure(note) => out.insert("mergeNote".into(), note.into()),
+            Merged::Not => None,
+        };
         if !last.is_empty() {
             out.insert("lastCommitAt".into(), last.into());
         }
@@ -460,7 +507,7 @@ impl Trees {
             if registry_unreadable(work_dir) {
                 return Ok(());
             }
-            let current = list_worktrees(work_dir);
+            let current = crate::worktrees::records_to_change(work_dir)?;
             let next = merge_derived(&current, &stored, &reconciled);
             if registry_differs(&next, &current) {
                 crate::worktrees::save_worktrees(work_dir, &next)
@@ -511,8 +558,9 @@ impl Trees {
         let mut record = w.clone();
         record.shift_remove("mergedInto");
         match self.merged_into(work_dir, &record).await {
-            Some(_) => None,
-            None => Some(
+            Merged::Into(_) => None,
+            Merged::Unsure(note) => Some(note),
+            Merged::Not => Some(
                 "no other ref contains the branch and its content is not merged anywhere now"
                     .into(),
             ),

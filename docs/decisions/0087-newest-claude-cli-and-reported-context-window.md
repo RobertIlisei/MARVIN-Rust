@@ -1,74 +1,35 @@
-# ADR-0087 — Run the NEWEST Claude CLI, and trust the window the SDK reports
+# ADR-0087 — The context window is what the model reported
 
-- **Status:** Accepted
-- **Date:** 2026-08-30
-- **Related:** [ADR-0082](./0082-claude-plan-usage-from-rate-limit-events.md) (the usage block this unblocks), [ADR-0079](./0079-subagent-tool-rename-and-rails.md) (what CLI skew costs)
+**Status:** Accepted · **Date:** 2026-08-30
 
 ## Context
 
-The Claude plan-usage block (ADR-0082) stayed blank: bars with no
-percentages, while the Claude app showed 33 % session / 49 % weekly.
+The status bar and its panel show how full the context is. The number of tokens is known; the size of the window is not in the model's id. A guess that is too small tells the user to throw away a session that is fine.
 
-Tracing it produced a much larger finding. **6,589 `rate_limit_event`s across
-every MARVIN transcript ever recorded, and not one carried `unifiedWindows`** —
-the field holding those percentages. Yet a standalone probe on the same
-machine got it every time, and so did MARVIN's own `runAgent` when run from
-source.
-
-The difference was the binary:
-
-```
-~/.local/bin/claude  → 2.1.251   ← the user's shell
-/opt/homebrew/bin/claude               → 2.1.92    ← what MARVIN ran
-```
-
-`discoverClaudeBinary` walked a fixed `COMMON_CLAUDE_PATHS` list and returned
-the **first path that existed**, with `/opt/homebrew/bin` first. MARVIN had
-been running a CLI **159 versions behind** the user's, silently, for as long
-as both were installed. 2.1.92 predates `unifiedWindows`, so the usage block
-had nothing to show and nothing said why.
-
-The blank bars were the cheap symptom. CLI skew of that size also changes tool
-names — ADR-0079 is the record of five guards going dead when `Task` became
-`Agent` in 2.1.63 — and available flags. A silently stale CLI is a whole class
-of bug, not one display defect.
+A similar mistake is possible with the `claude` program: the health check can name one program while the turns run another.
 
 ## Decision
 
-**1. Resolve the newest CLI, not the first.** `discoverClaudeBinary` now
-probes `--version` on every candidate (the fixed list plus `command -v
-claude`) and picks the highest. Comparison is per-component, because
-`"2.1.251" < "2.1.92"` lexically — the same trap ADR-0086 fixed for release
-versions. A binary whose `--version` is unreadable never displaces a
-known-good one, and `MARVIN_CLAUDE_BIN` still wins outright: an explicit pin
-is a decision.
-
-**2. Trust the window the SDK reports.** Every `result` event carries
-`modelUsage[<model>].contextWindow` — the authoritative figure from the model
-that just ran. MARVIN inferred it from the model id instead: 1M when the id
-contained `[1m]`, else a hardcoded 200K. That is *correct* for today's models
-(verified across transcripts: Sonnet 5, Opus 5, Fable 5 and Haiku 4.5 all
-report exactly 200000; `claude-opus-4-7[1m]` reports 1000000) but right by
-coincidence. The reported value now wins, with the id-based estimate as the
-fallback for turns that have not reported yet; where a turn used several
-models the largest window is taken, since the gauge is about the main
-conversation's headroom.
+1. **The size that the model reported wins.** Each result names a `contextWindow` for every model that took part; the largest counts. It belongs to the session, is cleared when another one opens, and comes back when a transcript is replayed.
+2. **Before the first result the size is an estimate:** the figure of `/api/context`, then what the id says by a small table: 1,000,000 with `[1m]` or `-1m` in it, for Fable, and for Opus from 4.7, Sonnet from 5 and Haiku from 5.5; otherwise 200,000.
+3. **The figure of `/api/context`** is what the provider's list says about the model (`max_input_tokens`, or `context_length` with OpenRouter), then the same table. An older Claude model without `[1m]` counts at most 200,000, also when the list says more, because the `claude` program runs it at that size.
+4. **The colours change at 20 %, 40 % and 70 %** of the window. What the user should do at each level is in [ADR-0022](./0022-context-pressure-observability-and-session-hygiene.md).
+5. **The health check names the program that the turns run.** In the app this is the bundled one ([ADR-0073](./0073-claude-program-contract.md)).
+6. **Only an engine without a bundled program looks for an installed one.** `MARVIN_CLAUDE_BIN` wins. Otherwise it asks each `claude` in the known folders and on the `PATH` for its version, at most 5 seconds each, and takes the newest, compared number by number. One that does not answer never beats one that does.
 
 ## Consequences
 
-- The plan-usage bars fill in — `five_hour 0.33`, `seven_day 0.49`, matching
-  the Claude app exactly.
-- MARVIN follows the user's CLI upgrades instead of pinning to whichever
-  install happened to sit earliest on a hardcoded list.
-- Startup pays a `--version` exec per candidate path (≤4, 5 s timeout each,
-  cached for the process).
-- A machine with only the Homebrew CLI is unaffected — there is nothing newer
-  to find.
+- The display can be wrong only until the first turn of a session has ended.
+- Two models in one turn with different windows show the larger one.
+- The chip in the status bar and its panel divide by the same figure. The chip asks `/api/context` and hands the answer to the panel.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `discoverClaudeBinary` picks the highest `--version`; override still wins
-- [x] Version parsing test-pinned, including the lexical-compare trap
-- [x] Verified live: the resolver now returns `.local/bin/claude` 2.1.251
-- [x] `contextWindow` read from `modelUsage` and preferred over the estimate
-- [ ] Not in scope: warning the user when their CLI is old; a 1M-window picker
+- `macos/MARVINLogic/ContextUsage.swift`: `resolveWindow`, `reportedContextWindow`, `band`. `macos/MARVIN/ContextDetailPopover.swift`, `macos/MARVIN/AppStatusBar.swift`: `contextSegment`. Tests: `macos/MARVINTests/main.swift`.
+- `rust/base/src/models.rs`: the table; `macos/MARVINLogic/ModelFacts.swift`: the same table in the app. `rust/settings/src/models.rs`: `context_window_for`; tests in `rust/settings/tests/models.rs`.
+- `rust/app/src/health.rs`: `claude_binary`.
+
+## Alternatives not taken
+
+- **A table of window sizes as the only source:** wrong with every new model, and nobody would notice. The table here is for the time before the list has arrived.
+- **Take the first `claude` on the `PATH`:** the order of folders says nothing about the version.

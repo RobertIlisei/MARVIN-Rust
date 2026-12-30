@@ -16,6 +16,7 @@ use crate::clock::Clock;
 use crate::control::{Control, ControlCtx};
 use crate::graph_usage::GraphUsage;
 use crate::jobs::Jobs;
+use crate::machine::Machine;
 use crate::own_consequence::OwnBlocks;
 use crate::stop_all;
 use crate::supervisor::ledger::Ledger;
@@ -30,6 +31,8 @@ pub struct Followups {
     pub trees: Trees,
     pub wakeups: Wakeups,
     pub jobs: Jobs,
+    /// The limits of the Mac.
+    pub machine: Arc<Machine>,
     pub ledger: Arc<Ledger>,
     pub supervisor: SupervisorState,
     pub graph_usage: GraphUsage,
@@ -76,14 +79,17 @@ impl Followups {
     pub fn new(data: DataDir, home: String, clock: Arc<dyn Clock>, trees: Trees) -> Arc<Self> {
         let ledger = Arc::new(Ledger::new(data.clone(), clock.clone()));
         let wakeups = Wakeups::new(data.clone(), clock.clone(), ledger.clone());
+        let machine = Machine::new(data.clone());
         let jobs = Jobs::new(
             data.clone(),
             home,
             clock.clone(),
             wakeups.clone(),
             trees.clone(),
+            machine.clone(),
         );
         Arc::new(Self {
+            machine,
             supervisor: SupervisorState::new(data.clone(), clock.clone()),
             graph_usage: GraphUsage::new(data.clone()),
             own_blocks: OwnBlocks::default(),

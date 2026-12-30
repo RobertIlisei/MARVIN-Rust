@@ -8,6 +8,7 @@
 
 import Foundation
 import AppKit
+import MARVINLogic
 
 extension Notification.Name {
     static let marvinTurnCompleted = Notification.Name("marvin.turnCompleted")
@@ -108,7 +109,7 @@ final class CostService {
             let today: [CostSummary.ModelRow]?
             let week: [CostSummary.ModelRow]?
         }
-        struct Wire: Codable {
+        struct Wire: Decodable {
             let today: PeriodWire?
             let week: PeriodWire?
             let lifetime: PeriodWire?
@@ -117,7 +118,7 @@ final class CostService {
             let legacy: CostSummary.Legacy?
             let openRouter: CostSummary.OpenRouterBalance?
             let openRouterKey: CostSummary.OpenRouterKeyUsage?
-            let account: CostSummary.Account?
+            let account: Readable<CostSummary.Account>?
             let claudeRateLimits: [CostSummary.ClaudeWindow]?
         }
         let w = try JSONDecoder().decode(Wire.self, from: data)
@@ -142,7 +143,7 @@ final class CostService {
         summary.modelsWeek = w.byModel?.week ?? []
         summary.legacy = w.legacy
         summary.openRouterKey = w.openRouterKey
-        summary.account = w.account
+        summary.account = w.account?.value
         return summary
     }
 
@@ -155,7 +156,7 @@ final class CostService {
         do {
             var req = URLRequest(url: url)
             req.setValue("1", forHTTPHeaderField: "x-marvin-client")
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             guard let http = resp as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)

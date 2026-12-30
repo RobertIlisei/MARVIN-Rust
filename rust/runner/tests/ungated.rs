@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use marvin_base::paths::DataDir;
@@ -67,11 +67,23 @@ impl Snapshots for Faulty {
     fn pre_image(&self, _: &str, _: &str, _: &str, _: &str, _: &str) {
         assert!(self.0 != Fault::GatePanic, "the pre-image panicked");
     }
+
+    fn shell_merge_is_the_users<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(None))
+    }
 }
 
 struct World {
     root: PathBuf,
     env: HashMap<String, String>,
+    program: PathBuf,
+    model: String,
 }
 
 impl World {
@@ -96,26 +108,51 @@ impl World {
         if let Ok(fault) = std::env::var("UNGATED_PROGRAM") {
             env.insert("FAKE_CLAUDE_FAULT".into(), fault);
         }
-        Arc::new(Self { root, env })
+        Arc::new(Self {
+            root,
+            env,
+            program: program(),
+            model: "claude-opus-5".into(),
+        })
     }
 
     fn file(&self, name: &str) -> bool {
         self.root.join("proj").join(name).exists()
     }
 
-    /// The calls the program says it performed.
-    fn effects(&self) -> Vec<String> {
+    /// The user's settings of the program.
+    fn has_hooks(&self, hooks: &Value) {
+        let folder = self.root.join("home/.claude");
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = json!({"hooks": hooks}).to_string();
+        std::fs::write(folder.join("settings.json"), settings).unwrap();
+    }
+
+    fn logged(&self, kind: &str) -> Vec<Value> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(self.root.join("log")).unwrap().flatten() {
             let log = std::fs::read_to_string(entry.path()).unwrap_or_default();
             out.extend(
                 log.lines()
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .filter(|l| l["ev"] == "effect")
-                    .map(|l| l["input"]["file_path"].as_str().unwrap_or_default().into()),
+                    .filter(|l| l["ev"] == kind),
             );
         }
         out
+    }
+
+    /// The calls the program says it performed.
+    fn effects(&self) -> Vec<String> {
+        let name = |l: &Value| l["input"]["file_path"].as_str().unwrap_or_default().into();
+        self.logged("effect").iter().map(name).collect()
+    }
+
+    /// The settings the program was started with.
+    fn flags(&self) -> Value {
+        let start = self.logged("start").remove(0);
+        let argv = start["argv"].as_array().unwrap().clone();
+        let at = argv.iter().position(|a| a == "--settings").unwrap();
+        serde_json::from_str(argv[at + 1].as_str().unwrap()).unwrap()
     }
 }
 
@@ -143,13 +180,16 @@ impl Surroundings for Around {
 
 struct Window {
     cards: mpsc::UnboundedSender<Value>,
+    events: Arc<Mutex<Vec<Value>>>,
 }
 
 impl TurnHost for Window {
     fn before_start(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
-    fn event(&self, _: Value) {}
+    fn event(&self, event: Value) {
+        self.events.lock().unwrap().push(event);
+    }
     fn confirm_request(&self, payload: Value) {
         let _ = self.cards.send(payload);
     }
@@ -161,6 +201,7 @@ struct Started {
     engine: Arc<Engine>,
     turn: Arc<LiveTurn>,
     cards: mpsc::UnboundedReceiver<Value>,
+    events: Arc<Mutex<Vec<Value>>>,
     done: tokio::task::JoinHandle<RunResult>,
     /// Kept: the runner holds only a weak reference to the engine.
     _runner: Arc<AgentRunner>,
@@ -245,7 +286,7 @@ fn start_as(
     };
     let stand_in = Arc::new(StandIn::default());
     let runner = Arc::new(AgentRunner::new(
-        Some(program()),
+        Some(world.program.clone()),
         None,
         1,
         Arc::new(Around(world.clone())),
@@ -275,6 +316,7 @@ fn start_as(
         project: "p".into(),
         kind: Kind::Human,
         by_supervisor: false,
+        external: false,
     });
     let (sender, cards) = mpsc::unbounded_channel();
     let input = RunInput {
@@ -286,7 +328,7 @@ fn start_as(
         cwd: text("proj"),
         session_tree: None,
         work_dir: Some(text("proj")),
-        model: "claude-opus-5".into(),
+        model: world.model.clone(),
         advisor_model: Some("claude-fable-5-2".into()),
         advisor_thinking_mode: None,
         turn_id: "turn-1".into(),
@@ -301,10 +343,15 @@ fn start_as(
         personality: "neutral".into(),
         wakeup_depth: None,
     };
+    let events: Arc<Mutex<Vec<Value>>> = Arc::default();
     let done = {
         let runner = runner.clone();
+        let events = events.clone();
         tokio::spawn(async move {
-            let host = Arc::new(Window { cards: sender });
+            let host = Arc::new(Window {
+                cards: sender,
+                events,
+            });
             runner.run(input, host).await
         })
     };
@@ -313,6 +360,7 @@ fn start_as(
         engine,
         turn,
         cards,
+        events,
         done,
         _runner: runner,
     }
@@ -376,6 +424,52 @@ async fn a_posture_narrowed_while_a_card_is_open_binds_the_next_call() {
     assert!(world.file("one.txt"));
     assert!(!world.file("two.txt"));
     assert_eq!(world.effects().len(), 1);
+}
+
+/// ADR-0118: a hook that answers permission questions would answer in place of
+/// the card. The turn runs without the hooks of the settings, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_of_the_user_never_answers_for_the_card() {
+    let entry = json!([{"hooks": [{"type": "command", "command": "true"}]}]);
+    for (hooks, off) in [
+        (json!({"PermissionRequest": entry}), true),
+        (json!({"PermissionRequest": []}), false),
+        (json!({"Stop": entry}), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path(), &script());
+        world.has_hooks(&hooks);
+        let started = start(world, Fault::None, "auto");
+        let events = started.events.clone();
+        let (world, result) = started.end().await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(world.flags()["disableAllHooks"] == true, off, "{hooks}");
+        let told = events.lock().unwrap().iter().any(|e| {
+            e["subtype"] == "informational"
+                && e["level"] == "warning"
+                && e["content"].as_str().unwrap().contains("PermissionRequest")
+        });
+        assert_eq!(told, off, "{hooks}");
+    }
+}
+
+/// With the hooks of the settings off, a program that leaves out MARVIN's own
+/// as well is noticed by the result of its first call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_calls_no_hook_at_all_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = script();
+    for step in [0, 1] {
+        script["scripts"][0]["steps"][step]["covered"] = true.into();
+    }
+    let mut world = World::at(dir.path(), &script);
+    let fault = ("FAKE_CLAUDE_FAULT".into(), "hookless".into());
+    Arc::get_mut(&mut world).unwrap().env.extend([fault]);
+    world.has_hooks(&json!({"PermissionRequest": [{"hooks": []}]}));
+    let (_, result) = start(world, Fault::None, "auto").end().await;
+    assert!(!result.ok, "{result:?}");
+    let error = result.error.unwrap();
+    assert!(error.contains("without passing"), "{error}");
 }
 
 /// A program that runs what was refused is stopped at its first such call.
@@ -461,6 +555,133 @@ async fn once_the_named_skill_ran_the_write_goes_through() {
     assert!(world.file("one.txt") && world.file("two.txt"));
     let meta = read_session_meta(&data, "p", "session-1").unwrap().unwrap();
     assert_eq!(meta["skillsRun"], json!(["careful"]), "{meta:?}");
+}
+
+/// The hooks of a turn that note each time they are called.
+#[derive(Clone, Default)]
+struct Noted(Arc<Mutex<Vec<String>>>);
+
+impl Noted {
+    fn hook(&self, at: &'static str) -> HookCallback {
+        let calls = self.0.clone();
+        hook(move |input, _| {
+            let tool = input["tool_name"].as_str().unwrap_or_default();
+            calls.lock().unwrap().push(format!("{at} {tool}"));
+            async { Ok(json!({})) }
+        })
+    }
+}
+
+impl TurnRules for Noted {
+    fn design(&self) -> HookCallback {
+        self.hook("before")
+    }
+    fn after_tool(&self) -> Vec<HookCallback> {
+        vec![self.hook("after")]
+    }
+}
+
+impl Hooks for Noted {
+    fn boundary_path(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn turn(&self, _: &TurnStart) -> Arc<dyn TurnRules> {
+        Arc::new(self.clone())
+    }
+}
+
+/// ADR-0118, with the real program: `disableAllHooks` leaves out the hooks of
+/// the settings and keeps MARVIN's own. One short turn on the login of this
+/// machine; run it after a new version of the program:
+/// `MARVIN_LIVE_CLAUDE=<claude> cargo test -p marvin-runner --test ungated \
+/// live_ -- --ignored --nocapture`
+///
+/// The folder's settings stand for the user's, so that nothing of the person
+/// who runs it is loaded or changed. All else is what a turn is started with.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MARVIN_LIVE_CLAUDE and a login on this machine"]
+async fn live_marvins_hooks_run_while_the_users_are_off() {
+    marvin_claude::allow_real_program_for_live_test();
+    let real = std::env::var("MARVIN_LIVE_CLAUDE").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = json!({"scripts": [{"name": "live", "match": "note.txt", "steps": [
+        {"tool": "Read", "id": "r1", "input": {"file_path": "$CWD/note.txt"}},
+        {"say": "periwinkle"}, {"result": {}},
+    ]}]});
+    let mut world = World::at(dir.path(), &script);
+    let root = world.root.clone();
+    let touch = |name: &str| {
+        json!([{"hooks": [{"type": "command",
+                          "command": format!("touch '{}'", root.join(name).display())}]}])
+    };
+    let hooks = json!({"PermissionRequest": touch("ran-1"), "PreToolUse": touch("ran-2"),
+                       "UserPromptSubmit": touch("ran-3")});
+    world.has_hooks(&hooks);
+    std::fs::create_dir_all(root.join("proj/.claude")).unwrap();
+    let settings = json!({"hooks": hooks}).to_string();
+    std::fs::write(root.join("proj/.claude/settings.json"), settings).unwrap();
+    std::fs::write(root.join("proj/note.txt"), "periwinkle\n").unwrap();
+    let wrapper = root.join("claude");
+    let lines = [
+        "#!/bin/sh",
+        "for a; do shift",
+        "  case $a in --setting-sources=user) a=--setting-sources=project;; esac",
+        "  set -- \"$@\" \"$a\"",
+        "done",
+        &format!("printf '%s\\n' \"$@\" >'{}'", root.join("argv").display()),
+        &format!("exec '{real}' \"$@\" --strict-mcp-config --no-session-persistence"),
+    ];
+    std::fs::write(&wrapper, lines.join("\n")).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&wrapper, mode).unwrap();
+    let this = Arc::get_mut(&mut world).unwrap();
+    this.program = wrapper;
+    this.model = "claude-haiku-5-5".into();
+    this.env.remove("ANTHROPIC_API_KEY");
+    let host = ("MARVIN_USE_HOST_CREDENTIALS".into(), "1".into());
+    this.env.extend([host]);
+    for name in ["HOME", "USER", "TMPDIR"] {
+        let value = std::env::var(name).unwrap();
+        this.env.insert(name.into(), value);
+    }
+
+    let noted = Noted::default();
+    let snapshots = Arc::new(Faulty(Fault::None));
+    let ask = "Read note.txt in this folder once with the Read tool. Answer with its one word.";
+    let started = start_as(world, Arc::new(noted.clone()), snapshots, ask, "gated");
+    let (events, turn) = (started.events.clone(), started.done);
+    let result = tokio::time::timeout(Duration::from_secs(120), turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{:?}", result.error);
+    let events = events.lock().unwrap();
+    // Names only: nothing here tells who ran it.
+    let init = events.iter().find(|e| e["subtype"] == "init").unwrap();
+    let count = |key: &str| init[key].as_array().map(Vec::len);
+    let names: Vec<_> = init.as_object().unwrap().keys().collect();
+    let version = &init["claude_code_version"];
+    println!("version {version}, system/init {names:?}");
+    println!("mcp_servers {}", init["mcp_servers"]);
+    for key in ["tools", "agents", "skills", "slash_commands", "plugins"] {
+        println!("{key}: {:?}, first {}", count(key), init[key][0]);
+    }
+    let calls = noted.0.lock().unwrap().clone();
+    println!("calls {calls:?}");
+
+    let argv = std::fs::read_to_string(root.join("argv")).unwrap();
+    assert!(argv.contains("--setting-sources=project"), "{argv}");
+    assert!(argv.contains(r#""disableAllHooks":true"#), "{argv}");
+    // The second is only noted for a call that passed the gate, which is the
+    // permission callback.
+    assert_eq!(calls, ["before Read", "after Read"]);
+    let answer = events.iter().filter(|e| e["type"] == "assistant");
+    let answer: String = answer
+        .map(|e| e["message"]["content"].to_string())
+        .collect();
+    assert!(answer.contains("periwinkle"), "{answer}");
+    let ran = |n: u8| root.join(format!("ran-{n}")).exists();
+    assert!(!ran(1) && !ran(2) && !ran(3), "a hook of the user ran");
 }
 
 /// This test binary again, running one of the helpers below as the engine.

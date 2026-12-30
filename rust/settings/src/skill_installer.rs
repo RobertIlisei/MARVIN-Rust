@@ -10,9 +10,9 @@ use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
 use crate::frontmatter::{self, re};
-use crate::provenance::{self, Source, field};
+use crate::provenance::{self, Source};
 use crate::safety::{self, Failure};
-use crate::{Ctx, git, njoin, read_json, relative, show, skills};
+use crate::{Ctx, git, library, njoin, read_json, relative, show, skills};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GitUrl {
@@ -208,18 +208,18 @@ pub fn listing(plugins: &[Value]) -> Result<Vec<Value>, Thrown> {
         .collect()
 }
 
-/// `cloneInto`: a fresh folder under the temporary one, kept in `tmps`.
+/// A fresh folder under the temporary one, kept in `tmps`.
 pub fn clone_into(
     ctx: &Ctx,
     url: &str,
-    branch: Option<&str>,
+    want: git::Want,
     tmps: &mut Vec<TempDir>,
-) -> Result<Option<PathBuf>, Thrown> {
+) -> Result<Option<(PathBuf, String)>, Thrown> {
     let tmp = git::temp_dir(ctx, "marvin-plug-").map_err(|_| Thrown)?;
     let path = tmp.path().to_path_buf();
     tmps.push(tmp);
-    let cloned = git::clone(ctx, url, branch, &show(&path));
-    Ok(cloned.is_ok().then_some(path))
+    let got = git::fetch(ctx, url, want, &path);
+    Ok(got.ok().map(|got| (path, got.commit)))
 }
 
 static CATALOG_REF: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9_][A-Za-z0-9._+@/-]*$"));
@@ -232,72 +232,116 @@ pub fn is_local_url(url: &str) -> bool {
     u.starts_with('/') || u.starts_with("file://")
 }
 
-/// Where a marketplace entry's plugin lives, or why not. The entry is somebody
-/// else's: URL, ref and path are checked, and only a catalog that is itself on
-/// this machine (`allow_local`) may name a repository on this machine.
-pub fn resolve_plugin_dir(
-    ctx: &Ctx,
-    repo_root: &Path,
-    entry: &Value,
-    tmps: &mut Vec<TempDir>,
-    allow_local: bool,
-) -> Result<Result<PathBuf, String>, Thrown> {
+/// Where a marketplace entry says its plugin is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// A folder of the marketplace itself.
+    Inside(String),
+    Repository {
+        url: String,
+        reference: Option<String>,
+        /// The entry names one commit: that one and no other.
+        commit: Option<String>,
+        folder: Option<String>,
+    },
+}
+
+/// The entry is somebody else's: URL, ref, commit and path are checked, and
+/// only a catalog that is itself on this machine (`allow_local`) may name a
+/// repository on this machine.
+pub fn place_of(entry: &Value, allow_local: bool) -> Result<Place, String> {
     let name = crate::js_string(entry.get("name"));
     let unsupported = Err(format!(
         "plugin '{name}' uses an unsupported source type (supported: relative path, github, url, git-subdir)."
     ));
-    let leaves = Err(format!("plugin '{name}' points outside its repository."));
-    let inside = |base: &Path, sub: &str| {
-        let dir = njoin(base, &[sub]);
-        if safety::stays_inside(base, &dir) {
-            Ok(dir)
-        } else {
-            leaves.clone()
-        }
-    };
     let source = entry.get("source");
     if let Some(Value::String(path)) = source {
-        return Ok(if path.starts_with("./") {
-            inside(repo_root, path)
+        return if path.starts_with("./") {
+            Ok(Place::Inside(path.clone()))
         } else {
             Err(format!("plugin '{name}' has an unsupported string source."))
-        });
+        };
     }
     let Some(source) = source.filter(|s| s.is_object()) else {
-        return Ok(unsupported);
+        return unsupported;
     };
     let text = |k: &str| source.get(k).and_then(Value::as_str);
-    let branch = text("ref").filter(|r| !r.is_empty());
-    let refused = Ok(Err(format!(
+    let reference = text("ref").filter(|r| !r.is_empty());
+    let commit = text("sha").filter(|c| !c.is_empty());
+    let refused = Err(format!(
         "plugin '{name}' names a source that is not allowed."
-    )));
-    if branch.is_some_and(|r| !CATALOG_REF.is_match(r) || r.contains("..")) {
+    ));
+    if reference.is_some_and(|r| !CATALOG_REF.is_match(r) || r.contains(".."))
+        || commit.is_some_and(|c| !git::is_commit(c))
+    {
         return refused;
     }
     let allowed = |url: &str| parse_git_url(url).is_some() && (allow_local || !is_local_url(url));
-    let (url, sub) = match (text("source"), text("repo"), text("url"), text("path")) {
+    let (url, folder) = match (text("source"), text("repo"), text("url"), text("path")) {
         (Some("github"), Some(repo), _, _) => {
             if !OWNER_REPO.is_match(repo) {
                 return refused;
             }
             (format!("https://github.com/{repo}.git"), None)
         }
-        (Some("url"), _, Some(url), _) => {
-            if !allowed(url) {
-                return refused;
-            }
-            (url.to_string(), None)
+        (Some("url"), _, Some(url), _) if allowed(url) => (url.to_string(), None),
+        (Some("git-subdir"), _, Some(url), Some(path)) if allowed(url) => {
+            (url.to_string(), Some(path.to_string()))
         }
-        (Some("git-subdir"), _, Some(url), Some(path)) => {
-            if !allowed(url) {
-                return refused;
-            }
-            (url.to_string(), Some(path))
+        (Some("url"), _, Some(_), _) | (Some("git-subdir"), _, Some(_), Some(_)) => {
+            return refused;
         }
-        _ => return Ok(unsupported),
+        _ => return unsupported,
     };
-    Ok(match clone_into(ctx, &url, branch, tmps)? {
-        Some(dir) => sub.map_or_else(|| Ok(dir.clone()), |s| inside(&dir, s)),
+    Ok(Place::Repository {
+        url,
+        reference: reference.map(str::to_string),
+        commit: commit.map(str::to_string),
+        folder,
+    })
+}
+
+/// `sub` of `base`, reached by real folders only.
+pub fn folder_inside(base: &Path, sub: &str) -> Option<PathBuf> {
+    let dir = njoin(base, &[sub]);
+    safety::stays_inside(base, &dir).then_some(dir)
+}
+
+/// The folder of a marketplace entry's plugin, fetched if it is elsewhere,
+/// and the commit it then has; or why not.
+pub fn resolve_plugin_dir(
+    ctx: &Ctx,
+    repo_root: &Path,
+    entry: &Value,
+    tmps: &mut Vec<TempDir>,
+    allow_local: bool,
+) -> Result<Result<(PathBuf, Option<String>), String>, Thrown> {
+    let name = crate::js_string(entry.get("name"));
+    let leaves = || format!("plugin '{name}' points outside its repository.");
+    let (url, reference, commit, folder) = match place_of(entry, allow_local) {
+        Err(error) => return Ok(Err(error)),
+        Ok(Place::Inside(path)) => {
+            let dir = folder_inside(repo_root, &path);
+            return Ok(dir.map(|d| (d, None)).ok_or_else(leaves));
+        }
+        Ok(Place::Repository {
+            url,
+            reference,
+            commit,
+            folder,
+        }) => (url, reference, commit, folder),
+    };
+    let want = git::Want {
+        reference: reference.as_deref(),
+        commit: commit.as_deref(),
+        named: false,
+    };
+    Ok(match clone_into(ctx, &url, want, tmps)? {
+        Some((dir, commit)) => match folder {
+            Some(sub) => folder_inside(&dir, &sub).ok_or_else(leaves),
+            None => Ok(dir),
+        }
+        .map(|dir| (dir, Some(commit))),
         None => Err(format!("clone of plugin '{name}' failed.")),
     })
 }
@@ -322,9 +366,36 @@ pub fn scope_name(project: bool) -> &'static str {
 struct Origin<'a> {
     source: Source,
     root: &'a Path,
+    commit: String,
+}
+
+/// Nothing of the user's is replaced by an install: a new version comes as an
+/// update, which shows it first and keeps the one before.
+fn refuse_existing(taken: &[(&str, &Path)]) -> Result<(), Failure> {
+    let there: Vec<_> = taken.iter().filter(|(_, d)| is_there(d)).collect();
+    if there.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = there.iter().map(|(n, _)| format!("“{n}”")).collect();
+    let folders: Vec<String> = there.iter().map(|(_, d)| show(d)).collect();
+    let (names, folders) = (names.join(", "), folders.join(", "));
+    Err(Failure::Exists(if there.len() == 1 {
+        format!(
+            "Nothing was installed: {names} is already there. For a newer version, update it in the Skills pane. To install it anew, delete its folder first: {folders}"
+        )
+    } else {
+        format!(
+            "Nothing was installed: {names} are already there. For newer versions, update them in the Skills pane. To install them anew, delete their folders first: {folders}"
+        )
+    }))
+}
+
+fn is_there(dest: &Path) -> bool {
+    fs::symlink_metadata(dest).is_ok()
 }
 
 fn install(
+    ctx: &Ctx,
     candidates: &[&Found],
     target: &Path,
     project: bool,
@@ -332,20 +403,26 @@ fn install(
     origin: &Origin,
 ) -> Result<Vec<Value>, Failure> {
     let project_dir = work_dir.filter(|_| project);
+    // A swap that was cut off may have to bring its folder back first.
+    let _one = library::settled(ctx, project_dir).map_err(|no| Failure::Refused(no.message))?;
     // All or none: every name and folder is checked before the first copy.
-    let mut planned = Vec::new();
+    let mut planned: Vec<(&Found, PathBuf)> = Vec::new();
     for found in candidates {
         let name = Value::from(found.name.as_str());
         let dest = safety::destination(target, &[("skill name", &name)], project_dir)?;
         safety::check_package(&found.dir)?;
+        // Of two with one name the later one is installed.
+        planned.retain(|(_, d)| *d != dest);
         planned.push((*found, dest));
     }
+    let taken: Vec<_> = planned.iter().map(|(f, d)| (&*f.name, &**d)).collect();
+    refuse_existing(&taken)?;
     fs::create_dir_all(target)?;
     let now = js::now_iso();
     let mut installed = Vec::new();
     for (found, dest) in planned {
-        let previous = provenance::read_skill(&dest);
         safety::swap_in(target, &found.dir, &dest, |copy| {
+            refuse_existing(&[(&*found.name, &*dest)])?;
             let mut source = origin.source.clone();
             source.insert("skillName".into(), found.name.clone().into());
             let path = relative(origin.root, &found.dir);
@@ -353,10 +430,9 @@ fn install(
                 source.insert("sourcePath".into(), path.into());
             }
             let hash = provenance::hash_tree(copy).map_err(|_| Failure::Failed(None))?;
-            provenance::write_skill(
-                copy,
-                &provenance::build_record(source, hash, &now, previous.as_ref()),
-            );
+            let mut record = provenance::build_record(source, hash, &now, None);
+            record.commit = Some(origin.commit.clone());
+            provenance::write_skill(copy, &record);
             Ok(())
         })?
         .commit()?;
@@ -401,17 +477,19 @@ fn add_from(
 ) -> Result<Value, Thrown> {
     let refused = |error: String| Ok(json!({ "ok": false, "error": error }));
     let tmp = tmps[0].path().to_path_buf();
-    if let Err(message) = git::clone(
-        ctx,
-        &parsed.clone_url,
-        parsed.branch.as_deref(),
-        &show(&tmp),
-    ) {
-        return refused(format!(
-            "git clone failed: {}",
-            git::short_message(&message)
-        ));
-    }
+    let want = git::Want {
+        reference: parsed.branch.as_deref(),
+        ..git::Want::default()
+    };
+    let got = match git::fetch(ctx, &parsed.clone_url, want, &tmp) {
+        Ok(got) => got,
+        Err(message) => {
+            return refused(format!(
+                "git clone failed: {}",
+                git::short_message(&message)
+            ));
+        }
+    };
     let root = parsed
         .subpath
         .as_deref()
@@ -428,6 +506,9 @@ fn add_from(
     let wanted = |found: &&Found| only.is_none_or(|o| o.contains(&found.name.as_str()));
     let done = |result: Result<Vec<Value>, Failure>| match result {
         Ok(installed) => Ok(json!({ "ok": true, "installed": installed })),
+        Err(failure @ Failure::Exists(_)) => {
+            Ok(json!({ "ok": false, "error": failure.message(), "code": "exists" }))
+        }
         Err(failure) => refused(failure.message()),
     };
     let mut source = Source::new();
@@ -440,8 +521,9 @@ fn add_from(
         let Some(entry) = find_entry(&plugins, Some(plugin))? else {
             return refused(format!("plugin '{plugin}' is not in this marketplace."));
         };
-        let dir = match resolve_plugin_dir(ctx, &root, entry, tmps, is_local_url(input.url))? {
-            Ok(dir) => dir,
+        let local = is_local_url(input.url);
+        let (dir, commit) = match resolve_plugin_dir(ctx, &root, entry, tmps, local)? {
+            Ok(found) => found,
             Err(error) => return refused(error),
         };
         if !dir.exists() {
@@ -457,8 +539,13 @@ fn add_from(
         }
         let chosen: Vec<&Found> = found.iter().filter(wanted).collect();
         source.insert("plugin".into(), plugin.into());
-        let origin = Origin { source, root: &dir };
+        let origin = Origin {
+            source,
+            root: &dir,
+            commit: commit.unwrap_or(got.commit),
+        };
         return done(install(
+            ctx,
             &chosen,
             target,
             input.project,
@@ -485,8 +572,10 @@ fn add_from(
     let origin = Origin {
         source,
         root: &root,
+        commit: got.commit,
     };
     done(install(
+        ctx,
         &chosen,
         target,
         input.project,
@@ -528,210 +617,4 @@ pub fn list_refs(ctx: &Ctx, project: bool, work_dir: Option<&Path>) -> Vec<Insta
         .collect();
     out.sort_by(|a, b| js::locale_compare(&a.name, &b.name));
     out
-}
-
-pub struct Update<'a> {
-    pub name: &'a str,
-    pub project: bool,
-    pub work_dir: Option<&'a Path>,
-    pub url: Option<&'a str>,
-    pub check_only: bool,
-}
-
-/// `updateSkill`: one outcome row.
-pub fn update(ctx: &Ctx, input: &Update) -> Result<Value, Thrown> {
-    let scope = scope_name(input.project);
-    let name = input.name;
-    // What the original catches comes back as this row.
-    Ok(update_one(ctx, input).unwrap_or_else(|Thrown| {
-        let error = Failure::Failed(None).message();
-        json!({ "name": name, "scope": scope, "status": "error", "error": error })
-    }))
-}
-
-fn update_one(ctx: &Ctx, input: &Update) -> Result<Value, Thrown> {
-    let scope = scope_name(input.project);
-    let name = input.name;
-    let fail = |error: String| {
-        Ok(json!({ "name": name, "scope": scope, "status": "error", "error": error }))
-    };
-    let Some(target) = target_dir(ctx, input.project, input.work_dir) else {
-        return fail("project-local scope requires a workDir.".into());
-    };
-    let refs = list_refs(ctx, input.project, input.work_dir);
-    let want = sanitize_name(name);
-    let found = refs
-        .iter()
-        .find(|r| r.name == name)
-        .or_else(|| refs.iter().find(|r| sanitize_name(&r.name) == want))
-        .or_else(|| refs.iter().find(|r| basename(&r.dir) == want));
-    let Some(installed) = found else {
-        return fail(format!("'{name}' is not installed in {scope}."));
-    };
-    let recorded = installed.provenance.as_ref().map(|p| &p.source);
-    let explicit = input.url.map(js::trim).filter(|u| !u.is_empty());
-    let source: Option<Source> = match explicit {
-        Some(url) => {
-            let skill_name = recorded
-                .and_then(|s| field(s, "skillName"))
-                .unwrap_or(&installed.name);
-            let mut source = Source::new();
-            source.insert("url".into(), url.into());
-            source.insert("skillName".into(), skill_name.into());
-            Some(source)
-        }
-        None => recorded.cloned(),
-    };
-    let url = source
-        .as_ref()
-        .and_then(|s| field(s, "url"))
-        .filter(|u| !u.is_empty());
-    let (Some(source), Some(url)) = (&source, url) else {
-        return fail(
-            "no recorded source — supply the Git URL once to enable updates for this skill.".into(),
-        );
-    };
-    let mut tmps = Vec::new();
-    let Some(parsed) = parse_git_url(url) else {
-        return fail("Not a recognised Git URL.".into());
-    };
-    let branch = parsed.branch.as_deref();
-    let Some(tmp) = clone_into(ctx, &parsed.clone_url, branch, &mut tmps)? else {
-        return fail("git clone failed.".into());
-    };
-    let root = parsed
-        .subpath
-        .as_deref()
-        .map_or_else(|| tmp.clone(), |s| njoin(&tmp, &[s]));
-    if !safety::stays_inside(&tmp, &root) {
-        let subpath = parsed.subpath.as_deref().unwrap_or("undefined");
-        return fail(format!("path '{subpath}' points outside the repository."));
-    }
-    if !root.exists() {
-        let subpath = parsed.subpath.as_deref().unwrap_or("undefined");
-        return fail(format!("path '{subpath}' not found in the repository."));
-    }
-    let mut discovery_root = root.clone();
-    if let Some(plugin) = field(source, "plugin").filter(|p| !p.is_empty())
-        && let Some((_, plugins)) = read_marketplace(&root)
-    {
-        let Some(entry) = find_entry(&plugins, Some(plugin))? else {
-            return fail(format!(
-                "plugin '{plugin}' is no longer in that marketplace."
-            ));
-        };
-        match resolve_plugin_dir(ctx, &root, entry, &mut tmps, is_local_url(url))? {
-            Ok(dir) if dir.exists() => discovery_root = dir,
-            Ok(_) => return fail("could not resolve the plugin.".into()),
-            Err(error) => return fail(error),
-        }
-    }
-    let candidates = discover(&discovery_root);
-    if candidates.is_empty() {
-        return fail("no SKILL.md found at that source any more.".into());
-    }
-    let skill_name = field(source, "skillName");
-    let source_path = field(source, "sourcePath").filter(|p| !p.is_empty());
-    let wanted = skill_name.unwrap_or(&installed.name);
-    let by_path = source_path.and_then(|p| {
-        candidates
-            .iter()
-            .find(|c| relative(&discovery_root, &c.dir) == p)
-    });
-    let only_one = skill_name.is_none_or(str::is_empty) && source_path.is_none();
-    let picked = by_path
-        .or_else(|| candidates.iter().find(|c| c.name == wanted))
-        .or_else(|| {
-            let want = sanitize_name(wanted);
-            candidates.iter().find(|c| sanitize_name(&c.name) == want)
-        })
-        .or_else(|| {
-            candidates
-                .first()
-                .filter(|_| only_one && candidates.len() == 1)
-        });
-    let Some(picked) = picked else {
-        let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
-        return fail(format!(
-            "'{wanted}' is no longer in that repository (found: {}).",
-            names.join(", ")
-        ));
-    };
-    // Before hashing, which follows links.
-    if let Err(failure) = safety::check_package(&picked.dir) {
-        return fail(failure.message());
-    }
-    let hash = provenance::hash_tree(&picked.dir).map_err(|_| Thrown)?;
-    let known = installed
-        .provenance
-        .as_ref()
-        .map(|p| p.content_hash.as_str());
-    let outcome = |name: &str, status: &str| json!({ "name": name, "scope": scope, "status": status, "url": url });
-    if known.is_some_and(|k| !k.is_empty() && k == hash) {
-        return Ok(outcome(&installed.name, "up-to-date"));
-    }
-    if input.check_only {
-        return Ok(outcome(&installed.name, "update-available"));
-    }
-    let now = js::now_iso();
-    let replace = || -> Result<(), Failure> {
-        let wanted = Value::from(picked.name.as_str());
-        let project = input.work_dir.filter(|_| input.project);
-        let dest = safety::destination(&target, &[("skill name", &wanted)], project)?;
-        safety::swap_in(&target, &picked.dir, &dest, |copy| {
-            let mut next = source.clone();
-            next.insert("skillName".into(), picked.name.clone().into());
-            let path = relative(&discovery_root, &picked.dir);
-            if !path.is_empty() {
-                next.insert("sourcePath".into(), path.into());
-            }
-            let record = provenance::build_record(next, hash, &now, installed.provenance.as_ref());
-            provenance::write_skill(copy, &record);
-            Ok(())
-        })?
-        .commit()?;
-        if dest != installed.dir {
-            safety::remove_installed(&target, &installed.dir)?;
-        }
-        Ok(())
-    };
-    if let Err(failure) = replace() {
-        return fail(failure.message());
-    }
-    let mut row = outcome(&picked.name, "updated");
-    if let Some(map) = row.as_object_mut() {
-        map.insert("lastUpdated".into(), now.into());
-    }
-    Ok(row)
-}
-
-/// `updateAllSkills`.
-pub fn update_all(
-    ctx: &Ctx,
-    project: bool,
-    work_dir: Option<&Path>,
-    check_only: bool,
-) -> Result<Value, Thrown> {
-    if target_dir(ctx, project, work_dir).is_none() {
-        let error = "project-local scope requires a workDir.";
-        return Ok(json!({ "ok": false, "error": error, "results": [] }));
-    }
-    let mut results = Vec::new();
-    for installed in list_refs(ctx, project, work_dir) {
-        let source = installed.provenance.as_ref().map(|p| &p.source);
-        if !provenance::is_actionable(source) {
-            continue;
-        }
-        results.push(update(
-            ctx,
-            &Update {
-                name: &installed.name,
-                project,
-                work_dir,
-                url: None,
-                check_only,
-            },
-        )?);
-    }
-    Ok(json!({ "ok": true, "results": results }))
 }

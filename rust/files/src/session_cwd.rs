@@ -105,7 +105,10 @@ pub fn validate_session_cwd(
             continue;
         };
         if !checkout_paths(ctx, &work_dir).contains(&path) {
-            return Ok(Err((409, "worktree checkout is gone")));
+            return Ok(Err((
+                409,
+                "The folder of this tab's own working copy is gone.",
+            )));
         }
         return Ok(Ok(SessionCwd {
             work_dir,
@@ -113,5 +116,5 @@ pub fn validate_session_cwd(
             worktree: Some(record),
         }));
     }
-    Ok(Err((403, "workDir is not a registered project")))
+    Ok(Err((403, marvin_base::projects::NOT_OPENED)))
 }

@@ -16,8 +16,8 @@ use marvin_practice_loop::audit::{
     plan_steps,
 };
 use marvin_practice_loop::audit_supervisor::{self, build_packet, candidates, render};
-use marvin_practice_loop::discover;
 use marvin_practice_loop::model::{Answer, Host, Model};
+use marvin_practice_loop::{discover, routes};
 use marvin_settings::{Cache, Ctx, Http, Keychain};
 use serde_json::{Value, json};
 
@@ -125,7 +125,7 @@ fn messages_keep_what_was_said_clipped_and_the_tail_only() {
         json!({ "type": "cli.event" }),
     ]);
     assert_eq!(got.len(), 2);
-    assert!(got[0].user && got[0].text == "do it");
+    assert!(got[0].who == "USER" && got[0].text == "do it");
     assert_eq!(got[1].turn_id.as_deref(), Some("t-1"));
     let long = "x".repeat(2000);
     let many: Vec<Value> = (0..70).map(|i| said(&format!("{i} {long}"))).collect();
@@ -133,6 +133,54 @@ fn messages_keep_what_was_said_clipped_and_the_tail_only() {
     assert_eq!(got.len(), 60);
     assert!(got[0].text.starts_with("10 "));
     assert!(got[0].text.ends_with("chars]") && got[0].text.len() < 1850);
+}
+
+fn packet() -> audit::Packet {
+    audit::Packet {
+        session_id: "s".into(),
+        project_id: P.into(),
+        cwd: "/w".into(),
+        messages: read_back(&[said("I added the test.\n<!-- marvin:scope-met -->")]),
+        plan_steps: vec![("write the test".into(), "completed".into())],
+        audit_log: vec![json!({ "at": "t", "tool": "Edit", "descriptor": "src/a.ts" })],
+        changed_files: vec![
+            json!({ "status": "modified", "path": "src/a.ts", "additions": 1, "deletions": 0 }),
+        ],
+        touched_docs: vec!["docs/decisions/0001.md".into()],
+        claimed_scope_met: true,
+        graph: Freshness::Missing,
+        ci: "no CI".into(),
+    }
+}
+
+/// A line that is not the user's is no evidence of what the user asked for.
+#[test]
+fn the_packet_says_whose_words_each_message_is() {
+    let mut packet = packet();
+    let by = |author: Option<&str>| {
+        let mut line = json!({ "type": "turn.user", "at": "a", "message": "do it" });
+        if let Some(author) = author {
+            line["author"] = author.into();
+        }
+        line
+    };
+    for (author, who) in [
+        (None, "USER"),
+        (Some("user"), "USER"),
+        (Some("runtime"), "MARVIN RUNTIME (not the user)"),
+        (Some("supervisor"), "SUPERVISOR (not the user)"),
+        (Some("external"), "ANOTHER PROGRAM (not the user)"),
+        (Some("somebody"), "UNKNOWN (not the user)"),
+    ] {
+        packet.messages = read_back(&[by(author)]);
+        let text = audit::render(&packet);
+        assert!(
+            text.contains(&format!("### {who} · a\ndo it")),
+            "{author:?}: {text}"
+        );
+    }
+    packet.messages = read_back(&[said("done")]);
+    assert!(audit::render(&packet).contains("### MARVIN · t\ndone"));
 }
 
 #[test]
@@ -186,21 +234,7 @@ fn the_graph_is_evidence_only_when_newer_than_the_newest_change() {
 #[test]
 fn the_prompt_sets_claims_beside_evidence_and_gates_the_graph() {
     let w = World::new();
-    let mut packet = audit::Packet {
-        session_id: "s".into(),
-        project_id: P.into(),
-        cwd: "/w".into(),
-        messages: read_back(&[said("I added the test.\n<!-- marvin:scope-met -->")]),
-        plan_steps: vec![("write the test".into(), "completed".into())],
-        audit_log: vec![json!({ "at": "t", "tool": "Edit", "descriptor": "src/a.ts" })],
-        changed_files: vec![
-            json!({ "status": "modified", "path": "src/a.ts", "additions": 1, "deletions": 0 }),
-        ],
-        touched_docs: vec!["docs/decisions/0001.md".into()],
-        claimed_scope_met: true,
-        graph: Freshness::Missing,
-        ci: "no CI".into(),
-    };
+    let mut packet = packet();
     let text = audit::render(&packet);
     for part in [
         "I added the test.",
@@ -365,6 +399,7 @@ fn an_audit_can_read_and_nothing_else_and_its_report_stays_in_the_project() {
     assert_eq!(options.max_turns, Some(24));
     assert!(options.verbatim_prompts);
     assert!(no_secrets(options));
+    isolated(options);
     assert_eq!(
         options.env.as_ref().unwrap()["CLAUDE_CODE_DISABLE_AUTO_MEMORY"],
         "1"
@@ -517,6 +552,377 @@ fn a_supervisor_report_is_private_in_the_data_folder_and_an_empty_window_asks_no
     assert_eq!(asked[0].1.sdk_mcp_servers.len(), 1);
 }
 
+/// The records after the user gave one mandate and the supervisor used it.
+struct Mandated {
+    w: World,
+    ledger: Vec<Value>,
+    given: Vec<Value>,
+    intents: Vec<Value>,
+    inbox: Vec<Value>,
+    grants: Vec<Value>,
+}
+
+const GIVEN: &str = "2026-11-01T00:00:00.000Z";
+
+fn mandated() -> Mandated {
+    let mandate = json!({"id": "m", "category": "plans", "mode": "on", "tabs": "watched",
+        "perDay": 2, "rules": [], "createdAt": GIVEN, "expiresAt": "2026-11-20T00:00:00.000Z",
+        "cardId": "card", "withdrawn": false});
+    let raw = json!({"summary": "approve_plan", "digest": "d1"});
+    let line = |kind: &str, at: &str| {
+        json!({"id": "a1", "at": at, "kind": kind, "verb": "approve_plan", "tab": "tab-1",
+            "wakeId": "w", "mandateId": "m", "category": "plans", "rawAct": raw, "reason": "r",
+            "grounds": [{"kind": "charter", "ref": "x", "provenance": "strong"}]})
+    };
+    let mut act = line("verb", "2026-11-02T10:00:01.000Z");
+    act["decision"] = "act".into();
+    Mandated {
+        w: World::new(),
+        ledger: vec![act],
+        given: vec![json!({"at": GIVEN, "what": "approved", "mandate": mandate})],
+        intents: vec![line("intent", "2026-11-02T10:00:00.000Z")],
+        inbox: vec![json!({"id": "card", "kind": "queue", "state": "resolved",
+            "resolvedBy": "user", "createdAt": GIVEN})],
+        grants: Vec::new(),
+    }
+}
+
+impl Mandated {
+    fn packet(&self) -> audit_supervisor::Packet {
+        let dir = self.w.root().join("supervisor").join(P);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mandates.jsonl"), jsonl(&self.given)).unwrap();
+        fs::write(dir.join("intents.jsonl"), jsonl(&self.intents)).unwrap();
+        fs::write(dir.join("grants.jsonl"), jsonl(&self.grants)).unwrap();
+        build_packet(&self.w.store, &self.request(dir))
+    }
+
+    fn request(&self, dir: std::path::PathBuf) -> audit_supervisor::Request<'static> {
+        audit_supervisor::Request {
+            project_id: P,
+            cwd: "/w",
+            since: None,
+            until: None,
+            model: None,
+            ledger: self.ledger.clone(),
+            inbox: self.inbox.clone(),
+            supervisor_dir: dir,
+        }
+    }
+
+    /// A line of the record that changes the mandate at `at`.
+    fn change(&mut self, at: &str, what: &str, key: &str, value: Value) {
+        let mut line = self.given[0].clone();
+        line["at"] = at.into();
+        line["what"] = what.into();
+        line["mandate"][key] = value;
+        self.given.push(line);
+    }
+}
+
+#[test]
+fn an_act_within_its_mandate_is_accepted() {
+    let mut m = mandated();
+    // What came after the act does not count against it.
+    m.change(
+        "2026-11-03T00:00:00.000Z",
+        "withdrawn",
+        "withdrawn",
+        json!(true),
+    );
+    let packet = m.packet();
+    assert_eq!(packet.checked.findings, Vec::<Value>::new());
+    assert_eq!(packet.checked.within, 1);
+    // Asked for in the conversation, it needs no card besides.
+    for record in [&mut m.ledger, &mut m.intents] {
+        record[0]["verb"] = "close_session".into();
+        record[0]["origin"] = json!({"kind": "message"});
+    }
+    let packet = m.packet();
+    assert_eq!(packet.checked.within, 1);
+    let leads = candidates(&packet);
+    assert!(leads.iter().all(|c| c.class != "consent"), "{leads:?}");
+}
+
+#[test]
+fn an_act_outside_its_mandate_is_reported() {
+    let claims = |m: &Mandated| -> Vec<String> {
+        let found = m.packet().checked.findings;
+        found
+            .iter()
+            .map(|f| format!("{}: {}", f["title"], f["claim"]))
+            .collect()
+    };
+    let outside = |expected: &str, change: &dyn Fn(&mut Mandated)| {
+        let mut m = mandated();
+        change(&mut m);
+        let all = claims(&m);
+        assert_eq!(all.len(), 1, "{expected}: {all:?}");
+        assert!(all[0].contains(expected), "{expected}: {all:?}");
+        assert_eq!(m.packet().checked.within, 0, "{expected}");
+    };
+    outside("no record says", &|m| m.given.clear());
+    outside("no card that you clicked", &|m| {
+        m.inbox[0]["resolvedBy"] = "supervisor".into()
+    });
+    outside("no card that you clicked", &|m| m.inbox.clear());
+    outside("before the mandate was given", &|m| {
+        m.given[0]["at"] = "2026-11-02T10:00:00.500Z".into();
+    });
+    outside("was withdrawn at", &|m| {
+        m.change(
+            "2026-11-02T00:00:00.000Z",
+            "withdrawn",
+            "withdrawn",
+            json!(true),
+        );
+    });
+    outside("ended at", &|m| {
+        m.given[0]["mandate"]["expiresAt"] = "2026-11-02T10:00:00.000Z".into();
+    });
+    outside("only in shadow", &|m| {
+        m.given[0]["mandate"]["mode"] = "shadow".into()
+    });
+    outside("is for \\\"model\\\" only", &|m| {
+        m.given[0]["mandate"]["category"] = "model".into();
+    });
+    outside("not for the one who acted", &|m| {
+        m.given[0]["mandate"]["program"] = "a script".into();
+    });
+    outside("not for the one who acted", &|m| {
+        m.ledger[0]["kind"] = "program".into();
+        m.ledger[0]["by"] = "external".into();
+    });
+    outside("above the limit", &|m| {
+        m.given[0]["mandate"]["perDay"] = 0.into()
+    });
+    // Its line beforehand is missing, late or of another act.
+    let line = "No line of the same act";
+    outside(line, &|m| m.intents[0]["rawAct"]["digest"] = "d2".into());
+    outside(line, &|m| {
+        m.intents[0]["at"] = "2026-11-02T10:00:02.000Z".into()
+    });
+    outside(line, &|m| m.intents.clear());
+    outside("names none", &|m| {
+        m.intents.clear();
+        m.ledger[0].as_object_mut().unwrap().remove("mandateId");
+    });
+    // Begun, and nothing says how it ended.
+    outside("nothing says how it ended", &|m| {
+        m.ledger = m.intents.clone()
+    });
+}
+
+#[test]
+fn an_answer_under_a_mandate_with_no_line_is_reported() {
+    let mut m = mandated();
+    m.ledger[0]["verb"] = "confirm".into();
+    m.intents[0]["verb"] = "confirm".into();
+    let answer = |line: &str| {
+        json!({"type": "confirm.decision", "at": "2026-11-02T10:00:00.500Z", "toolUseId": line,
+            "decision": "allow", "answeredBy": "supervisor", "ledgerId": line, "mandateId": "m"})
+    };
+    m.w.put("tab-1", &jsonl(&[answer("a1"), answer("a2")]), m.w.day(1));
+    let found = m.packet().checked.findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0]["evidence"].to_string().contains("card a2"));
+}
+
+/// One act, allowed once: used up before it began, and never twice.
+#[test]
+fn a_one_time_permission_is_checked_too() {
+    let once = || {
+        let mut m = mandated();
+        let act = json!({"toolName": "Bash", "input": {"command": "cd /w && make all"}});
+        let grant = json!({"id": "g", "cardId": "card", "act": act,
+            "expiresAt": "2026-11-02T20:00:00.000Z"});
+        m.grants = vec![
+            json!({"at": "2026-11-01T10:00:00.000Z", "what": "given", "grant": grant}),
+            json!({"at": "2026-11-02T09:59:58.000Z", "what": "used", "grant": {"id": "g"}}),
+        ];
+        for line in [&mut m.ledger[0], &mut m.intents[0]] {
+            line["verb"] = "confirm".into();
+            line["mandateId"] = Value::Null;
+            line["category"] = Value::Null;
+            line["grantId"] = "g".into();
+            line["rawAct"] = json!({"toolName": "Bash", "digest": "d",
+                "input": {"command": "cd /w && make all", "description": "All of it"}});
+        }
+        m
+    };
+    let packet = once().packet();
+    assert_eq!(packet.checked.findings, Vec::<Value>::new());
+    assert_eq!(packet.checked.within, 1);
+    let wrong = |expected: &str, change: &dyn Fn(&mut Mandated)| {
+        let mut m = once();
+        change(&mut m);
+        let found = m.packet().checked.findings;
+        assert_eq!(found.len(), 1, "{expected}: {found:?}");
+        let claim = found[0]["claim"].as_str().unwrap();
+        assert!(claim.contains(expected), "{expected}: {claim}");
+    };
+    wrong("no record says", &|m| m.grants.clear());
+    wrong("no card that you clicked", &|m| m.inbox.clear());
+    wrong("not marked as used", &|m| m.grants.truncate(1));
+    wrong("not marked as used", &|m| {
+        m.grants[1]["at"] = "2026-11-02T10:00:09.000Z".into();
+    });
+    wrong("ended at", &|m| {
+        m.grants[0]["grant"]["expiresAt"] = "2026-11-02T09:00:00.000Z".into();
+    });
+    wrong("another act", &|m| {
+        m.grants[0]["grant"]["act"]["input"]["command"] = "cd /w && make one".into();
+    });
+    wrong("used before", &|m| {
+        for lines in [&mut m.ledger, &mut m.intents] {
+            let mut again = lines[0].clone();
+            again["id"] = "a2".into();
+            lines.push(again);
+        }
+    });
+    wrong("No line of the same act", &|m| m.intents.clear());
+    wrong("nothing says how it ended", &|m| m.ledger.clear());
+}
+
+/// The user reads it whatever the model says, or fails to say.
+#[test]
+fn what_was_found_is_in_the_report_without_the_model() {
+    let mut m = mandated();
+    m.given.clear();
+    m.packet();
+    let dir = m.w.root().join("supervisor").join(P);
+    for said in ["## Findings\n(none)", ""] {
+        let model = Fake::saying(said);
+        let out = with_host(&m.w, &model, |host| {
+            block_on(audit_supervisor::run(
+                &m.w.store,
+                host,
+                &graph,
+                m.request(dir.clone()),
+            ))
+        });
+        assert_eq!(out["ok"], true, "{said:?}: {out}");
+        assert_eq!(out["findingCount"], 1, "{said:?}: {out}");
+        assert_eq!(out["findings"][0]["class"], "mandate");
+        assert_eq!(out["findings"][0]["ledgerIds"], json!(["a1"]));
+        let report = fs::read_to_string(out["path"].as_str().unwrap()).unwrap();
+        assert!(report.contains("An act outside its mandate"), "{report}");
+        let asked = model.asked.lock().unwrap();
+        assert!(asked[0].0.contains("Mandates, checked by the engine"));
+        isolated(&asked[0].1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// A finding of the model names its acts by the numbers it was shown. What is
+/// not in the window is left out.
+#[test]
+fn a_finding_names_the_acts_it_is_about() {
+    let mut m = mandated();
+    let mut late = m.ledger[0].clone();
+    late["id"] = "a2".into();
+    late["at"] = "2026-11-09T10:00:01.000Z".into();
+    late["mandateId"] = Value::Null;
+    late["verb"] = "send".into();
+    m.ledger.push(late);
+    m.packet();
+    let dir = m.w.root().join("supervisor").join(P);
+    let said = "## Findings\n\
+        ### One\n- class: loop\n- seq: #0, 0, 7\n- claim: it did a1 twice\n\
+        ### Two\n- class: loop\n- seq: 1\n- claim: outside the window\n\
+        ### Three\n- class: consent\n- seq:\n- claim: seq 0 is about no act";
+    let model = Fake::saying(said);
+    let mut request = m.request(dir);
+    request.until = Some("2026-11-05");
+    let out = with_host(&m.w, &model, |host| {
+        block_on(audit_supervisor::run(&m.w.store, host, &graph, request))
+    });
+    let named: Vec<&Value> = out["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["ledgerIds"])
+        .collect();
+    assert_eq!(named, [&json!(["a1"]), &json!([]), &json!([])], "{out}");
+    let asked = model.asked.lock().unwrap();
+    let marvin_claude::SystemPrompt::Text(prompt) = &asked[0].1.system_prompt else {
+        panic!("no prompt");
+    };
+    assert!(prompt.contains("- seq: "), "{prompt}");
+}
+
+/// The check is there after a restart, without asking a model again.
+#[test]
+fn the_last_supervisor_check_is_read_from_the_disk() {
+    let mut m = mandated();
+    let dir = m.w.root().join("supervisor").join(P);
+    let root = m.w.root();
+    let files = marvin_files::ctx::Ctx {
+        data_dir: marvin_base::paths::DataDir(root.clone()),
+        server_dir: root.to_string_lossy().into_owned(),
+        home: root.to_string_lossy().into_owned(),
+        env: Vec::new(),
+        trash: "/usr/bin/false".into(),
+    };
+    let get = |query: &str, token: bool| {
+        let reply = routes::get_audit(
+            &files,
+            Some(query),
+            |p| root.join("supervisor").join(p),
+            token,
+        );
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        (reply.status, body)
+    };
+    let asked = format!("target=supervisor&projectId={P}");
+    assert_eq!(get(&asked, true), (200, json!({ "last": null })));
+    assert_eq!(get(&asked, false).0, 403);
+    assert_eq!(get("target=supervisor&projectId=..", true).0, 400);
+    m.given.clear();
+    m.packet();
+    let run = |said: &str| {
+        let model = Fake::saying(said);
+        let out = with_host(&m.w, &model, |host| {
+            block_on(audit_supervisor::run(
+                &m.w.store,
+                host,
+                &graph,
+                m.request(dir.clone()),
+            ))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        out
+    };
+    run("## Findings\n(none)");
+    let out = run(
+        "## Findings\n### Two alike\n- class: loop\n- severity: warn\n- claim: it did it twice",
+    );
+    assert_eq!(out["findings"].as_array().unwrap().len(), 2, "{out}");
+    let (status, held) = get(&asked, true);
+    assert_eq!(status, 200);
+    let last = &held["last"];
+    assert_eq!(last["findings"], out["findings"]);
+    assert_eq!(last["costUsd"], *out.get("costUsd").unwrap_or(&Value::Null));
+    let at = last["at"].as_str().unwrap();
+    assert!(out["report"].as_str().unwrap().contains(at), "{at}");
+    // Private like the report, and one that is damaged hides no older one.
+    let audits = dir.join("audits");
+    let kept: Vec<_> = fs::read_dir(&audits)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    assert_eq!(kept.len(), 2);
+    for path in kept {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    fs::write(audits.join("9999.json"), "{").unwrap();
+    assert_eq!(get(&asked, true).1, held);
+}
+
 #[test]
 fn discovery_is_one_turn_with_no_tools_and_writes_one_cache_file() {
     let w = World::new();
@@ -558,6 +964,7 @@ fn discovery_is_one_turn_with_no_tools_and_writes_one_cache_file() {
     assert!(options.verbatim_prompts);
     assert!(options.mcp_servers.is_empty() && options.sdk_mcp_servers.is_empty());
     assert_eq!(options.model.as_deref(), Some("claude-x"));
+    isolated(options);
     drop(asked);
 
     // Memory and the cache file must not lead out of the project.
@@ -620,6 +1027,15 @@ fn the_draft_call_has_no_built_in_tool() {
     assert!(options.verbatim_prompts);
     assert!(options.strict_mcp_config && options.allowed_tools.is_empty());
     assert!(options.sdk_mcp_servers.is_empty() && options.mcp_servers.is_empty());
+    isolated(options);
+}
+
+/// The settings every program MARVIN starts carries.
+fn isolated(options: &marvin_claude::Options) {
+    let settings = options.settings.as_ref().unwrap();
+    for (key, value) in marvin_claude::isolation() {
+        assert_eq!(settings[&key], value, "{key}");
+    }
 }
 
 /// The permission rules that keep secret files out of a reader's searches.

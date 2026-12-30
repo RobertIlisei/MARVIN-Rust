@@ -38,16 +38,46 @@ enum SupervisorCardSheet: Identifiable {
     var surface: SupervisorCardSurface = .pane
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var expanded: Bool { model.expandedCards.contains(item.id) }
-    private var fullAct: Bool { model.fullActShown.contains(item.id) || expanded }
+    private var expanded: Bool { model.expandedCards.contains(item.shownKey) }
+    private var fullAct: Bool { model.fullActShown.contains(item.shownKey) || expanded }
     private var groundsOpen: Bool { model.groundsShown.contains(item.id) }
     private var busy: Bool { model.inFlight.contains(item.id) }
     private var chips: SupervisorActChips { SupervisorActChips(actions: item.actions, expanded: expanded) }
+    private var parts: [SupervisorActPart] { item.rawAct.map { SupervisorCards.parts($0, tab: title) } ?? [] }
+    private var inWords: Bool { item.rawAct.map(SupervisorCards.isSaidInWords) ?? false }
+    private var said: ActText? {
+        item.rawAct.map(SupervisorAct.init).flatMap { $0.isCommand ? nil : ActText($0.words(tab: item.sessionId, title: title)) }
+    }
+    /// What is cut keeps consent back too, whatever the engine asks for.
+    private var isCut: Bool { said?.isCut == true || ActParts(item.unread).isCut || (!inWords && ActParts(parts).isCut) }
+    /// A question without its answer has nothing to agree to; it can still be answered.
+    private var chosen: [SupervisorInboxItem.Action] {
+        chips.chips.filter { !($0.id == "answer" && !SupervisorCards.showsEveryAnswer(item)) && !(untold && $0.role == "consent") }
+    }
+    private var visible: [SupervisorInboxItem.Action] { chosen.filter { !(isCut && !expanded && $0.role == "consent") } }
+    private var untold: Bool { SupervisorCards.hidesAct(item) }
+    private var showsReview: Bool { !untold && (chips.showReviewAct || visible.count < chosen.count) }
+    private func title(_ id: String) -> String? { SupervisorTabTitle.known(id: id, inbox: model.inbox) }
 
-    var body: some View {
+    /// A right, a plan and what a newer engine asks have a card of their own, wherever this one is mounted.
+    @ViewBuilder private var card: some View {
+        if item.isBroken {
+            SupervisorBrokenCard(model: model, item: item, enabled: enabled)
+        } else if SupervisorCards.isRight(item) {
+            SupervisorRightCard(model: model, item: item, enabled: enabled)
+        } else {
+            act
+        }
+    }
+
+    /// Another act is another card: nothing read or ticked on the old one counts for it.
+    var body: some View { card.id(item.shownKey) }
+
+    private var act: some View {
         VStack(alignment: .leading, spacing: 6) {
             whyLine
             rawAct
+            ExactUnread(parts: item.unread, isOpen: opened)
             if let note = SupervisorChat.sendNote(item) {
                 Text(note)
                     .font(MarvinFont.detail)
@@ -55,22 +85,15 @@ enum SupervisorCardSheet: Identifiable {
                     .fixedSize(horizontal: false, vertical: true)
             }
             recommendation
-            if !item.grounds.isEmpty { groundsDisclosure }
+            if !item.grounds.isEmpty { SupervisorGroundsDisclosure(model: model, item: item) }
             chipRow
             if let err = model.itemErrors[item.id] {
-                PaneNoticeStrip(notice: PaneNotice(kind: .error, headline: "Refused", detail: err),
+                PaneNoticeStrip(notice: err,
                                 onDismiss: { model.itemErrors[item.id] = nil })
                     .padding(.horizontal, -10)
             }
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
-                .fill(MarvinTheme.elevated)
-                .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
-                    .stroke(MarvinTheme.border, lineWidth: 1))
-        )
+        .supervisorCard()
         .opacity(enabled ? 1 : 0.55)
         .disabled(!enabled || busy)
         .transition(reduceMotion ? .identity : .opacity)
@@ -78,10 +101,10 @@ enum SupervisorCardSheet: Identifiable {
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(accessibilityValue)
         .accessibilityActions {
-            ForEach(chips.chips) { a in
+            ForEach(visible) { a in
                 Button(a.label) { perform(a) }
             }
-            if chips.showReviewAct { Button("Show Full Act") { reviewAct() } }
+            if showsReview { Button("Show Exact Act") { reviewAct() } }
             if !item.grounds.isEmpty { Button("Show Grounds") { model.groundsShown.insert(item.id) } }
             if let sid = item.sessionId { Button("Open Tab") { model.showTab(sid) } }
             if item.question != nil { Button("Answer Differently") { present(.answer(item)) } }
@@ -95,22 +118,16 @@ enum SupervisorCardSheet: Identifiable {
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(item.escalatedBecause.code == "human-only" ? MarvinTheme.textPrimary : MarvinTheme.warning)
                 .accessibilityHidden(true)
-            Text(item.escalatedBecause.label)
+            Text(SupervisorCards.plain(item.escalatedBecause.label, tab: title))
                 .font(MarvinFont.detail.weight(.medium))
                 .foregroundStyle(MarvinTheme.textPrimary)
-                .lineLimit(2)
-            if let h = item.heuristic {
-                Text("heuristic: \(h.matched)")
-                    .font(MarvinFont.codeSmall)
-                    .foregroundStyle(MarvinTheme.textMuted)
-                    .lineLimit(1)
-            }
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if !enabled {
-                Text("reconnecting…")
+                Text("Reconnecting…")
                     .font(MarvinFont.detail)
                     .foregroundStyle(MarvinTheme.textMuted)
-                    .lineLimit(1)
+                    .fixedSize()
             }
         }
     }
@@ -118,98 +135,85 @@ enum SupervisorCardSheet: Identifiable {
     // 2. The raw act — it leads the card.
     @ViewBuilder
     private var rawAct: some View {
-        if let qs = item.question?.questions, let q = qs.first {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(q.question)
-                    .font(MarvinFont.detail.weight(.semibold))
-                    .foregroundStyle(MarvinTheme.textPrimary)
-                    .lineLimit(fullAct ? nil : 3)
-                    .fixedSize(horizontal: false, vertical: true)
-                if qs.count > 1 {
-                    Text("\(qs.count) questions").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
-                } else if let rec = recommendedOption(q) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(rec.label).font(MarvinFont.detail.weight(.medium)).foregroundStyle(MarvinTheme.textPrimary)
-                        if let d = rec.description, !d.isEmpty {
-                            Text(d).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted).lineLimit(2)
-                        }
-                    }
-                    .padding(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).stroke(MarvinTheme.border, lineWidth: 1))
-                    if q.options.count > 1 {
-                        Text("+\(q.options.count - 1) other option\(q.options.count == 2 ? "" : "s")")
-                            .font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
-                    }
-                }
+        if !answers.isEmpty {
+            VStack(alignment: .leading, spacing: MarvinSpace.m) {
+                ForEach(Array(answers.enumerated()), id: \.offset) { _, a in question(a) }
             }
         } else if let act = item.rawAct {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(act.toolName)
-                        .font(MarvinFont.codeSmall)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        // Neutral: a warning hue on every act said nothing (a reversible merge wore it too);
-                        // "leaves this Mac" / "destroys work" carry the warning beside it.
-                        .background(RoundedRectangle(cornerRadius: MarvinTheme.Radius.badge).fill(MarvinTheme.border))
-                        .fixedSize()
-                    if act.outward || act.destructive {
-                        // The glyph carries the hue; the words stay legible (orange text is ~2:1 on light chrome).
-                        Label {
-                            Text(act.destructive ? "destroys work" : "leaves this Mac").foregroundStyle(MarvinTheme.textPrimary)
-                        } icon: {
-                            Image(systemName: act.destructive ? "trash" : "arrow.up.forward.app").foregroundStyle(MarvinTheme.warning)
-                        }
-                        .font(MarvinFont.detail)
-                        .lineLimit(1)
+                if act.outward || act.destructive {
+                    // The glyph carries the hue; the words stay legible (orange text is ~2:1 on light chrome).
+                    Label {
+                        Text(act.destructive ? "Destroys work" : "Leaves this Mac").foregroundStyle(MarvinTheme.textPrimary)
+                    } icon: {
+                        Image(systemName: act.destructive ? "trash" : "arrow.up.forward.app").foregroundStyle(MarvinTheme.warning)
                     }
-                    Spacer(minLength: 0)
-                }
-                Text(act.summary)
                     .font(MarvinFont.detail)
-                    .foregroundStyle(MarvinTheme.textPrimary)
-                    .lineLimit(fullAct ? nil : 3)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let p = item.preview { previewLine(p) }
-                if let paths = act.paths, !paths.isEmpty {
-                    Text(paths.joined(separator: "\n"))
-                        .font(MarvinFont.codeSmall)
-                        .foregroundStyle(MarvinTheme.textMuted)
-                        .lineLimit(fullAct ? nil : 2)
-                        .truncationMode(.middle)
+                    .fixedSize()
                 }
-                if fullAct {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(act.input?.prettyText ?? act.summary)
-                            .font(MarvinFont.codeSmall)
-                            .foregroundStyle(MarvinTheme.textMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let d = act.digest {
-                            Text("digest \(d)")
-                                .font(MarvinFont.codeSmall)
-                                .foregroundStyle(MarvinTheme.textMuted)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    .padding(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).fill(MarvinTheme.background))
+                if let said { ExactText(text: said, isCode: false, isWhole: fullAct) }
+                if let p = item.preview { previewLine(p) }
+                if fullAct || !inWords {
+                    ExactAct(parts: parts, isOpen: opened)
                 } else {
-                    Button("Show Full Act") { model.fullActShown.insert(item.id) }
+                    Button("Show Exact Act") { reviewAct() }
                         .buttonStyle(.link)
                         .font(MarvinFont.detail)
+                }
+                if untold {
+                    SupervisorNote("The rest of it was not sent, so you cannot say yes here.\(item.sessionId == nil ? "" : " Answer it in the tab.")")
+                } else if showsReview, !isCut, let more = SupervisorCards.leftOut(act) {
+                    SupervisorNote(more)
                 }
             }
         } else if let pc = item.postureChange {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(pc.widenedDimensions, id: \.self) { dim in
-                    Label("\(dim): \(value(pc.from?[dim])) → \(value(pc.to?[dim]))", systemImage: "arrow.up.right")
-                        .font(MarvinFont.codeSmall)
+                    Label("\(SupervisorCards.setting(dim)): \(SupervisorCards.value(dim, pc.from?[dim])) → \(SupervisorCards.value(dim, pc.to?[dim]))",
+                          systemImage: "arrow.up.right")
+                        .font(MarvinFont.detail)
                         .foregroundStyle(MarvinTheme.textPrimary)
                 }
+            }
+        }
+    }
+
+    private var answers: [SupervisorCards.Answer] { SupervisorCards.answers(item) }
+
+    /// The question, and in a frame what the click answers to it.
+    private func question(_ a: SupervisorCards.Answer) -> some View {
+        VStack(alignment: .leading, spacing: MarvinSpace.xs) {
+            Text(ActText.visible(a.question))
+                .font(MarvinFont.detail.weight(.semibold))
+                .foregroundStyle(MarvinTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !a.chosen.isEmpty || a.other != nil {
+                VStack(alignment: .leading, spacing: MarvinSpace.xs) {
+                    ForEach(Array(a.chosen.enumerated()), id: \.offset) { _, o in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(ActText.visible(o.label)).font(MarvinFont.detail.weight(.medium)).foregroundStyle(MarvinTheme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let d = o.description, !d.isEmpty { SupervisorNote(d) }
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Recommended: \(o.label). \(o.description ?? "")")
+                    }
+                    if let other = a.other {
+                        VStack(alignment: .leading, spacing: 1) {
+                            SupervisorNote(a.chosen.isEmpty ? "In its own words" : "And in its own words")
+                            ExactText(text: ActText(other), isCode: false)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).stroke(MarvinTheme.border, lineWidth: 1))
+            }
+            if a.chosen.isEmpty, a.other == nil {
+                SupervisorNote("\(a.others) option\(a.others == 1 ? "" : "s"); none is recommended.")
+            } else if a.others > 0 {
+                SupervisorNote("\(a.others) other option\(a.others == 1 ? "" : "s")")
             }
         }
     }
@@ -222,10 +226,13 @@ enum SupervisorCardSheet: Identifiable {
         case "conflict": text = "conflicts in " + p.conflictFiles.joined(separator: ", ")
         default: text = "preview unavailable"
         }
-        return Label(text, systemImage: p.verdict == "conflict" ? "exclamationmark.triangle.fill" : "arrow.triangle.merge")
-            .font(MarvinFont.codeSmall)
-            .foregroundStyle(p.verdict == "conflict" ? MarvinTheme.warning : MarvinTheme.textMuted)
-            .lineLimit(2)
+        return VStack(alignment: .leading, spacing: MarvinSpace.xs) {
+            Label(ActText.visible(text), systemImage: p.verdict == "conflict" ? "exclamationmark.triangle.fill" : "arrow.triangle.merge")
+                .font(MarvinFont.codeSmall)
+                .foregroundStyle(p.verdict == "conflict" ? MarvinTheme.warning : MarvinTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note = p.mergeNote { SupervisorNote(ActText.visible(note)) }
+        }
     }
 
     // 3. The recommendation — subordinate to the act.
@@ -241,14 +248,13 @@ enum SupervisorCardSheet: Identifiable {
                     (Text("Supervisor recommends ") + Text(verb(r.actionId)).fontWeight(.semibold))
                         .font(MarvinFont.detail)
                         .foregroundStyle(MarvinTheme.textMuted)
-                        .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !r.text.isEmpty {
-                    Text(r.text)
+                let advice = SupervisorCards.advice(item)
+                if !advice.isEmpty {
+                    Text(ActText.visible(advice))
                         .font(MarvinFont.detail)
                         .foregroundStyle(MarvinTheme.textMuted)
-                        .lineLimit(expanded ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.leading, 14)
                 }
@@ -256,37 +262,17 @@ enum SupervisorCardSheet: Identifiable {
         }
     }
 
-    // 4. Grounds — one disclosure away.
-    private var groundsDisclosure: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Button {
-                if groundsOpen { model.groundsShown.remove(item.id) } else { model.groundsShown.insert(item.id) }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: groundsOpen ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                    Text("Grounds · \(item.grounds.count) (\(item.strongGroundCount) strong)").font(MarvinFont.detail)
-                }
-                .foregroundStyle(MarvinTheme.textMuted)
-                .frame(minHeight: MarvinIcon.hitMinimum)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Grounds, \(item.grounds.count), \(item.strongGroundCount) strong")
-            if groundsOpen { SupervisorGroundsList(grounds: item.grounds).padding(.leading, 10) }
-        }
-    }
-
-    // 5. Act chips, on their own line, at every width. They wrap rather than widen the
+    // 4. Act chips, on their own line, at every width. They wrap rather than widen the
     // card: in the Supervisor tab's 170 pt column at 260, one row pushed it off the edge.
     private var chipRow: some View {
         WrapLayout(spacing: 6, lineSpacing: 4) {
-            ForEach(chips.chips) { a in
-                Button(a.label) { perform(a) }
+            ForEach(visible) { a in
+                ConsentButton(a.label, for: item.shownKey) { perform(a) }
                     .rowChip(a.id == chips.primaryId ? .primary : .neutral)
                     .help(help(a))
             }
-            if chips.showReviewAct {
-                Button("Review act…") { reviewAct() }
+            if showsReview {
+                Button("Review Act…") { reviewAct() }
                     .rowChip(.neutral)
                     .help("Shows the whole act first. Its consent chip appears once you have seen it.")
             }
@@ -307,7 +293,7 @@ enum SupervisorCardSheet: Identifiable {
             if let act = item.rawAct {
                 Button("Copy Act") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(act.input?.prettyText ?? act.summary, forType: .string)
+                    NSPasteboard.general.setString(SupervisorAct(act).full, forType: .string)
                 }
             }
             ForEach(chips.menu) { a in
@@ -325,9 +311,15 @@ enum SupervisorCardSheet: Identifiable {
         .accessibilityLabel("More for this escalation")
     }
 
+    private var opened: Binding<Bool> {
+        Binding(get: { fullAct }, set: {
+            if $0 { reviewAct() } else { model.fullActShown.remove(item.shownKey); model.expandedCards.remove(item.shownKey) }
+        })
+    }
+
     private func reviewAct() {
-        model.expandedCards.insert(item.id)
-        model.fullActShown.insert(item.id)
+        model.expandedCards.insert(item.shownKey)
+        model.fullActShown.insert(item.shownKey)
     }
 
     private func perform(_ a: SupervisorInboxItem.Action) {
@@ -362,23 +354,9 @@ enum SupervisorCardSheet: Identifiable {
         }
     }
 
-    private func recommendedOption(_ q: SupervisorInboxItem.Question) -> SupervisorInboxItem.Question.Option? {
-        let a = item.actions.first { $0.recommended && $0.id == "answer" }
-        let label = a?.label.replacingOccurrences(of: "Answer: ", with: "")
-        return q.options.first { $0.label == label } ?? q.options.first
-    }
-
-    private func value(_ v: SupervisorJSON?) -> String {
-        switch v {
-        case .string(let s): return s
-        case .some(let x): return x.prettyText
-        case nil: return "?"
-        }
-    }
-
     private var accessibilityLabel: String {
         let tab = item.tabTitle.map { "\($0) tab" } ?? "supervisor"
-        let act = item.question?.questions.first?.question ?? item.rawAct?.summary ?? item.newTab?.firstMessage ?? ""
+        let act = item.question?.questions.first?.question ?? item.rawAct.map { SupervisorAct($0).words(tab: item.sessionId, title: title) } ?? item.newTab?.firstMessage ?? ""
         return "Escalation, \(tab): \(item.escalatedBecause.label). \(act)"
     }
 
@@ -433,9 +411,10 @@ enum SupervisorCardSheet: Identifiable {
 
     private var subtitle: String {
         switch item.kind {
-        case "new-tab": return "Open a new tab"
-        case "guardrail": return item.escalatedBecause.label
-        default: return item.escalatedBecause.label
+        case "new-tab": return SupervisorDates.moment(item.createdAt)
+        // A broken card and the plain one have a title of their own.
+        case "guardrail" where !item.isBroken, "queue" where !item.isBroken && !SupervisorCards.isRight(item): return item.escalatedBecause.label
+        default: return SupervisorDates.moment(item.createdAt)
         }
     }
 }
@@ -448,13 +427,18 @@ enum SupervisorCardSheet: Identifiable {
     let enabled: Bool
     var surface: SupervisorCardSurface = .pane
 
-    var body: some View {
-        if item.kind == "new-tab", let nt = item.newTab {
+    /// Another act is another card: nothing read or ticked on the old one counts for it.
+    var body: some View { card.id(item.shownKey) }
+
+    @ViewBuilder private var card: some View {
+        if item.isBroken {
+            SupervisorBrokenCard(model: model, item: item, enabled: enabled)
+        } else if item.kind == "new-tab", let nt = item.newTab {
             SupervisorNewTabCard(model: model, item: item, newTab: nt, enabled: enabled, surface: surface)
         } else if item.kind == "guardrail" {
             SupervisorGuardrailStrip(model: model, item: item, enabled: enabled, surface: surface)
-        } else if item.kind == "queue", let card = item.queue, card.kind == "merge", let proposal = card.proposal {
-            SupervisorMergeCardView(model: model, item: item, proposal: proposal, replaces: card.replaces, enabled: enabled)
+        } else if item.kind == "queue", let card = item.queue, card.kind == "merge", card.proposal != nil {
+            SupervisorMergeCardView(model: model, item: item, card: card, enabled: enabled)
         } else if item.kind == "queue", let card = item.queue, ["entries", "guard", "hold"].contains(card.kind) {
             // An unknown card kind from a newer sidecar falls through to the plain escalation below.
             SupervisorQueueCardView(model: model, item: item, card: card, enabled: enabled)
@@ -500,7 +484,7 @@ enum SupervisorCardSheet: Identifiable {
                 }
             )
             .padding(.horizontal, -10)
-            Button(title) {
+            ConsentButton(title, for: item.shownKey) {
                 if verb == "raise-cap" {
                     if surface == .chat { model.chatSheet = .raiseCap(item) } else { model.raiseCapItem = item }
                     return
@@ -508,141 +492,69 @@ enum SupervisorCardSheet: Identifiable {
                 if let a = item.actions.first(where: { $0.role == "consent" }) ?? item.actions.first {
                     Task { await model.act(item, actionId: a.id) }
                 } else {
-                    model.openWorkspace(segment: .log)
+                    model.openWorkspace(page: .log)
                 }
             }
             .rowChip(.primary)
+            SupervisorItemRefusal(model: model, item: item)
         }
         .disabled(!enabled)
     }
 }
 
-/// The new-tab proposal (ADR-0127 §4 item 7): the brief, the tree and the
-/// posture are the act being consented to, so they lead.
+/// Something the user should know before a yes that nobody could find out.
+@MainActor struct SupervisorUnknownNote: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Label {
+            Text(ActText.visible(text)).foregroundStyle(MarvinTheme.textPrimary).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "questionmark.circle").foregroundStyle(MarvinTheme.warning).accessibilityHidden(true)
+        }
+        .font(MarvinFont.detail)
+    }
+}
+
+/// The new-tab proposal (ADR-0127 §4 item 7), also of an investigation and of the
+/// backlog: the first message, the tree and the settings are the act, so they lead.
 @MainActor struct SupervisorNewTabCard: View {
     let model: SupervisorModel
     let item: SupervisorInboxItem
     let newTab: SupervisorInboxItem.NewTab
     let enabled: Bool
     var surface: SupervisorCardSurface = .pane
-    @State private var showAll = false
+
+    private var isOpen: Bool { model.expandedCards.contains(item.shownKey) }
+    private var message: [SupervisorActPart] { [SupervisorActPart("Its first message", newTab.firstMessage)] }
+    private var isCut: Bool { ActParts(message).isCut || ActParts(item.unread).isCut }
+    private var opened: Binding<Bool> {
+        Binding(get: { isOpen }, set: { if $0 { model.expandedCards.insert(item.shownKey) } else { model.expandedCards.remove(item.shownKey) } })
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .top, spacing: 6) {
-                DashedRule()
-                    .frame(width: 1)
-                    .accessibilityHidden(true)
-                Text(newTab.firstMessage)
-                    .font(MarvinFont.detail)
-                    .foregroundStyle(MarvinTheme.textPrimary)
-                    .lineLimit(showAll ? nil : 4)
+        VStack(alignment: .leading, spacing: MarvinSpace.m) {
+            SupervisorCardHead(symbol: SupervisorInboxItem.glyph(forKind: item.kind), title: SupervisorCards.title(item),
+                               line: SupervisorCards.askedForTab(newTab) ?? item.escalatedBecause.label + ".", enabled: enabled)
+            if let title = newTab.title {
+                Text(ActText.visible(title)).font(MarvinFont.label.weight(.medium)).foregroundStyle(MarvinTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if !showAll, newTab.firstMessage.count > 160 {
-                Button("Show All") { showAll = true }.buttonStyle(.link).font(MarvinFont.detail)
-            }
-            Text(treeLine)
-                .font(MarvinFont.codeSmall)
-                .foregroundStyle(MarvinTheme.textMuted)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            postureLine
-            if let r = newTab.requestedBy {
-                Text("Asked for by: " + (r.kind == "user-message" ? "your message" : r.kind) + (r.at.flatMap(clock).map { ", \($0)" } ?? ""))
-                    .font(MarvinFont.detail)
-                    .foregroundStyle(MarvinTheme.textMuted)
-            }
-            let chips = SupervisorActChips(actions: item.actions, expanded: true)
-            HStack(spacing: 6) {
-                ForEach(chips.chips) { a in
-                    Button(a.label) {
-                        if a.id == "edit" {
-                            if surface == .chat { model.chatSheet = .newTabEdit(item) } else { model.newTabEditItem = item }
-                        } else { Task { await model.act(item, actionId: a.id) } }
-                    }
-                    .rowChip(a.id == chips.primaryId ? .primary : .neutral)
-                }
-                if model.inFlight.contains(item.id) { ProgressView().controlSize(.mini) }
-                Menu {
-                    ForEach(chips.menu) { a in Button(a.label) { Task { await model.act(item, actionId: a.id) } } }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .frame(width: MarvinIcon.hitMinimum, height: MarvinIcon.hitMinimum)
-                        .contentShape(Rectangle())
-                }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .accessibilityLabel("More for this proposal")
-                Spacer(minLength: 0)
-            }
-            if let err = model.itemErrors[item.id] {
-                PaneNoticeStrip(notice: PaneNotice(kind: .error, headline: "Refused", detail: err),
-                                onDismiss: { model.itemErrors[item.id] = nil })
-                    .padding(.horizontal, -10)
-            }
+            if let why = item.recommendation?.text, !why.isEmpty { SupervisorNote(SupervisorCards.plain(why.replacingOccurrences(of: "`", with: ""))) }
+            ExactAct(parts: message, isOpen: opened, label: "Its first message")
+            SupervisorFactList(facts: SupervisorCards.facts(newTab))
+            if let unknown = SupervisorCards.notCompared(newTab) { SupervisorUnknownNote(unknown) }
+            ExactUnread(parts: item.unread, isOpen: opened)
+            if !item.grounds.isEmpty { SupervisorGroundsDisclosure(model: model, item: item) }
+            SupervisorConsentChips(model: model, item: item, locked: isCut && !isOpen,
+                                   review: { model.expandedCards.insert(item.shownKey) },
+                                   edit: { if surface == .chat { model.chatSheet = .newTabEdit(item) } else { model.newTabEditItem = item } }) {}
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
-                .fill(MarvinTheme.elevated)
-                .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous)
-                    .stroke(MarvinTheme.border, lineWidth: 1))
-        )
+        .supervisorCard()
         .disabled(!enabled || model.inFlight.contains(item.id))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Proposal from the supervisor: open a new tab. First message: \(newTab.firstMessage)")
-    }
-
-    private var treeLine: String {
-        let base = newTab.tree?.baseRef ?? "the current branch"
-        let sha = newTab.tree?.baseSha.map { " @ \($0.prefix(7))" } ?? ""
-        return "Tree: fresh worktree from \(base)\(sha)"
-    }
-
-    private var postureLine: some View {
-        let p = newTab.posture
-        let wider = Set(newTab.wider ?? [])
-        let segments: [(String, String)] = [
-            ("permissionStrategy", p?.strategy ?? "?"), ("mode", (p?.mode ?? "?").capitalized),
-            ("model", p?.modelLabel ?? p?.model ?? "default"), ("thinkingMode", p?.effort ?? "?"),
-        ]
-        return WrapLayout(spacing: 3, lineSpacing: 2) {
-            Text("Posture:").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
-            ForEach(Array(segments.enumerated()), id: \.element.0) { i, seg in
-                HStack(spacing: 2) {
-                    if i > 0 { Text("·").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted) }
-                    if wider.contains(seg.0) {
-                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold)).foregroundStyle(MarvinTheme.warning)
-                    }
-                    Text(seg.1).font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textPrimary)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(wider.contains(seg.0) ? "\(seg.1), wider than the requesting tab" : seg.1)
-            }
-        }
-    }
-
-    private func clock(_ iso: String) -> String? {
-        guard let d = SessionLedger.parseISO(iso) else { return nil }
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: d)
-    }
-}
-
-/// A 1 pt dashed leading rule — the quoted-brief marker.
-@MainActor struct DashedRule: View {
-    var body: some View {
-        Rectangle()
-            .fill(Color.clear)
-            .overlay(
-                Path { p in p.move(to: .zero); p.addLine(to: CGPoint(x: 0, y: 400)) }
-                    .stroke(MarvinTheme.textMuted.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-            )
-            .clipped()
+        .accessibilityLabel("\(SupervisorCards.title(item)) First message: \(newTab.firstMessage)")
     }
 }
 
@@ -656,17 +568,15 @@ enum SupervisorCardSheet: Identifiable {
     private var revealed: Bool { revealedOnServer || model.revealed.contains(proposal.ledgerId) }
 
     var body: some View {
+        let said = SupervisorCards.proposal(proposal)
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Image(systemName: SupervisorMark.symbol)
                     .font(.system(size: 9.5))
                     .foregroundStyle(MarvinTheme.textMuted)
                     .accessibilityHidden(true)
-                if revealed, let a = proposal.answer {
-                    Text("Supervisor would answer ") .font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
-                        + Text(a.joined(separator: ", ")).font(MarvinFont.detail.weight(.semibold)).foregroundStyle(MarvinTheme.textMuted)
-                } else if revealed {
-                    Text("Supervisor would \(proposal.actionId)").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
+                if revealed {
+                    SupervisorNote(said.line)
                 } else {
                     Text("Supervisor proposed an answer").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
                     Text("·").foregroundStyle(MarvinTheme.textMuted)
@@ -676,6 +586,16 @@ enum SupervisorCardSheet: Identifiable {
                         .help("Blind until you look: revealing is recorded, so agreement can be read with and without it.")
                 }
                 Spacer(minLength: 0)
+            }
+            if revealed {
+                ForEach(Array(said.own.enumerated()), id: \.offset) { _, part in
+                    VStack(alignment: .leading, spacing: 1) {
+                        SupervisorNote(part.title)
+                        ExactText(text: ActText(part.text), isCode: false, isWhole: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .padding(.leading, 14)
+                }
             }
             if revealed, !proposal.grounds.isEmpty {
                 SupervisorGroundsList(grounds: proposal.grounds).padding(.leading, 14)
@@ -752,6 +672,7 @@ enum SupervisorCardSheet: Identifiable {
     private let loadsCatalog: Bool
     @State private var size: CGSize
     @State private var sending = false
+    @State private var unreadIsOpen = false
     // Remembered like the chat composer's height (`marvin.chat.editorHeight`).
     @AppStorage("marvin.supervisor.newTabEdit.width") private var savedWidth: Double = 0
     @AppStorage("marvin.supervisor.newTabEdit.height") private var savedHeight: Double = 0
@@ -787,13 +708,20 @@ enum SupervisorCardSheet: Identifiable {
                 .accessibilityLabel("First message")
                 .accessibilityHint("Return inserts a new line")
                 .layoutPriority(1)
+            if let note = ActText(chosen.firstMessage).fieldNote { ExactNote(note) }
             fields
+            if !wider.isEmpty {
+                SupervisorNote("Wider than your latest tab, as proposed:")
+                SupervisorFactList(facts: wider)
+            }
+            if let unknown = item.newTab.flatMap(SupervisorCards.notCompared) { SupervisorUnknownNote(unknown) }
+            ExactUnread(parts: item.unread, isOpen: $unreadIsOpen)
             MarvinSheetFooter {
                 Button("Cancel", action: onClose)
                     .keyboardShortcut(.cancelAction)
                     .accessibilityLabel("Cancel, keep the card as proposed")
                 // No default action: Return never consents (ADR-0128).
-                Button("Open With These Changes") {
+                ConsentButton("Open With These Changes", for: item.shownKey) {
                     sending = true
                     Task {
                         await model.act(item, actionId: "edit", edits: Edit.edits(proposed: proposed, chosen: chosen))
@@ -801,7 +729,7 @@ enum SupervisorCardSheet: Identifiable {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(sending || SupervisorChat.sendable(chosen.firstMessage) == nil)
+                .disabled(sending || SupervisorChat.sendable(chosen.firstMessage) == nil || (!unreadIsOpen && ActParts(item.unread).isCut))
                 .accessibilityLabel("Open the tab with these changes")
             }
         }
@@ -814,6 +742,8 @@ enum SupervisorCardSheet: Identifiable {
         }
         .task { if loadsCatalog { await loadCatalog() } }
     }
+
+    private var wider: [SupervisorFact] { item.newTab.map { SupervisorCards.facts($0).filter(\.widens) } ?? [] }
 
     private var briefHeader: some View {
         let edited = chosen.firstMessage != proposed.firstMessage
@@ -852,7 +782,8 @@ enum SupervisorCardSheet: Identifiable {
                       choices: Edit.models(proposed: proposed.model, catalog: catalog).map(\.id),
                       display: modelName)
             pickerRow("Effort", spoken: "Reasoning effort", field: \.effort,
-                      choices: Edit.efforts(proposed: proposed.effort), display: { $0 })
+                      choices: Edit.efforts(proposed: proposed.effort, available: ModelList.shared.efforts(of: chosen.model) + [chosen.effort]),
+                      display: SupervisorEffortPicker.title(forKey:))
         }
     }
 
@@ -909,8 +840,9 @@ enum SupervisorCardSheet: Identifiable {
         var req = URLRequest(url: ServerConfig.baseURL.appendingPathComponent("api/models"))
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         // A failed fetch leaves only the proposed model on offer — never a wider one.
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let wire = try? JSONDecoder().decode(Wire.self, from: data) else { return }
+        guard let (data, _) = try? await UserKey.send(req) else { return }
+        ModelList.shared.read(data)
+        guard let wire = try? JSONDecoder().decode(Wire.self, from: data) else { return }
         catalog = wire.models.map {
             Edit.CatalogModel(id: $0.id, displayName: $0.displayName, tier: $0.tier,
                               promptPrice: $0.pricing?.prompt.flatMap(Double.init))
@@ -925,6 +857,7 @@ enum SupervisorCardSheet: Identifiable {
     let item: SupervisorInboxItem
     let onClose: () -> Void
     @State private var text = ""
+    @State private var unreadIsOpen = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: MarvinSpace.l) {
@@ -934,20 +867,23 @@ enum SupervisorCardSheet: Identifiable {
                 message: "It goes to \(item.tabTitle ?? "the tab") as the supervisor's message, marked as edited by you. Sending stays your click.")
             TextEditor(text: $text)
                 .font(MarvinFont.label)
+                .hidesIdleScroller()
                 .frame(height: 140)
                 .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).stroke(MarvinTheme.border, lineWidth: 1))
                 .accessibilityLabel("Message to the tab")
+            if let note = ActText(text).fieldNote { ExactNote(note) }
+            ExactUnread(parts: item.unread, isOpen: $unreadIsOpen)
             MarvinSheetFooter {
                 Button("Cancel", action: onClose).keyboardShortcut(.cancelAction)
                 // No default action: Return never consents (brief §9.1).
-                Button("Send to the Tab") {
+                ConsentButton("Send to the Tab", for: item.shownKey) {
                     Task {
                         await model.act(item, actionId: "edit", edits: ["text": text])
                         onClose()
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(SupervisorChat.sendable(text) == nil)
+                .disabled(SupervisorChat.sendable(text) == nil || (!unreadIsOpen && ActParts(item.unread).isCut))
             }
         }
         .marvinSheet(width: 460)
@@ -978,7 +914,7 @@ enum SupervisorCardSheet: Identifiable {
             MarvinSheetFooter {
                 Button("Cancel", action: onClose).keyboardShortcut(.cancelAction)
                 // No default action: raising the cap spends money.
-                Button("Raise Cap") {
+                ConsentButton("Raise Cap", for: item?.shownKey) {
                     Task {
                         if let item, item.actions.contains(where: { $0.id == "raise-cap" }) {
                             await model.act(item, actionId: "raise-cap", edits: ["capUsd": cap])
@@ -1003,7 +939,7 @@ extension SupervisorInboxItem {
         guard let qs = question?.questions, !qs.isEmpty else { return nil }
         let questionsJSON: [[String: Any]] = qs.map { q in
             var d: [String: Any] = ["question": q.question, "header": q.header ?? "Choose", "multiSelect": q.multiSelect ?? false]
-            d["options"] = q.options.map { ["label": $0.label, "description": $0.description ?? ""] }
+            d["options"] = q.options.map { o in ["label": o.label, "description": o.description ?? ""].merging(o.preview.map { ["preview": $0] } ?? [:]) { a, _ in a } }
             return d
         }
         guard let data = try? JSONSerialization.data(withJSONObject: ["questions": questionsJSON]),

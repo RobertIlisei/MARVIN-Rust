@@ -104,7 +104,7 @@ import WebKit
         request.httpMethod = "GET"
         request.timeoutInterval = 10
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await UserKey.send(request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             switch status {
             case 200:

@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use common::{Fixture, write};
 use marvin_settings::provenance::{self, Source};
-use marvin_settings::skill_installer::{self as si, Add, GitUrl, Update};
-use marvin_settings::{plugin_installer as pi, skills};
+use marvin_settings::routes::{self, Reply};
+use marvin_settings::skill_installer::{self as si, Add, GitUrl};
+use marvin_settings::{git, library, plugin_installer as pi, safety, skills};
 use serde_json::{Value, json};
 
 fn git_url(clone_url: &str, branch: Option<&str>, subpath: Option<&str>) -> GitUrl {
@@ -148,6 +149,69 @@ fn only_the_selected_skill_installs() {
     assert!(dir_of(&wd, "keep").exists() && !dir_of(&wd, "skip").exists());
 }
 
+#[test]
+fn a_skill_that_is_there_already_is_never_replaced() {
+    let (f, r, wd) = with(&[("one", "new"), ("two", "new")], &["one"]);
+    let mine = dir_of(&wd, "one").join("SKILL.md");
+    write(&mine, "---\nname: one\ndescription: d\n---\n\nmine\n");
+    let before = hash(&dir_of(&wd, "one"));
+    let answer = add(&f, r.to_str().unwrap(), &wd, &["one", "two"], None);
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["code"], "exists");
+    let said = answer["error"].as_str().unwrap();
+    assert!(said.contains("“one” is already there"), "{said}");
+    assert!(!said.contains("“two”"), "{said}");
+    assert!(
+        said.contains(dir_of(&wd, "one").to_str().unwrap()),
+        "{said}"
+    );
+    assert_eq!(hash(&dir_of(&wd, "one")), before);
+    assert!(text(&wd, "one").contains("mine"));
+    assert!(!dir_of(&wd, "two").exists(), "all or none");
+    // The one that is not there installs.
+    let answer = add(&f, r.to_str().unwrap(), &wd, &["two"], None);
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+#[test]
+fn a_link_or_a_folder_without_a_skill_is_there_too() {
+    let f = Fixture::new();
+    let r = repo(&f, "r", &[("linked", "x"), ("notes", "x")]);
+    let wd = f.project("ws");
+    let elsewhere = f.base().join("elsewhere");
+    write(&elsewhere.join("SKILL.md"), "mine");
+    fs::create_dir_all(wd.join(".marvin/skills")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir_of(&wd, "linked")).unwrap();
+    write(&dir_of(&wd, "notes").join("notes.txt"), "mine");
+    let answer = add(&f, r.to_str().unwrap(), &wd, &["linked", "notes"], None);
+    assert_eq!(answer["code"], "exists", "{answer}");
+    let said = answer["error"].as_str().unwrap();
+    assert!(said.contains("“linked”, “notes” are already there"));
+    assert!(safety::is_link(&dir_of(&wd, "linked")));
+    assert_eq!(common::read(&elsewhere.join("SKILL.md")), "mine");
+}
+
+#[test]
+fn of_two_skills_with_one_name_one_is_installed() {
+    let f = Fixture::new();
+    let one = "---\nname: same\ndescription: d\n---\n";
+    let r = f.repo("r", &[("a/SKILL.md", one), ("b/SKILL.md", one)]);
+    let wd = f.project("ws");
+    let answer = add(&f, r.to_str().unwrap(), &wd, &["same"], None);
+    assert_eq!(names(&answer["installed"]), ["same"], "{answer}");
+}
+
+#[test]
+fn the_route_says_that_a_skill_is_there_with_a_code() {
+    let (f, r, wd) = with(&[("solo", "v1")], &[]);
+    let body = json!({ "url": r, "scope": "project-local", "workDir": wd });
+    let Reply::Json(status, said) = routes::add_skill(&f.ctx(), &body) else {
+        panic!("no answer");
+    };
+    assert_eq!((status, &said["code"]), (409, &json!("exists")), "{said}");
+    assert!(said["error"].as_str().unwrap().contains("“solo”"));
+}
+
 fn market_repo(f: &Fixture, body: &str) -> PathBuf {
     let market = json!({
         "name": "demo-market",
@@ -270,24 +334,51 @@ fn a_plugin_installed_from_a_tag_stays_on_it() {
     let key = res["installed"]["key"].as_str().unwrap();
     let record = provenance::read_plugin(&f.ctx(), key).unwrap();
     assert_eq!(record.source["url"], url);
-    let out = pi::update(&f.ctx(), key, None, false).unwrap();
+    library::check(&f.ctx(), None, None).unwrap();
+    let row = library::status(&f.ctx(), None)["items"][0].clone();
     assert_eq!(
-        (out["status"].as_str(), out["toVersion"].as_str()),
-        (Some("up-to-date"), Some("one"))
+        (row["state"].as_str(), row["from"]["version"].as_str()),
+        (Some("current"), Some("one")),
+        "{row}"
     );
 }
 
+/// A check, and unless `check_only` the update after it.
 fn update(f: &Fixture, name: &str, wd: &Path, url: Option<&str>, check_only: bool) -> Value {
-    let input = Update {
-        name,
-        project: true,
-        work_dir: Some(wd),
-        url,
-        check_only,
+    let (ctx, id) = (f.ctx(), format!("project:{name}"));
+    let answer = || -> Result<&str, library::No> {
+        if let Some(url) = url {
+            library::set_source(&ctx, Some(wd), &id, url)?;
+        }
+        library::check(&ctx, Some(wd), Some(&[&id]))?;
+        let row = row_of(f, wd, &id);
+        match row["state"].as_str().unwrap() {
+            "current" => return Ok("up-to-date"),
+            "update" if check_only => return Ok("update-available"),
+            _ => {}
+        }
+        let seen = library::preview(&ctx, Some(wd), &id)?;
+        let yes = library::Yes {
+            id: &id,
+            tree: seen["tree"].as_str().unwrap(),
+            base: seen["base"].as_str().unwrap(),
+            replace: url.is_some(),
+        };
+        library::apply(&ctx, Some(wd), &yes)?;
+        Ok("updated")
     };
-    let out = si::update(&f.ctx(), &input).unwrap();
+    let out = match answer() {
+        Ok(status) => json!({ "status": status }),
+        Err(no) => json!({ "status": "error", "error": no.message }),
+    };
     assert_eq!(f.tmp_entries(), 0, "clones are removed");
     out
+}
+
+fn row_of(f: &Fixture, wd: &Path, id: &str) -> Value {
+    let all = library::status(&f.ctx(), Some(wd));
+    let mut rows = all["items"].as_array().unwrap().iter();
+    rows.find(|r| r["id"] == *id).unwrap().clone()
 }
 
 #[test]
@@ -354,7 +445,8 @@ fn even_a_url_starting_with_a_dash_goes_after_the_options() {
     let mut f = Fixture::new();
     let log = recording_git(&mut f);
     let mut tmps = Vec::new();
-    assert_eq!(si::clone_into(&f.ctx(), hostile, None, &mut tmps), Ok(None));
+    let any = git::Want::default();
+    assert_eq!(si::clone_into(&f.ctx(), hostile, any, &mut tmps), Ok(None));
     assert_eq!(before(&log, hostile), "--");
 }
 
@@ -600,15 +692,15 @@ fn an_update_pulls_and_keeps_installed_at() {
 }
 
 #[test]
-fn an_upstream_rename_is_followed() {
+fn an_upstream_rename_is_followed_in_the_same_folder() {
     let (f, r, wd) = with(&[("oldname", "v1")], &[]);
     bump(&f, &r, "oldname", "newname", "v2");
     let out = update(&f, "oldname", &wd, None, false);
-    assert_eq!(
-        (out["status"].as_str(), out["name"].as_str()),
-        (Some("updated"), Some("newname"))
-    );
-    assert!(dir_of(&wd, "newname").exists() && !dir_of(&wd, "oldname").exists());
+    assert_eq!(out["status"], "updated", "{out}");
+    assert!(text(&wd, "oldname").contains("name: newname"));
+    assert!(!dir_of(&wd, "newname").exists());
+    let source = record(&wd, "oldname").unwrap().source;
+    assert_eq!(source["skillName"], "newname");
 }
 
 fn error(out: &Value) -> &str {
@@ -650,7 +742,7 @@ fn a_skill_gone_upstream_is_an_error() {
     fs::remove_dir_all(r.join("doomed")).unwrap();
     f.commit(&r);
     let out = update(&f, "doomed", &wd, None, false);
-    assert!(error(&out).contains("no longer in that repository"));
+    assert!(error(&out).contains("not in that repository any more"));
 }
 
 #[test]
@@ -670,22 +762,13 @@ fn lists_installed_skills_with_their_records() {
 }
 
 #[test]
-fn update_all_skips_sourceless_skills() {
+fn a_skill_without_a_source_is_left_in_peace() {
     let (f, r, wd) = with(&[("fetched", "v1")], &[]);
     skill_in(&dir_of(&wd, "handmade"), "handmade", "authored");
     bump(&f, &r, "fetched", "fetched", "v2");
-    let res = si::update_all(&f.ctx(), true, Some(&wd), false).unwrap();
-    assert_eq!(res["ok"], true);
-    assert_eq!(names(&res["results"]), ["fetched"]);
-    assert_eq!(res["results"][0]["status"], "updated");
-}
-
-#[test]
-fn project_scope_needs_a_work_dir() {
-    let f = Fixture::new();
-    let res = si::update_all(&f.ctx(), true, None, false).unwrap();
-    assert_eq!(res["ok"], false);
-    assert!(res["error"].as_str().unwrap().contains("workDir"));
+    library::check(&f.ctx(), Some(&wd), None).unwrap();
+    assert_eq!(row_of(&f, &wd, "project:handmade")["state"], "yours");
+    assert_eq!(row_of(&f, &wd, "project:fetched")["state"], "update");
 }
 
 #[test]

@@ -22,9 +22,6 @@ policies from `worktrees.ts`). Modules are named after the original files;
 ```sh
 cargo test                                       # unit, original cases, fuzz (20,000)
 POLICY_FUZZ=3000000 cargo test --release --test fuzz
-sh rust/policy/difftest/run.sh [seed] [scale] [report.json]            # differential
-sh rust/policy/difftest/parts.sh <out dir> <seed>...                   # the same, in parts
-POLICY_RUN=adversarial.run sh rust/policy/difftest/run.sh 1 1 out.json  # long input
 ```
 
 The TypeScript in this checkout is the reference: MARVIN 1.4.3 and the later
@@ -41,22 +38,6 @@ original's tests ran (`difftest/record.config.mjs`, then
 need files on disk are rewritten in `tests/hardening.rs` and
 `tests/proven_reads.rs`, their `it.each` tables extracted by
 `difftest/tables.mjs`.
-
-Two further checks need the built `policy_call` example (`POLICY_LIVE`):
-
-```sh
-# every call the original's tests make, asked of both while their files exist
-POLICY_LIVE=<policy_call> POLICY_RECORD=<differences> vitest run -c rust/policy/difftest/record.config.mjs <test files>
-# the original's canary test, running what the PORT calls auto
-POLICY_LIVE=<policy_call> CANARY_DIFF=<differences> vitest run -c rust/policy/difftest/canary.config.mjs proven-read-canary
-```
-
-The first: 20,557 calls from 2,206 original tests, one difference, which was the
-recorder writing a `Map` as `{}` (fixed; that file then had none). The second:
-15,824 decisions, 9,439 of them auto, none differing from the original; the
-canary passed (11,146 runs in its own folder, under its sandbox). The canary is
-the only place any classified command is executed, and only the commands that
-test generates.
 
 ## Original test cases
 

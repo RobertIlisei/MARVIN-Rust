@@ -4,14 +4,14 @@ A turn ends. Anything that must happen later needs a real mechanism, not a
 promise. MARVIN has two. Both start a real new turn in the same session, and
 that turn costs tokens like any other.
 
-Shell backgrounding (`&`, `nohup`, `setsid`, `disown`) and the SDK's
-`run_in_background` are refused by the gate, because nothing would watch the
+Shell backgrounding (`&`, `nohup`, `setsid`, `disown`) and the shell
+tool's `run_in_background` are refused by the gate, because nothing would watch the
 process.
 
 ## Background jobs
 
 For builds, test suites, installs and other long commands. The job is a child of
-the sidecar. When it exits, a new turn starts with the exit code and the end of
+the engine. When it exits, a new turn starts with the exit code and the end of
 the output.
 
 - At most 3 running jobs per session.
@@ -36,7 +36,7 @@ status bar shows what is pending.
 
 ## Sleep
 
-On macOS the sidecar holds a `caffeinate -i` assertion while any turn is running,
+The engine holds a `caffeinate -i` assertion while any turn is running,
 so the Mac does not idle-sleep in the middle of one. The display can still
 sleep. `MARVIN_KEEP_AWAKE=0` turns it off.
 

@@ -1,7 +1,8 @@
 //! An engine under test: a command, started with a port and a data folder
-//! inside the fixture. `original` is the built TypeScript engine, copied, with
-//! the bundled program replaced by the stand-in.
+//! inside the fixture. The one built next to this program runs unless another
+//! is named; its `claude` is the stand-in.
 
+use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,9 @@ use serde_json::Value;
 const SANDBOX: &str = r#"(version 1)(allow default)(deny network-outbound (remote ip))(allow network-outbound (remote ip "localhost:*"))(allow process-exec (literal "/bin/ps") (with no-sandbox))"#;
 
 const MARKER: &str = ".made-by-bench";
+
+/// The window's key. The engine reads it from standard input, as from the app.
+pub const USER_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The folder everything happens in. Fixed, so that paths are equal in two runs.
 pub struct Fixture {
@@ -59,71 +63,21 @@ impl Fixture {
     }
 }
 
-/// The stand-in built next to this program.
-pub fn stand_in() -> Result<PathBuf, String> {
+/// A program built next to this one.
+fn beside(name: &str, package: &str) -> Result<PathBuf, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = me.with_file_name("fake-claude");
+    let path = me.with_file_name(name);
     if path.exists() {
         Ok(path)
     } else {
-        Err("build it first: cargo build -p marvin-claude --bin fake-claude".into())
+        Err(format!(
+            "build it first: cargo build -p {package} --bin {name}"
+        ))
     }
 }
 
-fn run(command: &mut Command) -> Result<(), String> {
-    let status = command.status().map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{command:?} failed: {status}"))
-    }
-}
-
-fn find(folder: &Path, prefix: &str) -> Result<PathBuf, String> {
-    std::fs::read_dir(folder)
-        .map_err(|e| format!("{}: {e}", folder.display()))?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().starts_with(prefix))
-        .map(|e| e.path())
-        .ok_or_else(|| format!("no {prefix}* in {}", folder.display()))
-}
-
-/// Copies the built engine of `repo` into the fixture and replaces the bundled
-/// program. Next's standalone tree lacks the link the SDK finds the program
-/// through; the app's `scripts/bundle-sidecar.sh` adds the same one.
-pub fn prepare(fixture: &Fixture, repo: &Path) -> Result<(), String> {
-    // A built MARVIN.app carries the same tree. It is copied, never touched.
-    let built = if repo.extension().is_some_and(|e| e == "app") {
-        repo.join("Contents/Resources/sidecar")
-    } else {
-        repo.join("sidecar/.next/standalone")
-    };
-    if !built.join("sidecar/server.js").exists() {
-        return Err("build the original first: (cd sidecar && next build)".into());
-    }
-    let engine = fixture.root.join("engine");
-    if engine.exists() {
-        std::fs::remove_dir_all(&engine).map_err(|e| e.to_string())?;
-    }
-    // A clone on APFS: nearly free in time and space.
-    run(Command::new("cp").arg("-Rc").arg(&built).arg(&engine))?;
-    let store = engine.join("node_modules/.pnpm");
-    let native = find(&store, "@anthropic-ai+claude-agent-sdk-darwin-arm64@")?;
-    let name = native
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let program = native.join("node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude");
-    std::fs::remove_file(&program).map_err(|e| format!("{}: {e}", program.display()))?;
-    std::fs::copy(stand_in()?, &program).map_err(|e| e.to_string())?;
-    let sdk = find(&store, "@anthropic-ai+claude-agent-sdk@")?;
-    let link = sdk.join("node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64");
-    if !link.exists() {
-        let target =
-            format!("../../../{name}/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64");
-        std::os::unix::fs::symlink(target, &link).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+pub fn stand_in() -> Result<PathBuf, String> {
+    beside("fake-claude", "marvin-claude")
 }
 
 #[derive(Clone)]
@@ -135,27 +89,29 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn original(fixture: &Fixture) -> Result<Self, String> {
-        let engine = fixture.root.join("engine");
-        if !engine.join("sidecar/server.js").exists() {
-            return Err("run `marvin-bench prepare` first".into());
-        }
+    /// The engine of this checkout, with no way out but this machine.
+    pub fn built() -> Result<Self, String> {
+        let engine = beside("marvin-engine", "marvin-engine")?;
         Ok(Self {
-            name: "original".into(),
+            name: "marvin-engine".into(),
             command: [
                 "sandbox-exec",
                 "-p",
                 SANDBOX,
-                "node",
-                "--max-old-space-size=2048",
-                "server.js",
+                &engine.display().to_string(),
+                "--user-key-stdin",
             ]
             .map(str::to_owned)
             .to_vec(),
-            cwd: engine.join("sidecar"),
+            // Below the checkout, where the engine finds the skills it ships.
+            cwd: Path::new(env!("CARGO_MANIFEST_DIR")).into(),
             env: vec![
-                ("NODE_ENV".into(), "production".into()),
-                ("NEXT_TELEMETRY_DISABLED".into(), "1".into()),
+                ("MARVIN_RUST_TURNS".into(), "rust".into()),
+                ("MARVIN_RUST_ALLOW_TURNS".into(), "1".into()),
+                (
+                    "MARVIN_RUST_CLAUDE".into(),
+                    stand_in()?.display().to_string(),
+                ),
             ],
         })
     }
@@ -219,7 +175,7 @@ pub fn environment(fixture: &Fixture) -> Vec<(String, String)> {
         .to_owned();
     [
         ("HOME", run.join("home").display().to_string()),
-        // As the app's shell starts either engine (`SidecarManager.swift`).
+        // As the app starts the engine.
         (
             "PATH",
             format!(
@@ -258,8 +214,7 @@ impl Running {
             .env_clear()
             .envs(environment(fixture))
             .envs([
-                ("PORT", port.to_string()),
-                ("HOSTNAME", "127.0.0.1".into()),
+                ("MARVIN_PORT", port.to_string()),
                 ("MARVIN_DATA_DIR", data.clone()),
                 ("MARVIN_RUST_DATA_DIR", data),
                 ("MARVIN_USE_HOST_CREDENTIALS", "0".into()),
@@ -275,11 +230,15 @@ impl Running {
             ])
             .envs(engine.env.iter().cloned())
             .envs(extra.iter().cloned())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log)
             .process_group(0);
-        let child = command.spawn().map_err(|e| e.to_string())?;
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        // An engine that takes no key leaves the line unread.
+        if let Some(mut pipe) = child.stdin.take() {
+            let _ = writeln!(pipe, "{USER_KEY}");
+        }
         let mut running = Self { child, port };
         let start = Instant::now();
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {

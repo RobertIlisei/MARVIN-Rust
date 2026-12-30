@@ -2,23 +2,16 @@
 // chip. Parses `cli.event` payloads (the SDK's raw assistant events)
 // and returns counts for the per-session ratio.
 //
-// Why this exists (2026-05-27 audit):
-//
-//   Across 7 days of project sessions, MARVIN called `graph_search` 406×
-//   while calling `graph_summary` 2×, `graph_query` 8×, and
-//   `graph_save_result` 0× — meanwhile `Read`/`Grep`/`Glob` fired ~900×
-//   per session. The protocol said "graphify-first"; the data said
-//   "search once, then 900 file ops". This chip surfaces the drift live
-//   so the user can see when MARVIN bypasses the graph.
+// Why this exists: "ask the graph first" is easy to say and easy to drift
+// away from. The chip shows live how often files were read without it.
 //
 // Two responsibilities, both pure functions for unit-test pinning:
 //
 //   1. `Counts.merge(cliEventData:)` — given a `cli.event` payload,
-//      increment graph_*, file-read, and graph_summary counters in
+//      increment the graph and file-read counters in
 //      place. Caller owns the running totals.
 //   2. `band(graph:fileReads:)` — classify a (graph_calls, file_reads)
-//      pair into one of four health bands. Tuned to the 7:1 drift the
-//      audit found.
+//      pair into one of four health bands.
 //
 // We do not attempt to detect intent ("should this Read have been a
 // graph_query?"). The chip is a signal, not a verdict. The user
@@ -37,15 +30,15 @@ public enum ToolUseBand: Sendable {
     /// Drifting — file reads pulling ahead of graph calls.
     case drifting
     /// Egregious drift — file reads far outpace graph calls,
-    /// or no `graph_summary` after many reads.
+    /// or no graph call at all after many reads.
     case critical
 
     public var hint: String {
         switch self {
-        case .idle:     return "Tool use — warming up"
-        case .healthy:  return "Graph + files in balance"
-        case .drifting: return "Drifting — many reads, few graph calls"
-        case .critical: return "Graphify protocol drift — protocol says graph-first"
+        case .idle:     return "Too few calls yet to say."
+        case .healthy:  return "The graph is asked often enough."
+        case .drifting: return "Files are read more and more without asking the graph."
+        case .critical: return "Nearly all files are read without asking the graph first."
         }
     }
 }
@@ -55,18 +48,12 @@ public struct ToolUseCounts: Sendable, Equatable {
     public var graphCalls: Int = 0
     /// `Read` + `Grep` + `Glob` tool_use blocks seen this session.
     public var fileReadCalls: Int = 0
-    /// `graph_summary` calls specifically. Used by the band check —
-    /// the protocol requires `graph_summary` at the start of any
-    /// non-trivial conversation; if it's 0 after many file reads
-    /// the drift is structural, not just ratio.
-    public var graphSummaryCalls: Int = 0
 
     public init() {}
 
-    public init(graphCalls: Int, fileReadCalls: Int, graphSummaryCalls: Int) {
+    public init(graphCalls: Int, fileReadCalls: Int) {
         self.graphCalls = graphCalls
         self.fileReadCalls = fileReadCalls
-        self.graphSummaryCalls = graphSummaryCalls
     }
 }
 
@@ -96,9 +83,6 @@ public enum ToolUseCounter {
             guard let name = block.name else { continue }
             if name.hasPrefix("mcp__marvin-graph__") {
                 out.graphCalls += 1
-                if name == "mcp__marvin-graph__graph_summary" {
-                    out.graphSummaryCalls += 1
-                }
             } else if name == "Read" || name == "Grep" || name == "Glob" {
                 out.fileReadCalls += 1
             }
@@ -106,15 +90,14 @@ public enum ToolUseCounter {
         return out
     }
 
-    /// Classify (graph_calls, file_reads, graph_summary_calls) into a
-    /// health band. Boundaries tuned to the 2026-05-27 audit:
+    /// Classify (graph_calls, file_reads) into a health band:
     ///
     ///   idle     — fewer than 5 total tool calls of either kind
     ///   healthy  — file:graph ratio ≤ 4:1
     ///   drifting — file:graph ratio in (4:1, 8:1]
-    ///              OR ≥10 file reads with 0 graph_summary calls
     ///   critical — file:graph ratio > 8:1
-    ///              OR ≥20 file reads with 0 graph_summary calls
+    ///
+    /// No graph call counts as one, so 9 reads without any are critical.
     ///
     /// Pinned by `tool-use-counter-band` test.
     public static func band(_ counts: ToolUseCounts) -> ToolUseBand {
@@ -122,16 +105,8 @@ public enum ToolUseCounter {
         if total < 5 { return .idle }
         let g = max(counts.graphCalls, 1) // avoid div-by-zero; treat 0 as 1
         let r = Double(counts.fileReadCalls) / Double(g)
-        // Critical: extreme ratio OR many reads with zero orientation
         if r > 8.0 { return .critical }
-        if counts.fileReadCalls >= 20 && counts.graphSummaryCalls == 0 {
-            return .critical
-        }
-        // Drifting: moderate ratio OR moderate reads with no orient
         if r > 4.0 { return .drifting }
-        if counts.fileReadCalls >= 10 && counts.graphSummaryCalls == 0 {
-            return .drifting
-        }
         return .healthy
     }
 }

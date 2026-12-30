@@ -10,6 +10,7 @@ pub mod control;
 pub mod followups;
 pub mod graph_usage;
 pub mod jobs;
+pub mod machine;
 mod memo;
 mod output;
 pub mod own_consequence;

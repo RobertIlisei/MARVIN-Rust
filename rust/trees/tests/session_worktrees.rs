@@ -531,3 +531,87 @@ async fn implementer_records_from_before_reconcile_as_before() {
     let branches: Vec<&str> = swept.iter().map(|s| s.branch.as_str()).collect();
     assert_eq!(branches, [text(&implementer, "branch")]);
 }
+
+/// What the tab's own record says of its tree.
+fn tree_of(record: &marvin_trees::worktrees::Record) -> serde_json::Value {
+    let mut tree = serde_json::json!({"mode": "worktree"});
+    for key in ["slug", "path", "branch", "base"] {
+        tree[key] = record[key].clone();
+    }
+    tree
+}
+
+/// A closed tab whose folder was deleted, and whose branch holds its work.
+#[tokio::test]
+async fn a_closed_tabs_branch_is_checked_out_again_where_it_was() {
+    for registry_too in [false, true] {
+        let repo = Repo::new();
+        let rec = repo.tab("back", Some("Fix the widget")).await;
+        let (path, branch) = (text(&rec, "path").to_string(), text(&rec, "branch"));
+        commit_in(&path, "work.ts", "mine\n");
+        repo.close("back");
+        repo.commit("later.ts", "main went on\n");
+        std::fs::remove_dir_all(&path).unwrap();
+        if registry_too {
+            std::fs::remove_file(repo.path(".marvin/worktrees.json")).unwrap();
+        }
+        let tip = repo.git(&["rev-parse", branch]);
+        let made = repo
+            .check_out_prepared_again(&repo.dir, "back", &tree_of(&rec))
+            .await
+            .unwrap();
+        for key in ["slug", "path", "branch", "base"] {
+            assert_eq!(made.record[key], rec[key], "{key}");
+        }
+        assert_eq!(read(&path, "work.ts"), "mine\n");
+        assert_eq!(git_in(&path, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git_in(&path, &["symbolic-ref", "--short", "HEAD"]), branch);
+        assert_eq!(git_in(&path, &["status", "--porcelain"]), "");
+        assert_eq!(
+            repo.git(&[
+                "branch",
+                "--list",
+                "marvin/tab/*",
+                "--format=%(refname:short)"
+            ]),
+            branch
+        );
+        // Closed until the caller opens it.
+        assert_eq!(repo.state_of(&rec).await, "ready");
+    }
+}
+
+#[tokio::test]
+async fn a_branch_that_cannot_be_checked_out_again_stays_as_it_is() {
+    let repo = Repo::new();
+    let rec = repo.tab("held", None).await;
+    let (path, branch) = (text(&rec, "path").to_string(), text(&rec, "branch"));
+    commit_in(&path, "work.ts", "mine\n");
+    repo.close("held");
+    std::fs::remove_dir_all(&path).unwrap();
+    repo.git(&["worktree", "prune"]);
+    let tip = repo.git(&["rev-parse", branch]);
+    let elsewhere = format!("{}/elsewhere", repo.data);
+    repo.git(&["worktree", "add", "-q", &elsewhere, branch]);
+    let why = repo
+        .check_out_prepared_again(&repo.dir, "held", &tree_of(&rec))
+        .await
+        .err()
+        .unwrap();
+    assert!(why.contains(branch) && why.contains("elsewhere"), "{why}");
+    assert!(!exists(&path));
+    assert_eq!(repo.git(&["rev-parse", branch]), tip);
+    assert_eq!(git_in(&elsewhere, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(repo.state_of(&rec).await, "ready");
+
+    // A path outside the project's worktrees folder is not made.
+    repo.git(&["worktree", "remove", "--force", &elsewhere]);
+    std::fs::remove_file(repo.path(".marvin/worktrees.json")).unwrap();
+    let mut tree = tree_of(&rec);
+    tree["path"] = elsewhere.clone().into();
+    let outside = repo
+        .check_out_prepared_again(&repo.dir, "held", &tree)
+        .await;
+    assert!(outside.err().unwrap().contains("worktrees folder"));
+    assert!(!exists(&elsewhere));
+}

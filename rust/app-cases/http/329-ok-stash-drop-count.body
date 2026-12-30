@@ -1,1 +1,0 @@
-{[..],"expiresIn":60,"severity":"danger","reason":"dropping a stash entry discards it; recovery needs a dangling-commit hunt"}

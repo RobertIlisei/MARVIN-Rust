@@ -22,7 +22,6 @@ async fn each_document_that_leads_out_is_named_once() {
         ".claude/CLAUDE.md",
         ".marvin/memory.md",
         ".marvin/backlog.md",
-        "graphify-out/reflections/LESSONS.md",
         "graphify-out/graph.json",
     ] {
         let away = dir();
@@ -104,7 +103,11 @@ async fn a_tab_reads_its_project_and_the_project_its_tabs() {
     let wd = dir();
     let readme = wd.put("docs/readme.md", "ROOT TEXT\n");
     let rules = wd.put("docs/rules.md", "ROOT RULES\n");
-    wd.put("graphify-out/reflections/LESSONS.md", "ROOT LESSON\n");
+    wd.put("graphify-out/reflections/LESSONS.md", "OLD LESSON\n");
+    wd.put(
+        "graphify-out/graph.json",
+        r#"{"nodes": [{"id": "a", "label": "rootSymbol"}, {"id": "b", "label": "other"}], "links": [{"source": "a", "target": "b", "relation": "calls"}]}"#,
+    );
     let tab = ".marvin/worktrees/tab-a";
     wd.link(&format!("{tab}/README.md"), &readme);
     wd.link(&format!("{tab}/CLAUDE.md"), &rules);
@@ -115,13 +118,15 @@ async fn a_tab_reads_its_project_and_the_project_its_tabs() {
     let options = marvin_context::ContextOptions {
         first_message: true,
         env: Vec::new(),
+        off: Vec::new(),
     };
     let text = marvin_context::project_context(&wd.path.join(tab), options)
         .await
         .text;
-    for part in ["ROOT TEXT", "ROOT RULES", "ROOT LESSON"] {
+    for part in ["ROOT TEXT", "ROOT RULES", "rootSymbol"] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    assert!(!text.contains("OLD LESSON"), "{text}");
     assert!(!text.contains("link out of"), "{text}");
 
     let other = dir();

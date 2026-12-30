@@ -18,7 +18,21 @@ enum UnsavedTextGate {
         for button in prompt.buttons {
             alert.addButton(withTitle: button.title).hasDestructiveAction = button.destructive
         }
-        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        if let seconds = prompt.quitsAfter {
+            let timer = Timer(timeInterval: TimeInterval(seconds), repeats: false) { _ in
+                MainActor.assumeIsolated { NSApp.abortModal() }
+            }
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            defer { timer.invalidate() }
+            let answer = alert.runModal()
+            if answer == .abort { return .quitAnyway }
+            return choice(answer, prompt)
+        }
+        return choice(alert.runModal(), prompt)
+    }
+
+    private static func choice(_ answer: NSApplication.ModalResponse, _ prompt: LeavePrompt) -> LeaveChoice {
+        let index = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         return prompt.buttons.indices.contains(index) ? prompt.buttons[index].choice : .cancel
     }
 

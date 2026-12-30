@@ -80,6 +80,5 @@
    "stream s2",
    "turn.completed"
   ]
- ],
- "known_fail": "the original records it as a plain error: session-recovery.ts:172 does not match `terminated by signal SIGTERM`"
+ ]
 }

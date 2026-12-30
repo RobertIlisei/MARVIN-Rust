@@ -1,7 +1,7 @@
 //! `supervisor-policy.ts`: what a verb may do, decided from the facts alone.
 //! Nothing here reads the model's claims as authority.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use marvin_base::{fsx, js};
@@ -13,6 +13,7 @@ use marvin_turns::supervisor::human_only;
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::evidence::{not_committed, not_evidence};
 use crate::util::{inside, show};
 
 /// The rank of a delegation level; none is `off`.
@@ -47,20 +48,38 @@ impl GroundRef {
     }
 }
 
-/// The user's messages a `message:` ground may quote.
+/// What somebody who is not the tab or the supervisor said: the user, or, once
+/// the engine can tell, another program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    pub at: String,
+    pub text: String,
+    pub external: bool,
+}
+
+/// The messages a `message:` ground may quote.
 pub struct Messages<'a> {
-    pub lookup: &'a dyn Fn(&str) -> Option<String>,
+    pub lookup: &'a dyn Fn(&str) -> Option<Said>,
     pub wake_ids: &'a [String],
+}
+
+/// The tab a ground is given for.
+pub struct Tab<'a> {
+    /// Its own worktree; nothing for a tab in the shared checkout.
+    pub root: Option<&'a str>,
+    /// The commit that worktree was cut from.
+    pub base: Option<&'a str>,
+    pub started_at: Option<i64>,
 }
 
 pub struct GroundContext<'a> {
     pub main_root: &'a str,
-    pub tab_root: Option<&'a str>,
+    /// Nothing for a ground about the project as a whole.
+    pub tab: Option<Tab<'a>>,
     pub charter: &'a str,
-    pub brief: Option<&'a str>,
+    pub brief: Option<&'a Said>,
     pub plan_step_count: u64,
     pub plan_seeded: bool,
-    pub tab_started_at: Option<i64>,
     pub messages: Messages<'a>,
 }
 
@@ -99,6 +118,8 @@ static TWO_WORDS: LazyLock<Option<Regex>> = LazyLock::new(|| re(&format!("[^{WS}
 static FILE: LazyLock<Option<Regex>> =
     LazyLock::new(|| re(r"^(main|tab):([^\n\r\u{2028}\u{2029}]+?)(?::([0-9]+))?$"));
 
+const OUTSIDE: &str = "written by another program, not by the user";
+
 pub(crate) fn is_slug(text: &str) -> bool {
     matches(&SLUG, text) && !text.contains("..")
 }
@@ -109,14 +130,17 @@ pub(crate) fn adr_number(text: &str) -> Option<String> {
     Some(format!("{:0>4}", &found[1]))
 }
 
-fn adr_exists(root: &str, num: &str) -> bool {
+fn adr_files(root: &str, num: &str) -> Vec<PathBuf> {
     let prefix = format!("{num}-");
-    ADR_DIRS.iter().any(|d| {
-        fsx::read_dir_names(&Path::new(root).join(d))
-            .unwrap_or_default()
-            .iter()
-            .any(|f| f.starts_with(&prefix) && f.ends_with(".md"))
-    })
+    ADR_DIRS
+        .iter()
+        .map(|d| Path::new(root).join(d))
+        .flat_map(|dir| {
+            let mut names = fsx::read_dir_names(&dir).unwrap_or_default();
+            names.retain(|f| f.starts_with(&prefix) && f.ends_with(".md"));
+            names.into_iter().map(move |f| dir.join(f))
+        })
+        .collect()
 }
 
 fn is_quote(text: &str) -> bool {
@@ -143,6 +167,8 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
     let strong = || out("strong", None);
     let weak = |why: &str| out("weak", Some(why.into()));
     let unresolved = |why: String| out("unresolved", Some(why));
+    let tab = ctx.tab.as_ref();
+    let tab_root = tab.and_then(|t| t.root);
     let text = js::trim(&g.reference);
     if text.is_empty() {
         return unresolved("empty reference".into());
@@ -152,9 +178,14 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
             let Some(num) = adr_number(text) else {
                 return unresolved("not an ADR number".into());
             };
-            if adr_exists(ctx.main_root, &num) {
-                strong()
-            } else if ctx.tab_root.is_some_and(|t| adr_exists(t, &num)) {
+            let files = adr_files(ctx.main_root, &num);
+            if !files.is_empty() {
+                // Each file of the number: nothing says which one is meant.
+                files
+                    .iter()
+                    .find_map(|f| not_committed(ctx.main_root, f, tab))
+                    .map_or_else(strong, weak)
+            } else if tab_root.is_some_and(|t| !adr_files(t, &num).is_empty()) {
                 weak("exists only in the tab's tree")
             } else {
                 unresolved(format!("ADR-{num} does not exist"))
@@ -178,10 +209,10 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
                     "a DoD ground quotes at least {MIN_QUOTE_CHARS} characters and two words"
                 ));
             }
-            if ctx.brief.is_some_and(|b| b.contains(text)) {
-                strong()
-            } else {
-                unresolved("not in the user's brief".into())
+            match ctx.brief.filter(|b| b.text.contains(text)) {
+                Some(brief) if brief.external => weak(OUTSIDE),
+                Some(_) => strong(),
+                None => unresolved("not in the user's brief".into()),
             }
         }
         "plan" => {
@@ -195,7 +226,7 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
             } else if ctx.plan_seeded {
                 strong()
             } else {
-                weak("the plan was presented by the tab, not seeded from the brief")
+                weak("the plan is the tab's or the supervisor's, not seeded from the user's brief")
             }
         }
         "memory" => {
@@ -205,19 +236,23 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
             let file = Path::new(ctx.main_root)
                 .join(".marvin/memory")
                 .join(format!("{text}.md"));
-            let Ok(meta) = std::fs::metadata(file) else {
+            let Ok(meta) = std::fs::metadata(&file) else {
                 return unresolved(format!("no memory fact {text}"));
             };
             #[allow(clippy::cast_precision_loss)]
-            if ctx
-                .tab_started_at
+            if tab
+                .and_then(|t| t.started_at)
                 .is_some_and(|at| fsx::mtime_ms(&meta) >= at as f64)
             {
                 weak("written after the tab started")
             } else {
-                strong()
+                // `remember` records neither the tab nor a word of the user's.
+                not_committed(ctx.main_root, &file, tab)
+                    .map_or_else(strong, |why| weak(&format!("written by a tab, and {why}")))
             }
         }
+        // Even what it quotes: only the user's own message is their word.
+        "note" => weak("the supervisor's own note, not the user's words"),
         "message" => {
             let (id, quote) = match text.find('#').filter(|h| *h > 0) {
                 Some(h) => (js::trim(&text[..h]), js::trim(&text[h + 1..])),
@@ -234,8 +269,10 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
             let Some(said) = (ctx.messages.lookup)(id) else {
                 return unresolved(format!("no message {id} from the user"));
             };
-            if !said.contains(quote) {
+            if !said.text.contains(quote) {
                 unresolved("not a quote from that message".into())
+            } else if said.external {
+                weak(OUTSIDE)
             } else if ctx.messages.wake_ids.iter().any(|w| w == id) {
                 strong()
             } else {
@@ -246,11 +283,7 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
             let Some((main, rel, line)) = file_ref(text) else {
                 return unresolved("expected main:<path>[:line] or tab:<path>[:line]".into());
             };
-            let Some(root) = (if main {
-                Some(ctx.main_root)
-            } else {
-                ctx.tab_root
-            }) else {
+            let Some(root) = (if main { Some(ctx.main_root) } else { tab_root }) else {
                 return unresolved("this tab has no tree of its own".into());
             };
             let Some(abs) = inside(root, &rel).filter(|p| p.is_file()) else {
@@ -265,7 +298,7 @@ pub fn resolve_ground(g: &GroundRef, ctx: &GroundContext) -> Resolved {
                 }
             }
             if main {
-                strong()
+                not_evidence(root, &abs, tab).map_or_else(strong, weak)
             } else {
                 weak("the tab's own tree")
             }
@@ -360,7 +393,6 @@ impl Outcome {
 
 const NOT_A_TARGET: &str = "a supervisor session is never a target (no recursion)";
 const OFF: &str = "the supervisor is off";
-const TREE_ONLY: &str = "only weak grounds — every cited artifact was written by the tab itself";
 const SHADOW_REASON: &str = "you asked for it, and this category is in shadow — the supervisor only proposes; you perform it";
 
 fn observe_reason(delegation: Option<&str>) -> String {
@@ -368,6 +400,91 @@ fn observe_reason(delegation: Option<&str>) -> String {
         "the tab is delegated at \"{}\", below this act — the supervisor recommends, the user decides",
         delegation.unwrap_or("off")
     )
+}
+
+/// A reason of this file as a card says it: to the user, with no code of a rule
+/// and no number of a decision. Nothing for a text that is not one of them.
+pub(crate) fn card_words(reason: &str) -> Option<String> {
+    if let Some(label) = observe_label(reason) {
+        return Some(label.into());
+    }
+    let rule = reason
+        .strip_prefix("a confirm raised by the ")
+        .and_then(|r| r.split_once(" rule is not an ordinary permission confirm"))
+        .or_else(|| {
+            reason
+                .strip_prefix("a ")?
+                .split_once(" confirm is a human-only act")
+        });
+    if let Some((code, _)) = rule {
+        return Some(format!("This one is yours to answer: {}", rule_words(code)));
+    }
+    if let Some((act, _)) = reason.split_once(" is a human-only act (ADR-0127") {
+        return Some(format!("This one is yours to decide: {act}"));
+    }
+    if let Some((what, rest)) = reason.split_once(" names a human-only act (\"") {
+        let what = what.strip_prefix("the ")?;
+        let (term, rest) = rest.split_once("\", heuristic)")?;
+        let rest = rest.replace("the user posts it", "you post it");
+        return Some(format!(
+            "The {what} names something that only you decide (\"{term}\"){rest}"
+        ));
+    }
+    if reason.starts_with(CHAIN_CAP_NEEDS) {
+        return Some(
+            "The tab hit the chain cap, and you did not let the supervisor restart it — you decide"
+                .into(),
+        );
+    }
+    let cited = reason.strip_prefix(WEAK)?;
+    Some(format!(
+        "What the supervisor cites does not settle this — {cited}"
+    ))
+}
+
+const WEAK: &str = "only weak grounds — ";
+const CHAIN_CAP_NEEDS: &str = "the tab hit the chain cap; restarting it needs delegation";
+
+/// Why the card of a rule is the user's.
+fn rule_words(code: &str) -> &'static str {
+    const WORDS: [(Rule, &str); 8] = [
+        (
+            Rule::SupervisorTouched,
+            "the supervisor started this turn or wrote into it",
+        ),
+        (
+            Rule::SharedTree,
+            "it changes files that another tab works with",
+        ),
+        (Rule::MeteredCi, "it spends CI minutes"),
+        (Rule::Lane, "it writes outside the folders of this tab"),
+        (
+            Rule::SessionWorktree,
+            "it reaches outside this tab's own copy",
+        ),
+        (Rule::Discard, "it throws work away"),
+        (
+            Rule::WorktreeMerge,
+            "it merges work that this tab did not write",
+        ),
+        (Rule::UnknownTool, "MARVIN does not know this tool"),
+    ];
+    let found = WORDS.iter().find(|(rule, _)| rule.as_str() == code);
+    found.map_or("it is not an ordinary permission", |(_, words)| words)
+}
+
+/// The same for a card, which is short and speaks to the user.
+fn observe_label(reason: &str) -> Option<&'static str> {
+    const LABELS: [(&str, &str); 3] = [
+        ("off", "You let the supervisor do nothing in this tab"),
+        ("observe", "You set this tab to watch only"),
+        (
+            "answer-questions",
+            "You let the supervisor answer only questions in this tab",
+        ),
+    ];
+    let said = |(level, _): &(&str, &str)| observe_reason(Some(level)) == reason;
+    LABELS.into_iter().find(said).map(|(_, label)| label)
 }
 
 fn unresolved_text(resolved: &[Resolved]) -> Option<String> {
@@ -388,6 +505,22 @@ fn unresolved_text(resolved: &[Resolved]) -> Option<String> {
 
 fn strong(resolved: &[Resolved]) -> bool {
     resolved.iter().any(|g| g.provenance == "strong")
+}
+
+/// Why no ground carries the act.
+fn weak_text(resolved: &[Resolved]) -> String {
+    let each: Vec<String> = resolved
+        .iter()
+        .map(|g| {
+            format!(
+                "{}:{} ({})",
+                g.kind,
+                g.reference,
+                g.why.as_deref().unwrap_or(g.provenance)
+            )
+        })
+        .collect();
+    format!("{WEAK}{}", each.join("; "))
 }
 
 fn resolve_all(grounds: &[GroundRef], ctx: &GroundContext) -> (Vec<Resolved>, Vec<Value>) {
@@ -455,7 +588,7 @@ pub fn evaluate_answer(input: &Answer) -> Outcome {
         return done("refuse", bad);
     }
     if !strong(&resolved) {
-        return done("escalate", TREE_ONLY.into());
+        return done("escalate", weak_text(&resolved));
     }
     if observe_only {
         return done("escalate", observe_reason(input.delegation)).code("delegation-observe");
@@ -529,7 +662,7 @@ pub fn evaluate_set_posture(input: &SetPosture) -> Outcome {
         return done("refuse", bad);
     }
     if !strong(&resolved) {
-        return done("escalate", TREE_ONLY.into());
+        return done("escalate", weak_text(&resolved));
     }
     let what = changes
         .iter()
@@ -611,7 +744,8 @@ impl<'a> Judge<'a> {
         if let Some(bad) = unresolved_text(&self.resolved) {
             return Some(self.done("refuse", "unresolvable-citation", bad));
         }
-        (!strong(&self.resolved)).then(|| self.done("escalate", "weak-grounds-only", TREE_ONLY))
+        (!strong(&self.resolved))
+            .then(|| self.done("escalate", "weak-grounds-only", weak_text(&self.resolved)))
     }
 
     /// The last step of each: a card for the user's own request, else the act
@@ -713,7 +847,7 @@ pub fn evaluate_send(input: &SendInput) -> Outcome {
     }
     if input.attention_kind == Some("chain-cap") && !observe_only {
         if level < ANSWER_CONFIRMS {
-            return j.done("escalate", "chain-cap-delegation", format!("the tab hit the chain cap; restarting it needs delegation \"answer-confirms\", this tab is at \"{shown}\" — the user decides"));
+            return j.done("escalate", "chain-cap-delegation", format!("{CHAIN_CAP_NEEDS} \"answer-confirms\", this tab is at \"{shown}\" — the user decides"));
         }
         if input.chain_cap_restarts >= 1 {
             return j.done("escalate", "chain-cap-repeat", "the tab hit the chain cap again after a supervisor restart and no user turn has run since — the user decides");
@@ -916,11 +1050,32 @@ const WINDOW_MS: i64 = 10 * 60_000;
 /// The breaker of one wake and the rates of ten minutes (ADR-0127 §6).
 #[derive(Default)]
 pub struct Limiter {
-    acts: std::collections::HashMap<String, Vec<(i64, String, String)>>,
+    acts: std::collections::HashMap<String, Vec<Act>>,
+    /// Until when nothing may be done, because what was done is not known.
+    unknown: std::collections::HashMap<String, i64>,
 }
 
+/// When, in which tab, and what.
+pub(crate) type Act = (i64, String, String);
+
 impl Limiter {
-    fn recent(&mut self, project: &str, now: i64) -> &mut Vec<(i64, String, String)> {
+    pub(crate) fn knows(&self, project: &str) -> bool {
+        self.acts.contains_key(project)
+    }
+
+    /// What the last engine wrote down; nothing when that cannot be read.
+    pub(crate) fn load(&mut self, project: &str, acts: Option<Vec<Act>>, now: i64) {
+        if acts.is_none() {
+            self.unknown.insert(project.into(), now + WINDOW_MS);
+        }
+        self.acts.insert(project.into(), acts.unwrap_or_default());
+    }
+
+    pub(crate) fn acts(&self, project: &str) -> &[Act] {
+        self.acts.get(project).map_or(&[], Vec::as_slice)
+    }
+
+    fn recent(&mut self, project: &str, now: i64) -> &mut Vec<Act> {
         let list = self.acts.entry(project.to_string()).or_default();
         list.retain(|a| a.0 > now - WINDOW_MS);
         list
@@ -942,6 +1097,9 @@ impl Limiter {
             return Err(format!(
                 "per-wake breaker: {per_wake} acts already this wake"
             ));
+        }
+        if self.unknown.get(project).is_some_and(|until| now < *until) {
+            return Err("rate limit: what was done in the last ten minutes cannot be read, so nothing is done until they have passed".into());
         }
         let list = self.recent(project, now);
         if list.iter().any(|a| a.1 == tab && a.2 == key) {

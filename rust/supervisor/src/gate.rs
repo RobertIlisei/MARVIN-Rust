@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::mcp::SERVER_NAME;
 
+/// Not offered to a wake. The program may offer it others, such as
+/// `ListAgents`: the gate below refuses every tool it does not allow by name.
 pub const DISALLOWED_TOOLS: [&str; 9] = [
     "Edit",
     "Write",

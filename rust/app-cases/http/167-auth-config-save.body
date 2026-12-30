@@ -1,1 +1,0 @@
-{"config":{"mode":"cli","provider":"anthropic","keyHint":null,"savedAt":"[..]","path":"/private/tmp/marvin-rust-fixture/home/data/auth-config.json"},"file":{"exists":true,"mode":384},"effective":{"mode":"none","credentialHint":null,"error":"UI selected 'Claude CLI', but no host credentials found. Run `claude auth login`, or switch to 'Anthropic API key' in Settings."}}

@@ -7,35 +7,68 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod actions;
+pub mod additive;
+mod approvals;
+mod card_commits;
+pub mod command_runs;
+pub mod command_starts;
+pub mod commands;
+mod conflicts;
 pub mod control;
+pub mod decided;
 pub mod dispatch;
+mod english;
+mod evidence;
 pub mod facts;
 pub mod follows;
 pub mod gate;
+pub mod grants;
 pub mod inbox;
+mod limits;
 pub mod locks;
+pub mod mandate;
 pub mod mcp;
 pub mod merge;
 pub mod merge_pass;
 pub mod messages;
+mod nameable;
+mod new_tabs;
+pub mod notes;
 pub mod opener;
+pub mod ordinary;
 pub mod perform;
+pub mod places;
 pub mod policy;
+pub mod program;
+pub mod programs;
+pub mod pull;
+pub mod pull_policy;
 pub mod queue;
+pub mod ready;
+pub mod reasons;
+pub mod reminders;
+pub mod report;
+pub mod rights;
 pub mod routes;
 pub mod runtime;
 pub mod scope;
 pub mod send;
 pub mod shell;
+pub mod starts;
 pub mod status;
+pub mod stop;
+mod tab_card;
+pub mod templates;
 pub mod touch;
 mod util;
 pub mod verbs;
 pub mod view;
 pub mod wake;
+pub mod web;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use marvin_base::paths::{DataDir, is_safe_project_dir};
@@ -70,6 +103,19 @@ pub trait Loop: std::marker::Send + Sync {
     fn stop_merge(&self, _project: &str) {}
 
     fn kick_merge(&self, _project: &str) {}
+
+    /// The opener looks at this project again after so long.
+    fn look_again(&self, _project: &str, _in_ms: i64) {}
+
+    /// What starts a program with a model in it.
+    fn host(&self) -> Option<Arc<dyn dispatch::Host>> {
+        None
+    }
+
+    /// What runs now: `wake`, `merge`, `opener`, `command`.
+    fn running(&self, _project: &str) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 /// No loop.
@@ -92,6 +138,44 @@ pub struct Supervisor {
     pub(crate) follow_file: Mutex<()>,
     pub(crate) queue_file: Mutex<()>,
     pub(crate) merge_file: Mutex<()>,
+    /// One stop or release at a time.
+    pub(crate) stop_file: Mutex<()>,
+    pub(crate) opened_file: Mutex<()>,
+    /// Held from the last look at a mandate to the effect of its act.
+    pub(crate) mandate_file: Mutex<()>,
+    pub(crate) refused_mandates: Mutex<HashSet<String>>,
+    /// Held from the last look at a named command to its start.
+    pub(crate) command_file: Mutex<()>,
+    /// One look at a time for what is due.
+    pub(crate) starting: Mutex<()>,
+    /// This engine ends: no command starts any more.
+    pub(crate) ends: AtomicBool,
+    /// The starts that wait, and what for.
+    pub(crate) waiting_commands: Mutex<HashMap<String, String>>,
+    /// The programs over the memory limit that the user was told of.
+    pub(crate) told_programs: Mutex<HashSet<String>>,
+    /// Why the last look at the programs could not read their sizes.
+    pub(crate) programs_error: Mutex<Option<String>>,
+    /// One look at a time says what still waits for the user.
+    pub(crate) reminding: Mutex<()>,
+    /// The projects a web helper works for now.
+    pub(crate) looking_up: web::LookingUp,
+    pub(crate) report_file: Mutex<()>,
+    pub(crate) running_commands: Mutex<HashMap<String, command_runs::Running>>,
+    /// The engine can tell the user's own hand from another program's. Without
+    /// that nobody can give a mandate, so it does not ask for one.
+    keyed: std::sync::atomic::AtomicBool,
+    pub(crate) notes_file: Mutex<()>,
+    pub(crate) pull_file: Mutex<()>,
+    pub(crate) texts_file: Mutex<()>,
+    pub(crate) halts: Mutex<HashMap<String, stop::Halt>>,
+    /// The default for new tabs, read once at the start.
+    pub(crate) new_tabs: Mutex<HashMap<String, Value>>,
+    /// `wakes.json` of each project, as it was read or last written.
+    pub(crate) books: Mutex<HashMap<String, Value>>,
+    /// `starts.json` of each project.
+    pub(crate) starts: Mutex<HashMap<String, starts::Starts>>,
+    pub(crate) start_step: std::sync::OnceLock<starts::Step>,
     pub(crate) in_flight: Mutex<HashSet<String>>,
     pub limiter: Mutex<policy::Limiter>,
 }
@@ -102,7 +186,8 @@ impl Supervisor {
         loops: Arc<dyn Loop>,
         model_info: ModelInfo,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let made = Arc::new(Self {
+            new_tabs: Mutex::new(new_tabs::load(&followups.data)),
             data: followups.data.clone(),
             followups,
             loops,
@@ -113,9 +198,43 @@ impl Supervisor {
             follow_file: Mutex::default(),
             queue_file: Mutex::default(),
             merge_file: Mutex::default(),
+            stop_file: Mutex::default(),
+            opened_file: Mutex::default(),
+            mandate_file: Mutex::default(),
+            refused_mandates: Mutex::default(),
+            command_file: Mutex::default(),
+            starting: Mutex::default(),
+            ends: AtomicBool::default(),
+            waiting_commands: Mutex::default(),
+            told_programs: Mutex::default(),
+            programs_error: Mutex::default(),
+            reminding: Mutex::default(),
+            looking_up: Mutex::default(),
+            report_file: Mutex::default(),
+            running_commands: Mutex::default(),
+            keyed: Default::default(),
+            notes_file: Mutex::default(),
+            pull_file: Mutex::default(),
+            texts_file: Mutex::default(),
+            halts: Mutex::default(),
+            books: Mutex::default(),
+            starts: Mutex::default(),
+            start_step: std::sync::OnceLock::new(),
             in_flight: Mutex::default(),
             limiter: Mutex::default(),
-        })
+        });
+        made.guard_places();
+        made
+    }
+
+    /// The app handed this engine the user's key.
+    pub fn set_keyed(&self, keyed: bool) {
+        self.keyed
+            .store(keyed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn keyed(&self) -> bool {
+        self.keyed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn now_ms(&self) -> i64 {
@@ -168,6 +287,13 @@ impl Supervisor {
             .flatten()
     }
 
+    /// The title in the tab's record; a closed tab has it too.
+    pub(crate) fn tab_title(&self, project: &str, session: &str) -> Value {
+        self.meta(project, session)
+            .and_then(|m| m.get("title").cloned())
+            .unwrap_or(Value::Null)
+    }
+
     pub fn work_dir(&self, project: &str) -> Option<String> {
         marvin_files::projects::get_project(&self.data, &Value::from(project))
             .ok()
@@ -184,6 +310,10 @@ impl Oversight for Supervisor {
 
     fn dropped(&self, record: &WakeupRecord, why: &str) {
         self.ledger_dropped_send(record, why);
+        if record.0.get("supervisor").is_some_and(send::is_first) {
+            let text = |key| record.text(key).unwrap_or_default();
+            self.end_start_of(text("projectId"), text("marvinSessionId"));
+        }
     }
 
     fn tab_spend(&self, project: &str, cost_usd: Option<f64>) {

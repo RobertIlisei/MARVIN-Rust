@@ -126,7 +126,8 @@ impl Severity {
             other => other.as_str(),
         }
     }
-    pub(crate) fn rank(self) -> u8 {
+    /// Highest first.
+    pub fn rank(self) -> u8 {
         match self {
             Severity::High => 0,
             Severity::Medium => 1,
@@ -235,6 +236,16 @@ pub struct BacklogItem {
     pub claimed_by: String,
     pub claimed_branch: String,
     pub claimed_at: String,
+    /// `pull` when the runtime started the tab for this item (ADR-0139).
+    pub claimed_via: String,
+    /// The ledger line of that pull.
+    pub claimed_ledger: String,
+    /// What a pulled tab says it did; nothing follows from it.
+    pub proposed: String,
+    /// What the user reads. Whether an item may be pulled is kept by the
+    /// supervisor, outside the project.
+    pub ready: bool,
+    pub ready_reason: String,
     pub created: String,
     pub updated: String,
 }
@@ -274,6 +285,20 @@ impl BacklogItem {
             ("updated", &self.updated),
         ] {
             map.insert(key.into(), Value::from(value.as_str()));
+        }
+        // Not in the original: only on an item that has them (ADR-0139).
+        if self.ready {
+            map.insert("ready".into(), true.into());
+        }
+        for (key, value) in [
+            ("readyReason", &self.ready_reason),
+            ("claimedVia", &self.claimed_via),
+            ("claimedLedger", &self.claimed_ledger),
+            ("proposed", &self.proposed),
+        ] {
+            if !value.is_empty() {
+                map.insert(key.into(), Value::from(value.as_str()));
+            }
         }
         Value::Object(map)
     }
@@ -452,6 +477,11 @@ pub(crate) fn parse_item(slug: &str, content: &str) -> BacklogItem {
         claimed_by: field("claimedBy"),
         claimed_branch: field("claimedBranch"),
         claimed_at: field("claimedAt"),
+        claimed_via: field("claimedVia"),
+        claimed_ledger: field("claimedLedger"),
+        proposed: field("proposed"),
+        ready: field("ready") == "true",
+        ready_reason: field("readyReason"),
         created: field("created"),
         updated: field("updated"),
     }
@@ -470,12 +500,17 @@ fn serialize(item: &BacklogItem, link_trailer: &str) -> String {
         String::new()
     } else {
         format!(
-            "claimedBy: {}\nclaimedBranch: {}\nclaimedAt: {}\n",
-            item.claimed_by, item.claimed_branch, item.claimed_at
+            "claimedBy: {}\nclaimedBranch: {}\nclaimedAt: {}\n{}{}",
+            item.claimed_by,
+            item.claimed_branch,
+            item.claimed_at,
+            line("claimedVia", &item.claimed_via),
+            line("claimedLedger", &item.claimed_ledger),
         )
     };
+    let ready = if item.ready { "ready: true\n" } else { "" };
     format!(
-        "---\nid: {}\ntitle: {}\nstatus: {}\nseverity: {}\nkind: {}\n{}{}{}blocked: {}\nblockedOn: {}\nsessionId: {}\n{claim}{}{}{}created: {}\nupdated: {}\n---\n\n{}\n{link_trailer}",
+        "---\nid: {}\ntitle: {}\nstatus: {}\nseverity: {}\nkind: {}\n{}{}{}blocked: {}\nblockedOn: {}\nsessionId: {}\n{claim}{}{ready}{}{}{}{}created: {}\nupdated: {}\n---\n\n{}\n{link_trailer}",
         item.id,
         js::trim(&flat(&item.title)),
         item.status.as_str(),
@@ -487,6 +522,8 @@ fn serialize(item: &BacklogItem, link_trailer: &str) -> String {
         item.blocked,
         js::trim(&flat(&item.blocked_on)),
         item.session_id,
+        line("proposed", &flat(&item.proposed)),
+        line("readyReason", &flat(&item.ready_reason)),
         line("resolvedBy", &item.resolved_by),
         line("evidence", &item.evidence),
         line("reopenedAt", &item.reopened_at),
@@ -980,6 +1017,12 @@ fn add_locked(work_dir: &Path, input: &AddInput) -> Result<Added, Fail> {
         claimed_by: old(|e| &e.claimed_by),
         claimed_branch: old(|e| &e.claimed_branch),
         claimed_at: old(|e| &e.claimed_at),
+        claimed_via: old(|e| &e.claimed_via),
+        claimed_ledger: old(|e| &e.claimed_ledger),
+        proposed: old(|e| &e.proposed),
+        // What is written anew was not looked at.
+        ready: false,
+        ready_reason: String::new(),
         created: if created.is_empty() {
             now.clone()
         } else {
@@ -1164,6 +1207,10 @@ fn update_locked(
     if touched_work {
         item.updated = js::now_iso();
     }
+    if item.ready {
+        item.ready = false;
+        item.ready_reason = "changed after it was marked ready".into();
+    }
     save(work_dir, &item, "update")?;
     Ok(item)
 }
@@ -1227,10 +1274,138 @@ fn claim_locked(
     }
     if !already_held {
         item.claimed_at = now.to_string();
+        clear_pull(&mut item);
     }
     item.updated = now.to_string();
     save(work_dir, &item, "claim")?;
     Ok((item, already_held))
+}
+
+/// What belongs to a claim of the runtime, and a mark that no longer counts.
+fn clear_pull(item: &mut BacklogItem) {
+    item.claimed_via.clear();
+    item.claimed_ledger.clear();
+    item.proposed.clear();
+    item.ready = false;
+    item.ready_reason.clear();
+}
+
+/// Shows an open item as ready to be pulled, or why it is not (ADR-0139). The
+/// supervisor's own record decides; a tab has no way here.
+pub fn show_ready(work_dir: &Path, id: &str, ready: bool, reason: &str) -> Result<(), Fail> {
+    with_item_lock(work_dir, id, || {
+        let mut item = existing_item(work_dir, id)?;
+        if ready && item.status != Status::Open {
+            return refused(format!(
+                "backlog item \"{id}\" is {}, not open.",
+                item.status.as_str()
+            ));
+        }
+        item.ready = ready;
+        item.ready_reason = js::slice_to(js::trim(&js::collapse_ws(reason)), 200);
+        write_item(work_dir, &item, None).map_err(Fail::Refused)
+    })
+}
+
+/// The runtime takes an open item for the tab it is about to start. Asking
+/// again for the same tab changes nothing.
+pub fn claim_for_pull(
+    work_dir: &Path,
+    id: &str,
+    session: &str,
+    ledger_id: &str,
+    now: &str,
+) -> Result<BacklogItem, Fail> {
+    with_item_lock(work_dir, id, || {
+        let mut item = existing_item(work_dir, id)?;
+        if item.status == Status::Doing && item.claimed_by == session {
+            return Ok(item);
+        }
+        if item.status != Status::Open {
+            return refused(format!(
+                "backlog item \"{id}\" is {}, not open.",
+                item.status.as_str()
+            ));
+        }
+        clear_pull(&mut item);
+        item.status = Status::Doing;
+        item.claimed_by = session.to_string();
+        item.claimed_branch.clear();
+        item.claimed_at = now.to_string();
+        item.claimed_via = "pull".into();
+        item.claimed_ledger = ledger_id.to_string();
+        item.updated = now.to_string();
+        save(work_dir, &item, "claim")?;
+        Ok(item)
+    })
+}
+
+/// The tab of a pulled item ended without finishing it: open again, not ready,
+/// with a dated note. Without a reason no tab ever was: ready as before. False
+/// when the item is no longer that tab's.
+pub fn release_pull(
+    work_dir: &Path,
+    id: &str,
+    session: &str,
+    why: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, Fail> {
+    with_item_lock(work_dir, id, || {
+        let mut item = existing_item(work_dir, id)?;
+        if item.status != Status::Doing || item.claimed_by != session {
+            return Ok(false);
+        }
+        clear_pull(&mut item);
+        item.status = Status::Open;
+        item.claimed_by.clear();
+        item.claimed_branch.clear();
+        item.claimed_at.clear();
+        let at = js::iso(now_ms);
+        let Some(why) = why else {
+            item.ready = true;
+            save(work_dir, &item, "release")?;
+            return Ok(true);
+        };
+        item.ready_reason = js::slice_to(why, 200);
+        let noted = format!(
+            "{}\n\n> note {} \u{2014} {why}",
+            item.body,
+            js::slice_to(&at, 10)
+        );
+        // A full item goes back without the note: the reason is in the header.
+        if body_limit_error(js::trim(&noted), Some(id)).is_none() {
+            item.body = js::trim(&noted).to_string();
+        }
+        item.updated = at;
+        save(work_dir, &item, "release")?;
+        Ok(true)
+    })
+}
+
+/// A pulled tab says its item is done, or not worth doing. The item stays as
+/// it is until git shows the commit or somebody else resolves it.
+pub fn propose_resolution(
+    work_dir: &Path,
+    id: &str,
+    session: &str,
+    resolution: Status,
+    note: Option<&str>,
+    now: &str,
+) -> Result<(), Fail> {
+    with_item_lock(work_dir, id, || {
+        let mut item = existing_item(work_dir, id)?;
+        if item.status != Status::Doing || item.claimed_by != session {
+            return refused(format!("backlog item \"{id}\" is not held by this tab."));
+        }
+        let note = js::collapse_ws(note.unwrap_or_default());
+        let note = match js::trim(&note) {
+            "" => String::new(),
+            note => format!(": {note}"),
+        };
+        let said = format!("{} {}{note}", resolution.as_str(), js::slice_to(now, 10));
+        item.proposed = js::slice_to(&said, 300);
+        save(work_dir, &item, "update")
+    })
 }
 
 /// The branch of a claim became known after the claim.
@@ -1314,7 +1489,10 @@ fn set_status_locked(
     if was_resolved && !status.is_resolved() {
         item.reopened_at = item.updated.clone();
     }
+    item.ready = false;
+    item.ready_reason.clear();
     if status != Status::Doing {
+        clear_pull(&mut item);
         item.claimed_by.clear();
         item.claimed_branch.clear();
         item.claimed_at.clear();
@@ -1378,6 +1556,7 @@ fn resolve_derived_locked(
     item.resolved_by = "derived".into();
     item.evidence = sha.to_string();
     item.updated = js::now_iso();
+    clear_pull(&mut item);
     item.claimed_by.clear();
     item.claimed_branch.clear();
     item.claimed_at.clear();

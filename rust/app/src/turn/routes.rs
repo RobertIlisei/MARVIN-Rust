@@ -9,13 +9,14 @@ use marvin_base::js;
 use marvin_base::paths::DataDir;
 use marvin_claude::PermissionResult;
 use marvin_notes::backlog::live;
-use marvin_turns::answer::{Decision, answer_values, normalize_sheet_answer};
+use marvin_turns::answer::{AnsweredBy, Decision, answer_values, normalize_sheet_answer};
 use marvin_turns::confirms::Rule;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::{TurnService, answer, sse};
 use crate::csrf;
+use crate::user_key::hand;
 
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 
@@ -164,22 +165,40 @@ pub async fn confirm(
         .and_then(Value::as_str)
         .filter(|m| !js::trim(m).is_empty());
     let mut values = None;
+    let hand = hand(&parts);
+    let by = AnsweredBy::Request(hand);
     let result = if decision == "allow" {
         let original = confirms
             .original_input(turn, tool_use)
             .unwrap_or_else(|| json!({}));
         let posted = body.get("updatedInput").filter(|v| v.is_object());
         let mut updated = posted.cloned().unwrap_or_else(|| original.clone());
-        if confirms
+        let question = confirms
             .raised(turn, tool_use)
-            .is_some_and(|(_, rule)| rule == Some(Rule::AskUserQuestion))
-        {
+            .is_some_and(|(_, rule)| rule == Some(Rule::AskUserQuestion));
+        if question {
             match normalize_sheet_answer(&original, body.get("updatedInput")) {
                 Ok(built) => {
                     values = Some(answer_values(&original, &built));
                     updated = built;
+                    by.mark_answers(&mut updated);
                 }
                 Err(why) => return error(400, &why),
+            }
+        } else if let Err(why) = hand.own_if_keyed() {
+            // Another input would be another act than the one on the card.
+            if updated != original {
+                return answer(403, json!({"error": why, "code": "user-only"}));
+            }
+            let reserved = service.supervisor.only_the_user_allows(turn, tool_use);
+            match service.supervisor.allow_for_program(turn, tool_use) {
+                Ok(true) => return answer(200, json!({"ok": true, "decision": decision})),
+                Err(no) if reserved => {
+                    let error = format!("{why} ({})", no.text);
+                    return answer(403, json!({"error": error, "code": "user-only"}));
+                }
+                // Gone meanwhile, or one that needs no switch.
+                Ok(false) | Err(_) => {}
             }
         }
         PermissionResult::Allow {
@@ -188,7 +207,7 @@ pub async fn confirm(
         }
     } else {
         PermissionResult::Deny {
-            message: message.unwrap_or("user denied the tool use").to_string(),
+            message: by.denial(message),
             interrupt: false,
         }
     };
@@ -198,6 +217,7 @@ pub async fn confirm(
         allow: decision == "allow",
         answer_values: values,
         message: message.filter(|_| decision == "deny").map(js::trim),
+        by,
         ..Decision::default()
     };
     if !service.engine.decide(record, result) {
@@ -244,9 +264,10 @@ pub async fn confirm_answer(
     if trimmed(&body, "turnId").is_some_and(|id| id != turn.turn) {
         return error(409, "turnId does not match the session's live turn");
     }
+    let by = AnsweredBy::Request(hand(&parts));
     let built = service
         .engine
-        .answer_question(&turn.turn, tool_use, &answers, &other, false, None, None);
+        .answer_question(&turn.turn, tool_use, &answers, &other, by, None, None, None);
     match built {
         Ok(updated) => answer(200, json!({"ok": true, "updatedInput": updated})),
         Err(refused) => error(refused.status, &refused.error),

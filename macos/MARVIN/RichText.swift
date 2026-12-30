@@ -20,8 +20,6 @@ import SwiftUI
 
 @MainActor struct RichText: NSViewRepresentable {
     let attributed: NSAttributedString
-    /// Return true when the link was handled in-app; false lets AppKit open it.
-    let onLink: (URL) -> Bool
 
     func makeNSView(context: Context) -> LinkTextView {
         // Explicit TextKit 1 stack. `NSTextView()` defaults to TextKit 2 on
@@ -49,12 +47,10 @@ import SwiftUI
         // makes a file path scannable.
         view.linkTextAttributes = [NSAttributedString.Key.cursor: NSCursor.pointingHand]
         view.delegate = context.coordinator
-        context.coordinator.onLink = onLink
         return view
     }
 
     func updateNSView(_ view: LinkTextView, context: Context) {
-        context.coordinator.onLink = onLink
         if view.textStorage?.isEqual(to: attributed) != true {
             view.textStorage?.setAttributedString(attributed)
         }
@@ -103,16 +99,15 @@ import SwiftUI
 
     @MainActor
     final class Coordinator: NSObject, @preconcurrency NSTextViewDelegate {
-        var onLink: (URL) -> Bool = { _ in false }
-
         func textView(
             _ textView: NSTextView,
             clickedOnLink link: Any,
             at charIndex: Int
         ) -> Bool {
             let url: URL? = (link as? URL) ?? (link as? String).flatMap { URL(string: $0) }
-            guard let url else { return false }
-            return onLink(url)
+            // Always handled here: AppKit would hand any address to the system.
+            if let url { LinkOpener.open(url) }
+            return true
         }
     }
 }
@@ -228,7 +223,7 @@ enum MarkdownInline {
             )
         )) ?? AttributedString(source)
         // ADR-0128 §3 — inert: the parsed links go (their URLs stay as text) and none is detected.
-        let parsed = links ? markdown : InertMarkdown.stripLinks(markdown)
+        let parsed = links ? LinkTarget.named(markdown) : InertMarkdown.stripLinks(markdown)
 
         let out = NSMutableAttributedString(parsed)
         let full = NSRange(location: 0, length: out.length)
@@ -277,6 +272,10 @@ enum MarkdownInline {
             else { continue }
             out.addAttribute(.link, value: span.url, range: span.range)
             style(out, range: span.range, kind: span.kind)
+        }
+        // Where each one leads, before the click.
+        out.enumerateAttribute(.link, in: NSRange(location: 0, length: out.length)) { value, range, _ in
+            if let url = value as? URL { out.addAttribute(.toolTip, value: LinkTarget.hint(url), range: range) }
         }
         // Icons LAST, and inserted back-to-front.
         //
@@ -334,7 +333,7 @@ enum MarkdownInline {
         // File refs keep their inline-code tint — recolouring them would fight
         // the styling that makes a path scannable. Web links take the accent.
         if kind == .web {
-            s.addAttribute(.foregroundColor, value: NSColor.controlAccentColor, range: range)
+            s.addAttribute(.foregroundColor, value: MarvinTheme.accentTextNSColor, range: range)
         }
     }
 

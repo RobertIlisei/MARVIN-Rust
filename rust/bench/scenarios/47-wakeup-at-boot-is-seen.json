@@ -5,7 +5,6 @@
  "setup": [
   "now=$(($(date +%s)*1000+0))\nmkdir -p data/wakeups\nprintf '{\"wakeups\":[{\"id\":\"wake-bench\",\"marvinSessionId\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"projectId\":\"bench\",\"cwd\":\"%s/proj\",\"workDir\":\"%s/proj\",\"model\":\"claude-opus-5\",\"advisorModel\":null,\"personality\":\"neutral\",\"permissionStrategy\":\"auto\",\"thinkingMode\":\"high\",\"prompt\":\"Check the build\",\"reason\":\"bench\",\"createdAt\":\"2026-01-05T10:00:00.000Z\",\"fireAt\":%s,\"depth\":0}]}' \"$PWD\" \"$PWD\" \"$now\" >data/wakeups/bench.json\n"
  ],
- "known_fail": "the original up to 1.4.1: a wakeup fired at boot runs in a turn registry the chat route does not see",
  "program": {
   "scripts": [
    {

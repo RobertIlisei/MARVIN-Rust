@@ -72,7 +72,7 @@ import SwiftUI
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(kindColor(task.kind).opacity(0.15))
-                    .foregroundStyle(kindColor(task.kind))
+                    .foregroundStyle(MarvinTheme.onWash(kindColor(task.kind)))
                     .clipShape(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip))
                     .frame(width: 42)
 

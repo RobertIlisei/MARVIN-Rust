@@ -111,7 +111,7 @@ pub fn lookup_version_message(found: Option<Version>) -> String {
 pub fn cycles_version_message(found: Option<Version>) -> String {
     let installed = found.map_or(String::new(), |v| format!(" (installed: {})", dotted(v)));
     format!(
-        "graph_cycles needs graphify {} or newer{installed}. Upgrade with `uv tool install --force \"graphifyy[mcp]\"`.",
+        "The list of import cycles needs graphify {} or newer{installed}. Upgrade with `uv tool install --force \"graphifyy[mcp]\"`.",
         dotted(CYCLES_MIN_VERSION)
     )
 }
@@ -220,10 +220,14 @@ fn set(env: &mut Vec<(String, String)>, name: &str, value: &str) {
 }
 
 /// The environment of every graphify MARVIN starts: no refresh of its skill
-/// files, and a cap on its workers unless one is already set.
+/// files, no model behind the user's back, no advice printed, and a cap on its
+/// workers unless one is already set. MARVIN never runs `graphify label`, the
+/// one command that needs a model.
 pub fn graphify_env(base: &[(String, String)], cpus: usize) -> Vec<(String, String)> {
     let mut env = base.to_vec();
     set(&mut env, "GRAPHIFY_NO_AUTO_REFRESH", "1");
+    set(&mut env, "GRAPHIFY_BACKEND", "none");
+    set(&mut env, "GRAPHIFY_NO_TIPS", "1");
     if var(&env, "GRAPHIFY_MAX_WORKERS").is_none_or(|v| js::trim(v).is_empty()) {
         let workers = max_workers(cpus).to_string();
         set(&mut env, "GRAPHIFY_MAX_WORKERS", &workers);
@@ -243,14 +247,16 @@ pub const LOOKUP_KINDS: &[&str] = &[
     "importers",
     "tests",
     "outline",
+    "implements",
+    "depends_on",
+    "neighbors",
 ];
 
-/// The arguments of one lookup, or why they do not fit the kind.
+/// The arguments of one lookup graphify answers, or why they do not fit.
 pub fn lookup_args(
     kind: &str,
     target: &str,
     target2: Option<&str>,
-    depth: Option<i64>,
     graph_path: &str,
 ) -> Result<Vec<String>, String> {
     let target = js::trim(target);
@@ -274,11 +280,6 @@ pub fn lookup_args(
             return Err(dashed.into());
         }
         args.push(to.to_string());
-    }
-    if kind == "callers"
-        && let Some(depth) = depth.filter(|d| *d > 1)
-    {
-        args.extend(["--depth".to_string(), depth.to_string()]);
     }
     args.extend(["--graph".to_string(), graph_path.to_string()]);
     Ok(args)

@@ -1,7 +1,7 @@
-// Entry point — see docs/decisions/0016-swift-migration.md.
+// Entry point — see docs/decisions/0016-native-app-and-local-engine.md.
 //
 // The app boots a single window, polls the Node sidecar at
-// http://localhost:3030/api/health, and renders one of three states
+// http://127.0.0.1:3030/api/health, and renders one of three states
 // in the content view: connecting / online (native SwiftUI chat, file
 // tree, terminal, source control — no browser involved, ADR-0075) /
 // offline (with concrete instructions for starting the sidecar).
@@ -88,7 +88,7 @@ import SwiftUI
         // mirrors the same list but ProjectsService is the write origin.
         let projects = ProjectsService.shared.projects
         if projects.isEmpty {
-            Button("No Projects Yet") {}
+            Button(ProjectsService.shared.problem == nil ? "No Projects Yet" : "The Project List Cannot Be Read") {}
                 .disabled(true)
         } else {
             ForEach(projects) { project in
@@ -531,8 +531,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// ⌘Q, the menu-bar Quit and a system logout all come through here. One
-    /// question covers a running turn and unsaved editor text (`LeavePrompt`);
-    /// quitting with neither is not asked about.
+    /// question covers the work of every tab and unsaved editor text
+    /// (`LeavePrompt`); quitting with neither is not asked about.
     ///
     /// Save All answers `.terminateLater`. Its save runs only if `terminate`
     /// was called from the event loop (menu, key, Apple event): from inside a
@@ -544,7 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if UnsavedTextGate.isAsking { return .terminateCancel }
         guard let prompt = LeavePrompt.make(
             unsaved: FileViewerModel.shared.unsavedPaths,
-            reason: .quit(alsoWorking: MarvinBridge.shared.isBusy)
+            reason: .quit(QuitWork.now(), systemEnds: QuitWork.systemEnds)
         ) else { return .terminateNow }
         switch UnsavedTextGate.ask(prompt) {
         case .quitAnyway, .discard:
@@ -580,6 +580,10 @@ struct MARVINApp: App {
     /// App-scope singleton because the chat view that triggers the open
     /// and the review window scene are separate view trees.
     private let reviewTarget = ReviewWindowTarget.shared
+
+    /// Dev-only: `MARVIN_LIVE_CHECK=<folder>` calls a real engine with the
+    /// app's services and exits, before there is a window. See LiveCheck.swift.
+    init() { LiveCheck.runIfRequested() }
 
     var body: some Scene {
         Window("MARVIN", id: "marvin-main") {
@@ -797,12 +801,12 @@ struct MARVINApp: App {
                 }
                 Divider()
                 Button("MARVIN on GitHub") {
-                    if let url = URL(string: "https://github.com/RobertIlisei/MARVIN") {
+                    if let url = URL(string: MarvinRepository.page) {
                         NSWorkspace.shared.open(url)
                     }
                 }
                 Button("Report an Issue…") {
-                    if let url = URL(string: "https://github.com/RobertIlisei/MARVIN/issues/new") {
+                    if let url = URL(string: MarvinRepository.newIssue) {
                         NSWorkspace.shared.open(url)
                     }
                 }

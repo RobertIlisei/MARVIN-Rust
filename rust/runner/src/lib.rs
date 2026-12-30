@@ -18,8 +18,8 @@ pub mod prompt;
 pub mod proxy;
 mod run;
 pub mod sandbox;
-mod tabs;
+pub mod tabs;
 
 pub use acts::{Act, human_only_act};
-pub use friendly::error as friendly_error;
+pub use friendly::{NO_PROGRAM, error as friendly_error};
 pub use run::{AgentRunner, Parts, Surroundings, program_env};

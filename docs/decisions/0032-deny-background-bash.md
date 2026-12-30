@@ -1,77 +1,34 @@
-# ADR-0032 — Hard-deny Bash `run_in_background` at the tool gate
+# ADR-0032 — A shell command never runs in the background
 
-**Status:** Accepted — 2026-06-01
-**Extends:** [ADR-0031](./0031-self-scheduled-wakeups.md) (self-scheduled wakeups)
-**Touches:** [tool policy](../../sidecar/packages/tools/src/policy.ts), `personality.ts`
+**Status:** Accepted · **Date:** 2026-06-01
 
 ## Context
 
-ADR-0031 made time-based "I'll check back in N minutes" real via
-`schedule_wakeup`. But the same false-promise failure re-surfaced through a
-**different** surface the moment 0.1.14 shipped: MARVIN ran a `git commit`
-(with a 709-test pre-commit band) via **Bash `run_in_background: true`** and
-told the user *"I'll be notified the moment it completes — waiting rather
-than polling."* The turn then completed in 8 s. Nothing re-invoked it; the
-commit finished in the background and was never reported.
-
-The SDK Bash tool's own field doc is explicit about the contract:
-
-> `run_in_background?: boolean` — *"Set to true to run this command in the
-> background. **Use Read to read the output later.**"*
-
-i.e. the model is expected to poll the output **within the same turn**, not
-be notified asynchronously. MARVIN's runtime has no mechanism to re-invoke a
-turn on background-process completion (the whole reason ADR-0031 exists). So
-`run_in_background` on Bash is a capability the model *thinks* it has —
-leaked from Claude Code harness training — that does not work here once the
-turn ends.
-
-ADR-0031's `personality.ts` rule already forbade the *narration* ("no 'I'll
-wait for the notification' framing"), but that is a soft prompt nudge. Under
-auto-mode (no human in the loop) a prompt-only MUST-NOT is theatre — the same
-argument ADR-0030 made for enforcing the subagent read-only invariant at the
-gate rather than in the prompt.
+The `Bash` tool has a `run_in_background` option. It expects the model to read the output later in the same turn. When the turn ends first, nothing starts a new one: the model has told the user "I will report when it is done", and no report ever comes. Text in the prompt does not stop this, because in `auto` nobody is there to notice.
 
 ## Decision
 
-**Hard-deny `Bash` calls that set `run_in_background: true`** in
-`toolPolicy`. The deny reason steers the model to the two honest paths:
-run foreground (raise `timeout`), or `schedule_wakeup` for a genuinely long
-job. `personality.ts` notes the capability is gate-denied so the model
-doesn't reach for it in the first place.
-
-Scope: **Bash only.** The `Task`/Agent tool also has a `run_in_background`
-field ("You will be notified when it completes") — that is a different tool
-and a different question (does the SDK deliver agent-completion notifications
-in MARVIN's context?); it is out of scope here and untouched.
-
-### Why deny rather than "make it real"
-
-We could instead wire Bash-background completion to re-invoke a turn (the
-"make it real" path we took for time-based wakeups). Rejected for v1:
-- A background Bash that the model *polls within the turn* already works and
-  is not the problem; the problem is **ending the turn** with an outstanding
-  background job. The gate can't distinguish "will poll" from "will abandon"
-  at call time, so the safe mechanical line is no-background.
-- `schedule_wakeup` already covers the legitimate "long job, come back
-  later" case with a real mechanism. Background Bash is redundant with it.
-- Cost: loses within-turn background multiplexing (rare in a single-assistant
-  block model — you can run the slow thing foreground). Acceptable.
+1. **`Bash` with `run_in_background: true` is refused**, in every strategy, for the main loop and for subagents. The refusal names the tool to use instead, `run_background_job`.
+2. **Backgrounding inside the shell is refused in the same way:** a line that ends with a single `&`, and `nohup`, `setsid` or `disown` anywhere in the command.
+3. **`Monitor` and `PowerShell` follow the same rules**, because the gate judges them as `Bash`.
+4. **The sanctioned ways to wait** are a foreground command with a longer time limit, `run_background_job` for a job that outlives the turn ([ADR-0038](./0038-background-jobs-event-wakeups.md)), and `schedule_wakeup` for a check at a certain time ([ADR-0031](./0031-self-scheduled-wakeups.md)).
+5. **A background job is not a way around the gate.** Its command is judged by the `Bash` rules. Only `nohup`, `setsid`, `disown` and a `&` at the end of a line are left out of that judgement, because a job is already detached.
+6. **Not covered here:** `run_in_background` of a subagent dispatch. Background subagents are in [ADR-0080](./0080-background-subagents-and-builtin-readonly-agents.md); an advisor must run in the foreground.
 
 ## Consequences
 
-- A backgrounded build/commit can no longer be silently dropped — the gate
-  refuses it and the model adapts within the turn.
-- One legitimate-but-rare pattern (start a server in the background, run
-  tests against it in the same turn) is no longer available via Bash; do it
-  foreground or in separate turns.
-- Enforcement is mechanical (gate), not prompt-dependent — consistent with
-  ADR-0030's "make the invariant structural" principle.
+- A build or a commit cannot silently disappear at the end of a turn.
+- Starting a server in the background and testing it in the same command is not possible. Start it as a background job.
+- The match is on text: a command that only mentions `nohup`, for example in a commit message, is refused too.
+- A foreground command that runs into its time limit is not tracked either. The prompt tells the model so; nothing enforces it.
 
-## Scope of Done
+## Where it is enforced
 
-- [ ] `toolPolicy("Bash", { run_in_background: true })` → `deny` with a
-      steering message; unit-tested.
-- [ ] `run_in_background` absent/false leaves Bash classification unchanged.
-- [ ] `personality.ts` notes background Bash is gate-denied.
-- [ ] Task/Agent backgrounding untouched.
+- `rust/policy/src/policy.rs`: `bash_policy`, `shell_background`.
+- `rust/policy/src/gate.rs`: `as_shell_call`, `without_detaching`.
+- Tests: `rust/policy/tests/originals.rs`; for jobs `what_only_a_foreground_shell_needs_is_left_out_for_a_job` in `rust/runner/tests/gate.rs`.
+- The rule as the model reads it: `CORE_BEHAVIOR` in `rust/context/src/texts.rs`.
+
+## Alternatives not taken
+
+- Allow it and trust the model to read the output in time: when the call is made, the gate cannot know whether it will.

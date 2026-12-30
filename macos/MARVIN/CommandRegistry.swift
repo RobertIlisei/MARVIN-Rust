@@ -315,6 +315,20 @@ enum CommandRegistry {
             slot: .view, shortcut: "^⌥⌘K", keywords: ["supervisor", "stop", "abort", "wake"],
             isEnabled: { sup.isEnabled }
         ) { Task { await sup.kill() } })
+        // The emergency stop works with the supervisor off too: a merge or a command may still run.
+        c.append(AppCommand(
+            id: "supervisor.stopAll", title: "Supervisor: Stop Everything",
+            slot: .view, shortcut: "^⌥⌘.", keywords: ["supervisor", "stop", "emergency", "halt", "merge", "command"],
+            isEnabled: { hasProject && sup.status != nil && sup.status?.stop == nil }
+        ) { Task { await sup.stopAll() } })
+        c.append(AppCommand(
+            id: "supervisor.release", title: "Supervisor: Release the Stop…",
+            slot: .view, keywords: ["supervisor", "release", "resume", "go on"],
+            isEnabled: { hasProject && sup.status?.stop != nil }
+        ) {
+            sup.openWorkspace()
+            sup.confirmRelease = true
+        })
         c.append(AppCommand(
             id: "supervisor.nextEscalation", title: "Supervisor: Go to Next Escalation",
             slot: .go, shortcut: "⌥⌘J", keywords: ["supervisor", "inbox", "needs you", "escalation"],
@@ -323,7 +337,7 @@ enum CommandRegistry {
             SupervisorWorkspace.showOldestItem(sup)
         })
         // Brief §13.8 — the workspace: conversation in the centre, the Brain
-        // and the Tabs · Log · Settings inspector on the right. ⌃⌥⌘S sits with
+        // and the Today · Work · Rights · Settings inspector on the right. ⌃⌥⌘S sits with
         // ⌃⌥⌘P / ⌃⌥⌘K and collides with nothing here (⌥⌘S is Save All).
         c.append(AppCommand(
             id: "supervisor.workspace", title: "Supervisor: Show Workspace",
@@ -334,7 +348,7 @@ enum CommandRegistry {
             id: "supervisor.showLog", title: "Supervisor: Show Log",
             slot: .view, keywords: ["supervisor", "ledger", "audit"],
             isEnabled: { sup.isEnabled }
-        ) { sup.openWorkspace(segment: .log) })
+        ) { sup.openWorkspace(page: .log) })
         c.append(AppCommand(
             id: "supervisor.setUp", title: "Supervisor: Set Up…",
             slot: .view, keywords: ["supervisor", "start", "shadow"],

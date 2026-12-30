@@ -1,64 +1,56 @@
 # Workspace layout
 
-A pnpm monorepo for the sidecar, plus a Swift package for the macOS app.
+A Cargo workspace for the engine and a Swift package for the app.
 
 ```
-├── macos/                    native macOS app
-│   ├── MARVIN/               app target (SwiftUI / AppKit / Metal)
-│   ├── MARVINLogic/          pure logic library
-│   ├── MARVINTests/          test executable
+├── macos/                    the app
+│   ├── MARVIN/               views and services (SwiftUI, AppKit, Metal)
+│   ├── MARVINLogic/          decisions that need no window
+│   ├── MARVINTests/          test program
+│   ├── Vendored/             syntax grammars
 │   ├── Package.swift
-│   └── project.yml           xcodegen manifest
-├── sidecar/                  Next.js server, API only, port 3030
-│   ├── src/app/api/          HTTP and SSE routes
-│   ├── src/lib/              route helpers
-│   ├── tests/                route and cross-package tests
-│   └── packages/
-│       ├── runtime/          agent runner, sessions, gates, worktrees, supervisor, practice
-│       ├── tools/            tool permission policy
-│       ├── project-context/  what goes into a session's context
-│       ├── graphify-bridge/  graph reading, MCP server, refresh
-│       ├── git/              git execution and write policy
-│       ├── git-watch/        commit detector
-│       └── ui/               React components left from the removed web UI; unused
-├── bin/marvin                lifecycle script
+│   └── project.yml           XcodeGen manifest
+├── rust/                     the engine
+│   ├── app/                  the marvin-engine program and its routes
+│   ├── <crate>/              one folder per part
+│   └── guard/                what tests run under
 ├── scripts/                  build, install and maintenance scripts
-├── .claude/skills/           skills MARVIN adapts and vendors
-├── .github/workflows/        test and release
+├── bin/marvin                helper commands, for example the knowledge graph
+├── .claude/                  commands, hooks and skills for coding agents
+├── .github/                  issue forms, checks, Dependabot
 ├── docs/
-├── AGENTS.md                 instructions for coding agents
-└── vitest.config.ts, turbo.json, biome.json, tsconfig.base.json
+└── AGENTS.md                 instructions for coding agents
 ```
 
-## Runtime package
+What each crate does is in
+[Architecture](../getting-started/architecture.md#the-engines-crates).
 
-Every turn goes through `sidecar/packages/runtime/src/`. Starting points:
+## Where to start reading
 
-| File | Responsibility |
+| Question | File |
 |---|---|
-| `sdk-runner.ts` | Runs a turn: options, gate, MCP servers, hooks |
-| `personality.ts` | The core system prompt |
-| `auth.ts`, `models.ts` | Credentials and model resolution |
-| `session.ts`, `session-meta.ts` | Transcripts and per-tab state |
-| `worktrees.ts`, `worktree-setup.ts` | Tab and implementer worktrees |
-| `design-hooks.ts` | The gates (graph first, review before commit, …) |
-| `supervisor*.ts`, `practice*.ts` | Supervisor and Practice |
-| `cost-tracker.ts` | Cost ledger |
-
-`tools/src/policy.ts` classifies tool calls.
+| Which routes are there? | `rust/app/src/routes.rs`, `rust/app/src/turn/mod.rs` |
+| How does a turn run? | `rust/runner/src/run.rs` |
+| May this tool call run? | `rust/runner/src/gate.rs`, then `rust/policy/src/` |
+| What does the model read? | `rust/context/src/personality.rs`, `rust/context/src/project.rs` |
+| Which rules are checked during a turn? | `rust/hooks/src/design.rs` |
+| How is a tab's worktree made? | `rust/trees/src/lifecycle.rs`, `rust/trees/src/setup.rs` |
+| What does the supervisor do? | `rust/supervisor/src/` |
+| How does the app talk to the engine? | `macos/MARVIN/ChatService.swift` and the other `*Service.swift` files |
 
 ## Boundaries
 
-- `packages/*` do not import from `sidecar/src/`.
-- `tools/` imports nothing else from the workspace.
-- `macos/` shares no code with `sidecar/`. It talks to it over HTTP and SSE on
-  loopback.
+- The app and the engine share no code. They talk over HTTP and server-sent events on localhost.
+- `rust/policy/` decides. It starts no turn and writes no project file.
+- `rust/base/` depends on no other crate of the workspace.
+- Decisions in the app belong in `MARVINLogic`, where they can be tested without a window.
 
-## Adding a package
+## Adding a crate
 
-Create `sidecar/packages/<name>/` with `package.json`, `tsconfig.json` and
-`src/`. The workspace glob covers it. Run `pnpm install`, then import it as
-`@marvin/<name>`.
+Create `rust/<name>/` with `Cargo.toml` and `src/`, and add it to `members` in
+`rust/Cargo.toml`. Take the lints from the workspace (`[lints] workspace = true`)
+and add the crate to the table in
+[Architecture](../getting-started/architecture.md#the-engines-crates).
 
 ## Related
 

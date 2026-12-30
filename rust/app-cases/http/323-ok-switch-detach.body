@@ -1,1 +1,0 @@
-{"error":"needs-confirm","severity":"warn","reason":"checking out `main` detached leaves HEAD off any branch — new commits there are unreachable once you switch away","op":{"kind":"branch-switch","name":"main","workingTreeClean":true,"detach":true}}

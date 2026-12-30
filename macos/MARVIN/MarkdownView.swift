@@ -42,7 +42,7 @@ import SwiftUI
             ForEach(Array(MarkdownFlow.group(blocks).enumerated()), id: \.offset) { _, group in
                 switch group {
                 case let .flow(run):
-                    RichText(attributed: flowAttributed(run), onLink: Self.handleLink)
+                    RichText(attributed: flowAttributed(run))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case let .standalone(block):
                     blockView(block)
@@ -51,19 +51,7 @@ import SwiftUI
         }
         .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
         .textSelection(.enabled)
-        // Route clicks: our private file scheme opens the file in MARVIN's
-        // editor; everything else (http/https) goes to the browser.
-        .environment(\.openURL, OpenURLAction { url in
-            guard url.scheme == MarkdownLinks.fileScheme else { return .systemAction }
-            let path = url.path
-            guard !path.isEmpty else { return .handled }
-            let line = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "line" })
-                .flatMap { $0.value }
-                .flatMap(Int.init)
-            MarvinBridge.shared.openFileFromChat(path: path, line: line)
-            return .handled
-        })
+        .opensLinksInMarvin()
     }
 
     @ViewBuilder
@@ -85,8 +73,7 @@ import SwiftUI
                 rows: rows,
                 attributed: { text, font in
                     attributed(text, font: font, color: nsBaseColor)
-                },
-                onLink: Self.handleLink
+                }
             )
 
         case let .list(items, ordered):
@@ -200,37 +187,9 @@ import SwiftUI
 
     private func rich(_ s: String, font: NSFont, color: NSColor) -> some View {
         RichText(
-            attributed: attributed(s, font: font, color: color),
-            onLink: Self.handleLink
+            attributed: attributed(s, font: font, color: color)
         )
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// Single place both the chat body and the table route clicks through:
-    /// our private scheme opens the file in MARVIN's editor, anything else
-    /// falls back to AppKit (i.e. the browser).
-    static func handleLink(_ url: URL) -> Bool {
-        guard url.scheme == MarkdownLinks.fileScheme else { return false }
-        let path = url.path
-        guard !path.isEmpty else { return true }
-        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        let line = items.first(where: { $0.name == "line" })
-            .flatMap { $0.value }
-            .flatMap(Int.init)
-        // Several files share this basename. Ask rather than open one of
-        // them: a link that opens the WRONG file is worse than a link that
-        // asks, because the reader has no reason to doubt what they got.
-        let alternatives = items.filter { $0.name == "alt" }.compactMap(\.value)
-        if !alternatives.isEmpty {
-            NotificationCenter.default.post(
-                name: .marvinRequestPickFile,
-                object: nil,
-                userInfo: ["paths": [path] + alternatives]
-            )
-            return true
-        }
-        MarvinBridge.shared.openFileFromChat(path: path, line: line)
-        return true
     }
 
     private var baseNSFont: NSFont {
@@ -445,7 +404,6 @@ private struct TableRowLayout: Layout {
     let headers: [String]
     let rows: [[String]]
     let attributed: (String, NSFont) -> NSAttributedString
-    let onLink: (URL) -> Bool
 
     static let cellFont = NSFont.systemFont(ofSize: UIType.label)
     static let headerFont = NSFont.systemFont(
@@ -476,8 +434,7 @@ private struct TableRowLayout: Layout {
             TableRowLayout(weights: w, spacing: gap) {
                 ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
                     RichText(
-                        attributed: attributed(h, Self.headerFont),
-                        onLink: onLink
+                        attributed: attributed(h, Self.headerFont)
                     )
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -488,8 +445,7 @@ private struct TableRowLayout: Layout {
                 TableRowLayout(weights: w, spacing: gap) {
                     ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
                         RichText(
-                            attributed: attributed(cell, Self.cellFont),
-                            onLink: onLink
+                            attributed: attributed(cell, Self.cellFont)
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }

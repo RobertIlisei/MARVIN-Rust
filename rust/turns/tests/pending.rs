@@ -196,3 +196,34 @@ fn a_queue_file_that_is_no_object_holds_nothing() {
         assert!(pending.drain("proj", "sess").expect(held).is_empty());
     }
 }
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).expect("done");
+    allow(0o000).expect("done");
+    let answer = change();
+    allow(0o600).expect("done");
+    assert_eq!(
+        std::fs::read(file).expect("done"),
+        before,
+        "{}",
+        file.display()
+    );
+    answer
+}
+
+#[test]
+fn a_queue_that_cannot_be_read_is_never_replaced() {
+    let (dir, pending) = queue();
+    let first = add(&pending, "one", 1);
+    unreadable(&file(&dir), || {
+        assert!(pending.enqueue("proj", "sess", "two", 2, false).is_err());
+        assert!(pending.remove("proj", "sess", &first).is_err());
+        assert!(pending.drain("proj", "sess").is_err());
+        assert!(pending.clear("proj", "sess").is_err());
+    });
+    add(&pending, "two", 2);
+    assert_eq!(texts(&pending.list("proj", "sess")), ["one", "two"]);
+}

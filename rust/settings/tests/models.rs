@@ -122,10 +122,10 @@ fn fallback_ids_resolve_at_the_receiving_provider() {
 }
 
 #[test]
-fn fallbacks_cover_all_three_tiers() {
+fn fallbacks_cover_every_tier() {
     for provider in ["anthropic", "openrouter"] {
         let list = fallback_models(provider);
-        for tier in ["opus", "sonnet", "haiku"] {
+        for tier in ["fable", "opus", "sonnet", "haiku"] {
             assert!(list.iter().any(|m| m.tier == tier));
         }
     }
@@ -183,8 +183,8 @@ fn rewrites_a_bare_id_to_the_live_slug_of_the_tier() {
 #[test]
 fn falls_back_to_the_static_slugs() {
     assert_eq!(
-        ensure("claude-haiku-4-5-20251001", &[], "openrouter"),
-        "anthropic/claude-haiku-4.5"
+        ensure("claude-haiku-5-5", &[], "openrouter"),
+        "anthropic/claude-haiku-5.5"
     );
 }
 
@@ -222,8 +222,50 @@ fn ignores_bare_ids_in_the_catalogue() {
     )];
     assert_eq!(
         ensure("claude-sonnet-5", &polluted, "openrouter"),
-        "anthropic/claude-sonnet-4.5"
+        "anthropic/claude-sonnet-5.6"
     );
+}
+
+/// The built-in list names no model that is retired or about to be.
+#[test]
+fn the_fallback_list_names_current_models_only() {
+    for (provider, prefix, dot) in [("anthropic", "", "-"), ("openrouter", "anthropic/", ".")] {
+        let ids: Vec<String> = fallback_models(provider)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let named = |line: &str, major: u8, minor: u8| {
+            let id = format!("{prefix}claude-{line}-{major}{dot}{minor}");
+            assert!(ids.contains(&id), "{id} in {ids:?}");
+        };
+        named("fable", 5, 2);
+        named("opus", 5, 6);
+        named("sonnet", 5, 6);
+        named("haiku", 5, 5);
+        for old in ["opus-4", "sonnet-4", "claude-3"] {
+            assert!(!ids.iter().any(|id| id.contains(old)), "{old} in {ids:?}");
+        }
+    }
+}
+
+#[test]
+fn the_effort_levels_follow_the_family() {
+    let of = |id: &str| roles::effort_options(Some(id));
+    let all = ["low", "medium", "high", "xhigh", "max"];
+    for id in [
+        "claude-fable-5-2",
+        "claude-opus-4-7",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "anthropic/claude-sonnet-5.6",
+    ] {
+        assert_eq!(of(id), all, "{id}");
+    }
+    assert_eq!(of("claude-opus-4-6"), ["low", "medium", "high", "max"]);
+    for id in ["claude-haiku-4-5-20251001", "vendor/other-model"] {
+        assert_eq!(of(id), ["low", "medium", "high"], "{id}");
+    }
 }
 
 // context-window.test.ts
@@ -247,12 +289,30 @@ fn the_1m_marker_gives_the_long_window() {
 #[test]
 fn standard_ids_have_200k() {
     for id in [
-        "claude-opus-4-8",
+        "claude-opus-4-6",
         "claude-sonnet-4-6",
         "claude-haiku-4-5-20251001",
+        "claude-3-opus-20240229",
+        "vendor/other-model",
     ] {
-        assert_eq!(window(id), 200_000.0);
+        assert_eq!(window(id), 200_000.0, "{id}");
     }
+}
+
+#[test]
+fn a_family_with_a_long_window_has_it_without_a_list() {
+    for id in [
+        "claude-fable-5-2",
+        "claude-opus-4-7",
+        "claude-opus-5-6",
+        "claude-opus-5-20260101",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "anthropic/claude-opus-4.8",
+    ] {
+        assert_eq!(window(id), 1_000_000.0, "{id}");
+    }
+    assert_eq!(window("claude-sonnet-4-6[1m]"), 1_000_000.0);
 }
 
 #[test]

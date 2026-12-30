@@ -123,6 +123,9 @@ struct ChatMessage: Identifiable, Equatable {
     /// ADR-0127 brief §6.8 — a user-role line the supervisor wrote. It renders
     /// as the outlined "SUPERVISOR" bubble, never with the "you" label.
     var supervisor: SupervisorMessageMark? = nil
+    /// Who wrote a user-role line, when it was neither the user nor the supervisor
+    /// (`MachineMessage`): it is never drawn with the "you" label.
+    var author: String? = nil
     /// A meta row: "Supervisor touched this turn · …" (§6.8).
     var isSupervisorTouchedDivider: Bool = false
     /// Tool calls in this message the supervisor answered, by toolUseId.

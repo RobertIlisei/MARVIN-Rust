@@ -118,6 +118,9 @@ pub struct HookMatcher {
     pub hooks: Vec<HookCallback>,
     /// Seconds, for all hooks of this matcher. The program enforces it.
     pub timeout: Option<u64>,
+    /// A hook that fails, or gives no answer in time, stops the call instead of
+    /// letting it go on.
+    pub block_on_failure: bool,
 }
 
 pub fn can_use_tool<F, Fut>(f: F) -> CanUseTool

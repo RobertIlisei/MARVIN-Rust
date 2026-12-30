@@ -399,7 +399,15 @@ fn opt_in_follows_the_ledgers_and_the_users_choice() {
     let w = World::new();
     assert_eq!(w.store.config()["enabled"], false);
     w.put("a", &bad("2026-09-01"), w.day(1));
+    // A run by hand is one run, and the other settings do not turn it on.
     w.run(w.day(1) + 1);
+    assert_eq!(w.store.config()["enabled"], false);
+    w.store.write_config(&json!({ "hour": 4 })).unwrap();
+    assert_eq!(w.store.config()["enabled"], false);
+    // An install whose loop ran before there was a choice.
+    std::fs::remove_file(w.store.data.0.join("practice/config.json")).unwrap();
+    assert_eq!(w.store.config()["enabled"], true);
+    w.run(w.day(2) + 1);
     assert_eq!(w.store.config()["enabled"], true);
     w.store.write_config(&json!({ "enabled": false })).unwrap();
     assert_eq!(w.store.config()["enabled"], false);
@@ -529,8 +537,10 @@ fn the_fit_follows_labels_or_cost_share_and_writes_only_when_applied() {
 
     let w = World::new();
     w.three_bad();
+    let config = || std::fs::read_to_string(w.root().join("practice/config.json")).unwrap();
+    let before = config();
     let fit = w.store.fit(&[]);
-    assert!(!w.root().join("practice/config.json").exists());
+    assert_eq!(config(), before);
     assert_eq!(
         w.store.config()["weights"],
         texts::get().default_config["weights"]

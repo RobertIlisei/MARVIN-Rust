@@ -191,7 +191,7 @@ import SwiftUI
         let (data, resp) = try await URLSession.shared.data(from: url)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard status == 200 else {
-            throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"])
+            throw ChatServiceError.httpStatus(status, body: String(data: data, encoding: .utf8))
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -235,7 +235,7 @@ import SwiftUI
         req.httpMethod = "DELETE"
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            let (_, resp) = try await UserKey.send(req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 error = "Cancel failed. MARVIN's engine refused the request."
                 return

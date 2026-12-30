@@ -7,12 +7,13 @@ use std::path::Path;
 use marvin_base::{fsx, js, json};
 use marvin_sessions::posture::{Patch, validate_posture_patch};
 use marvin_sessions::secrets::contains_secret_shape;
+use marvin_turns::answer::Hand;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Supervisor;
 use crate::send::MAX_SUPERVISOR_MESSAGE_CHARS;
-use crate::util::{lock, str_of, warn, write_private};
+use crate::util::{lock, str_of, too_long, warn, write_private};
 
 pub const QUEUE_EXPIRY_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const DEFAULT_QUEUE_CAP: u64 = 1;
@@ -30,7 +31,7 @@ pub fn empty_queue() -> Value {
     json!({"version": 1, "cap": DEFAULT_QUEUE_CAP, "capLowered": null, "guard": null, "guardLast": null, "entries": []})
 }
 
-fn entry_id(text: &str) -> bool {
+pub(crate) fn entry_id(text: &str) -> bool {
     let b = text.as_bytes();
     (1..=40).contains(&b.len())
         && b[0].is_ascii_alphanumeric()
@@ -67,7 +68,11 @@ fn read_scope_ref(v: &Value) -> Option<Value> {
 }
 
 fn read_entry(o: &Value) -> Option<Value> {
-    if o["approvedBy"] != "user" || iso(&o["approvedAt"]).is_none() {
+    // The supervisor's own approval stands only with the mandate it was under.
+    let mandate = (o["approvedBy"] == "supervisor")
+        .then(|| sized(&o["mandateId"], 100))
+        .flatten();
+    if (o["approvedBy"] != "user" && mandate.is_none()) || iso(&o["approvedAt"]).is_none() {
         return None;
     }
     if !o["id"].as_str().is_some_and(entry_id)
@@ -103,8 +108,14 @@ fn read_entry(o: &Value) -> Option<Value> {
     if let Some(scope) = read_scope_ref(&o["scopeRef"]) {
         out.insert("scopeRef".into(), scope);
     }
+    if o["kind"].as_str().is_some_and(entry_id) {
+        out.insert("kind".into(), o["kind"].clone());
+    }
     out.insert("approvedAt".into(), o["approvedAt"].clone());
-    out.insert("approvedBy".into(), "user".into());
+    out.insert("approvedBy".into(), o["approvedBy"].clone());
+    if let Some(id) = mandate {
+        out.insert("mandateId".into(), id.into());
+    }
     out.insert("status".into(), o["status"].clone());
     if iso(&o["openedAt"]).is_some() {
         out.insert("openedAt".into(), o["openedAt"].clone());
@@ -134,14 +145,25 @@ fn read_entry(o: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+fn read_guard(guard: &Value) -> Value {
+    match (
+        sized(&guard["command"], MAX_GUARD_CHARS),
+        iso(&guard["approvedAt"]),
+    ) {
+        (Some(command), Some(at)) if guard["approvedBy"] == "user" => {
+            json!({"command": command, "approvedAt": at, "approvedBy": "user"})
+        }
+        _ => Value::Null,
+    }
+}
+
 fn read_queue_file(path: &Path) -> Value {
-    let Some(raw) = fsx::read_text(path)
-        .ok()
-        .and_then(|t| json::parse(&t))
-        .filter(Value::is_object)
-    else {
-        return empty_queue();
-    };
+    let raw = fsx::read_text(path).ok().and_then(|t| json::parse(&t));
+    raw.filter(Value::is_object)
+        .map_or_else(empty_queue, |raw| queue_of(&raw))
+}
+
+fn queue_of(raw: &Value) -> Value {
     let cap = integer(&raw["cap"])
         .filter(|n| (0.0..=20.0).contains(n))
         .map_or_else(|| DEFAULT_QUEUE_CAP.into(), |_| raw["cap"].clone());
@@ -170,15 +192,7 @@ fn read_queue_file(path: &Path) -> Value {
         }),
         _ => Value::Null,
     };
-    let approved = match (
-        sized(&guard["command"], MAX_GUARD_CHARS),
-        iso(&guard["approvedAt"]),
-    ) {
-        (Some(command), Some(at)) if guard["approvedBy"] == "user" => {
-            json!({"command": command, "approvedAt": at, "approvedBy": "user"})
-        }
-        _ => Value::Null,
-    };
+    let approved = read_guard(guard);
     let guard_last = match (iso(&last["at"]), last["ok"].as_bool()) {
         (Some(at), Some(ok)) => json!({
             "at": at, "ok": ok,
@@ -208,13 +222,20 @@ pub fn guard_command_error(command: Option<&Value>) -> Option<String> {
 
 /// A posture as a tab would get it: the base, with what the patch sets.
 pub fn patched_posture(base: &Value, patch: &Patch) -> Value {
-    let mut out = base.clone();
-    for key in ["model", "thinkingMode", "permissionStrategy", "mode"] {
-        if let Some(value) = patch.get(key) {
-            out[key] = value.into();
-        }
-    }
-    out
+    marvin_sessions::posture::patched(base, patch)
+}
+
+/// What a mandate reads of queue entries.
+pub fn texts_and_wider(entries: &[Value]) -> (Vec<String>, Vec<String>) {
+    let texts = |e: &Value| ["title", "brief"].map(|key| str_of(e, key).to_string());
+    let wider = |e: &Value| {
+        let all = e["wider"].as_array().cloned().unwrap_or_default();
+        all.iter().map(crate::util::show).collect::<Vec<_>>()
+    };
+    (
+        entries.iter().flat_map(texts).collect(),
+        entries.iter().flat_map(wider).collect(),
+    )
 }
 
 pub struct Proposal {
@@ -231,6 +252,35 @@ impl Supervisor {
         }
     }
 
+    /// The approved guard command, for whoever must ask it first. A queue file
+    /// or a guard that is there and cannot be read is not "no guard".
+    pub fn queue_guard(&self, project: &str) -> Result<Option<String>, String> {
+        let unread = |what: &str| {
+            Err(format!(
+                "{what} could not be read, so the guard command is not known — set it again"
+            ))
+        };
+        let Some(file) = self.dir(project).map(|d| d.join("queue.json")) else {
+            return Ok(None);
+        };
+        let text = match fsx::read_text(&file) {
+            Ok(text) => text,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::from("{}"),
+            Err(_) => return unread("the queue file"),
+        };
+        let Some(raw) = json::parse(&text).filter(Value::is_object) else {
+            return unread("the queue file");
+        };
+        let guard = read_guard(&raw["guard"]);
+        if guard.is_null() && !raw["guard"].is_null() {
+            return unread("the approved guard");
+        }
+        match self.guard_refused(project, &guard) {
+            Some(why) => Err(why),
+            None => Ok(guard["command"].as_str().map(str::to_string)),
+        }
+    }
+
     /// One read, change and write under the lock. A refusal writes nothing.
     pub fn update_queue<T>(
         &self,
@@ -239,10 +289,13 @@ impl Supervisor {
         f: impl FnOnce(&mut Value) -> Result<T, String>,
     ) -> Result<T, String> {
         let _held = lock(&self.queue_file);
-        let mut q = self.read_queue(project);
+        let file = self.dir(project).ok_or("invalid projectId")?;
+        let file = file.join("queue.json");
+        let held = fsx::read_to_change(&file, Value::is_object)?;
+        let mut q = held.map_or_else(empty_queue, |raw| queue_of(&raw));
         let out = f(&mut q)?;
-        let dir = self.ensure_dir(project)?;
-        write_private(&dir.join("queue.json"), &q, |v| v["entries"].is_array())
+        self.ensure_dir(project)?;
+        write_private(&file, &q, |v| v["entries"].is_array())
             .inspect_err(|why| warn(&format!("[supervisor] queue not saved: {why}")))?;
         self.announce(
             "supervisor.queue",
@@ -252,6 +305,16 @@ impl Supervisor {
     }
 
     pub fn approve_entries(&self, project: &str, entries: &[Value]) -> Result<usize, String> {
+        self.approve_entries_as(project, entries, None)
+    }
+
+    /// By the user, or by the supervisor under the mandate named.
+    pub(crate) fn approve_entries_as(
+        &self,
+        project: &str,
+        entries: &[Value],
+        mandate: Option<&str>,
+    ) -> Result<usize, String> {
         let at = self.now_iso();
         self.update_queue(project, "approved", |q| {
             let held = q["entries"].as_array().cloned().unwrap_or_default();
@@ -288,6 +351,10 @@ impl Supervisor {
                     let mut e = e.clone();
                     e["approvedAt"] = at.clone().into();
                     e["approvedBy"] = "user".into();
+                    if let Some(id) = mandate {
+                        e["approvedBy"] = "supervisor".into();
+                        e["mandateId"] = id.into();
+                    }
                     e["status"] = "queued".into();
                     all.push(e);
                 }
@@ -296,13 +363,21 @@ impl Supervisor {
         })
     }
 
-    pub fn set_user_cap(&self, project: &str, cap: Option<&Value>) -> Result<(), String> {
+    pub fn set_user_cap(
+        &self,
+        project: &str,
+        cap: Option<&Value>,
+        hand: Hand,
+    ) -> Result<(), String> {
         let Some(cap) = cap.and_then(integer).filter(|n| (0.0..=20.0).contains(n)) else {
             return Err(format!(
                 "the cap is a whole number from 0 to {MAX_QUEUE_CAP}"
             ));
         };
         self.update_queue(project, "cap", |q| {
+            if cap > q["cap"].as_f64().unwrap_or(0.0) {
+                hand.own()?;
+            }
             q["cap"] = crate::util::number(cap);
             Ok(())
         })
@@ -337,13 +412,29 @@ impl Supervisor {
         done
     }
 
+    /// The user's yes: an entry the supervisor approved is theirs from here.
     pub fn release_entry(&self, project: &str, id: &str) -> bool {
+        let failed = self.read_queue(project)["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["id"] == id)
+            .map(crate::opener::start_key);
+        if let Some(key) = failed {
+            // The user looked at that tab and wants another one.
+            self.forget_start(project, &key, Some(crate::starts::Stage::Failed));
+        }
+        let at = self.now_iso();
         self.change_entry(project, "released", id, |e| {
             if e["status"] != "queued" && e["status"] != "failed" && e["status"] != "opening" {
                 return false;
             }
             if let Some(map) = e.as_object_mut() {
                 map.shift_remove("hold");
+                if map.shift_remove("mandateId").is_some() {
+                    map.insert("approvedBy".into(), "user".into());
+                    map.insert("approvedAt".into(), at.into());
+                }
             }
             e["status"] = "queued".into();
             e["blocked"] = Value::Null;
@@ -448,12 +539,17 @@ impl Supervisor {
         let mut entries = Vec::new();
         for r in raw {
             let id = js::trim(str_of(r, "id")).to_string();
-            let title = js::slice_to(js::trim(str_of(r, "title")), 120);
+            let title = js::trim(str_of(r, "title")).to_string();
             let brief = js::trim(str_of(r, "brief"));
             if title.is_empty() {
                 return Err(format!("entry \"{id}\" needs a title"));
             }
-            if brief.is_empty() || js::len(brief) > MAX_SUPERVISOR_MESSAGE_CHARS {
+            if let Some(why) = too_long("the title", &title, 120)
+                .or_else(|| too_long("the brief", brief, MAX_SUPERVISOR_MESSAGE_CHARS))
+            {
+                return Err(format!("entry \"{id}\": {why}"));
+            }
+            if brief.is_empty() {
                 return Err(format!(
                     "entry \"{id}\": the brief needs 1–{MAX_SUPERVISOR_MESSAGE_CHARS} characters"
                 ));
@@ -499,6 +595,22 @@ impl Supervisor {
             }
             let mut entry = json!({"id": id, "title": title, "brief": brief,
                 "posture": patched_posture(base, &patch), "wider": wider_of(&patch)});
+            if let Some(kind) = r.get("kind").filter(|k| !k.is_null()) {
+                let known = self.limits_of(project).kinds;
+                let kind = kind.as_str().unwrap_or_default();
+                if !known.contains_key(kind) {
+                    let names: Vec<&str> = known.keys().map(String::as_str).collect();
+                    return Err(format!(
+                        "entry \"{id}\": the kinds of work are the user's to name; they named: {}",
+                        if names.is_empty() {
+                            "none".into()
+                        } else {
+                            names.join(", ")
+                        }
+                    ));
+                }
+                entry["kind"] = kind.into();
+            }
             if !after.is_empty() {
                 entry["after"] = after.into();
             }
@@ -563,10 +675,12 @@ impl Supervisor {
                 "position": if pending { Value::from(position) } else { Value::Null },
                 "after": e.get("after").cloned().unwrap_or_else(|| json!([])),
                 "scopeRef": or_null("scopeRef"),
+                "kind": or_null("kind"),
                 "posture": {"model": posture["model"], "effort": text("thinkingMode", ""),
                     "strategy": text("permissionStrategy", ""), "mode": text("mode", "agent")},
                 "wider": e["wider"],
                 "approvedAt": e["approvedAt"],
+                "approvedBy": e["approvedBy"],
                 "expiresAt": expires,
                 "openedAt": or_null("openedAt"),
                 "openedSessionId": or_null("openedSessionId"),
@@ -582,6 +696,7 @@ impl Supervisor {
             "cap": q["cap"],
             "effectiveCap": effective_cap(&q),
             "capLowered": q["capLowered"],
+            "places": self.places_view(project),
             "guard": guard,
             "guardLast": q["guardLast"],
             "entries": entries,

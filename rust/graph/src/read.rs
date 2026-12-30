@@ -334,11 +334,21 @@ pub struct SearchHit {
     pub id: Option<String>,
     pub label: String,
     pub source_file: Option<String>,
+    pub line: Option<u32>,
     pub degree: u64,
     pub community: Option<f64>,
 }
 
 impl SearchHit {
+    /// `src/a.rs:L12`, or nothing for a node without a file.
+    pub fn place(&self) -> Option<String> {
+        let file = self.source_file.as_deref().filter(|f| !f.is_empty())?;
+        Some(match self.line {
+            Some(line) => format!("{file}:L{line}"),
+            None => file.to_string(),
+        })
+    }
+
     pub fn to_json(&self) -> Value {
         let mut out = serde_json::Map::new();
         if let Some(id) = &self.id {
@@ -397,6 +407,7 @@ pub fn rank(doc: &Doc, query: &str, limit: f64) -> Result<Vec<SearchHit>, String
             id: n.id.as_deref().map(str::to_string),
             label: n.name().to_string(),
             source_file: n.source_file.as_deref().map(str::to_string),
+            line: n.line(),
             degree,
             community: n.community,
         })

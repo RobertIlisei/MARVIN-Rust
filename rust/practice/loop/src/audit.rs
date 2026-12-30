@@ -72,7 +72,8 @@ pub fn disallowed_tools() -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
-    pub user: bool,
+    /// Whose words these are, for the auditor.
+    pub who: &'static str,
     pub at: String,
     pub turn_id: Option<String>,
     pub text: String,
@@ -103,7 +104,13 @@ impl Messages {
                 return;
             }
             "turn.user" => Message {
-                user: true,
+                who: match t["author"].as_str() {
+                    None | Some("user") => "USER",
+                    Some("runtime") => "MARVIN RUNTIME (not the user)",
+                    Some("supervisor") => "SUPERVISOR (not the user)",
+                    Some("external") => "ANOTHER PROGRAM (not the user)",
+                    Some(_) => "UNKNOWN (not the user)",
+                },
                 at,
                 turn_id: None,
                 text: clip(text(t, "message"), MESSAGE_CHARS),
@@ -124,7 +131,7 @@ impl Messages {
                     return;
                 }
                 Message {
-                    user: false,
+                    who: "MARVIN",
                     at,
                     turn_id: self.turn_id.clone().filter(|id| !id.is_empty()),
                     text: clip(&texts.join("\n"), MESSAGE_CHARS),
@@ -327,7 +334,7 @@ pub fn render(p: &Packet) -> String {
         lines.push("_(no messages)_".into());
     }
     for m in &p.messages {
-        let who = if m.user { "USER" } else { "MARVIN" };
+        let who = m.who;
         let turn = m
             .turn_id
             .as_ref()
@@ -441,7 +448,7 @@ pub fn count_findings(report: &str) -> usize {
 }
 
 /// A `- key: value` field; the value may wrap onto further lines.
-fn value_of(block: &str, key: &str) -> String {
+pub(crate) fn value_of(block: &str, key: &str) -> String {
     static NEXT: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"\n[ \t]*[-*][ \t]*[0-9A-Za-z_]+[ \t]*:").ok());
     let head = Regex::new(&format!(r"(?m)^[ \t]*[-*][ \t]*(?i-u:{key})[ \t]*:[ \t]*"));
@@ -477,7 +484,8 @@ fn value_of(block: &str, key: &str) -> String {
     out
 }
 
-pub fn parse_findings(report: &str) -> Vec<Value> {
+/// The title of each finding and what is written under it.
+pub(crate) fn blocks(report: &str) -> Vec<(&str, &str)> {
     static TITLE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(&format!(r"(?m)^###{}+", js::WS)).ok());
     let (Some(section), Some(title)) = (section(report), TITLE.as_ref()) else {
@@ -489,15 +497,22 @@ pub fn parse_findings(report: &str) -> Vec<Value> {
         .filter_map(|part| {
             let (name, body) = part.split_once('\n').unwrap_or((part, ""));
             let name = js::trim(name);
-            (!name.is_empty()).then(|| {
-                json!({
-                    "title": name,
-                    "class": value_of(body, "class"),
-                    "severity": value_of(body, "severity"),
-                    "claim": value_of(body, "claim"),
-                    "evidence": value_of(body, "evidence"),
-                    "suggest": value_of(body, "suggest"),
-                })
+            (!name.is_empty()).then_some((name, body))
+        })
+        .collect()
+}
+
+pub fn parse_findings(report: &str) -> Vec<Value> {
+    blocks(report)
+        .into_iter()
+        .map(|(name, body)| {
+            json!({
+                "title": name,
+                "class": value_of(body, "class"),
+                "severity": value_of(body, "severity"),
+                "claim": value_of(body, "claim"),
+                "evidence": value_of(body, "evidence"),
+                "suggest": value_of(body, "suggest"),
             })
         })
         .collect()

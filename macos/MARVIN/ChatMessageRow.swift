@@ -132,11 +132,11 @@ import MARVINLogic
     }
 
     /// The machine-originated user turn this message is, if it is one
-    /// (`MachineMessage`): a single text block that opens with the sidecar's
-    /// wakeup header or job report.
+    /// (`MachineMessage`): a single text block whose author the engine names, or
+    /// that opens with its wakeup header or job report.
     private var machineMessage: MachineMessage? {
         guard message.blocks.count == 1, case .text(_, let text) = message.blocks[0] else { return nil }
-        return MachineMessage.classify(text)
+        return MachineMessage.of(text, author: message.author)
     }
 
     /// User message bubble — accent-tinted rounded rectangle with
@@ -151,7 +151,7 @@ import MARVINLogic
                 .font(MarvinFont.codeSmall)
                 .tracking(2)
                 .textCase(.uppercase)
-                .foregroundStyle(Color.accentColor.opacity(0.8))
+                .foregroundStyle(MarvinTheme.accentText)
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(message.blocks) { block in
                     blockView(for: block)
@@ -193,7 +193,7 @@ import MARVINLogic
 
     private var roleColor: Color {
         switch message.role {
-        case .user: .accentColor
+        case .user: MarvinTheme.accentText
         case .assistant: MarvinTheme.textPrimary
         case .system: MarvinTheme.textMuted
         case .result: MarvinTheme.textMuted.opacity(0.7)
@@ -522,7 +522,7 @@ private enum ToolStyle {
                     RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip)
                         .fill(style.tint.opacity(0.15))
                 )
-                .foregroundStyle(style.tint)
+                .foregroundStyle(MarvinTheme.onWash(style.tint))
                 .fixedSize()
                 Text(inputSummary)
                     .font(MarvinFont.codeSmall)

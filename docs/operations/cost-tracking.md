@@ -5,7 +5,7 @@ Click the cost item for the history popover.
 
 ## What gets recorded
 
-[`cost-tracker.ts`](../../sidecar/packages/runtime/src/cost-tracker.ts) adds one
+[`cost.rs`](../../rust/sessions/src/cost.rs) adds one
 entry per turn to `~/.marvin/cost-tracker.json`. The main fields:
 
 | Field | Meaning |
@@ -20,7 +20,7 @@ entry per turn to `~/.marvin/cost-tracker.json`. The main fields:
 
 The number is not always a bill.
 
-- With an Anthropic API key, it is the Agent SDK's figure for billed usage.
+- With an Anthropic API key, it is the `claude` program's figure for billed usage.
 - With OpenRouter, it is MARVIN's estimate from OpenRouter's model prices.
   OpenRouter's own account is the authority. MARVIN also shows the key's usage
   and credit balance.
@@ -28,14 +28,11 @@ The number is not always a bill.
 
 Always read it with its label. Your provider's billing page is the truth.
 
-Older entries stored a running session total as each turn's cost. They are
-reported separately and not added to the totals.
-
 ## Aggregation
 
 `GET /api/cost?projectId=…` returns `today`, `week` (last 7 days), `lifetime`,
 the newest 12 days, per-model rows, per-payer splits, and any rate-limit windows
-the SDK reported. Days are **UTC**.
+the provider reported. Days are **UTC**.
 
 ## Helpers and subagents
 

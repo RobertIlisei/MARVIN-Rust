@@ -1,167 +1,40 @@
-# ADR-0046 — Plan as the durable spine: reconcile, don't clobber
+# ADR-0046 — A plan is a lasting object, not the latest task list
 
-- Status: accepted
-- Date: 2026-06-22
+**Status:** Accepted · **Date:** 2026-06-22
 
 ## Context
 
-ADR-0036 gave MARVIN a two-tier to-do surface: a bare `TodoWrite` "task list"
-(tier 1) and a plan-backed checklist (tier 2). Both tiers are driven by a
-**single flat `todos: [TodoItem]` array plus one `currentPlanText` slot** in
-`ChatPreviewView`, and both are **wholesale-replaced**: every `TodoWrite` event
-does `todos = latest` (`ChatPreviewView.swift:1040`), and every new plan
-overwrites `currentPlanText` and re-seeds `todos` (`:1086`, `:1120`). Two user-
-reported bugs trace to that single design choice:
+Claude Code tracks work with `TodoWrite`, and each call replaces the whole list. If the app shows that list as "the plan", a short list written in the middle of the work replaces the plan that the user approved, and finishing the short list reads as "plan complete".
 
-1. **Sub-tasks erase the plan.** When the executor emits a `TodoWrite`
-   containing only the sub-tasks it is currently focused on (rather than the
-   full plan carried forward), the blind `todos = latest` wipes the plan's
-   steps from the strip. Worse, `allDone` is computed over whatever is in
-   `todos`, so finishing those few sub-tasks flips the strip to "Plan
-   complete" while the real plan is unfinished.
-2. **A new plan erases the original.** There is exactly one plan slot, so a
-   second plan presented mid-work (a fresh `ExitPlanMode`, or a plan-mode
-   `turnCompleted`) overwrites `currentPlanText` and re-seeds `todos`. The
-   original plan's progress disappears from the UI, and although the old plan
-   file may still sit at `.marvin/plans/<old-slug>.md`, nothing surfaces it —
-   there is no plan list to navigate back to.
-
-The design *assumes* the model re-sends the whole list every time (carrying
-every plan step forward), and `personality.ts` does instruct it to keep "one
-item per plan step" — but MARVIN trusts that contract blindly, with no merge
-and no guard. Cursor / Claude Code avoid both failures by keeping **one durable
-list that is only ever rewritten in full** (items change status, never vanish)
-and by treating plans as **navigable artifacts**, not a single ephemeral slot.
+So the plan is an object of its own. Task lists update it and never replace it. This record says what a plan is. The other parts have their own records: how a list row finds its step ([ADR-0049](./0049-plan-step-join-key-and-rollup.md)), what a dropped row means ([ADR-0106](./0106-plan-snapshot-semantics-superseded-subtasks.md)), what counts as a step ([ADR-0068](./0068-plan-dedupe-provenance-and-negative-claims.md)), where the plan is stored ([ADR-0052](./0052-durable-plan-spine-and-plan-file-ownership.md)) and who writes it ([ADR-0116](./0116-the-spine-has-two-writers.md)).
 
 ## Decision
 
-Make the plan the **durable spine**: the active plan owns an ordered list of
-top-level steps, each able to hold nested sub-tasks, and incoming `TodoWrite`
-events **reconcile into** that structure instead of replacing it. Keep prior
-plans as session-scoped, navigable entries. Tighten the prompt contract so a
-well-behaved turn never sends a partial list, with the UI reconciliation as the
-backstop for when it does.
-
-- **Hierarchical model.** A new `PlanStep { content, status, activeForm,
-  subtasks: [TodoItem] }` and a `Plan { id (slug), title, text, path, steps }`.
-  Tier 1 (bare task list, no plan) keeps the existing flat `todos: [TodoItem]`.
-  Tier 2 is driven by `Plan.steps`.
-- **Reconcile, don't clobber (bug 1 / sub-tasks).** When a plan is active, a
-  `TodoWrite` is reconciled (`PlanProgress.reconcile`): each incoming item is
-  matched to a plan step by normalized content (exact, else containment with a
-  length guard); matches update that step's status/`activeForm`; **unmatched
-  items become nested sub-tasks under the active step** (the `in_progress` one,
-  else the last incomplete step, else a trailing "Additional work" bucket).
-  Sub-task statuses themselves update across successive `TodoWrite`s.
-- **Completion over top-level steps only (bug 1 / false-complete).** "Plan
-  complete" / `allDone` is computed over `Plan.steps` status, never over
-  sub-tasks, so a sub-task-only list can never fire a false completion.
-- **Plan list + revision-aware ingest (bug 2 / clobber).** Plans live in a
-  session `plans: [Plan]` keyed by slug with an `activePlanId`. Ingesting a
-  plan whose slug already exists is treated as a **revision** — the step list
-  is rebuilt but existing step/sub-task progress is carried over via the same
-  reconcile pass. A new slug **appends** a new plan and makes it active; it
-  never overwrites the prior one. The strip header shows a plans picker when
-  more than one exists, so the user can switch the active plan.
-- **Prompt contract (defense-in-depth).** The Plan-mode / approve-to-execute
-  stanzas in `personality.ts` and the `approvePlan()` control instruction now
-  state that `TodoWrite` MUST always contain **every** plan step, carried
-  forward with its status — new work discovered mid-execution is **added**, and
-  MARVIN nests it; a `TodoWrite` that drops plan steps is forbidden.
+1. **A plan has steps, and a step can have sub-tasks.** A plan has an id, a title, its Markdown text, the path of its file and its steps. A step has a text, a status (`pending`, `in_progress` or `completed`) and the sub-tasks found while working on it. The step's id is its text in lower case without punctuation.
+2. **The id comes from the title.** The title is what follows `# Plan —`. The id is the title in lower case, with hyphens, at most 60 characters.
+3. **A session has a list of plans, and one is active.** A plan with a new title is added and becomes active; the others stay and can be picked in the strip or in the Plans panel.
+4. **A plan with the same title is a revision.** Its text is replaced and its steps are read again. A step whose text did not change keeps its status and its sub-tasks.
+5. **A plan that exists only as a file keeps its ticks.** When the session does not know the title but the project has the file, the steps ticked there start as completed. Only "completed" is read back, never "in progress".
+6. **A task list is merged into the active plan.** A row that belongs to a step updates that step. A row that belongs to none becomes a sub-task of the step in progress, or else of the last open step, or else of a step called "Additional work" at the end. Nothing in a list can delete a step.
+7. **A plan is complete when all its steps are complete.** Only steps count. A step with sub-tasks follows them (ADR-0049).
+8. **A finished plan makes room.** When the user types a new message after the last step is done, the plan leaves the session's list. The controls Continue and Approve do not do that. Dismissing a plan removes it from the list too. The file stays in both cases.
+9. **Without a plan, the list is just a list.** With no active plan the strip shows the latest `TodoWrite` as it is.
 
 ## Consequences
 
-- Positive: the plan no longer disappears when sub-tasks arrive or when a
-  second plan is presented; progress survives revisions; "Plan complete" is
-  honest; prior plans stay reachable. The model misbehaving (partial list)
-  degrades to "extra sub-tasks nested under the active step" instead of "plan
-  wiped".
-- Negative / trade-offs: reconciliation is heuristic (content matching) — a
-  step the model rephrases heavily may land as a sub-task rather than updating
-  its step in place. Acceptable: it never *loses* the work, and the next full
-  `TodoWrite` re-matches. The plan list is session-scoped (in-memory); it is
-  not rehydrated from `.marvin/plans/` on session load.
-- Follow-ups created: (a) ~~rehydrate the session plan on load~~ **done
-  2026-06-22** — `replay` reconstructs the plan + checklist from the transcript
-  (last `# Plan` reply + latest `TodoWrite` for step progress), so switching
-  chats / relaunching no longer loses the plan and a later `TodoWrite`
-  reconciles into the restored plan instead of orphaning as a tier-1 list;
-  (b) let the user reorder / promote a sub-task to a top-level step (deferred);
-  (c) ~~the saved plan file mirrors live progress~~ **done 2026-06-23** — the
-  file at `.marvin/plans/<slug>.md` is now a live *projection* of
-  `plan.text` + `steps` (`PlanFile.render`), not the raw presented markdown:
-  completed steps render a `[x]` checkbox overlaid on their original line
-  (marker / numbering / prose preserved), discovered sub-tasks appear nested
-  beneath their step, and a step with no source line (the "Additional work"
-  bucket) is appended. `applyTodoWrite` re-persists (`open: false`) on every
-  reconcile so progress + additions reach disk, where before only `ingestPlan`
-  wrote — and it wrote the static text with no checkbox state. The render is
-  idempotent (always from `plan.text`, never re-checkboxing its own output);
-  `PlanParser.stepText(of:)` is shared by parse + render so the two can't drift.
+- The strip, the saved file and the text that MARVIN reads ([ADR-0051](./0051-plan-in-context-injection.md)) all come from one object.
+- Two different plans with the same title are taken for one plan and its revision.
+- A step whose text changes in a revision starts again as `pending`.
+- The removal of a finished plan (rule 8) is not saved at that moment. If the chat is opened again before another plan changes, the finished plan is back in the list.
 
-## Alternatives considered
+## Where it is enforced
 
-- **Trust the contract, prompt-only fix.** Rejected: the prompt already said
-  "one item per plan step" and the bug still happened; the firm-surface
-  philosophy says enforce at the boundary, not advise.
-- **Flat list + merge by content (no hierarchy).** Rejected: merging keeps the
-  plan's items but gives the user no place for genuinely-new mid-flight work,
-  which is exactly what they asked to see nested under a plan step.
-- **Disk-backed plan registry rehydrated each session.** Deferred, not
-  rejected: the reported clobber is within-session, so an in-session list fixes
-  it; disk rehydration is a follow-up, not a precondition.
+- `macos/MARVINLogic/PlanModel.swift`: `Plan`, `PlanStep`, `PlanFile.slug`, `PlanFile.completedStepIds`, `PlanProgress.reconcile`.
+- `macos/MARVIN/ChatPreviewView.swift`: `ingestPlan`, `applyTodoWrite`, `selectPlan`, `dismissPlan`, `trackedItems`.
+- `macos/MARVIN/TodoListView.swift`, `macos/MARVIN/PlansPanel.swift`, `macos/MARVINLogic/PlanBrowse.swift`: what the user sees.
+- Tests: `macos/MARVINTests/main.swift`.
 
-## Scope of Done
+## Alternatives not taken
 
-- [ ] `PlanStep` (with `subtasks`) + `Plan` types exist; `PlanParser` seeds
-      steps; tier-1 `todos` behaviour is unchanged when no plan is active.
-- [ ] A `TodoWrite` arriving while a plan is active reconciles (match → update,
-      unmatched → nested sub-task) instead of wholesale-replacing the list.
-- [ ] "Plan complete" / `allDone` is computed over top-level steps only; a
-      sub-task-only `TodoWrite` cannot trigger it.
-- [ ] A second plan appends a navigable entry (revision-aware by slug,
-      progress preserved); the strip exposes a picker to switch active plan;
-      no silent clobber of the prior plan.
-- [ ] `personality.ts` + the `approvePlan()` instruction require a full,
-      carry-forward `TodoWrite` (never a partial list).
-- [ ] `swift build` clean; runtime `tsc` clean.
-
-## Related
-
-- Files: `macos/MARVIN/TodoListView.swift`, `macos/MARVIN/ChatPreviewView.swift`,
-  `macos/MARVIN/PlanCardView.swift`, `sidecar/packages/runtime/src/personality.ts`
-- Supersedes / superseded by: revises ADR-0036 (two-tier to-do/plan model)
-
-## Addendum — 2026-06-24: an errored / non-plan reply must not become the active plan
-
-**Symptom.** A user's real plan "stopped being tracked" —
-MARVIN ignored "continue / close the remaining items", the plan "looked
-modified", and opening `plan.md` showed `API Error: 529 Overloaded`. On disk a
-290-byte `.marvin/plans/plan.md` existed whose entire content was the 529 error,
-rendered as a checkbox step.
-
-**Root cause.** On every Plan-mode `turnCompleted`, `ChatPreviewView` ingested
-`lastAssistantText()` as a plan **without checking it was one** — unlike the
-replay path, which guards with `PlanCard.isPlan`. When a Plan-mode turn hit a
-529 (the error text was streamed as the assistant reply, then the turn
-completed), `ingestPlan` ran on the error: `PlanCard.split` found no `# Plan`
-heading, fell back to `?? raw`, `planTitle` defaulted to "Plan" → slug `plan` →
-`plan.md`, and `PlanParser` turned the error line into a step. Worse, `ingestPlan`
-sets `activePlanId = slug`, so the garbage "plan" became the **active** plan,
-stranding the real one (still navigable via the picker, but no longer driving the
-strip or "continue"). Any non-plan final reply in Plan mode (an error, a prose
-answer) hit this.
-
-**Fix.** Gate the `turnCompleted` ingest **and** `planAwaitingApproval` on
-`PlanCard.isPlan(finalReply)` (presence of a `# Plan` heading), mirroring the
-replay guard. A Plan-mode turn whose final reply isn't a plan no longer ingests
-anything and no longer offers "Approve & execute". The ExitPlanMode path is
-inherently safe — an API error is never an `ExitPlanMode` tool call.
-
-**Consequences.** Existing stray `plan.md` files (and the active-plan they
-hijacked) are not auto-repaired — the user re-selects the real plan via the strip
-picker and may delete the `plan.md` artifact; the fix prevents recurrence.
-Pairs with [ADR-0049](./0049-plan-step-join-key-and-rollup.md) /
-[ADR-0050](./0050-continue-control-anchors-active-plan.md): those fixed plan
-*tracking* and *resume*; this stops a transient API error from destroying the
-active plan in the first place.
+- **Treat the latest task list as the plan:** the first short list deletes the plan.
+- **One plan per session:** a second plan would remove the first one with its progress.

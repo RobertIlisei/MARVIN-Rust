@@ -36,7 +36,7 @@ fn kind(text: &str, facts: &TurnFacts, fired: bool) -> Option<CloseKind> {
 fn which_closes_are_refused() {
     let d = decide_turn_close("Done, files updated.", &facts(3), false).unwrap();
     assert_eq!(d.kind, CloseKind::ScopeMetMissing);
-    assert!(d.reason.contains("3 files") && d.reason.contains("marvin:scope-met"));
+    assert!(d.reason.contains("3 edits") && d.reason.contains("marvin:scope-met"));
     for text in [
         "**Scope met:** done.\n<!-- marvin:scope-met -->",
         "Want me to commit?",

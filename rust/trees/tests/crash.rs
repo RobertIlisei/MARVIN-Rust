@@ -68,7 +68,17 @@ async fn child() {
             Box::pin(async { Err("no".to_string()) })
         }) as _
     });
-    let made = if kind == "implementer" {
+    let made = if kind == "again" {
+        let tree = marvin_trees::worktrees::list_worktrees(&dir)
+            .into_iter()
+            .find(|w| text(w, "sessionId") == "again")
+            .unwrap();
+        let tree = serde_json::Value::Object(tree);
+        trees
+            .check_out_prepared_again(&dir, "again", &tree)
+            .await
+            .map(|made| made.record)
+    } else if kind == "implementer" {
         trees.create_worktree(&dir, "new one").await
     } else {
         let input = SessionInput {
@@ -247,4 +257,35 @@ async fn an_implementers_tree() {
         &["after-marker", "after-add", "before-record", "after-record"],
     )
     .await;
+}
+
+/// A half-made checkout would be taken for the tab's own: it goes, and the
+/// branch with the tab's work stays.
+#[tokio::test]
+async fn a_closed_tabs_own_branch() {
+    for step in ["after-marker", "after-add", "before-record", "after-record"] {
+        let setup = project(true).await;
+        let repo = &setup.repo;
+        let rec = repo.tab("again", Some("again")).await;
+        let (path, branch) = (text(&rec, "path").to_string(), text(&rec, "branch"));
+        commit_in(&path, "work.ts", "mine\n");
+        repo.close("again");
+        std::fs::remove_dir_all(&path).unwrap();
+        let tip = repo.git(&["rev-parse", branch]);
+        die(&setup, step, "again");
+        repo.recover_interrupted(&repo.dir).await;
+        assert!(!exists(&path), "{step}");
+        assert_eq!(repo.git(&["rev-parse", branch]), tip, "{step}");
+        assert_eq!(repo.state_of(&rec).await, "ready", "{step}");
+        let left: Vec<_> = std::fs::read_dir(repo.path(".marvin/worktrees"))
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| n.starts_with(".creating-"))
+            .collect();
+        assert!(left.is_empty(), "{step}: {left:?}");
+        repo.check_out_prepared_again(&repo.dir, "again", &serde_json::Value::Object(rec.clone()))
+            .await
+            .unwrap();
+        assert_eq!(read(&path, "work.ts"), "mine\n", "{step}");
+    }
 }

@@ -15,10 +15,10 @@ This is a contract, not just a default.
 Two failure modes this prevents:
 
 ### 1. Cross-project contamination
-An assumption made while working on Project A ("we use RLS for tenant isolation") bleeding into Project B, where the decision was opposite. Solo-plus-AI projects typically collapse around month 3 when this kind of leakage accumulates.
+An assumption made while working on Project A ("we use RLS for tenant isolation") bleeding into Project B, where the decision was opposite.
 
 ### 2. Hardcoded project knowledge
-Any specific user project's service names, realm ids, workflow conventions, ports, or stack choices getting baked into MARVIN's source. MARVIN is supposed to work the same way for a rocket-guidance solver as for a Next.js app.
+Any specific user project's service names, realm ids, workflow conventions, ports, or stack choices getting baked into MARVIN's source. MARVIN works the same way for a rocket-guidance solver as for a web shop.
 
 See the [golden rules in AGENTS.md](../../AGENTS.md) — rule 6 is specifically "no hardcoded project knowledge."
 
@@ -47,8 +47,8 @@ moves it. See [Environment variables](../reference/env-vars.md).
 
 ## What goes into a session's context
 
-[`buildProjectContext()`](../../sidecar/packages/project-context/src/index.ts)
-builds a project block for the system prompt. The same prompt is used for the
+[`project.rs`](../../rust/context/src/project.rs) builds a project block for the
+system prompt. The same prompt is used for the
 whole session until it is compacted.
 
 - **Project documents, whole:** instruction files (`CLAUDE.md` and/or

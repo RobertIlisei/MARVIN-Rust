@@ -22,6 +22,9 @@ const LISTING: &str = include_str!("control_tools.json");
 /// Told of a refusal by the chain cap (ADR-0130).
 pub type OnChainCap = Arc<dyn Fn(ChainCapRefusal) + Send + Sync>;
 
+/// Who had a hand in the turn beside the user, asked when it arms something.
+pub type MarksNow = Arc<dyn Fn() -> Map<String, Value> + Send + Sync>;
+
 /// The turn's identity and settings.
 #[derive(Clone, Default)]
 pub struct ControlCtx {
@@ -38,13 +41,16 @@ pub struct ControlCtx {
     pub advisor_thinking_mode: Option<String>,
     /// Of this turn in a chain of follow-ups; 0 when a person started it.
     pub depth: i64,
+    /// The folder of MARVIN's own skills the turn loads.
+    pub skills: Option<String>,
     pub on_chain_cap: Option<OnChainCap>,
+    pub marks: Option<MarksNow>,
 }
 
 impl ControlCtx {
     /// What the runner holds of its turn. It may set the model it resolved.
     #[must_use]
-    pub fn of(input: &RunInput, on_chain_cap: Option<OnChainCap>) -> Self {
+    pub fn of(input: &RunInput, on_chain_cap: Option<OnChainCap>, marks: Option<MarksNow>) -> Self {
         Self {
             marvin_session_id: input.marvin_session_id.clone(),
             project_id: input.project_id.clone(),
@@ -58,7 +64,9 @@ impl ControlCtx {
             thinking_mode: input.thinking_mode.clone(),
             advisor_thinking_mode: input.advisor_thinking_mode.clone(),
             depth: input.wakeup_depth.unwrap_or(0),
+            skills: None,
             on_chain_cap,
+            marks,
         }
     }
 
@@ -104,6 +112,9 @@ impl ControlCtx {
         m.insert("thinkingMode".into(), self.thinking_mode.clone().into());
         if let Some(effort) = &self.advisor_thinking_mode {
             m.insert("advisorThinkingMode".into(), effort.clone().into());
+        }
+        if let Some(marks) = &self.marks {
+            m.extend(marks());
         }
         m
     }
@@ -250,6 +261,9 @@ impl Control {
                 let command = arg("command");
                 let mut job = ctx.inherited(false);
                 job.insert("depth".into(), ctx.depth.into());
+                if let Some(skills) = &ctx.skills {
+                    job.insert("skillsDir".into(), skills.clone().into());
+                }
                 match self.jobs.start(command, arg("reason"), JobContext(job)) {
                     Ok((id, pid)) => ToolResult::text(format!(
                         "Background job started (id {id}, pid {pid}): `{command}`. END THE TURN now — when it finishes, a new turn will start automatically with the result. Do NOT narrate watching it; the completion turn is real."
@@ -301,7 +315,11 @@ impl Control {
             }
             "worktree_create" => {
                 let task = arg("task");
-                match self.trees.create_worktree(ctx.root(), task).await {
+                match self
+                    .trees
+                    .create_worktree_for(ctx.root(), task, &ctx.marvin_session_id)
+                    .await
+                {
                     Ok(rec) => {
                         let get = |k: &str| rec.get(k).and_then(Value::as_str).unwrap_or_default();
                         let (path, branch, base) = (get("path"), get("branch"), get("base"));

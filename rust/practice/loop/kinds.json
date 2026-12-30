@@ -1,0 +1,86 @@
+{
+  "extractorVersion": 11,
+  "kinds": [
+    "user.correction"
+  ],
+  "polarity": {
+    "user.correction": "failure"
+  },
+  "reliability": {
+    "user.correction": 1
+  },
+  "units": {
+    "user.correction": "times said"
+  },
+  "costScale": {
+    "user.correction": 1
+  },
+  "templates": {
+    "plan.horizontal": null,
+    "user.correction": {
+      "title": "What you keep asking for",
+      "tier": "file",
+      "trigger": null,
+      "message": ""
+    }
+  },
+  "aboutMarvin": [
+    "cache.recreated",
+    "error.repeated"
+  ],
+  "say": {
+    "ship.unreviewed": "Changes to sensitive files, such as CI, credentials or migrations, were committed without a review.",
+    "ship.reviewed": "Changes to sensitive files were reviewed before the commit.",
+    "graph.first.skipped": "Many source files were read before the code graph was asked.",
+    "graph.first.followed": "The code graph was asked before many files were read.",
+    "turn.stalled": "The assistant stopped without a question, and you had to tell it to go on.",
+    "turn.continued": "Turns ended with a question or a clear hand-over.",
+    "scope.met.missing": "Work ended without saying whether it was finished.",
+    "scope.met.present": "Work ended by saying what was finished.",
+    "cache.recreated": "One turn had to load a very large context again.",
+    "hook.deny.repeated": "The assistant ran into the same stop several times in one turn.",
+    "error.repeated": "The same error ended several turns.",
+    "skill.bypassed": "The skill “{name}” was read by hand instead of being run.",
+    "skill.invoked": "The skill “{name}” was run.",
+    "skill.named.unused": "The skill “{name}” was named in a task and never run.",
+    "review.ignored": "A review found something, and nothing was changed after it.",
+    "review.acted": "What a review found was changed in the same turn.",
+    "plan.stale": "Files were changed while the plan's checklist stood still.",
+    "plan.kept": "The plan's checklist moved along with the work.",
+    "plan.horizontal": "Plans were built layer by layer, so nothing runs before the last step.",
+    "plan.vertical": "Plans started with a step that runs from end to end.",
+    "command.retried": "A failing command was run again without a change.",
+    "command.adapted": "After a failed command, something was changed first.",
+    "turn.overbudget": "A single turn was very expensive.",
+    "user.correction": "You asked for the same thing in several sessions: “{words}”.",
+    "builtin:graphify-first": "The assistant asks the code graph before it reads files.",
+    "builtin:graph-drift-deny": "After many new files it has to ask the code graph again.",
+    "builtin:graph-pointer": "Once the code graph has named places, it reads those places and not whole files.",
+    "builtin:advisor-on-adr": "It asks a second model before it edits sensitive files.",
+    "builtin:ship-review": "Large changes, and changes to sensitive files, are reviewed before a commit.",
+    "builtin:plan-spine": "The plan's checklist is brought up to date before the next commit.",
+    "builtin:go-ahead": "When your message already holds the plan, it starts without asking.",
+    "builtin:prose-question": "A closing question comes as a card, so that you do not miss it.",
+    "builtin:skills-named": "Work is not closed before the skills you named have run.",
+    "builtin:skills-first": "Skills you marked as first run before the first change.",
+    "builtin:ship-impact": "Before a commit that needs a review, it asks what else the change reaches.",
+    "builtin:advisor-verdict": "The second model is asked once, and its “no” is answered before the work goes on.",
+    "builtin:plan-upkeep": "The checklist of a plan is kept true, and approved steps are worked off without a stop.",
+    "builtin:scope-met": "Work that changed files ends with a line that says what is finished.",
+    "builtin:backlog-care": "Work it finds on the way is parked, and items it claims to have done are checked.",
+    "builtin:command-retry": "A command that failed is not run again without a change.",
+    "builtin:plan-first": "Larger work starts with a plan and a definition of done, and is checked against it.",
+    "builtin:decisions": "Decisions that are hard to undo are written down as decision records.",
+    "builtin:skill-moments": "It uses its skills at fixed moments, such as a failing test or a new feature.",
+    "builtin:simple-code": "It writes the smallest change that does the job and leaves other code alone.",
+    "builtin:wording": "It answers briefly and starts with the result.",
+    "builtin:project-upkeep": "It points out what a project still lacks, such as decision records or a skill check."
+  },
+  "advice": {
+    "cache.recreated": "A long break in a long session causes this. Start a new tab for a new task.",
+    "error.repeated": "If the error names a login, a limit or the network, check that first. Otherwise report it to MARVIN's developers.",
+    "turn.overbudget": "Split large tasks, or choose a lower effort or a smaller model.",
+    "skill.named.unused": "Check that the skill is installed, and that it is still the right one for these tasks.",
+    "plan.horizontal": "Nothing shows yet that such plans end worse. If you want it otherwise, ask for a first step that runs from end to end."
+  }
+}

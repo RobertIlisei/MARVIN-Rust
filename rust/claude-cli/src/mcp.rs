@@ -54,6 +54,7 @@ pub struct Tool {
     input_schema: Value,
     annotations: Option<Value>,
     meta: Map<String, Value>,
+    listed: bool,
     handler: Handler,
 }
 
@@ -74,6 +75,7 @@ impl Tool {
             input_schema,
             annotations: None,
             meta: Map::new(),
+            listed: true,
             handler: Arc::new(move |args, _meta| Box::pin(handler(args))),
         }
     }
@@ -84,6 +86,11 @@ impl Tool {
     /// Overrides the server's `always_load` for this tool.
     pub fn always_load(mut self, on: bool) -> Self {
         self.meta.insert("anthropic/alwaysLoad".into(), on.into());
+        self
+    }
+    /// Answers a call and is not offered: a name from before.
+    pub fn unlisted(mut self) -> Self {
+        self.listed = false;
         self
     }
     fn listing(&self, server_always_load: bool) -> Value {
@@ -152,6 +159,7 @@ impl McpServer {
         let list: Vec<Value> = self
             .tools
             .iter()
+            .filter(|t| t.listed)
             .map(|t| t.listing(self.always_load))
             .collect();
         json!({"tools": list})

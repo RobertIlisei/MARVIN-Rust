@@ -143,7 +143,7 @@ final class HealthMonitor {
         // response isn't counted as a miss. Hysteresis covers the rest.
         request.timeoutInterval = 5
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await UserKey.send(request)
             guard let http = response as? HTTPURLResponse else {
                 recordMiss("Sidecar returned a non-HTTP response.")
                 return

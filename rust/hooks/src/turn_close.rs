@@ -6,10 +6,14 @@ use std::sync::LazyLock;
 use marvin_base::js;
 use marvin_notes::backlog::{BacklogItem, Status, extract_path_refs};
 use marvin_notes::plans::spine::parse_plan_tag;
+use marvin_practice::BuiltinGate;
 use marvin_sessions::ending::{Ending, classify_turn_ending, has_scope_met};
 use marvin_settings::brief::{self, normalise_skill_name};
 use serde_json::{Value, json};
 
+use crate::brake::{
+    CLOSE_LIFTS, NO_SKILLS, NO_TASK_LIST, every_time, let_go, lifts, not_installed,
+};
 use crate::design::{BUILTIN_GATE_MAX_DENIES, telemetry};
 use crate::guard::open_todos;
 use crate::state::{DesignCtx, Effect, Mode};
@@ -162,12 +166,7 @@ pub fn decide_backlog_close(text: &str, facts: &BacklogFacts) -> Option<Decision
             kind: CloseKind::BacklogClaimedOpen,
             reason: fill(
                 texts::BACKLOG_CLAIMED,
-                &[
-                    &n.to_string(),
-                    plural(n),
-                    &list(&facts.claimed),
-                    &BUILTIN_GATE_MAX_DENIES.to_string(),
-                ],
+                &[&n.to_string(), plural(n), &list(&facts.claimed)],
             ),
         });
     }
@@ -197,7 +196,6 @@ pub fn decide_seeded_close(text: &str, open: &[String]) -> Option<Decision> {
                 if n == 1 { "is" } else { "are" },
                 &shown,
                 if n > 4 { "; …" } else { "" },
-                &BUILTIN_GATE_MAX_DENIES.to_string(),
             ],
         ),
     })
@@ -352,10 +350,6 @@ pub fn decide_skill_close(text: &str, facts: &brief::CloseFacts) -> SkillClose {
     } else {
         reason.push_str(texts::SKILLS_WAIVE);
         reason.push_str(texts::SKILLS_NOT_MET);
-        reason.push_str(&fill(
-            texts::SKILLS_BRAKE,
-            &[&BUILTIN_GATE_MAX_DENIES.to_string()],
-        ));
     }
     out.block = Some(Decision {
         kind: CloseKind::SkillsUnused,
@@ -433,6 +427,16 @@ pub fn decide_go_ahead_close(text: &str, facts: &TurnFacts) -> Option<Decision> 
 }
 
 pub fn decide_turn_close(text: &str, facts: &TurnFacts, already_fired: bool) -> Option<Decision> {
+    decide_with(text, facts, already_fired, &|_| true)
+}
+
+/// As above, for the rules that are on.
+fn decide_with(
+    text: &str,
+    facts: &TurnFacts,
+    already_fired: bool,
+    on: &dyn Fn(CloseKind) -> bool,
+) -> Option<Decision> {
     if already_fired || facts.machine_turn {
         return None;
     }
@@ -444,7 +448,7 @@ pub fn decide_turn_close(text: &str, facts: &TurnFacts, already_fired: bool) -> 
         return None;
     }
     let edits = facts.mutations;
-    if edits > 0 && !has_scope_met(text) {
+    if edits > 0 && !has_scope_met(text) && on(CloseKind::ScopeMetMissing) {
         return Some(Decision {
             kind: CloseKind::ScopeMetMissing,
             reason: fill(
@@ -462,7 +466,7 @@ pub fn decide_turn_close(text: &str, facts: &TurnFacts, already_fired: bool) -> 
         (shown.join(", "), if open.len() > n { ", …" } else { "" })
     };
     let open = &facts.plan_open_steps;
-    if edits >= 3 && facts.last_todos.is_none() && !open.is_empty() {
+    if edits >= 3 && facts.last_todos.is_none() && !open.is_empty() && on(CloseKind::PlanStale) {
         let (shown, more) = quoted(open, 2, 60);
         return Some(Decision {
             kind: CloseKind::PlanStale,
@@ -478,7 +482,7 @@ pub fn decide_turn_close(text: &str, facts: &TurnFacts, already_fired: bool) -> 
             ),
         });
     }
-    if ending != Ending::Stopped {
+    if ending != Ending::Stopped || !on(CloseKind::PlanStepsOpen) {
         return None;
     }
     let open = open_todos(facts.last_todos.as_ref().unwrap_or(&Value::Null));
@@ -499,6 +503,16 @@ fn block(reason: &str) -> Value {
     json!({"decision": "block", "reason": reason})
 }
 
+/// The refusal of a rule, in the user's words when they gave any.
+fn refuse(gate: &BuiltinGate, reason: &str, lifts: &str) -> Value {
+    let own = gate.message.as_deref();
+    if gate.always() {
+        block(&format!("{}{}", own.unwrap_or(reason), every_time(lifts)))
+    } else {
+        block(own.unwrap_or(reason))
+    }
+}
+
 fn note(effects: &mut Vec<Effect>, id: &str, bypass: bool) {
     effects.push(Effect::RuleFired {
         id: id.into(),
@@ -516,7 +530,7 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
     let turn_id = ctx.turn_id.clone();
     let text = facts.last_message;
 
-    let gate = ctx.rules.builtin("builtin:plan-spine");
+    let gate = ctx.gate("builtin:plan-spine");
     if !gate.off
         && let Some(seeded) = decide_seeded_close(text, &facts.turn.seeded_open)
     {
@@ -530,18 +544,23 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
             tel(effects, "plan.spine.close.measured");
         } else if gate.tier != "deny" {
             tel(effects, "plan.spine.close.nudge");
-        } else if ctx.close.seeded_blocks >= BUILTIN_GATE_MAX_DENIES {
+        } else if gate.always() && !ctx.loaded.task_list {
+            tel(effects, "plan.spine.close.bypass");
+            let_go(ctx, "builtin:plan-spine", NO_TASK_LIST, effects);
+        } else if ctx.close.seeded_blocks >= BUILTIN_GATE_MAX_DENIES && !gate.always() {
             tel(effects, "plan.spine.close.bypass");
             note(effects, "builtin:plan-spine", true);
         } else {
             ctx.close.seeded_blocks += 1;
             tel(effects, "plan.spine.close.block");
             note(effects, "builtin:plan-spine", false);
-            return block(gate.message.as_deref().unwrap_or(&seeded.reason));
+            return refuse(&gate, &seeded.reason, CLOSE_LIFTS);
         }
     }
 
+    let backlog_gate = ctx.gate("builtin:backlog-care");
     if let Some(read) = facts.backlog
+        && backlog_gate.stops()
         && has_scope_met(text)
     {
         let backlog = read().unwrap_or_default();
@@ -558,22 +577,25 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
             Some(d) if d.kind == CloseKind::BacklogClaimedOpen => {
                 if ctx.close.backlog_blocks >= BUILTIN_GATE_MAX_DENIES {
                     tel(effects, "backlog.close.bypass");
+                    note(effects, "builtin:backlog-care", true);
                 } else {
                     ctx.close.backlog_blocks += 1;
                     tel(effects, "backlog.close.block");
-                    return block(&d.reason);
+                    note(effects, "builtin:backlog-care", false);
+                    return refuse(&backlog_gate, &d.reason, "");
                 }
             }
             Some(d) if !ctx.close.backlog_suggested && !facts.stop_hook_active => {
                 ctx.close.backlog_suggested = true;
                 tel(effects, "backlog.close.suggest");
-                return block(&d.reason);
+                note(effects, "builtin:backlog-care", false);
+                return refuse(&backlog_gate, &d.reason, "");
             }
             _ => {}
         }
     }
 
-    let skill_gate = ctx.rules.builtin("builtin:skills-named");
+    let skill_gate = ctx.gate("builtin:skills-named");
     static WAIVES: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i-u)Skill not used"));
     if let Some(read) = facts.skills
         && !skill_gate.off
@@ -609,12 +631,20 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
         if !result.waived.is_empty() && result.block.is_none() {
             tel(effects, "skills.close.waived");
         }
+        if !result.unavailable.is_empty() && result.block.is_none() && skill_gate.stops() {
+            let why = not_installed(&result.unavailable);
+            let_go(ctx, "builtin:skills-named", &why, effects);
+        }
         if let Some(decision) = &result.block {
             if measure {
                 tel(effects, "skills.close.measured");
             } else if skill_gate.tier != "deny" {
                 tel(effects, "skills.close.nudge");
+            } else if !ctx.loaded.skills {
+                tel(effects, "skills.close.bypass");
+                let_go(ctx, "builtin:skills-named", NO_SKILLS, effects);
             } else if !skills.strict
+                && !skill_gate.always()
                 && f64::max(f64::from(ctx.close.skill_blocks), skills.blocks)
                     >= f64::from(BUILTIN_GATE_MAX_DENIES)
             {
@@ -626,7 +656,7 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
                 effects.push(Effect::ProfileCloseBlock);
                 tel(effects, "skills.close.block");
                 note(effects, "builtin:skills-named", false);
-                return block(skill_gate.message.as_deref().unwrap_or(&decision.reason));
+                return refuse(&skill_gate, &decision.reason, lifts("builtin:skills-named"));
             }
         }
     }
@@ -634,7 +664,7 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
     if facts.stop_hook_active {
         return nothing;
     }
-    let go_gate = ctx.rules.builtin("builtin:go-ahead");
+    let go_gate = ctx.gate("builtin:go-ahead");
     if !go_gate.off
         && !ctx.close.go_ahead_blocked
         && let Some(go) = decide_go_ahead_close(text, &facts.turn)
@@ -657,9 +687,17 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
         }
     }
 
-    let Some(decision) = decide_turn_close(text, &facts.turn, ctx.close.fired) else {
+    let scope_gate = ctx.gate("builtin:scope-met");
+    let upkeep_gate = ctx.gate("builtin:plan-upkeep");
+    let of = |kind| match kind {
+        CloseKind::ScopeMetMissing => ("builtin:scope-met", &scope_gate),
+        _ => ("builtin:plan-upkeep", &upkeep_gate),
+    };
+    let on = |kind| of(kind).1.stops();
+    let Some(decision) = decide_with(text, &facts.turn, ctx.close.fired, &on) else {
         return nothing;
     };
+    let (id, gate) = of(decision.kind);
     ctx.close.fired = true;
     let kind = if measure {
         "turn.close.measured"
@@ -673,6 +711,7 @@ pub(crate) fn stop(ctx: &mut DesignCtx, facts: &CloseFacts, effects: &mut Vec<Ef
     if measure {
         nothing
     } else {
-        block(&decision.reason)
+        note(effects, id, false);
+        refuse(gate, &decision.reason, "")
     }
 }

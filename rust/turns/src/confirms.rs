@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use marvin_base::js;
+use marvin_base::{js, json};
 use marvin_claude::PermissionResult;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -36,6 +36,10 @@ pub enum Rule {
     SupervisorTouched,
     /// A forced worktree removal throws work away.
     Discard,
+    /// A branch the tab's own implementers did not write.
+    WorktreeMerge,
+    /// A built-in tool in none of the gate's lists.
+    UnknownTool,
 }
 
 impl Rule {
@@ -49,6 +53,8 @@ impl Rule {
             Self::Gated => "gated",
             Self::SupervisorTouched => "supervisor-touched",
             Self::Discard => "discard",
+            Self::WorktreeMerge => "worktree-merge",
+            Self::UnknownTool => "unknown-tool",
         }
     }
 }
@@ -72,6 +78,8 @@ pub struct CardSummary {
     pub tool_name: String,
     pub since_ms: i64,
     pub excerpt: Option<String>,
+    /// The excerpt is the whole act: nothing folded, cut or left out.
+    pub whole: bool,
     pub reason: Option<String>,
     pub raised_by: Option<Rule>,
 }
@@ -83,6 +91,7 @@ impl CardSummary {
             "toolUseId": self.tool_use,
             "toolName": self.tool_name,
             "since": js::iso(self.since_ms),
+            "whole": self.whole,
         });
         if let Some(excerpt) = &self.excerpt {
             out["excerpt"] = excerpt.clone().into();
@@ -216,6 +225,33 @@ pub fn excerpt(payload: &Value) -> Option<String> {
     })
 }
 
+/// Whether the line of [`excerpt`] is all the call would do.
+fn is_whole(payload: &Value, line: &str) -> bool {
+    let Some(input) = payload.get("input").and_then(Value::as_object) else {
+        return false;
+    };
+    let shown = ["command", "file_path", "notebook_path", "path"]
+        .into_iter()
+        .find(|k| {
+            let text = input.get(*k).and_then(Value::as_str);
+            text.is_some_and(|t| !js::trim(t).is_empty())
+        });
+    let Some(shown) = shown else {
+        return false;
+    };
+    // Marks that are not seen, or that turn the reading order round.
+    let unseen = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    input[shown].as_str().map(js::trim) == Some(line)
+        && !line.contains(unseen)
+        && input.iter().all(|(k, v)| {
+            k == shown || (shown == "command" && k == "description") || !json::truthy(Some(v))
+        })
+}
+
 impl Confirms {
     fn lock(&self) -> MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
@@ -294,12 +330,14 @@ impl Confirms {
         };
         let mut out: Vec<CardSummary> = cards
             .iter()
-            .map(|e| CardSummary {
+            .map(|e| (e, e.payload.as_ref().and_then(excerpt)))
+            .map(|(e, line)| CardSummary {
                 turn: turn.to_string(),
                 tool_use: e.tool_use.clone(),
                 tool_name: e.tool_name.clone(),
                 since_ms: e.since_ms,
-                excerpt: e.payload.as_ref().and_then(excerpt),
+                whole: matches!((&e.payload, &line), (Some(p), Some(l)) if is_whole(p, l)),
+                excerpt: line,
                 reason: e
                     .payload
                     .as_ref()
@@ -332,6 +370,18 @@ impl Confirms {
         self.lock()
             .get(turn, tool_use)
             .map(|e| (e.tool_name.clone(), e.raised_by))
+    }
+
+    /// Whether the tool of an open card is from an MCP server that is not
+    /// MARVIN's, whatever it is called. A card that does not say it counts as one.
+    pub fn from_foreign_server(&self, turn: &str, tool_use: &str) -> bool {
+        self.lock().get(turn, tool_use).is_some_and(|e| {
+            let own = e
+                .payload
+                .as_ref()
+                .is_some_and(|p| p["foreignServer"] == false);
+            e.tool_name.starts_with("mcp__") && !own
+        })
     }
 
     /// False when there is no such card.

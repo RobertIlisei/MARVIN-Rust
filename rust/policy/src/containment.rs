@@ -166,6 +166,11 @@ fn implementer_worktree_decision(
         if is_inside_worktree(&written, worktree, &env.cwd)
             || shared_dependency(&written, worktree, &env.cwd)
         {
+            // What nobody may write, a weakened test among it, is refused here too.
+            let base = tool_policy(env, name, input, None);
+            if base.class == ToolPolicyClass::Deny {
+                return Some(verdict(Decision::Deny, base.reason));
+            }
             return Some(verdict(
                 Decision::Allow,
                 format!("Implementer write inside its worktree ({worktree})."),
@@ -225,6 +230,19 @@ fn implementer_worktree_decision(
             continue;
         }
         return Some(outside(a));
+    }
+    // `-C/dir`. Glued to an option, `/` is also a delimiter (`cut -d/`), a route
+    // or a pattern, so only a place that is the user's counts.
+    let main = posix::resolve(&env.cwd, &[work_dir]);
+    for m in js_re!(r#"(?:^|\s)-[A-Za-z]+(/[^\s"'|;&)]+)"#).captures_iter(cmd) {
+        let a = m.get(1).map_or("", |g| g.as_str());
+        let theirs = [main.as_str(), &env.home, &env.data_dir]
+            .iter()
+            .any(|place| !place.is_empty() && within(a, place, false))
+            || within(&main, a, false);
+        if theirs && !is_inside_worktree(a, worktree, &env.cwd) {
+            return Some(outside(a));
+        }
     }
     match implementer_reach(env, cmd, worktree, work_dir) {
         Ok(None) => {}
@@ -287,6 +305,21 @@ fn implementer_reach(
         }
         return Ok(Some(format!(
             "Implementer shell writes to `{raw}`, outside your worktree. Write under {worktree}, or to /tmp for scratch files (ADR-0081)."
+        )));
+    }
+    for build in shell_builds(cmd, at)? {
+        let Some(dir) = build.cwd.as_deref() else {
+            continue;
+        };
+        if own(dir, false)
+            || (scratch_write(&format!("{}/", lexical_path(dir)))
+                && !may_be_within(dir, work_dir, false))
+        {
+            continue;
+        }
+        return Ok(Some(format!(
+            "Implementer shell runs `{}` in {dir}, outside your worktree. Run it under {worktree} (ADR-0081).",
+            build.run
         )));
     }
     for reference in shell_home_references(cmd, at)? {
@@ -570,8 +603,8 @@ const DEST_TOOLS: &[&str] = &["cp", "mv", "ln", "install", "rsync", "scp"];
 /// How much path text one command may make the walk rebuild.
 const MAX_WORK: usize = 512 << 20;
 
-/// The fragment of `cmd` that would write into the main checkout, or None.
-/// Reads fall through wherever they run.
+/// The fragment of `cmd` that would write into the main checkout or another
+/// tab's tree, or None. Reads fall through wherever they run.
 pub fn main_tree_redirect(
     env: &PolicyEnv,
     cmd: &str,
@@ -597,7 +630,6 @@ pub fn main_tree_redirect(
                 return abs.starts_with(&root_prefix);
             }
             !within(abs, &own, keep_last)
-                && !within(abs, &trees, keep_last)
                 && !within(abs, &graph, keep_last)
                 && !shared_dependency(abs, worktree, &env.cwd)
                 && may_be_within(abs, &root, keep_last)
@@ -746,6 +778,16 @@ pub fn main_tree_redirect(
             }
             if let Some(hit) = first_under_root(&positional, &mut work)? {
                 return Ok(Some(hit));
+            }
+            // Git also takes the last part of a worktree's path for its name.
+            if let ["worktree", "remove" | "move" | "unlock", operands @ ..] = positional.as_slice()
+                && let Some(name) = operands.first()
+                && !name.starts_with(['/', '.'])
+            {
+                let tree = posix::join(&[&trees, name]);
+                if tree != own && fs::metadata(&tree).is_ok() {
+                    return Ok(Some((*name).to_string()));
+                }
             }
         }
         // Python / Node file APIs writing to a path in the main tree. Single and
@@ -980,7 +1022,7 @@ fn local_only_integration_decision(
     let cmd = cmd.as_ref();
     let publish_cmd = js_re!(r"\bgit\s+push\b");
     let open_or_merge = js_re!(
-        r"\b(?:glab\s+mr\s+(?:create|new|merge|accept)|gh\s+pr\s+(?:create|new|merge))\b|merge_request\.create"
+        r"\b(?:glab\s+mr\s+(?:create|new|for|merge|accept)|gh\s+pr\s+(?:create|new|merge))\b|merge_request\.create"
     );
     // The raw patterns, plus every invocation read with its options out of the way.
     let invocations = match vcs_invocations(cmd) {
@@ -1038,7 +1080,7 @@ fn local_only_integration_decision(
         ));
     }
     // A `marvin/…` ref anywhere in the command: a tab branch by name.
-    if js_re!(r#"(?:^|[\s:'"=,])marvin/[\w./-]+"#).is_match(cmd) {
+    if js_re!(r#"(?:^|[\s:'"=,]|refs/heads/)marvin/[\w./-]+"#).is_match(cmd) {
         return denial(format!(
             "This command publishes a MARVIN tab or implementer branch. {remedy}"
         ));

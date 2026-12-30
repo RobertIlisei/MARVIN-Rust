@@ -7,9 +7,12 @@ use marvin_sessions::posture::{self, Direction};
 use marvin_sessions::secrets::contains_secret_shape;
 use serde_json::{Value, json};
 
+use super::mandated::Wanted;
 use super::{UNWRITTEN, Verbs, head, new_id, text_arg, trimmed_arg};
 use crate::inbox::{Draft, build_raw_act};
+use crate::mandate::Raw;
 use crate::merge::MAX_BRANCH_HOLD_REASON_CHARS;
+use crate::perform::Act;
 use crate::queue::{MAX_GUARD_CHARS, MAX_HOLD_REASON_CHARS, effective_cap};
 use crate::util::str_of;
 
@@ -36,6 +39,18 @@ impl Verbs {
 
     fn qrefuse(&self, verb: &str, code: &str, reason: &str, digest: &str) -> String {
         self.qnote(verb, "refuse", code, reason, json!({"argsDigest": digest}))
+    }
+
+    /// `task` in its template and with the user's standing text.
+    pub(super) fn first_text(
+        &self,
+        template: Option<&Value>,
+        task: &str,
+    ) -> Result<String, String> {
+        let name = template.filter(|t| !t.is_null());
+        let name = name.map(|t| t.as_str().unwrap_or_default());
+        self.supervisor
+            .first_text(&self.cx.project, &self.cx.work_dir, name, task)
     }
 
     /// The card of a proposal the user alone can take.
@@ -91,11 +106,20 @@ impl Verbs {
             );
         };
         let lookup = posture::lookup_in(self.cx.deps.model_costs().await);
-        let entries = if args["entries"].is_array() {
+        let mut entries = if args["entries"].is_array() {
             raw
         } else {
             json!([])
         };
+        for e in entries.as_array_mut().into_iter().flatten() {
+            let Some(brief) = e["brief"].as_str().map(js::trim).filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            match self.first_text(e.get("template"), brief) {
+                Ok(text) => e["brief"] = text.into(),
+                Err(why) => return self.qrefuse(verb, "template", &why, &digest),
+            }
+        }
         let built = self.supervisor.build_proposal(
             &self.cx.project,
             Some(&entries),
@@ -112,8 +136,31 @@ impl Verbs {
             Ok(built) => built,
             Err(why) => return self.qrefuse(verb, "proposal", &why, &digest),
         };
+        // The whole list under a mandate, or the whole list on a card: a brief
+        // the user is asked about is read beside the others.
         let raw_act = build_raw_act(verb, &json!({"entries": built.entries}));
         let count = built.entries.len();
+        let (texts, wider) = crate::queue::texts_and_wider(&built.entries);
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let grounds = self.grounds(args, None);
+        let ids: Vec<&Value> = built.entries.iter().map(|e| &e["id"]).collect();
+        let done = self
+            .under_mandate(Wanted {
+                verb,
+                tab: None,
+                raw: Raw::Open {
+                    texts: &texts,
+                    wider: &wider,
+                },
+                grounds: &grounds,
+                shown: raw_act.clone(),
+                act: Act::ApproveEntries(built.entries.clone()),
+                extra: json!({"argsDigest": digest, "count": count, "entries": ids}),
+            })
+            .await;
+        if let Some(reply) = done {
+            return reply;
+        }
         let because = json!({"code": "human-only", "label": "Opening tabs from a list is the user's act", "rule": "ADR-0133"});
         let mut draft = Draft::new(None, "queue", because, "shadow");
         draft.raw_act = raw_act.clone();
@@ -149,8 +196,10 @@ impl Verbs {
             let why = "the command carries a secret-shaped string (ADR-0127 §6)";
             return self.qrefuse(verb, "secret", why, &digest);
         }
-        let previous = self.supervisor.read_queue(&self.cx.project)["guard"]["command"].clone();
-        if previous == command.as_str() {
+        let guard = self.supervisor.read_queue(&self.cx.project)["guard"].clone();
+        let previous = guard["command"].clone();
+        let same = previous == command.as_str();
+        if same && self.supervisor.guard_counts(&self.cx.project, &guard) {
             return self.qrefuse(
                 verb,
                 "unchanged",
@@ -171,10 +220,12 @@ impl Verbs {
         };
         draft.recommendation = json!({"actionId": "approve", "text": text});
         draft.act = json!({"type": "queue", "what": "guard"});
-        draft.dedupe_key = Some(format!(
-            "queue-guard:{}",
-            digest_args(&json!({"command": command, "previous": previous}))
-        ));
+        let mut key = json!({"command": command, "previous": previous});
+        if same {
+            // Its approval counts no longer, and the card of that one is settled.
+            key["lapsed"] = guard["approvedAt"].clone();
+        }
+        draft.dedupe_key = Some(format!("queue-guard:{}", digest_args(&key)));
         let reason =
             "the guard command is the user's to set — the card shows it in full (ADR-0133)";
         self.qcard(verb, draft, reason, &digest, &raw_act["summary"])
@@ -257,7 +308,7 @@ impl Verbs {
     }
 
     /// Restoring raises the cap back, so it is held to the rules lowering it
-    /// is. The original restores in shadow, when off and under a hold.
+    /// is: not in shadow, when off or under a hold.
     pub(super) fn restore_cap(&self) -> String {
         let verb = "restore_cap";
         let q = self.supervisor.read_queue(&self.cx.project);

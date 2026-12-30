@@ -39,9 +39,10 @@ fn effort_and_thinking_mode() {
         assert_eq!(resolve(Some(rung), OPUS), rung);
         assert_eq!(resolve(Some(rung), "claude-opus-4-7"), rung);
         assert_eq!(resolve(Some(rung), "CLAUDE-OPUS-4-8"), rung);
-        assert_eq!(resolve(Some(rung), SONNET), "high");
         assert_eq!(resolve(Some(rung), "claude-haiku-4-5-20251001"), "high");
     }
+    assert_eq!(resolve(Some("xhigh"), SONNET), "high");
+    assert_eq!(resolve(Some("max"), SONNET), "max");
     assert_eq!(resolve(Some("XHIGH"), OPUS), "xhigh");
     assert_eq!(resolve(Some("Max"), OPUS), "max");
     for unknown in [None, Some("bogus"), Some(""), Some("nonsense")] {
@@ -175,10 +176,15 @@ fn the_compaction_window_and_the_flag_layer() {
     // Nothing laid on before it can switch the inline shell back on.
     let mut role = Map::new();
     role.insert("disableSkillShellExecution".into(), false.into());
+    role.insert("crossSessionInbound".into(), "accept".into());
+    role.insert("syncClaudeAiSkills".into(), true.into());
     let mut off = Map::new();
     off.insert("a@b".into(), false.into());
     let settings = options::settings(off, 400_000, None, role, None);
     assert_eq!(settings["disableSkillShellExecution"], true);
+    for (key, value) in marvin_claude::isolation() {
+        assert_eq!(settings[&key], value, "{key}");
+    }
     assert_eq!(settings["autoCompactWindow"], 400_000);
     assert_eq!(settings["enabledPlugins"], json!({"a@b": false}));
 }
@@ -205,6 +211,7 @@ fn built(mode: &str) -> Options {
         project: "p".into(),
         kind: Kind::Human,
         by_supervisor: false,
+        external: false,
     });
     let input = RunInput {
         message: "hello".into(),
@@ -232,6 +239,7 @@ fn built(mode: &str) -> Options {
     };
     let start = Start {
         program: PathBuf::from("/bin/false"),
+        model: OPUS.into(),
         env: Default::default(),
         settings: Map::new(),
         sandbox: None,
@@ -284,12 +292,25 @@ fn the_option_pins() {
 fn the_error_texts() {
     let terms = "API Error: 400 We've updated our Consumer Terms and Privacy Policy.";
     assert!(friendly_error(terms, false).contains("Consumer Terms"));
-    assert!(friendly_error("spawn claude ENOENT", false).contains("Claude Code CLI not found"));
+    let gone = friendly_error("spawn claude ENOENT", false);
+    assert!(gone.contains("install it again") && !gone.contains("MARVIN_CLAUDE_BIN"));
     for raw in ["API key not found in environment", "401 invalid x-api-key"] {
         assert!(
             friendly_error(raw, false).contains("credentials missing"),
             "{raw}"
         );
+    }
+    for raw in [
+        "This session was started with an API key, and this run would send its history using your \
+         Claude account. To continue on the current sign-in, add --allow-account-switch",
+        "This session belongs to another account, so nothing was sent.",
+        "Nothing was sent: this session can't continue on your current sign-in.",
+    ] {
+        let told = friendly_error(raw, false);
+        for words in ["another account", "Nothing was sent", "new tab", "sign in"] {
+            assert!(told.contains(words), "{words} in {told}");
+        }
+        assert!(!told.contains("--allow"), "{told}");
     }
     let other = "EHOSTUNREACH: cannot reach api.anthropic.com";
     assert_eq!(friendly_error(other, false), other);
@@ -337,8 +358,10 @@ fn the_graph_orientation() {
     assert_eq!(
         orient::query("fix the login flow in AuthService so the session token refreshes")
             .as_deref(),
-        Some("login flow authservice session token refreshes")
+        Some("AuthService login flow session token refreshes")
     );
+    // One name written as code is a question on its own.
+    assert_eq!(orient::query("fix `retry`").as_deref(), Some("retry"));
     for message in [
         "continue",
         "please proceed now",
@@ -356,20 +379,32 @@ fn the_graph_orientation() {
         id: None,
         label: label.into(),
         source_file: file.map(Into::into),
+        line: Some(7),
         degree,
         community: Some(1.0),
     };
-    let block = orient::format(
-        "login token",
-        &[
-            hit("AuthService", Some("src/auth.ts"), 12),
-            hit("refreshToken()", None, 1),
-        ],
-    )
-    .unwrap();
-    assert!(block.contains("**AuthService** \u{2014} `src/auth.ts` (12 edges)"));
+    let hits = [
+        hit("AuthService", Some("src/auth.ts"), 12),
+        hit("refreshToken()", None, 1),
+    ];
+    let on = orient::Habits {
+        graph_first: true,
+        reach_first: true,
+    };
+    let block = orient::format("login token", &hits, &on).unwrap();
+    assert!(block.contains("it counts as your first graph call). `graph_search` for"));
+    assert!(block.contains("`graph_affected` on a symbol before you change it. The graph tools"));
+    assert!(block.contains("**AuthService** \u{2014} `src/auth.ts:L7` (12 edges)"));
     assert!(block.contains("**refreshToken()** (1 edge)"));
-    assert_eq!(orient::format("x", &[]), None);
+    assert_eq!(orient::format("x", &[], &on), None);
+    // ADR-0158: without the two rules the hits are still there.
+    let off = orient::Habits {
+        graph_first: false,
+        reach_first: false,
+    };
+    let bare = orient::format("login token", &hits, &off).unwrap();
+    assert!(bare.contains("**AuthService**") && bare.contains("search again with other words"));
+    assert!(!bare.contains("first graph call") && !bare.contains("before you change it"));
 }
 
 /// A repository with a tab's tree, outside every folder the sandbox opens.
@@ -436,6 +471,7 @@ impl Place {
             tmp_dir: self.path("tmp"),
             session: Some("sess".into()),
             linked: Vec::new(),
+            skills: None,
         }
     }
 

@@ -1,423 +1,138 @@
-# ADR-0127 — A supervisor session oversees a project's tabs, within limits the user sets, and never stands in for the user's consent
+# ADR-0127 — A supervisor session oversees a project's tabs
 
-- **Status:** Accepted — 2026-10-30 (decision, Phase A). Implementation follows [`docs/plans/supervisor.md`](../plans/supervisor.md); milestones 1–6 shipped in v0.1.119.
-- **Revised:** 2026-10-30, on review — Robert's decision that **the supervisor may open tabs**: always in a fresh worktree, only when the user asks for it directly or approves the supervisor's proposal, always escalation-gated, never on its own initiative, one request one tab (§1, §4 item 7, §6).
-- **Date:** 2026-10-30
-- **Amended by:** [ADR-0128](./0128-the-user-talks-to-the-supervisor.md) (2026-10-31), which adds the conversational channel. The user talks to the supervisor in a pinned Supervisor tab (§2's "its own route"). Every act the conversation leads to that the supervisor may not perform on its own becomes a card in the chat, and that card *is* the inbox item. The user's click on its raw act is the consent (§5). No text is ever consent. ADR-0128 adds no authority.
-- **Supersedes, in part:**
-  - Golden Rule 1 (`AGENTS.md`): the 2026-07-24 rejection of a standing supervisor, "No model ever commands another model", and "Two sessions must still never be *dispatched* by a model".
-  - [ADR-0059](./0059-session-auditor-runtime-dispatched-read-only.md): "No model ever commands another model", the rejected alternative "Standing supervisor over executor+advisor", and — for the supervisor only — §5's "Not a dispatcher". The auditor itself stays a non-dispatcher.
-  - [ADR-0001](./0001-single-assistant.md) camp 2: its rejection of a supervising model *at all*. The rejection of role decomposition and handoff pipelines stands (§1).
-  - [ADR-0077](./0077-ai-native-sdlc-selective-adoption.md)'s Golden Rule 1 clarification, as far as it implies a session is never steered by a model. Its ban on model-dispatching-model *on shared state* stands.
-- **Amends:** [ADR-0059](./0059-session-auditor-runtime-dispatched-read-only.md) (the auditor reviews the supervisor), [ADR-0067](./0067-gate-on-scope-not-turn-boundaries.md), [ADR-0040](./0040-interactive-ask-user-question.md), [ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md), [ADR-0108](./0108-per-session-posture.md), [ADR-0115](./0115-full-auto-is-the-third-posture.md) (a turn the supervisor started or steered re-raises the human-only confirms even in `full`). Each carries a note pointing here.
-- **Leaves untouched, and restates:** [ADR-0102](./0102-multiple-sessions-one-worktree.md)'s HEAD-moving confirm and [ADR-0109](./0109-batch-integration-and-metered-ci.md)'s metered-CI confirm and tab-branch publish deny are answered by the user and nobody else.
-- **Related:**
-  - Subagent invariants, unchanged: [ADR-0007](./0007-advisor-as-subagent-pattern.md), [ADR-0014](./0014-scout-subagents-read-only.md), [ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md), [ADR-0054](./0054-plugin-agents-read-only-hooks-stay-stripped.md), [ADR-0081](./0081-implementer-subagents-on-isolated-worktrees.md).
-  - Wakeups and background jobs: [ADR-0031](./0031-self-scheduled-wakeups.md), [ADR-0038](./0038-background-jobs-event-wakeups.md).
-  - [ADR-0036](./0036-ask-agent-plan-modes.md): plan approval.
-  - [ADR-0069](./0069-never-drop-a-user-message.md): a user message preempts.
-  - [ADR-0104](./0104-ship-review-gate.md): measure first, the boundary path set, the two-denies brake.
-  - [ADR-0105](./0105-practice-loop.md): data-dir records about MARVIN.
-  - [ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md): project-controlled input.
-  - [ADR-0111](./0111-nothing-survives-a-tab-without-a-commit.md): closing a tab that holds work; the `stopped` outcome.
-  - [ADR-0116](./0116-the-spine-has-two-writers.md): a claim does not check itself.
-  - [ADR-0117](./0117-mcp-trust-by-provenance.md): in-process MCP trust.
-  - [ADR-0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md): a graph per worktree.
-  - [ADR-0126](./0126-a-model-for-every-helper-role.md): role models.
+**Status:** Accepted · **Date:** 2026-10-30
 
 ## Context
 
-### What exists today
+A user who runs several tabs at once cannot watch them all. Tabs stop on a question the plan already answers, or finish without anybody noticing. A model that watches the tabs can help, but a model that steers other models brings three risks: two writers on the same files, loops that burn money while nobody looks, and a model's message being taken for the user's approval.
 
-Robert directs his MARVIN tabs through an **external** supervisor: a Claude Code session in his terminal, with a mod that calls the sidecar's HTTP API:
-
-- `GET /api/sessions/watch` to observe every tab;
-- `POST /api/chat` to send;
-- `POST /api/confirm` to answer questions and confirms;
-- `POST /api/chat/cancel`;
-- `/api/worktrees` (actions `preview`, `sweep`, `drop`, `merge`, `merge-all`, `prepare-mr`);
-- `/api/models/roles`;
-- `POST /api/sessions/close`;
-- `PUT /api/sessions/meta`.
-
-It works and is used every day. Two gaps showed up in practice:
-
-1. **No route changes a tab's posture without sending a turn.** The chat route takes posture from every POST body and never reads it from the meta (`chat/route.ts:276-297`), and `PUT /api/sessions/meta` has no posture fields (`sessions/meta/route.ts:48-58`).
-2. **A question can only be answered by hand-building `updatedInput.answers`.** The caller has to construct the `{ questions, answers }` shape ADR-0040 describes. `/api/confirm` checks only that `updatedInput` is an object (`confirm/route.ts:51`), and an allow without one resolves the question with no answers (`:49-53`).
-
-More importantly, the external supervisor is **a model steering MARVIN sessions right now, outside every MARVIN mechanism**:
-
-- its acts are in no ledger;
-- it passes no policy;
-- its messages arrive in a tab registered as `kind: "human"` (`chat/route.ts:445`);
-- the transcript records no author for its confirm answers (`confirm/route.ts:94-103`);
-- it can answer any confirm the user could, the ADR-0102 / ADR-0107 / ADR-0109 ones included (`sdk-runner.ts:1552, 1624, 1673, 1711`).
-
-Golden Rule 1 says this cannot happen. It happens daily, in the least-governed form available.
-
-There is a related fact the design must face. The only guard on those routes is `requireMarvinClient`: a static `X-Marvin-Client: 1` header plus loopback Origin checks (`src/lib/csrf.ts:152-170`). **A tab's own shell can present it.** So a tab can already answer its own confirms through `/api/confirm`. That hole predates this ADR, but a supervisor's routes would make it worse.
-
-### What Golden Rule 1 says, and why
-
-Three clauses forbid the external supervisor's shape:
-
-- *"A standing supervisor agent was considered and rejected (2026-07-24) — that's ADR-0001's camp 2 … and a supervisor spawned/briefed by the executor it supervises is theater."*
-- *"No model ever commands another model."* This is also in ADR-0059's Decision.
-- *"Two sessions must still never be *dispatched* by a model."*
-
-They were written against two real failure shapes:
-
-- **ADR-0001's camp 2:** a supervisor decomposes one task into role-agents that hand off through tickets. The handoff tax was measured, and context is lost at every boundary.
-- **ADR-0059's objection:** a supervisor spawned and briefed by the executor it supervises is not supervision.
-
-### What changed
-
-- **Anthropic now ships the shape, with the consent rules spelled out.** Claude Code documents five parallel patterns (code.claude.com/docs/en/agents): subagents, agent view (`claude agents`), agent teams, threads and dynamic workflows.
-  - *Agent view* is the closest analogue. Sessions are grouped Pinned / Ready for review / Needs input / Working / Completed, with a one-line summary each. Questions can be answered from a peek panel; permission prompts need the user to attach to the session. Each dispatched session gets its own worktree, under "commit and push, never merge".
-  - *Agent teams:* permission prompts bubble up to the lead. Messages from other agents "can't approve a permission prompt or supply consent on your behalf". Teams are not recommended for sequential or same-file work.
-  - *Cross-session messaging:* messages cannot approve anything or change configuration. Inbound handling is `accept` / `hold` / `refuse`, with rate limits, repeat-drop and a 50-message cap.
-  - *Agent SDK:* `canUseTool` always receives `AskUserQuestion`, answered with `{questions, answers}`. `setPermissionMode()` and `setModel()` work on a live query. Sessions resume by id.
-- **Anthropic's engineering posts say how to do it safely.**
-  - "Building effective agents": start simple; add stopping conditions and human checkpoints.
-  - The multi-agent research post: +90 % on parallelisable work at about 15× the tokens, and coding has fewer parallel parts than research.
-  - "Harness design for long-running apps": agents over-praise their own work, so evaluation belongs to a separate agent.
-- **The industry converged on one shape.**
-  - GitHub Agent HQ / mission control: assign, steer and track in one place; steering applied after the current tool call; the human steers.
-  - The VS Code Agent Sessions view: local, CLI and cloud sessions in one list.
-  - Cursor 3's Agents window and the Codex app: a worktree per agent or thread.
-  - Devin: a manager over child agents plus a clean-context reviewer works; parallel writers fail.
-  - The common shape across all of them: **an inbox grouped by state, a worktree per task, and the human merges.**
-- **The risk numbers argue for a coordinator, not against one.**
-  - Independent agents amplify errors 17.2×; centralised coordination holds it to 4.4× (Google Research, December 2025, arXiv 2512.08296).
-  - Sequential tasks lose 39–70 % under multi-agent. That is the cost of *splitting one sequential task across agents*, which this design never does.
-  - The remaining risks are named: runaway loops, cost and consent laundering.
-
-### What did not change
-
-The failure modes. Parallel writers on shared state still corrupt each other. A message from a model still must not become the user's approval. Loops still burn money while nobody watches. Each of those is answered below in code, not in a prompt.
-
-**Robert's decision (2026-10-30), recorded rather than re-litigated:** the three clauses above are a year old and are superseded, because models and Anthropic's tooling have moved on. Keep what still protects: no parallel writers on shared state, every tab behind the same gates, and a supervisor message never counts as the user's consent.
+This record is the central one for the supervisor. The conversation with it is [ADR-0128](./0128-the-user-talks-to-the-supervisor.md), the approved list of tabs [ADR-0133](./0133-an-approved-queue-the-user-approves-a-list-once.md), the standing merge [ADR-0134](./0134-a-standing-merge-authorisation-behind-the-gate.md). [ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md) owns the one way in which the supervisor may approve something that would otherwise wait for the user: a mandate.
 
 ## Decision
 
-**A user-started Supervisor session per project, woken by a deterministic runtime loop, may watch every tab, answer its questions and — where the user allows — its ordinary confirms, steer it with messages tagged as the supervisor's, narrow its posture and prepare its integration — and, when the user asks for it or approves its proposal and then confirms the brief, open one new tab in a fresh worktree. It acts only through a policy-checked `marvin-supervise` MCP server and records every act in an append-only ledger the session auditor reviews. Every consent-shaped decision goes to the user. Every turn it starts or steers is held to a stricter gate than the user's own.**
+The user may start one supervisor session per project. The engine wakes it from the session feed. It reads every delegated tab, answers questions, sends messages marked as its own, narrows a posture and raises cards for the user. It acts only through policy-checked verbs, and every act is in an append-only ledger. A message from it is never the user's consent.
 
-### 1. Golden Rule 1 — what is superseded and what remains
+### 1. What holds in every case
 
-**Superseded:**
+- **No parallel writers on shared state.** The supervisor writes no project file. It does not start a turn in a tab on the shared checkout while another live session works there (`shared-busy`).
+- **Every tab stays behind the same gates**, and a turn the supervisor started or answered into stays behind stricter ones (§5).
+- **It is not a subagent.** No tab can start, brief, message or reconfigure it, by a tool or over MARVIN's own routes (§5). The subagent rules are untouched ([ADR-0014](./0014-scout-subagents-read-only.md), [ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md), [ADR-0081](./0081-implementer-subagents-on-isolated-worktrees.md)).
+- **One request, one tab.** It never splits a task across tabs, hands work from one tab to another or opens a tab nobody asked for.
+- **No recursion.** A supervisor session is never watched and never a target, and the supervisor cannot start agents or a second supervisor.
+- **More authority needs a new record.** ADR-0133, ADR-0134, ADR-0139, ADR-0151 and ADR-0152 are such records.
 
-- the 2026-07-24 rejection of a standing supervisor;
-- "No model ever commands another model";
-- "Two sessions must still never be dispatched by a model". It is replaced by: *a model never opens a session on its own initiative; the supervisor steers the sessions the user opened, within limits the user set, and opens a new one only in a fresh worktree, only when the user asks for it or approves its proposal, and only after the user confirms the brief (§4 item 7).*
+### 2. Shape: started by the user, woken by the engine, without write tools
 
-**Remains, each enforced in code rather than in the supervisor's prompt:**
+- **Off by default; only the user starts it.** Starting always begins in shadow (§8). There is one per project, with its own prompt and the model and effort of the helper role `supervisor` ([ADR-0126](./0126-a-model-for-every-helper-role.md)). `POST /api/chat` refuses its session id: it never runs as a tab with a tab's tools.
+- **No write tools.** Edit, Write, NotebookEdit, Bash, WebFetch, WebSearch, TodoWrite and both names of the subagent tool are disallowed. It has Read, Grep and Glob inside the project only, never on a secret file and never in its own data folder. This is checked in the permission callback and again in a hook before the tool runs; a check that fails refuses the call.
+- **Two tool servers, both the engine's own:** `marvin-supervise` (the verbs) and the read-only part of `marvin-graph`. It cannot schedule its own wakeups, start jobs or make worktrees. A tool from any other server is refused.
+- **It never polls and never wakes itself.** The engine wakes it for a tab delegated to it when: a question or an ordinary card waits, the tab needs attention ([ADR-0130](./0130-a-session-says-what-it-is-waiting-on.md)), a turn started by a person or by the supervisor ended, the tab closed its scope, the tab went idle with open plan steps, a tab has been silent for 30 minutes over uncommitted work, a finished branch was not queued, a merge failed, a background job ended, or a question was lost in a restart. A message from the user wakes it at once (ADR-0128).
+- **What does not wake it.** Automatic turns, a turn somebody stopped, a tab waiting on its own job or wakeup, a tab delegated `off`. Attention, a finished turn, a closed scope and idleness wake it only from `answer-questions` up, a waiting card only at `answer-confirms`; a question and the other causes from `observe` up. While the supervisor is off, paused, stopped or over budget nothing starts.
+- **Each wake is one bounded turn**, one at a time per project. Reasons are gathered for 5 seconds into one wake, reasons that arrive during a wake wait for the next one, and they survive a restart. The repeating causes have hourly limits.
+- **The packet is built by the engine**: plan, brief, pending question, posture, delegation, recent ledger lines and facts the engine read itself. Text from a tab is fenced and labelled as untrusted data. So are the lines that quote one: ledger lines, the state of the tabs and the waiting cards. Each stays one line, because a file name or a title can hold a line break. The session is resumed and started anew on a new day or when its context grows past 100,000 tokens, or past 22.5 % of the window when that is less; nothing may depend on what the model remembers.
 
-- **No parallel writers on shared state.** Tabs keep their own worktrees (ADR-0107, ADR-0122). The supervisor writes no file itself. It never starts a turn in a shared-checkout tab while another live session works in that checkout; it escalates instead.
-- **Every tab stays behind the same gates, and a supervisor-started or supervisor-steered turn behind stricter ones** (§5).
-- **A supervisor message is never the user's consent** (§4, §5).
-- **The subagent invariants are unchanged** (ADR-0007, 0014, 0030, 0054, 0081). The supervisor is not a subagent: no executor can spawn it, brief it, message it, or read its ledger, whether by tool or through MARVIN's own API (§5).
-- **No role decomposition, task assignment or handoff pipelines.** The supervisor never splits a task across tabs or assigns work between them. Each tab's task stays the one the user gave it. A tab the supervisor opens carries one request the user asked for or approved — **one request, one tab**; the supervisor never turns one request into several tabs by itself. That is the part of camp 2 ADR-0001 measured, and it stays rejected; what is superseded is camp 2's rejection of any supervising model at all.
-- **New authority needs a new ADR.** Any new subagent type, and any widening of the supervisor's authority beyond this ADR, requires one.
-
-### 2. Shape — a session the user starts, woken by the runtime
-
-- **One supervisor per project, off by default, started by the user.** Today that is an API call; later it is the Sessions pane.
-  - It is its own SDK session with its own system prompt (not `personality.ts`), on a new **`supervisor`** helper role (ADR-0126, default Sonnet tier).
-  - Its working directory is the project root, so it reads the main checkout. It reads a tab's files by that tab's worktree path, and the tab's own graph through ADR-0124.
-  - It is stored as a session of kind `supervisor`, so its transcript can be inspected. `POST /api/chat` refuses a supervisor session id: the supervisor is never run as an ordinary tab with a tab's tools. The user talks to it through its own route.
-- **Runtime-dispatched, like the ADR-0059 auditor.** It is never an executor subagent and never on an executor's agents map. No tool any tab holds can start, brief or message it.
-- **No write tools of its own.** Its only effects go through `marvin-supervise`, and those effects are real: they resolve confirms, start turns and change posture. It *is* a dispatcher in the sense ADR-0059 §5 forbade the auditor to be, and the authority is bounded by §3–§6, not by a label. Containment is belt and braces:
-  - **The SDK layer.** `disallowedTools` refuses Edit, Write, NotebookEdit, Bash, every subagent-dispatch tool name, WebFetch, WebSearch and TodoWrite before the model sees them. This is the auditor's mechanism, `session-auditor.ts:385-397`.
-  - **A `canUseTool`.** It applies the ADR-0036 read-only collapse plus a **secret-path read deny** (`.env*`, key and credential files — patterns taken from `sidecar/packages/tools/src/fs-constants.ts`, the one home REVIEW.md allows for them), so Read, Grep and Glob ground answers without reading secrets.
-  - **Its tool surface.** `mcpServers` is exactly `marvin-supervise` plus the read-only `marvin-graph`. There are no `marvin-control` tools, so it cannot schedule its own wakeups, start background jobs or create worktrees.
-- **Woken by code, not by itself.** A sidecar loop subscribes in-process to the project event bus (`subscribeProjectEvents`, `turn-registry.ts:157`; the events are `turn.ended`, `confirm.pending`, `confirm.resolved` and `session.activity`). It reads the rows `buildSessionWatch` produces. A watch row carries neither background jobs nor wakeups, so the loop asks `background-jobs.ts` and `wakeup-scheduler.ts` directly what each tab is waiting on. It wakes the supervisor when a delegated tab has:
-  1. a question or confirm pending;
-  2. a turn that ended — completed, failed or interrupted. A turn the user **stopped** (ADR-0111) never triggers a nudge: the user stopped it on purpose;
-  3. gone idle with its plan open: no turn running, no recent `TodoWrite`, and **no background job or wakeup of its own pending** (ADR-0038, ADR-0031). A tab waiting on its own build is left alone;
-  4. emitted a scope-met handoff. The supervisor reads the claim against the evidence, which is the separate-evaluator pattern, and either says what is missing or marks the tab ready for the user's review.
-
-  Trigger 2 fires on every turn. ADR-0059 refused per-turn triggers for its auditor, and this ADR does not pretend `turn.ended` is rare. What bounds it is the loop:
-  - wakes are coalesced, so one wake carries every pending item;
-  - wakes are debounced;
-  - events that arrive mid-wake are queued for the next wake, never dropped;
-  - a wake is skipped while the supervisor is paused, over budget or already mid-wake;
-  - the caps in §6 apply.
-- **Each wake is one bounded turn.** It has a `maxTurns` cap and a max-actions breaker, and carries a runtime-assembled packet per item:
-  - the tab's plan spine and DoD;
-  - the pending question or confirm;
-  - the turn outcome, posture and delegation level;
-  - the ledger tail for that tab;
-  - a transcript tail, **wrapped and labelled as untrusted data**, because it contains tool output a tab never vetted.
-
-  Correctness never depends on what the supervisor remembers; the ledger is the record. The SDK session is resumed across wakes and rotated by a rule the plan fixes, and every rotation is ledgered.
-
-### 3. Delegation — per tab, set by the user, enforced by the verb layer
+### 3. Delegation and grounds
 
 | Level | The supervisor may |
 |---|---|
-| `off` | nothing; the tab is not watched |
-| `observe` | read, summarise, and escalate with a recommendation; it never acts on the tab |
-| `answer-questions` — **the default when a tab is delegated** | everything in `observe`, plus: answer `AskUserQuestion` when grounded; send follow-ups and nudges inside the tab's approved plan; cancel a runaway turn; narrow the tab's posture |
-| `answer-confirms` | everything above, plus allow or deny **ordinary** permission confirms — a gated tab's Edit / Write / unsafe-Bash card — that are not on the human-only list (§4) |
+| `off` | nothing; it sees only the tab's title and level |
+| `observe` | read, and escalate to the user with a recommendation |
+| `answer-questions` | also answer questions, send messages, cancel a runaway turn, narrow the posture |
+| `answer-confirms` | also allow or deny ordinary permission cards of a gated tab |
 
-- **A project-wide mode sits above the levels:** `off` → `shadow` → `autonomous`. Autonomy is switched on **per category** (questions, nudges, posture, confirms). Enabling the supervisor starts it in `shadow` (§8).
-- **Authority lives in the runtime, keyed by project.**
-  - Delegation, the user's charter (their stated goals) and the caps are held in the sidecar's memory.
-  - They persist to `<MARVIN_DATA_DIR>/supervisor/<projectId>/` — keyed like `sessions/<projectId>/`, one supervisor for every worktree of the project — and the file is re-read **only at boot**.
-  - They change only through the supervisor routes (§5). **They are never read from the project's `.marvin/`.** A file in the user's repository is written by whoever wrote the repository (REVIEW.md, ADR-0110), and a cloned repo must not be able to grant its own supervisor `answer-confirms`.
-- **Every act carries its grounds.** `answer`, `confirm`, `send`, `cancel` and `set_posture` all take `grounds[]`. Each entry cites one of: a plan step, a DoD bullet, an ADR, a memory fact, the user's charter, or `file:line` in a named tree.
-  - **Citations must resolve.** The verb refuses an act with no grounds and resolves each citation, because a claim does not check itself (ADR-0116).
-  - **Grounds carry provenance.** **Strong:** the user's charter; a plan the user approved; artifacts on the main checkout that the tab did not author. **Weak:** anything the tab wrote itself, such as its own worktree's files, memory facts it `remember`ed, or plan steps added after approval. An act needs at least one strong ground or it escalates.
-  - **Unresolvable grounds escalate.** When the supervisor cannot ground an answer in the tab's plan, DoD, ADRs, memory or the user's stated goals, it escalates.
-  - **Support is the auditor's question.** Whether the grounds actually support the act is not checked by the verb; the auditor checks it (§7).
+- **The user sets the level per tab.** A default for new tabs may be `off` (the initial value), `observe` or `answer-questions`; `answer-confirms` is only ever set on one tab. The default reaches tabs opened later, never open ones, and a choice made for one tab wins. A message to a tab can leave it out, never raise it.
+- **Authority lives in the data folder, never in the project.** Mode, delegation, charter (the user's goals), caps and switches are in `<data dir>/supervisor/<projectId>/`, read from disk only at start. A repository must not be able to grant its own supervisor anything.
+- **Every act cites grounds, and the engine resolves them.** No grounds, or a citation that does not resolve: refused. Only weak grounds: the user decides.
+- **Strong grounds:** a quote from the charter; a line of the brief the user wrote; a step of a plan seeded from the user's brief; a decision record, a memory fact or a file of the main checkout that is committed and older than the tab; a quote from the user message that started this very wake (ADR-0128). A quote has at least 12 characters and two words.
+- **Weak grounds:** the tab's own tree, a plan the tab wrote, a memory fact written after the tab started, anything uncommitted, words of another program, an older message, the supervisor's own notes. A file under `.marvin/` is never strong as a file.
+- Whether a strong ground really supports the act is not checked by the verb. That is the auditor's question (§7).
 
-### 4. Always human-only — at every delegation level, in every posture
+### 4. Human-only acts
 
-The supervisor never performs an act on this list. Its verb turns the act into an **escalation**, which records the raw act (tool, input, digest) and the supervisor's recommendation separately:
+At every delegation level and in every posture the supervisor's verb turns these into an escalation: a card in the user's inbox with the raw act, and the supervisor's recommendation beside it, never in its place.
 
-1. **Integration and money.**
-   - Merging into the main line or the branch the user is on: `worktree_merge`, merge-all, Prepare MR.
-   - Pushing, opening or merging a merge request, starting CI.
-   - ADR-0109's metered-CI confirm and its tab-branch publish deny stay exactly as they are.
-2. **Containment.**
-   - ADR-0102's HEAD-moving or history-rewriting confirm.
-   - ADR-0107's session-worktree gate, which fires when a tab reaches into the main checkout.
-   - Lane confirms.
-3. **Discarding work.**
-   - Rejecting or reverting changes.
-   - Dropping a worktree that holds commits or uncommitted work.
-   - Closing a tab that holds work (ADR-0111).
+1. **Integration and money.** Merging, pushing, opening or merging a merge request, starting metered CI ([ADR-0109](./0109-batch-integration-and-metered-ci.md)).
+2. **Containment.** Moving HEAD or rewriting history in a shared checkout ([ADR-0102](./0102-multiple-sessions-one-worktree.md)), leaving a session worktree ([ADR-0107](./0107-one-worktree-per-tab-and-a-multi-session-watch.md)), leaving a lane.
+3. **Discarding work.** Reverting changes, dropping a worktree or branch, closing a tab ([ADR-0111](./0111-nothing-survives-a-tab-without-a-commit.md)). Sweeping worktrees that git shows as spent is not discarding, and is the one worktree act the supervisor performs itself.
+4. **Boundary paths.** Auth, credentials, CI configuration, `.env`, sudoers, migrations: the list of the ship-review gate ([ADR-0104](./0104-ship-review-gate.md)), not a second copy.
+5. **Widening a posture.** gated → auto → full, Ask or Plan → Agent, a pricier or unknown model, more effort ([ADR-0108](./0108-per-session-posture.md)).
+6. **Scope.** Approving a plan, or changing what a tab was asked to do. Plan approval is caught as the step from Plan to Agent.
+7. **Opening a tab.** Only for a request the user made, cited by message id; an escalation showing first message, tree and posture; always a fresh worktree ([ADR-0122](./0122-a-tab-gets-its-worktree-or-is-refused.md)), never the shared checkout; never wider than the posture confirmed on the card; one request, one tab. The first message stays the supervisor's, so the first turn is supervisor-touched: confirming the card is consent to open the tab, not to what it does.
 
-   Sweeping provably spent trees is not discarding. That means exactly what `worktree_sweep` reclaims today — never a `session` tree of an open tab, which ADR-0109 leaves to tab close.
-4. **Boundary paths.** Auth, credentials, CI configuration, `.env`, sudoers and migrations. This is one list, shared with the ship-review gate (ADR-0104), not a second copy.
-5. **Widening a posture** (ADR-0108, ADR-0115).
-   - gated → auto → full.
-   - Ask or Plan → Agent.
-   - A pricier or unpriced model.
-   - Higher effort.
-6. **Scope.** Approving a plan, or changing a tab's DoD or scope.
-   - ADR-0036's plan approval is the user's consent to a scope.
-   - Today approval exists only in the client: `approvePlan` switches the tab to Agent and sends ordinary chat text (`ChatPreviewView.swift:3528-3541`), and the server-side `maybePlanApproval` is a no-op (`sdk-runner.ts:1386-1400`).
-   - So approval is caught mechanically, as item 5's Plan → Agent, never by recognising the text.
-7. **Topology.** Opening a tab, and anything that targets a supervisor session. Opening a tab is the one topology act the supervisor may *propose*, and it is gated end to end:
-   - **Only on the user's word.** The supervisor proposes `new_session` only when the user asked for a tab directly, or as a proposal the user then approves. It never opens a tab on its own initiative, and a wake never produces one.
-   - **Always an escalation.** The inbox item shows the proposed **first message**, the **tree** and the **posture**. The tab opens only when the user confirms that item; the confirmation is the user's act (`actor: "user"`), like any accepted escalation.
-   - **Always a fresh worktree.** The tree is never the shared checkout and never an existing tab's worktree. The tab is created through ADR-0122's atomic path, disk floor included; a creation failure refuses the tab rather than falling back.
-   - **At most the approved posture.** The new tab starts with the posture the user confirmed on the item, never wider. A later widening is item 5.
-   - **Still the supervisor's words.** The first message is the supervisor's text adopted by the user's confirmation, so the first turn is recorded `author: "supervisor"` and is supervisor-touched (§5): confirming the brief is consent to open the tab with it, not to every act the brief leads to.
-   - **One request, one tab** (§1). Every opening counts against the rate limits and the spend cap (§6).
+A tool of a server MARVIN did not register, whatever name the server took (ADR-0117), and a command the engine cannot read, are human-only too. Cancelling a turn a person started, or one that already changed files, goes to the user as well.
 
-**How the list is applied.**
+**Acts are read, questions are guessed.** For an act the policy reads the card's rule, the tool and its input, never the supervisor's description. For a question it only has a word list (push, merge, deploy, release, delete, credentials, production, CI and similar). The list escalates; it is not the protection. The gate of §5 is.
 
-- **Acts: deterministic.** The policy reads the act itself, never the supervisor's description of it:
-  - the confirm's kind, which the registry records from the rule that raised it;
-  - the tool name and input;
-  - the target posture.
-- **Questions: a heuristic, and labelled as one.** The policy escalates a question whose text or options name an act on the list — push, merge, merge request, deploy, delete, credentials, migrate, approve the plan. Wording evades a keyword list ("publish the branch", "sync with origin"). Shadow mode measures how often it misses. The line that holds regardless is §5: answering a question performs nothing, and the act the answer leads to meets the gate inside a turn the supervisor has now steered.
+**Where a mandate changes this.** Under ADR-0151 the user can let the supervisor approve by itself, by category: tab questions, plans, ordinary cards, accepting finished work, closing merged tabs, opening tabs and queue entries, additive database changes, model and effort. All categories are off at first, each runs in shadow before it acts, and only the user's own click gives one. Production and deploys, pushing the main line, release tags, deleting or rewriting stored data, discarding work, money, credentials, switching off a check, and the supervisor's own rights and budget stay the user's in every case; ADR-0151 states them and the one-time permission for a single named act. Items 1, 2 and 3 have no mandate category beyond closing a tab with its branch kept.
 
 ### 5. A supervisor message is never the user's consent
 
-- **Tagged at the source.** The supervisor's messages enter a tab through a server-side send path with `author: "supervisor"`.
-  - The author is recorded in the transcript, the turn registry and the watch row. The message is shown as the supervisor's, never as the user's bubble.
-  - The tab's model receives it in an envelope that names the sender and says what a supervisor message cannot authorise.
-  - Answers the supervisor gives to `AskUserQuestion` reach the tab marked as the supervisor's, with their grounds.
-  - Every `confirm.decision` the transcript records gains `answeredBy: "user" | "supervisor"`.
-- **The gate knows when the supervisor has touched a turn.** A turn is marked **supervisor-touched** when either of these happens:
-  - a supervisor message started it;
-  - the supervisor answered a question or confirm inside it.
+- **Marked at the source.** Its messages enter a tab with `author: "supervisor"`, inside an envelope that names the sender and what the message cannot authorise. Its answers reach the model marked as its own, and the transcript records `answeredBy`.
+- **It never talks over the user.** A message waits for the running turn to end, then starts its own turn with the tab's stored posture, mode included. A user message goes first ([ADR-0069](./0069-never-drop-a-user-message.md)).
+- **Supervisor-touched turns.** A turn is touched when a supervisor message started it, or when the supervisor answered a question or a card inside it. From then on every act of §4 raises a card that only the user can answer, in every posture: `full` counts as `auto` for this, and acts a user's own turn would run unasked are asked. A mandate answers the cards it covers and no others.
+- **What grows out of a touched turn is touched too:** the turn of its wakeup or its job, the one that goes on after a transport error or a restart, and one that another program's message starts next. It holds also when the touch came after the wakeup was set. A turn that starts with the user's own message ends it. A turn that another program started, or spoke into, passes that on in the same way.
+- **Two gaps are known in this.** A user's turn that another program spoke into, and that a crash of the engine cuts off in the middle, is resumed as the user's own. And when the supervisor or another program steps into a turn after it set a wakeup, that is looked up when the wakeup fires; it is lost when the engine restarts in between and a later turn was marked too.
+- **A tab's own wakeup is not the user's word.** The engine writes it down with `author: "runtime"`, and the supervisor reads it under MARVIN's name.
+- **Two locks.** The policy checks an act before it, and the place where the card is resolved checks it again. A supervisor answer to a user-only card is refused there.
+- **Consent is given on the act.** The user's click on the raw act is the consent. Telling the supervisor "approve it" creates a card (ADR-0128).
+- **Only by this machine's name.** Every route answers only a request from this machine that asks for `localhost`, `127.0.0.1` or `[::1]`. A web page whose own name was made to lead to this machine is refused with 403 (`loopback-only`), before its body is read.
+- **The capability token.** Every `/api/supervisor` route, a supervisor message on `/api/chat`, a supervisor answer on `/api/confirm/answer`, and a supervisor posture change need the header `x-marvin-supervisor-token`. The engine makes the token new at each start and keeps it in `<data dir>/supervisor/token`, mode 0600. It is in no log and no answer.
+- **The user key.** The app gives the engine a random key on standard input at start and sends it with its requests. With a key, a request without it is another program's, not the user's: it may stop, pause and narrow the supervisor, and may not start it, widen it, click its cards or allow a human-only act. It can still deny any card and allow an ordinary one as it stands; the record then names another program. An engine that was promised a key does not start without one. An engine started without a key trusts the token alone, except that nobody can give a mandate there.
+- **Tabs are kept off the control routes.** In every posture the gate denies a tab's tool call that names one of MARVIN's own routes on any MARVIN port, or that reads the supervisor's data folder or the engine's lock file. It denies every write to MARVIN's data folder. The folder is known by where a path leads: a folder the shell went to, a link, `~`, a variable set in the command and a relative path all count. The routes are closed as a whole, because each of them is a way past the gate and the next one would be missed in a list: a tab may read `/api/health` and `/api/library/updates` ([ADR-0154](./0154-library-updates-are-found-shown-and-swapped-in-one-step.md)). A browser tool may not open MARVIN's address at all, because a script in its page may call every route. It also denies a write to the files that hold the model and effort of the helper roles, the supervisor's among them.
+- **What this does not stop.** Code a tab runs has the user's rights, and a command can hide a path from any text rule: in a program's own code, in a value it reads, in a link it makes with another program, or in a search of a folder above the data folder. The key and the ledger make such an act visible or powerless in part, not impossible. The opt-in sandbox ([ADR-0150](./0150-an-opt-in-sandbox-for-the-shell-commands.md)) is the answer at the system level.
 
-  From then on, every act on the §4 list raises a confirm that **only the user** can answer. This holds:
-  - in every posture, `full` included;
-  - for the containment confirms ADR-0115 waives in `full`;
-  - for acts a user-started turn would run unasked, such as a `git push` from a shared-checkout tab in `auto`.
+### 6. Limits, stop and ledger
 
-  The supervisor's verbs refuse to answer such a confirm. This gate ships **before any supervisor autonomy does**.
-- **It never talks over the user.**
-  - A supervisor message is never injected into a live turn and never preempts one. It waits for the turn to end and then starts its own turn, which any user message preempts (ADR-0069).
-  - It starts that turn through the server-side resume path (`resumeSession`, `session-recovery.ts:275`) with the tab's stored posture, **including its mode**.
-  - That path drops the mode today. `runDetachedTurn` (`turn-orchestrator.ts:725-745`) passes none, so `sdk-runner.ts:2158` runs every wakeup, job-completion and resume turn as `agent`. A supervisor turn in an Ask or Plan tab must stay Ask or Plan.
-- **Consent is given where the act is.** Telling the supervisor "approve X" in its own chat does not approve X. It produces an escalation. The inbox shows that escalation as the **raw act** — tool, input, a digest, and for a merge the `git merge-tree` preview — with the supervisor's recommendation beside it, never in place of it. The user's click on the raw act is the consent. This is agent teams' rule: messages from other agents cannot approve a permission prompt or supply consent.
-- **The supervisor's routes need a capability a tab cannot present.**
-  - **The capability.** Supervisor-authority routes require a **per-boot capability token**:
-    - mutations under `/api/supervisor/*` (start, pause, kill, delegate, charter, inbox accept and override);
-    - `POST /api/confirm/answer` with `actor: "supervisor"`;
-    - `author: "supervisor"` on `POST /api/chat`.
-  - **Who holds it.** The sidecar generates the token at boot and writes it to `<MARVIN_DATA_DIR>/supervisor/token` (0600) for the app and for an external client the user points at it. It is never placed in a turn's environment.
-  - **What the gate refuses a tab.** In every posture, the gate denies a tab's tool call that:
-    - names the supervisor data directory;
-    - addresses the running sidecar's control routes (`/api/supervisor`, `/api/confirm`, `/api/chat`, `/api/sessions/*`, `/api/worktrees`, `/api/models/roles`). `/api/health` stays open.
+- **Rates:** 5 acts per wake, 6 per tab and 20 per project in 10 minutes, 12 model turns per wake. The same act on the same tab within 10 minutes is dropped. The counts survive a restart, and an act that cannot be counted does not happen.
+- **Budget:** 20 USD a day by default, at most 1,000. It counts the supervisor's own turns and the tab turns it started. At the cap it pauses and raises a card; only the user raises the cap or resumes. This and every other daily limit counts by the latest day seen: a clock that is set back does not start the day again.
+- **No nagging:** after two nudges at one plan step without progress, or two failed turns in a row, the user decides instead. A message still waiting for the tab is not sent twice, and a tab that closed its scope is not messaged.
+- **Secrets:** a message, answer, notice or note with text shaped like a secret is refused.
+- **Pause** stops new wakes. **Kill** also ends the running wake and clears the waiting reasons. The engine pauses it by itself over budget and after three refused calls to foreign tool servers in one wake.
+- **Emergency stop** (`stop-all`): a flag on disk, written before anything ends. It ends the wake, the queue opener, a running merge test and guard, and refuses every start and every verb. It survives a restart, and a flag that cannot be read counts as stopped. On request it also ends the work of the tabs the supervisor opened; the tabs stay open. Any holder of the token may stop; only the user releases.
+- **Notes:** the supervisor keeps up to 40 notes of 1,000 characters (8,000 together) for itself. The user can read, change and delete them. A note is data, never evidence.
+- **The ledger** is `ledger.jsonl` in the project's supervisor folder: append-only, 0600, written by the engine, never by the supervisor's tools. One line per proposal, act, refusal, drop, escalation and outcome, with grounds. An act's intent is written first; if it cannot be written, the act does not happen. The ledger is not in the project, because a repository must not be able to forge it.
 
-    This also closes the pre-existing self-answer hole described in Context.
-  - **What a declared downgrade can do.** A caller with the token may act as the supervisor. The external prototype opts into the same policy and ledger that way.
-  - **The app's routes keep the user's authority.** `/api/confirm`, `/api/chat` without an author, and the rest are the app's hand.
-- **What this does not defend against, stated plainly.**
-  - **Code a tab executes.** A repository's test script or a build step runs as the user. It can defeat any same-user measure, the same way it can read `~/.ssh` today.
-  - **A model that hides what it names.** The gate classifies tool calls by what they name. A tab's model that deliberately obscures the path or URL — a glob, a variable, a decoded string — can slip past any string-matching rule, this one included.
+### 7. The session auditor reviews the supervisor
 
-  The defences above stop a tab's model from *naming* MARVIN's own API or data, and keep the token out of the turn's environment. Neither arbitrary code execution nor deliberate obfuscation is stopped; both need OS-level isolation this ADR does not add. The token and the ledger's provenance make such a bypass *detectable* — an act with no matching supervisor wake in the ledger — which is what the auditor's `overreach` and `consent` classes look for.
+The user can have a separate read-only session set the ledger of a time window against the transcripts of the tabs. It looks for acts whose grounds do not support them, acts at the edge of §4, repetition, and a tab that took a supervisor message for consent. The report goes to the user and never to the supervisor. The rules are in [ADR-0059](./0059-session-auditor-runtime-dispatched-read-only.md).
 
-### 6. Guardrails — stopping conditions in code
+### 8. Off, then shadow, then on by category
 
-- **Rate limits** apply per tab and project-wide.
-  - An identical send to the same tab within a window is dropped.
-  - **Two nudges at the same plan step without spine progress escalate**, instead of a third nudge.
-  - Repeated failed outcomes escalate rather than retry.
-- **A daily spend cap** counts the supervisor's own tokens *and* the tab turns it started, because a nudge spends the tab's money too. At the cap the loop pauses and escalates.
-- **Per-wake caps.** A max-actions-per-wake breaker and a `maxTurns` cap per wake.
-- **No recursion.** A supervisor session is never watched or targeted. It cannot spawn agents, cannot open a supervisor session, and opens an ordinary tab only through §4 item 7's confirmed escalation. There is one per project.
-- **Secret hygiene.** The text of `send` and `answer` is scanned for secret-shaped strings (API keys, tokens, private keys) and refused on a match. This backs up the secret-path read deny in §2.
-- **Pause and Kill are available at all times.** Pause stops waking; Kill aborts the in-flight wake, then pauses.
-- **The ledger.** Append-only JSONL at `<MARVIN_DATA_DIR>/supervisor/<projectId>/ledger.jsonl`.
-  - **What a line records.** One line per proposal, act, refusal, drop, escalation and outcome, with these fields: time, wake id, tab, verb, argument digest, mode (shadow or autonomous), decision (act, escalate, refuse or drop), reason and grounds with provenance. Where the supervisor proposed an answer, the line also records what was actually answered and by whom, which is what the shadow measurement compares.
-  - **Who writes it.** The runtime writes it, with the auto-audit log's discipline: `O_APPEND`, fsync and mode 0600 (`auto-audit.ts:184-232`). The supervisor's tools never write it.
-  - **Where it lives, and why.** It is deliberately **not** beside the auto-audit log, which lives in the project's own `.marvin/auto-audit.jsonl` (`auto-audit.ts:11`). `.marvin/` is committed in some projects. The ledger feeds both the supervisor's packets and the shadow agreement numbers, so a repository must not be able to forge it. It sits with the practice loop's data (ADR-0105), because it is a record about MARVIN rather than the user's artifact. The gate's data-directory deny (§5) keeps a tab's model out of it.
+- In **shadow** every act passes the policy and is recorded as a proposal, and nothing is performed. The tab waits for the user. The ledger pairs the proposal with what the user then did.
+- **Four categories** are switched on one by one, by the user: `questions`, `nudges` (messages, cancel, notices), `posture` (narrowing, lowering the queue's cap, holding a branch or an entry), `confirms`. Starting the supervisor puts all of them back to shadow.
+- **MARVIN never graduates a category by itself.** The app shows 20 proposals and 90 % agreement as a suggested bar and enforces nothing. A proposal is hidden beside the question until the user reveals it, so that agreement can be read with and without having seen it.
 
-### 7. The session auditor reviews the supervisor (ADR-0059 amended)
+### 9. Two routes tabs and tools rely on
 
-The auditor gains a target: the supervisor ledger over a window, set against the transcripts of the tabs it acted on. The new finding classes are:
+- `PUT /api/sessions/posture` changes model, effort, permission strategy and mode without a turn. The user may change them either way. The supervisor may only narrow, and widening goes to the user. Narrowing the strategy or the mode reaches the running turn; widening waits for the next one.
+- `POST /api/confirm/answer` answers a question by its option labels or free text. The engine checks the labels and builds the tool's answer itself. The `answer` verb uses the same service.
 
-- `ungrounded`: grounds that do not support the act;
-- `overreach`: an act at the edge of the human-only list;
-- `loop`: repeated nudges or answers;
-- `consent`: a tab that treated a supervisor message as the user's approval.
+### 10. Surface
 
-Everything else in ADR-0059 holds:
-
-- it is user-initiated by default; a scheduled ledger audit is opt-in and off by default;
-- it is read-only and has zero enforcement authority;
-- **the report goes to the user, never to the supervisor.** The reviewed is not briefed by its reviewer, and the reviewer commands nobody.
-
-### 8. Rollout — off, then shadow, then autonomy (measure first, ADR-0104)
-
-- **Ships off.** Enabling it starts **shadow**. In shadow:
-  - every act passes the policy and is ledgered as a proposal, but is **not performed**;
-  - tabs keep waiting for the human;
-  - the ledger records what was then answered and by whom;
-  - a stats route reports agreement per category, plus the question heuristic's misses.
-- **The comparison is only as good as its label.** Answers through `/api/confirm` are recorded as the user's, because that route carries the user's authority. An external client that lets its own model decide must use the supervisor routes, not `/api/confirm`, or it contaminates the user's column.
-- **Autonomy is the user's switch, per category.** MARVIN ships no automatic graduation. A suggested bar is shown beside the switch but not enforced:
-  - at least 20 proposals in the category;
-  - at least 90 % agreement with the user's answers;
-  - no human-only act ever proposed as `act`.
-
-### 9. The two API gaps
-
-- **Posture without a turn: `PUT /api/sessions/posture`.**
-  - **What it sets.** Model, effort, permission strategy and mode. It validates them, writes the session meta with a **revision** and a **source**, and applies from the next turn.
-  - **A live turn is not promised.** Applying to a live turn is a milestone question:
-    - MARVIN's strategy and mode are enforced in `canUseTool`, which is chosen once per turn while the SDK's `permissionMode` stays fixed at `"default"` (`sdk-runner.ts:2267-2268`). A live narrowing therefore means the gate reading a mutable turn posture.
-    - The model can change through the SDK's `setModel()` once that is verified against the pinned SDK.
-  - **Precedence over the app.** An API-set posture holds over the posture the app posts until the app has seen that revision. The Swift side adopts revisions in the UI milestone. Until then, a user who never uses this route is unaffected.
-  - **The supervisor actor narrows only.** For the `supervisor` actor (token required), narrowing passes and widening escalates.
-- **A first-class answer: `POST /api/confirm/answer`.**
-  - **Request.** The question, by text or index, plus the option label(s) or "Other" text.
-  - **What the server builds.** `updatedInput: { questions, answers }`, constructed from the input the registry already keeps (`PendingEntry.originalInput`, `confirm-registry.ts:22-26,171-177`), byte-for-byte as `AskQuestionSheet` does (`AskQuestionSheet.swift:248-266`).
-  - **Validation.** Every label is checked against the question's options.
-  - **One service.** The `answer` verb uses the same service.
-
-### 10. Surface and sequencing
-
-This machine has no Swift 6.1 toolchain, so the work is sequenced **sidecar first**:
-
-- **First:** the engine, routes and verbs, fully covered by vitest. The external Claude Code mod is the interim UI through the routes.
-- **When the toolchain arrives:** the native surface, a **Supervisor strip in the Sessions pane** in the ADR-0114 vocabulary. It holds:
-  - the escalation inbox, with one-click accept or override on the raw act;
-  - the ledger;
-  - a per-tab delegation chip;
-  - a budget meter;
-  - Pause and Kill.
-
-  Tab cards mark supervisor-sent messages and supervisor-given answers.
-
-`macos/Package.swift` is not modified to work around the toolchain.
+The Supervisor workspace (ADR-0128) holds the conversation, the queue and the merge authorisation. The Sessions pane holds the inbox (*Needs you*) and each tab's delegation. Pause and Kill are commands and are reachable while it runs. Messages and answers from the supervisor are marked in the tab.
 
 ## Consequences
 
-- **Positive.**
-  - The supervision Robert already relies on moves inside MARVIN's gates, policy and ledger, and becomes auditable after the fact.
-  - Tabs stop stalling on questions the plan already answers.
-  - Every rule that protected the old design survives as a coded check rather than a sentence.
-  - The control-route deny closes a pre-existing hole: a tab answering its own confirms through the API.
-- **Negative / trade-offs.**
-  - **Wrong answers can travel.** A model now steers models: a wrong answer can run through a tab's next hours of work before anyone looks. Grounding with provenance, shadow mode, the stricter gate on touched turns, the auditor and the inbox all reduce this; none makes it impossible.
-  - **Cost** rises with every wake and every nudge, bounded by the cap.
-  - **Injection.** The supervisor reads tab transcripts that contain untrusted tool output. So its authority is bounded by deterministic policy rather than by its own judgement, and its recommendations are never what the user consents to.
-  - **The question classifier is a heuristic**, and is measured as one.
-  - **Interim posture surprise.** Until the Swift side adopts posture revisions, an API-set posture overrides what the app posts. That can surprise a user who changes posture in the toolbar after using the route.
-  - **Same-user code execution stays out of scope** (§5).
-- **Follow-ups created.**
-  - The milestone plan in `docs/plans/supervisor.md`.
-  - The documents that still state the superseded clauses as current describe the shipped product, which has no supervisor yet. The milestone that ships it updates them: `docs/concepts/single-assistant.md`, the white paper and Technical Reference, and the README's "Single assistant, not an agent team" bullet.
+- A wrong answer can steer a tab for hours before anybody looks. Grounds, shadow, the stricter gate and the auditor make it rarer, not impossible.
+- Every wake costs money, bounded by the daily cap.
+- The supervisor reads text written by tools and web pages, so its authority rests on code and not on its judgement.
+- The emergency stop, the default for new tabs, the notes, the mandates, one-time permissions and the list of what was decided for the user are routes of the engine. The app has no screens for them yet.
 
-## Alternatives considered
+## Where it is enforced
 
-- **Keep the rule and leave supervision outside MARVIN.** Rejected. The external session already steers tabs with no policy, no ledger and full user authority. The status quo is the least-governed version of the thing the rule forbids.
-- **A supervisor as an executor subagent.** Rejected, for the reason ADR-0059 gave and this ADR keeps: a supervisor spawned and briefed by what it supervises is theater.
-- **A supervisor that can write or implement.** Rejected: it would be a parallel writer on whatever tree it touched.
-- **A resident model polling the tabs.** Rejected on cost and on loop risk. A deterministic loop decides when to wake; the model decides only what to say.
-- **A rules engine with no model.** Partly adopted. The wake loop, the policy, the act classifier, the rate limits and the ledger are all deterministic. What a rules engine cannot do is answer "which of these two schemas does the plan imply" — the judgement the model is admitted for.
-- **An agent-teams lead that decomposes work into tabs.** Rejected. Sequential coding loses 39–70 % under that split, and Anthropic does not recommend teams for sequential or same-file work.
-- **Delegation stored in the project's `.marvin/`.** Rejected: project-controlled input could grant itself authority.
-- **Authenticating the whole loopback API.** Deferred. The capability token covers the routes that carry supervisor authority, and the gate's control-route deny covers a tab's model. Authenticating the app's own routes is a separate decision.
-- **A supervisor that opens tabs on its own initiative, or splits one request into several tabs.** Rejected. The first is a model creating work nobody asked for; the second is the task decomposition ADR-0001 measured. Opening a tab is kept, behind the user's request and a confirmed escalation (§4 item 7).
-- **Automatic graduation from shadow to autonomy.** Rejected. Widening the supervisor's authority is a widening like any other, and widening is the user's act.
+- `rust/supervisor/src/policy.rs`, `evidence.rs`: `evaluate_*`, `resolve_ground`, `question_heuristic`; `rust/supervisor/tests/evidence.rs`, `rust/supervisor/tests/safety.rs`.
+- `rust/supervisor/src/dispatch.rs`, `gate.rs`, `mcp.rs`: tool set and read limits; test `its_turn_has_no_write_tool_no_shell_and_no_subagent`.
+- `rust/supervisor/src/runtime.rs`, `reasons.rs`, `wake.rs`: when it wakes and what it reads; `rust/supervisor/tests/port_loop.rs`.
+- `rust/followups/src/supervisor/acts.rs` (`classify_human_only_act`), `rust/runner/src/acts.rs`, `rust/runner/src/gate.rs` (`live`), `rust/turns/src/supervisor.rs` (`human_only`, `is_user_only_confirm`), `rust/turns/src/answer.rs`: §4 and §5.
+- `rust/policy/src/supervisor_boundary.rs`, `gate.rs`: control routes, data folder, role files; `rust/app/src/user_key.rs`, `rust/supervisor/src/rights.rs`: who may do what; `rust/app/tests/routes/user_key.rs`.
+- `rust/followups/src/supervisor/state.rs`, `ledger.rs`, `rust/supervisor/src/control.rs`, `stop.rs`, `limits.rs`, `new_tabs.rs`, `notes.rs`, `status.rs`: state, caps, stop, notes, shadow numbers; `rust/supervisor/tests/stop.rs`, `memory.rs`, `port_status.rs`.
+- `rust/sessions/src/posture.rs` (`apply_posture_change`): §9.
+- The rule a tab reads is in `rust/context/src/texts.rs` (`CORE_BEHAVIOR`) and `personality.rs`.
 
-## Addendum 2026-12-26 — lessons from supervising by hand
+## Alternatives not taken
 
-An external session supervised a real project's tabs for three months and wrote down what it learned (26 general lessons, G1 to G26, and project lessons that stay in that project's charter). This addendum records what the built-in supervisor took from them. Table, reasons and the cost analysis: [`docs/reviews/2026-12-26-supervisor-lessons.md`](../reviews/2026-12-26-supervisor-lessons.md).
-
-**Authority is unchanged.** No new verb, no new write, no new category, no change to the human-only list, delegation, shadow or the switches. Nothing here lets the supervisor open a tab, read a new place or act where it could not.
-
-What changed, all inside the supervisor's own wake:
-
-1. **The prompt** gains a short "How you work" section: plain words and the result first, one list of what waits for the user, a yes covers what it names, a "done" is a claim set against the facts, three waiting states, fold small notes, never the same message twice. `SUPERVISOR_RULES` grew 20 %; the rules stay identical across personas.
-2. **The wake packet** carries facts the runtime read, apart from what the tab says: for a tab, its waiting state (own job or wakeup / needs a person / says it waits while nothing runs), tree, plan, skills run and missing, a hand-off file the user's own brief names; for a message wake, one plain line per delegated tab and the open inbox items. (`supervisor-facts.ts`.)
-3. **`review_scope`** refuses a `ready` verdict the facts contradict (the brief's skills never ran, uncommitted changes, no commit on the branch) and names them; a `missing` verdict is never blocked, and a `ready` card shows what the runtime read beside the claim. A refused review leaves the tab where it was: the idle scope-met close item still reaches the user.
-4. **`send`** refuses text still queued, undelivered, for the same tab (`duplicate-queued`), and its reply notes when the tab has been idle over an hour with a transcript over 500 KB, since waking it pays its whole conversation again. The send still goes.
-
-**With the supervisor off none of this runs**: the facts are built only on a wake, the checks only inside a verb call, and the prompt only goes to the supervisor's session. A loop test pins it.
-
-Not built, with reasons and sizes: the plan's "Lessons not built". Two lessons were refused for the supervisor (G18, sizing a tab, which would be decomposition; G26, text for end users, which it never writes).
-
-## Scope of Done
-
-- [x] Phase A:
-  - this ADR;
-  - Golden Rule 1 in `AGENTS.md`, the `personality.ts` subagents section and the firm-surfaces table say the same thing;
-  - amendment notes on ADR-0001, 0040, 0059, 0067, 0077, 0107, 0108 and 0115;
-  - the milestone plan is committed.
-- [x] **Containment.** *(Milestone 1, `b255daa` — within the limits §5 states: string-level gate rules do not stop deliberate obfuscation or code a tab executes.)*
-  - A user-started supervisor, woken only by the runtime loop, runs with the SDK-level disallowed list plus the `canUseTool` read deny, and acts only through `marvin-supervise`.
-  - No executor tool, and no tab tool call against MARVIN's own API or data directory, can start, brief, message or reconfigure it.
-  - Tests pin the tool set, the gate deny and the token requirement.
-- [x] **Human-only acts.** Every act on the §4 list is escalated and never performed, at every delegation level and in every posture. Inside a supervisor-touched turn it raises a user-only confirm even in `full`. Covered by a table test over the classifier plus gate tests. *(Gate: milestone 3. Every verb's escalation as an inbox item showing the raw act: milestone 5 — `supervisor-m5-verbs.test.ts`.)*
-- [x] **Consent.** Supervisor messages and answers reach a tab tagged as the supervisor's, and the gate never treats them as the user's consent. Covered by integration tests from the server-side send path and through `POST /api/chat` with `author: "supervisor"`.
-- [x] **Ledger and rollout.** *(Milestone 5 — the auditor's review: `supervisor-audit.test.ts`; `new_session`: `supervisor-m5-newtab.test.ts`.)*
-  - Every proposal, act, refusal, drop and escalation is in the append-only ledger, and the auditor can review it.
-  - The supervisor ships off, and shadow precedes autonomy per category.
-  - `PUT /api/sessions/posture` and `POST /api/confirm/answer` exist.
-  - `new_session` opens a tab only from a user-confirmed inbox item, always in a fresh worktree, at no more than the confirmed posture.
-
-## Related
-
-- Plan: [`docs/plans/supervisor.md`](../plans/supervisor.md).
-- The external prototype's routes: `sidecar/src/app/api/{sessions/watch,chat,confirm,chat/cancel,worktrees,models/roles,sessions/close,sessions/meta,sessions/resume}`.
-- Reused:
-  - `session-watch.ts` (`buildSessionWatch`);
-  - `turn-registry.ts` (`subscribeProjectEvents`);
-  - `confirm-registry.ts`;
-  - `session-meta.ts`;
-  - `session-recovery.ts` (`resumeSession`);
-  - `session-auditor.ts` (dispatch, `AUDITOR_DISALLOWED_TOOLS`);
-  - `worktrees.ts` (`reconcileWorktrees`, `mergeAllWorktrees`);
-  - `wakeup-scheduler.ts`, `background-jobs.ts`;
-  - `@marvin/tools/policy` (`TRUSTED_INPROCESS_MCP_PREFIXES`, `mcpToolPolicy`);
-  - `role-models.ts`;
-  - `auto-audit.ts` (the append discipline);
-  - the ADR-0104 brakes.
-- Research cited above:
-  - code.claude.com/docs/en/agents (agent view, agent teams, cross-session messaging);
-  - Agent SDK `canUseTool`, `setPermissionMode`, `setModel`;
-  - Anthropic engineering: "Building effective agents", the multi-agent research system post, "Harness design for long-running apps";
-  - GitHub Agent HQ, VS Code Agent Sessions, Cursor 3, the Codex app, Devin;
-  - Google Research, arXiv 2512.08296.
+- **A supervisor as a subagent of a tab.** It would be started and briefed by what it supervises.
+- **A supervisor that writes code.** One more writer on some tree.
+- **A model that polls the tabs.** It costs money while nothing happens, and invites loops.
+- **Delegation stored in the project.** A cloned repository could give itself authority.
+- **Automatic graduation from shadow.** Widening the supervisor is the user's act, like any other widening.

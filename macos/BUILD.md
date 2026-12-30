@@ -2,9 +2,9 @@
 
 Dev loop for the SwiftUI native target at `macos/`. The app is fully
 native (no WebView) and talks to the Next.js sidecar at `sidecar/` over
-HTTP/SSE on `localhost:3030`. See
-[ADR-0016](../docs/decisions/0016-swift-migration.md) for the migration
-rationale and [ADR-0021](../docs/decisions/0021-webview-removal-fully-native-swift.md)
+HTTP/SSE on `127.0.0.1:3030`. See
+[ADR-0016](../docs/decisions/0016-native-app-and-local-engine.md) for the migration
+rationale and [ADR-0021](../docs/decisions/0021-no-web-view.md)
 for the WebView-retirement decision.
 
 > **For end users.** The canonical install is the Homebrew cask:
@@ -134,13 +134,13 @@ required for daily local use.
 ## Architecture
 
 The Swift app is the entire UI. The Node sidecar (`sidecar/`) is the
-backend, accessed via HTTP/SSE on `localhost:3030`. The `.app` never
+backend, accessed via HTTP/SSE on `127.0.0.1:3030`. The `.app` never
 reads Anthropic credentials, never spawns the Claude CLI, never persists
 session transcripts — all of that stays in Node. See ADR-0016 for the
 rationale.
 
 ```
-MARVIN.app  ──HTTP/SSE──▶  localhost:3030  (sidecar/, bundled inside MARVIN.app and spawned on launch — ADR-0023)
+MARVIN.app  ──HTTP/SSE──▶  127.0.0.1:3030  (sidecar/, bundled inside MARVIN.app and spawned on launch — ADR-0023)
 ```
 
 ## File layout
@@ -164,7 +164,7 @@ macos/
 | Symptom | Cause | Fix |
 |---|---|---|
 | `swift build` fails with "PreviewsMacros not found" | You're running outside Xcode and added a `#Preview` block | Wrap the preview in a comment block (or run via Xcode); see `ContentView.swift` note. |
-| Window stays in "connecting…" forever | `bin/marvin start` isn't running, or it's bound to a different port | `curl http://localhost:3030/api/health` should return JSON. If not, run `bin/marvin start` from the repo root. |
+| Window stays in "connecting…" forever | `bin/marvin start` isn't running, or it's bound to a different port | `curl http://127.0.0.1:3030/api/health` should return JSON. If not, run `bin/marvin start` from the repo root. |
 | Gatekeeper "MARVIN is damaged" on first open | Ad-hoc-signed app; macOS doesn't trust it | Right-click → Open → confirm. One-time per build. |
 | `xcodebuild` complains "no such file: MARVIN.xcodeproj" | You haven't run `xcodegen generate` yet | Run it from `macos/`. |
 

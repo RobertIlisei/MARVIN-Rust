@@ -245,6 +245,7 @@ fn scan(command: &str, depth: usize, copied: &mut usize) -> Result<Vec<VcsInvoca
             {
                 unclear = Some(format!("the subcommand comes from {feeder}' input"));
             }
+            let plain = plain_form(tool, &args).filter(|_| unclear.is_none());
             let line = line_of(tool, &args);
             out.push(VcsInvocation {
                 tool,
@@ -253,6 +254,10 @@ fn scan(command: &str, depth: usize, copied: &mut usize) -> Result<Vec<VcsInvoca
                 line,
                 unclear,
             });
+            out.extend(plain);
+        }
+        if matches!(runs, "curl" | "wget") {
+            out.extend(plain_form_of_curl(&words));
         }
     }
     Ok(out)
@@ -523,6 +528,277 @@ fn parse_forge(words: &[String], strict: bool) -> Parsed {
         i += 1;
     }
     (globals, args, unclear)
+}
+
+// ── The same act by another name ────────────────────────────────────────────
+
+/// An invocation that says what `args` do.
+fn plainly(tool: VcsTool, args: &[&str]) -> VcsInvocation {
+    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    VcsInvocation {
+        tool,
+        globals: vec![],
+        line: line_of(tool, &args),
+        args,
+        unclear: None,
+    }
+}
+
+/// The everyday command that does what this one does by a side way: a push
+/// below `git push`, a request through the forge's API. It is read beside the
+/// command itself, so every rule gives both the same answer.
+fn plain_form(tool: VcsTool, args: &[String]) -> Option<VcsInvocation> {
+    let rest = args.get(1..)?;
+    match (tool, args[0].as_str()) {
+        (VcsTool::Git, "send-pack" | "http-push" | "remote-http" | "remote-https") => {
+            let push = std::iter::once("push").chain(rest.iter().map(String::as_str));
+            Some(plainly(tool, &push.collect::<Vec<_>>()))
+        }
+        (VcsTool::Gh | VcsTool::Glab, "api") => ApiCall::of_forge(rest).plain(tool),
+        _ => None,
+    }
+}
+
+/// One call of a forge's API.
+#[derive(Default)]
+struct ApiCall {
+    method: Option<String>,
+    endpoint: String,
+    /// `name=value`, or a whole body.
+    fields: Vec<String>,
+    /// The body is in a file or on stdin.
+    unseen: bool,
+}
+
+impl ApiCall {
+    /// `gh api` and `glab api`: the options are the same.
+    fn of_forge(words: &[String]) -> ApiCall {
+        let mut call = ApiCall::default();
+        let mut words = words.iter().map(String::as_str);
+        while let Some(w) = words.next() {
+            let (name, glued) = if let Some(long) = w.strip_prefix("--") {
+                match long.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (long, None),
+                }
+            } else if let Some(short) = w.strip_prefix('-').filter(|s| !s.is_empty()) {
+                // `-iXPUT`: a flag, then an option with its value.
+                let short = short.trim_start_matches('i');
+                let (name, value) = short.split_at(short.chars().next().map_or(0, char::len_utf8));
+                let value = value.strip_prefix('=').unwrap_or(value);
+                (name, Some(value).filter(|v| !v.is_empty()))
+            } else {
+                if call.endpoint.is_empty() {
+                    call.endpoint = w.to_string();
+                }
+                continue;
+            };
+            let takes_value = [
+                "X",
+                "method",
+                "f",
+                "raw-field",
+                "F",
+                "field",
+                "form",
+                "input",
+                "H",
+                "header",
+                "q",
+                "jq",
+                "t",
+                "template",
+                "p",
+                "preview",
+                "cache",
+                "hostname",
+                "output",
+            ];
+            if !takes_value.contains(&name) {
+                continue;
+            }
+            let value = glued.or_else(|| words.next()).unwrap_or("");
+            match name {
+                "X" | "method" => call.method = Some(value.to_ascii_uppercase()),
+                "input" => call.unseen = true,
+                "f" | "raw-field" | "F" | "field" | "form" => call.fields.push(value.into()),
+                _ => {}
+            }
+        }
+        call
+    }
+
+    /// The command that does the same, None for a read and for a small write
+    /// (a comment, a label).
+    fn plain(&self, tool: VcsTool) -> Option<VcsInvocation> {
+        let sends = self.unseen || !self.fields.is_empty();
+        let method = self
+            .method
+            .as_deref()
+            .unwrap_or(if sends { "POST" } else { "GET" });
+        if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+            return None;
+        }
+        let unclear = || {
+            Some(VcsInvocation {
+                unclear: Some("what this API call may change is not in the command; write the address and the query out".into()),
+                ..plainly(tool, &["api"])
+            })
+        };
+        let gh = tool == VcsTool::Gh;
+        let merges = || Some(plainly(tool, &[if gh { "pr" } else { "mr" }, "merge"]));
+        let opens = || Some(plainly(tool, &[if gh { "pr" } else { "mr" }, "create"]));
+        let runs = || {
+            Some(plainly(
+                tool,
+                if gh {
+                    &["run", "rerun"]
+                } else {
+                    &["ci", "run"]
+                },
+            ))
+        };
+        let releases = || Some(plainly(tool, &["release", "create"]));
+
+        let endpoint =
+            js_re!(r"^(?:https?://[^/]*/+)?/*(?:api/v[34]/+)?|/+$").replace_all(&self.endpoint, "");
+        let (path, query) = endpoint.split_once('?').unwrap_or((&endpoint, ""));
+        if path == "graphql" || path == "api/graphql" {
+            let Some(text) = self.fields.iter().find_map(|f| f.strip_prefix("query=")) else {
+                return unclear();
+            };
+            if self.unseen || text.contains(SUBST) || text.trim_start().starts_with(['$', '@']) {
+                return unclear();
+            }
+            if !js_re!(r"\bmutation\b").is_match(text) {
+                return None;
+            }
+            let does = |re: &regex::Regex| re.is_match(text);
+            return if does(js_re!(
+                r"(?i)\b(?:mergePullRequest|mergeBranch|enablePullRequestAutoMerge|enqueuePullRequest|mergeRequestAccept)\b"
+            )) {
+                merges()
+            } else if does(js_re!(r"(?i)\b(?:createPullRequest|mergeRequestCreate)\b")) {
+                opens()
+            } else if does(js_re!(
+                r"(?i)\b(?:pipelineCreate|pipelineRetry|jobPlay|jobRetry|rerequestCheckSuite)\b"
+            )) {
+                runs()
+            } else if does(js_re!(
+                r"(?i)\b(?:createCommitOnBranch|createRef|updateRefs?|deleteRef|commitCreate|createBranch)\b"
+            )) {
+                Some(plainly(VcsTool::Git, &["push", "origin"]))
+            } else if does(js_re!(r"(?i)\breleaseCreate\b")) {
+                releases()
+            } else {
+                None
+            };
+        }
+        let is = |re: &regex::Regex| re.is_match(path);
+        if is(js_re!(
+            r"(?:^|/)(?:pulls|merge_requests)/[^/]+/merge$|(?:^|/)merges$|(?:^|/)merge_trains/"
+        )) {
+            return merges();
+        }
+        if method == "POST" && is(js_re!(r"(?:^|/)(?:pulls|merge_requests)$")) {
+            return opens();
+        }
+        if let Some(workflow) = js_re!(r"/workflows/([^/]+)/dispatches$").captures(path) {
+            return Some(plainly(tool, &["workflow", "run", &workflow[1]]));
+        }
+        if is(js_re!(
+            r"/(?:dispatches|rerun|rerun-failed-jobs|rerequest|pipeline|pipelines/[^/]+/retry|jobs/[^/]+/(?:play|retry)|trigger/pipeline|pipeline_schedules/[^/]+/play|merge_requests/[^/]+/pipelines)$"
+        )) {
+            return runs();
+        }
+        if is(js_re!(r"/releases(?:/|$)")) && !path.ends_with("/generate-notes") {
+            return releases();
+        }
+        if is(js_re!(
+            r"/git/refs(?:/|$)|/contents/|/merge-upstream$|/repository/(?:commits$|commits/[^/]+/(?:cherry_pick|revert)$|files/|branches|merged_branches$|tags|submodules/)"
+        )) {
+            return Some(self.push(path, query));
+        }
+        // `"$URL"`, `repos/o/r/$WHAT`, `pulls/12/$ACT`.
+        if is(js_re!(
+            r"^[^/]*\$[^/]*$|^(?:repos/[^/]+/[^/]+|projects/[^/]+)/\$|(?:pulls|merge_requests)/[^/]+/\$"
+        )) {
+            return unclear();
+        }
+        None
+    }
+
+    /// The `git push` that changes the same branch or tag.
+    fn push(&self, path: &str, query: &str) -> VcsInvocation {
+        let named = self
+            .fields
+            .iter()
+            .map(String::as_str)
+            .chain(query.split('&'))
+            .find_map(|f| {
+                ["ref=refs/", "branch=", "tag_name="]
+                    .iter()
+                    .find_map(|n| f.strip_prefix(n))
+            })
+            .or_else(|| path.split_once("/git/refs/").map(|(_, r)| r))
+            .unwrap_or("");
+        let forced = self.fields.iter().any(|f| f == "force=true");
+        let tag = path.contains("/repository/tags") || named.starts_with("tags/");
+        let target = if tag {
+            format!("refs/tags/{}", named.trim_start_matches("tags/"))
+        } else {
+            named.trim_start_matches("heads/").to_string()
+        };
+        let mut args = vec!["push", "origin"];
+        args.extend(forced.then_some("--force"));
+        args.extend(Some(target.as_str()).filter(|t| !t.is_empty()));
+        plainly(VcsTool::Git, &args)
+    }
+}
+
+/// The same for `curl` and `wget` to the address of a forge's API.
+fn plain_form_of_curl(words: &[String]) -> Option<VcsInvocation> {
+    let endpoint = words.iter().find(|w| {
+        js_re!(r"^(?:https?://)?(?:api\.github\.com/|[^/]+/api/(?:v[34]/|graphql))").is_match(w)
+    })?;
+    let after = |re: &regex::Regex| {
+        words.iter().enumerate().find_map(|(i, w)| {
+            let found = re.captures(w)?;
+            let glued = found.get(1).map_or("", |m| m.as_str());
+            Some(if glued.is_empty() {
+                words.get(i + 1).map_or("", String::as_str)
+            } else {
+                glued
+            })
+        })
+    };
+    let method = after(js_re!(
+        r"^(?:-[a-zA-Z]*X|--request=?|--method=?)([A-Za-z]*)$"
+    ));
+    let body = after(js_re!(
+        r"^(?:-[a-zA-Z]*[dFT]|--(?:data(?:-[a-z]+)?|json|form|upload-file|post-data|post-file|body-data|body-file)(?:=|$))(.*)$"
+    ));
+    // `-G` puts the data into the address of a read.
+    if method.is_none() && words.iter().any(|w| w == "-G" || w == "--get") {
+        return None;
+    }
+    let tool = if endpoint.contains("github") {
+        VcsTool::Gh
+    } else {
+        VcsTool::Glab
+    };
+    let url = endpoint
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let (_, path) = url.split_once('/')?;
+    ApiCall {
+        method: method.map(str::to_ascii_uppercase),
+        endpoint: path.to_string(),
+        // The text of a GraphQL call is inside its JSON body.
+        fields: body.iter().map(|b| format!("query={b}")).collect(),
+        unseen: false,
+    }
+    .plain(tool)
 }
 
 // ── Commands inside commands ────────────────────────────────────────────────

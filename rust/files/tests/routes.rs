@@ -12,7 +12,7 @@ use std::path::Path;
 use common::{Env, body, folder, put};
 use marvin_files::fs_write_confirm_registry::FsConfirms;
 use marvin_files::reply::Reply;
-use marvin_files::routes::{Query, read, write};
+use marvin_files::routes::{Query, projects, read, write};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -182,7 +182,7 @@ fn content_and_raw_refuse_what_is_outside_project_and_temp() {
     assert_eq!(refused.status, 400);
     let refused = body(&refused);
     assert_eq!(refused["error"], "path-escapes-cwd");
-    let message = format!("This file is outside the project and cannot be shown: {target}");
+    let message = format!("This file is outside the project, so MARVIN does not open it: {target}");
     assert_eq!(refused["message"], message.as_str());
     let raw = read::raw(&ctx, &p.query(&target));
     assert_eq!(raw.status, 400);
@@ -365,4 +365,53 @@ fn delete_to_trash_hands_the_stub_literal_paths_after_the_confirm() {
     assert_eq!(done.status, 200);
     let trashed = fs::read_to_string(format!("{}/trashed", ctx.home)).unwrap();
     assert_eq!(trashed, format!("{}/app/[id]/page.tsx\n", p.root));
+}
+
+#[test]
+fn a_project_is_not_added_to_a_list_that_cannot_be_read() {
+    let p = project();
+    let (_dir, other) = folder();
+    let ctx = p.env.ctx();
+    let list = ctx.data_dir.projects();
+    let allow = |mode| fs::set_permissions(&list, fs::Permissions::from_mode(mode)).unwrap();
+    let before = fs::read(&list).unwrap();
+    let wanted = json!({"workDir": other}).to_string();
+    allow(0o000);
+    let refused = projects::add(&ctx, wanted.as_bytes()).unwrap();
+    allow(0o600);
+    assert_eq!(refused.status, 500);
+    let said = body(&refused)["error"].as_str().unwrap().to_string();
+    assert!(said.contains("MARVIN has no permission"), "{said}");
+    assert_eq!(fs::read(&list).unwrap(), before);
+    assert_eq!(projects::add(&ctx, wanted.as_bytes()).unwrap().status, 200);
+}
+
+#[test]
+fn a_list_that_says_nothing_is_not_shown_as_an_empty_one() {
+    let p = project();
+    let ctx = p.env.ctx();
+    let shown = || body(&projects::list(&ctx).unwrap());
+    assert_eq!(shown().get("problem"), None);
+    let list = ctx.data_dir.projects();
+    let held = fs::read(&list).unwrap();
+    for damaged in ["{cut", r#"{"projects": 7}"#] {
+        fs::write(&list, damaged).unwrap();
+        let now = shown();
+        assert_eq!(now["projects"], json!([]));
+        let said = now["problem"].as_str().unwrap();
+        assert!(
+            said.starts_with("The list of projects is damaged"),
+            "{said}"
+        );
+    }
+    fs::write(&list, held).unwrap();
+    fs::set_permissions(&list, fs::Permissions::from_mode(0o000)).unwrap();
+    let now = shown();
+    let refused = projects::set_active(&ctx, br#"{"id":"x"}"#).unwrap();
+    fs::set_permissions(&list, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(now["problem"].as_str().unwrap().contains("not lost"));
+    // Not "Unknown project id": nobody knows.
+    assert_eq!(refused.status, 500);
+    assert_eq!(body(&refused)["error"], now["problem"]);
+    assert_eq!(shown()["projects"].as_array().unwrap().len(), 1);
 }

@@ -19,7 +19,7 @@ use marvin_sessions::secrets::scrub_lone_surrogates;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::texts;
+use crate::{corrections, texts};
 
 /// A longer line is skipped and named: no record of a session is this long.
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -53,6 +53,9 @@ pub struct Turn {
     pub cost_usd: f64,
     /// Messages merged into the turn while it ran.
     pub injected: Vec<String>,
+    /// Those of its messages that the user typed: not a machine's, a program's
+    /// or the supervisor's.
+    pub typed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -231,8 +234,12 @@ impl Parser {
             let message = crate::text(&record, "message").to_string();
             self.seq = 0;
             self.no_start.insert(self.turns.len());
+            let machine = MACHINE.is_match(&message);
+            let theirs = !matches!(crate::text(&record, "author"), "" | "user");
+            let typed = !machine && !theirs && !SUPERVISOR.is_match(&message);
             self.turns.push(Turn {
-                machine: MACHINE.is_match(&message),
+                machine,
+                typed: typed.then(|| message.clone()).into_iter().collect(),
                 message,
                 started_at: at.to_string(),
                 ..Turn::default()
@@ -393,6 +400,7 @@ fn merge_injected(turns: Vec<Turn>, no_start: &HashSet<usize>) -> Vec<Turn> {
         prev.cost_usd = t.cost_usd;
         prev.injected.push(t.message);
         prev.injected.append(&mut t.injected);
+        prev.typed.append(&mut t.typed);
     }
     for (index, t) in out.iter_mut().enumerate() {
         t.index = index;
@@ -411,6 +419,16 @@ pub fn parse_session(session_id: &str, raw: &str) -> Session {
 /// Reads a transcript file a line at a time. The second value says what of it
 /// was left out.
 pub fn read_session(session_id: &str, path: &Path) -> io::Result<(Session, Option<String>)> {
+    let read = read_session_while(session_id, path, &|| true)?;
+    read.ok_or_else(|| io::Error::other("stopped"))
+}
+
+/// The same, given up when `go_on` says no.
+pub(crate) fn read_session_while(
+    session_id: &str,
+    path: &Path,
+    go_on: &dyn Fn() -> bool,
+) -> io::Result<Option<(Session, Option<String>)>> {
     let mut parser = Parser::default();
     let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut line = Vec::new();
@@ -430,6 +448,9 @@ pub fn read_session(session_id: &str, path: &Path) -> io::Result<(Session, Optio
             line.pop();
         }
         parser.line(&String::from_utf8_lossy(&line));
+        if !go_on() {
+            return Ok(None);
+        }
     }
     let mut left_out = Vec::new();
     if parser.damaged > 0 {
@@ -439,7 +460,7 @@ pub fn read_session(session_id: &str, path: &Path) -> io::Result<(Session, Optio
         left_out.push(format!("{long} lines over {MAX_LINE_BYTES} bytes"));
     }
     let note = (!left_out.is_empty()).then(|| left_out.join(", "));
-    Ok((parser.finish(session_id), note))
+    Ok(Some((parser.finish(session_id), note)))
 }
 
 /// The words of a command line, grouped into simple commands: heredoc bodies
@@ -582,6 +603,102 @@ pub fn commit_command_paths(cmd: &str) -> Vec<String> {
     paths
 }
 
+/// What the next commit takes, as far as the calls name it: a transcript has
+/// no diff.
+#[derive(Debug, Default)]
+pub(crate) struct Staged {
+    /// Named by `git add` since the last commit.
+    named: Vec<String>,
+    /// Edited since they were last committed.
+    edited: Vec<String>,
+    /// Everything was staged by an earlier call.
+    all: bool,
+}
+
+impl Staged {
+    pub fn edit(&mut self, path: &str, cwd: Option<&str>) {
+        let path = cwd
+            .and_then(|cwd| path.strip_prefix(cwd))
+            .map_or(path, |rest| rest.trim_start_matches('/'));
+        if !path.is_empty() && !self.edited.iter().any(|e| e == path) {
+            self.edited.push(path.to_string());
+        }
+    }
+
+    /// The files named by the command and by the calls before it.
+    fn after(&self, command: &str) -> (Vec<String>, bool) {
+        let mut files = self.named.clone();
+        let mut all = self.all;
+        let add = |files: &mut Vec<String>, f: String| {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        };
+        for path in commit_command_paths(command) {
+            add(&mut files, path);
+        }
+        for words in simple_commands(command) {
+            let Some((sub, args)) = git_sub(&words) else {
+                continue;
+            };
+            for a in args {
+                let short = a.strip_prefix('-').filter(|s| !s.starts_with('-'));
+                match sub {
+                    "add" if matches!(a.as_str(), "-A" | "--all" | "-u" | "--update" | ".") => {
+                        all = true;
+                    }
+                    "add" if !a.starts_with('-') => {
+                        let dir = format!("{}/", a.trim_end_matches('/'));
+                        for e in self.edited.iter().filter(|e| e.starts_with(&dir)) {
+                            add(&mut files, e.clone());
+                        }
+                    }
+                    "commit" if a == "--all" => all = true,
+                    // `-am`: the letters before one that takes a value.
+                    "commit"
+                        if short.is_some_and(|s| {
+                            s.chars()
+                                .take_while(|c| !"mFCct".contains(*c))
+                                .any(|c| c == 'a')
+                        }) =>
+                    {
+                        all = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if all {
+            for e in &self.edited {
+                add(&mut files, e.clone());
+            }
+        }
+        (files, all)
+    }
+
+    /// What a commit command would take; `None` when it makes no commit.
+    pub fn taken(&self, command: &str) -> Option<Vec<String>> {
+        is_commit_command(command).then(|| self.after(command).0)
+    }
+
+    /// A command that ran. One that failed on its own may still have staged.
+    pub fn ran(&mut self, command: &str, failed: bool) {
+        let (files, all) = self.after(command);
+        if failed || !is_commit_command(command) {
+            (self.named, self.all) = (files, all);
+            return;
+        }
+        let is_in = |e: &String| {
+            files
+                .iter()
+                .any(|f| e == f || e.ends_with(&format!("/{}", f.trim_start_matches("./"))))
+        };
+        self.edited.retain(|e| !is_in(e));
+        self.named.clear();
+        self.all = false;
+    }
+}
+
 pattern!(REVIEW_SKILL, r"(^|:)(pr-review|security-audit)$");
 
 fn hook_deny_rules() -> &'static [(&'static str, Regex)] {
@@ -604,7 +721,7 @@ fn hook_deny_rules() -> &'static [(&'static str, Regex)] {
     &RULES
 }
 
-fn own(turn: &Turn) -> impl Iterator<Item = &Call> + Clone {
+pub(crate) fn own(turn: &Turn) -> impl Iterator<Item = &Call> + Clone {
     turn.tools.iter().filter(|c| !c.parent)
 }
 
@@ -621,7 +738,7 @@ fn is_gate_deny(call: &Call) -> bool {
             .any(|(_, r)| r.is_match(result(call)))
 }
 
-fn str_input<'a>(call: &'a Call, key: &str) -> &'a str {
+pub(crate) fn str_input<'a>(call: &'a Call, key: &str) -> &'a str {
     crate::text(&call.input, key)
 }
 
@@ -643,7 +760,7 @@ fn woken_by_its_job(s: &Session, turn: &Turn) -> bool {
         .is_some_and(|next| next.message.starts_with(JOB_WAKEUP))
 }
 
-fn is_source_read(call: &Call, cwd: Option<&str>) -> bool {
+pub(crate) fn is_source_read(call: &Call, cwd: Option<&str>) -> bool {
     if call.parent || is_gate_deny(call) {
         return false;
     }
@@ -705,27 +822,46 @@ fn plural(n: usize) -> &'static str {
 /// Boundary commits, split by whether a review skill ran earlier in the session.
 fn ship_commits(s: &Session, out: &mut Vec<Occurrence>) {
     let mut reviewed = false;
+    let mut staged = Staged::default();
+    // The gate knows the diff: what it sent back and a review followed was a
+    // commit to review, whatever the command names.
+    let (mut sent_back, mut answered) = (false, false);
     for turn in &s.turns {
         let mut gate_denies = 0;
         for call in own(turn) {
             if call.name == "Skill" {
                 if REVIEW_SKILL.is_match(str_input(call, "skill")) {
                     reviewed = true;
+                    answered = sent_back;
                     gate_denies = 0;
                 }
                 continue;
             }
-            let command = str_input(call, "command");
-            if call.name != "Bash" || !is_commit_command(command) {
+            if matches!(call.name.as_str(), "Edit" | "Write") && !call.is_error {
+                staged.edit(str_input(call, "file_path"), s.cwd.as_deref());
                 continue;
             }
-            if call.is_error {
+            let command = str_input(call, "command");
+            if call.name != "Bash" {
+                continue;
+            }
+            if is_gate_deny(call) {
                 if result(call).contains("ship-review gate") {
-                    gate_denies += 1;
+                    // One that stops every time lets no commit through: what
+                    // passes after it is another commit.
+                    gate_denies += i32::from(!result(call).contains("stops every time"));
+                    (sent_back, answered) = (true, false);
                 }
                 continue;
             }
-            // The brake lets a commit through after two refusals.
+            let taken = staged.taken(command).filter(|_| !call.is_error);
+            staged.ran(command, call.is_error);
+            let Some(files) = taken else {
+                continue;
+            };
+            let after_gate = answered;
+            (sent_back, answered) = (false, false);
+            // A rule that gives way lets a commit through after two refusals.
             if gate_denies >= 2 {
                 out.push(occurrence(
                     "ship.unreviewed",
@@ -739,38 +875,59 @@ fn ship_commits(s: &Session, out: &mut Vec<Occurrence>) {
                 gate_denies = 0;
                 continue;
             }
-            let boundary: Vec<String> = commit_command_paths(command)
+            let boundary: Vec<String> = files
                 .into_iter()
                 .filter(|p| marvin_hooks::matching_boundary(p).is_some())
                 .take(3)
                 .collect();
-            if boundary.is_empty() {
-                continue;
-            }
             let files = boundary.join(", ");
-            let (kind, detail) = if reviewed {
-                (
+            let (kind, detail) = match (boundary.is_empty(), reviewed) {
+                (true, _) if after_gate => (
+                    "ship.reviewed",
+                    "commit after the review gate asked for a review and one ran".to_string(),
+                ),
+                (true, _) => continue,
+                (false, true) => (
                     "ship.reviewed",
                     format!("commit touching {files} after a review skill ran"),
-                )
-            } else {
-                (
+                ),
+                (false, false) => (
                     "ship.unreviewed",
                     format!(
                         "commit touching {files} with no pr-review / security-audit this session"
                     ),
-                )
+                ),
             };
             out.push(occurrence(kind, turn, &turn.started_at, 1.0, detail));
         }
     }
 }
 
+/// Standing instructions the user typed (ADR-0156 rule 6).
+fn user_corrections(s: &Session, out: &mut Vec<Occurrence>) {
+    const PER_SESSION: usize = 20;
+    let said = s.turns.iter().flat_map(|turn| {
+        turn.typed
+            .iter()
+            .flat_map(|m| corrections::corrections(m))
+            .map(move |found| (turn, found))
+    });
+    out.extend(said.take(PER_SESSION).map(|(turn, (name, words))| {
+        occurrence(
+            format!("user.correction:{name}"),
+            turn,
+            &turn.started_at,
+            1.0,
+            words,
+        )
+    }));
+}
+
 fn graph_first_turns(s: &Session, out: &mut Vec<Occurrence>) {
     for turn in s.turns.iter().filter(|t| !t.machine) {
         let (mut before, mut total, mut graph_seen) = (0, 0, false);
         for call in own(turn) {
-            if call.name.starts_with("mcp__marvin-graph__") {
+            if marvin_practice::asks_the_graph(&call.name) {
                 graph_seen = true;
             }
             if is_source_read(call, s.cwd.as_deref()) {
@@ -1417,6 +1574,7 @@ pub fn extract_all(s: &Session, options: &Options) -> Vec<Occurrence> {
     command_retries(s, &mut all);
     turn_overbudget(s, options.turn_overbudget_usd, &mut all);
     skill_named_unused(s, &mut all);
+    user_corrections(s, &mut all);
     let kinds = &texts::get().kinds;
     let rank = |o: &Occurrence| {
         let kind = texts::kind_of(&o.fingerprint);

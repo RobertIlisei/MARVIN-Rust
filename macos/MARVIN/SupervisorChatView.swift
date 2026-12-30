@@ -131,7 +131,7 @@ import SwiftUI
                 let images = pendingImages + (m.attachments ?? []).compactMap(\.path)
                 ChatMessageRow(message: ChatMessage(id: "sup-\(m.id)", role: .user,
                                                     blocks: [.text(id: m.id, text: SupervisorComposer.bubbleText(m.text, imagePaths: images))],
-                                                    isStreaming: false, createdAt: Date()))
+                                                    isStreaming: false, createdAt: Date(), author: m.author))
                 if m.id == "pending" {
                     Text("Sending…")
                         .font(MarvinFont.detail)

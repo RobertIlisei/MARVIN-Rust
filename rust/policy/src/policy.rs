@@ -98,7 +98,7 @@ fn shell_background(cmd: &str) -> bool {
 /// Outward-facing publish / release commands (ADR-0077): not recoverable.
 fn publish_hard_deny() -> [&'static regex::Regex; 9] {
     [
-        js_re!(r#"\bgh\s+release\s+(create|edit|upload|delete)\b"#),
+        js_re!(r#"\b(gh|glab)\s+release\s+(create|edit|upload|delete)\b"#),
         js_re!(r#"\b(npm|pnpm|yarn|bun)\s+publish\b"#),
         js_re!(r#"\bcargo\s+publish\b"#),
         js_re!(r#"\b(twine\s+upload|python\s+-m\s+twine\s+upload)\b"#),
@@ -266,7 +266,11 @@ fn decide_tool(
     reads: Option<ReadScope>,
 ) -> Result<ToolPolicyDecision, Unreadable> {
     // ADR-0127 — first, so nothing below can auto-allow a side door.
-    if let Some(side_door) = supervisor_boundary_denial(env, name, input) {
+    let here = reads.map(|r| PolicyEnv {
+        cwd: r.cwd.into(),
+        ..env.clone()
+    });
+    if let Some(side_door) = supervisor_boundary_denial(here.as_ref().unwrap_or(env), name, input) {
         return Ok(side_door);
     }
     // The original reads a property of the input here, which throws without one.
@@ -463,6 +467,15 @@ const CONTROL_TOOLS: &[(&str, Changes)] = &[
     ("worktree_remove", Changes::Tree),
 ];
 
+/// Does this `marvin-control` tool change a checkout? One that is not in the
+/// table does.
+pub fn changes_a_tree(name: &str) -> bool {
+    name.strip_prefix(CONTROL_PREFIX).is_some_and(|tool| {
+        let known = CONTROL_TOOLS.iter().find(|(t, _)| *t == tool);
+        known.is_none_or(|&(_, changes)| changes == Changes::Tree)
+    })
+}
+
 /// The other servers' tools that write the project's `.marvin/` records. The
 /// graph's own writes stay under `graphify-out/`, which ADR-0058 gives helpers.
 const RECORD_WRITES: &[&str] = &[
@@ -525,6 +538,16 @@ pub fn is_trusted_mcp_name(name: &str) -> bool {
 }
 
 pub const PLAYWRIGHT_SERVER_KEY: &str = "playwright";
+
+/// Would a server of this name read as one of MARVIN's, whatever its letter
+/// case? `marvin-` is reserved as a whole. The program puts `__` after a
+/// server's name, so a name may not bring one along behind an own name.
+pub fn is_own_server_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let first = name.split("__").next().unwrap_or_default();
+    first == PLAYWRIGHT_SERVER_KEY || first.starts_with("marvin-")
+}
+
 const SUPERVISE_PREFIX: &str = "mcp__marvin-supervise__";
 const PLAYWRIGHT_PREFIX: &str = "mcp__playwright__";
 /// Observational — the only browser tools a read-only subagent gets.
@@ -559,6 +582,16 @@ pub fn mcp_tool_policy(name: &str, provenance: Option<&McpProvenance>) -> Option
             .then_some(ToolPolicyClass::Confirm);
     }
     if let Some(tool) = name.strip_prefix(PLAYWRIGHT_PREFIX) {
+        // MARVIN names its browser server on the command line. One of that name
+        // in the user's own settings is a server like any other.
+        let own = |p: &McpProvenance| matches!(p.source.as_str(), "dynamic" | "sdk");
+        if provenance.is_some_and(|p| !own(p)) {
+            return Some(if PLAYWRIGHT_DENY.contains(&tool) {
+                ToolPolicyClass::Deny
+            } else {
+                ToolPolicyClass::Confirm
+            });
+        }
         if PLAYWRIGHT_DENY.contains(&tool) {
             return Some(ToolPolicyClass::Deny);
         }

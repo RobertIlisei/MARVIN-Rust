@@ -7,8 +7,8 @@
 import Foundation
 
 public enum LeaveReason: Equatable, Sendable {
-    /// `alsoWorking`: a turn is running, which quitting cancels.
-    case quit(alsoWorking: Bool)
+    /// `systemEnds`: the Mac shuts down, restarts or logs the user out.
+    case quit(RunningWork, systemEnds: Bool = false)
     case switchProject
     case closeEditors
 }
@@ -27,29 +27,32 @@ public struct LeavePrompt: Equatable, Sendable {
     public let message: String
     /// In alert order: the first answers Return.
     public let buttons: [Button]
+    /// Quits by itself after so many seconds, so that a Mac that shuts down is
+    /// not held up by a question nobody sees. Never with unsaved text.
+    public var quitsAfter: Int?
 
     private static let maxNames = 5
+    private static let patience = 20
 
     /// The one question to ask, or nil when leaving costs nothing.
     public static func make(unsaved: [String], reason: LeaveReason) -> LeavePrompt? {
-        let working = reason == .quit(alsoWorking: true)
+        var work = RunningWork(), systemEnds = false
+        if case .quit(let running, let ends) = reason { (work, systemEnds) = (running, ends) }
         guard !unsaved.isEmpty else {
-            guard working else { return nil }
+            guard let headline = work.headline else { return nil }
+            var lines = listed(work.tabs.map(\.name)) + ["", work.stops]
+            if systemEnds { lines.append("Without an answer, MARVIN quits in \(patience) seconds.") }
             return LeavePrompt(
-                title: "MARVIN is still working.",
-                message: "Quitting now will cancel the current turn. Continue?",
-                buttons: [.init(title: "Quit", choice: .quitAnyway, destructive: true),
-                          .init(title: "Cancel", choice: .cancel, destructive: false)])
+                title: headline,
+                message: lines.joined(separator: "\n"),
+                buttons: [.init(title: "Cancel", choice: .cancel, destructive: false),
+                          .init(title: "Quit", choice: .quitAnyway, destructive: true)],
+                quitsAfter: systemEnds ? patience : nil)
         }
         let names = displayNames(unsaved)
-        var lines: [String] = []
-        if names.count > 1 {
-            lines += names.prefix(maxNames)
-            if names.count > maxNames { lines.append("and \(names.count - maxNames) more") }
-            lines.append("")
-        }
+        var lines = names.count > 1 ? listed(names) + [""] : []
         lines.append("Your changes are lost if you discard them.")
-        if working { lines.append("Quitting also cancels the current turn.") }
+        if let headline = work.headline { lines.append("\(headline) \(work.stops)") }
         return LeavePrompt(
             title: names.count == 1
                 ? "Save the changes to \(names[0])?"
@@ -58,6 +61,10 @@ public struct LeavePrompt: Equatable, Sendable {
             buttons: [.init(title: "Save All", choice: .saveAll, destructive: false),
                       .init(title: "Cancel", choice: .cancel, destructive: false),
                       .init(title: "Discard Changes", choice: .discard, destructive: true)])
+    }
+
+    private static func listed(_ names: [String]) -> [String] {
+        names.prefix(maxNames) + (names.count > maxNames ? ["and \(names.count - maxNames) more"] : [])
     }
 
     /// File names, with the folder added where two are alike.

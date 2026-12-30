@@ -16,7 +16,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::jsonx;
-use crate::transcript::Unreadable;
+use crate::transcript::{Unreadable, thrown};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
@@ -33,8 +33,7 @@ pub fn list_sessions(data: &DataDir, project_id: &str) -> Result<Vec<Listed>, Un
     let Some(dir) = data.sessions_dir(project_id).filter(|d| d.exists()) else {
         return Ok(Vec::new());
     };
-    let names = fsx::read_dir_names(&dir)
-        .map_err(|e| Unreadable::Thrown(fsx::node_error(&e, "scandir", &dir)))?;
+    let names = fsx::read_dir_names(&dir).map_err(|e| thrown(&e, &dir))?;
     let mut out = Vec::new();
     for name in names {
         let Some(session_id) = name.strip_suffix(".jsonl") else {
@@ -257,7 +256,7 @@ pub fn session_preview(
     let mut head = Vec::new();
     file.take(HEAD_SCAN_BYTES as u64)
         .read_to_end(&mut head)
-        .map_err(|e| Unreadable::Thrown(fsx::node_error(&e, "read", &path)))?;
+        .map_err(|e| thrown(&e, &path))?;
     let first = first_user_message_in(&String::from_utf8_lossy(&head))?;
     if let Some(first) = &first {
         memo.insert(path, first.clone());

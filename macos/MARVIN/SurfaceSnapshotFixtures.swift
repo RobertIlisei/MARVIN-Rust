@@ -80,7 +80,7 @@ enum SurfaceFixtures {
 
     // MARK: - Confirms and the question sheet
 
-    private static func request(_ raw: String) -> ConfirmRequest? {
+    static func request(_ raw: String) -> ConfirmRequest? {
         try? JSONDecoder().decode(ConfirmRequest.self, from: Data(raw.utf8))
     }
 
@@ -195,7 +195,6 @@ extension SurfaceFixtures {
         b.reportedContextWindow = 200_000
         b.sessionGraphCalls = 31
         b.sessionFileReadCalls = 74
-        b.sessionGraphSummaryCalls = 2
 
         b.costSummary = CostSummary(
             today: 1.84, week: 9.62, lifetime: 47.3, turns: 402, inputTokens: 5_402_100, outputTokens: 690_300,

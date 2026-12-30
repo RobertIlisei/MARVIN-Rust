@@ -1,5 +1,5 @@
-//! `large-graph.test.ts` and `terse-cli.test.ts`: a graph over the limit is
-//! never parsed here.
+//! A graph over the limit is never parsed here: graphify's own commands and
+//! the slicer answer.
 
 mod common;
 
@@ -45,7 +45,7 @@ async fn an_oversized_graph_is_not_loaded() {
     );
     let found = p
         .engine()
-        .preorient(&p.dir(), "orders")
+        .preorient(&p.dir(), &p.dir(), "orders")
         .await
         .expect("search");
     assert!(found.is_empty());
@@ -58,7 +58,7 @@ async fn under_the_limit_it_is_read() {
     assert_eq!(too_large_mb(&p.env(), &p.graph_file()), None);
     let found = p
         .engine()
-        .preorient(&p.dir(), "orders")
+        .preorient(&p.dir(), &p.dir(), "orders")
         .await
         .expect("search");
     assert_eq!(found[0].id.as_deref(), Some("a"));
@@ -100,11 +100,11 @@ async fn the_other_reads_name_the_command_to_run() {
     let p = small();
     padded(&p, 9);
     for (name, args, command) in [
-        ("graph_summary", json!({}), "graph_god_nodes"),
+        ("graph_summary", json!({}), "show: \"hubs\""),
         (
             "graph_neighbors",
             json!({"node": "a"}),
-            "graph_explain \"a\"",
+            "graphify explain \"a\"",
         ),
         (
             "graph_path",
@@ -228,6 +228,48 @@ async fn affected_lists_the_candidates_on_exit_3() {
     for want in ["'get' matches 2 definitions", "a/A.java:3", "b/B.java:9"] {
         assert!(r.text.contains(want), "{want}: {}", r.text);
     }
+}
+
+/// graphify names an import of the function as a second definition,
+/// `(unknown)`: the one with a place is asked for by its file.
+#[tokio::test]
+async fn affected_takes_the_one_real_definition_and_adds_the_text() {
+    let mut p = oversized();
+    let log = terse(
+        &mut p,
+        "case \"$2\" in get) printf \"ambiguous: 'get' matches 2 definitions; disambiguate with Class.method or FILE:NAME:\\n  (unknown)\\n  src/a.rs:1  fn get() {}\\n\" >&2; exit 3;; src/a.rs:get) printf 'src/b.rs:2  one()\\n';; esac",
+    );
+    p.write("src/a.rs", "fn get() {}\n");
+    p.write(
+        "src/b.rs",
+        "fn one() {\n    get();\n}\nfn two() {\n    get();\n}\n",
+    );
+    let engine = p.engine();
+    p.git_init();
+    let r = call_in(
+        &engine,
+        &p.dir(),
+        &p.dir(),
+        "graph_affected",
+        json!({"symbol": "get"}),
+    )
+    .await;
+    assert!(!r.is_error, "{}", r.text);
+    for want in [
+        "- one() — src/b.rs:L2",
+        "Also mentioned here",
+        "src/b.rs:L5",
+    ] {
+        assert!(r.text.contains(want), "{want}: {}", r.text);
+    }
+    assert!(!r.text.contains("dead"), "{}", r.text);
+    assert_eq!(
+        fs::read_to_string(log)
+            .expect("log")
+            .matches("callers ")
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

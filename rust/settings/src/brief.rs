@@ -8,7 +8,7 @@ use std::path::Path;
 use marvin_base::js;
 use serde_json::{Value, json};
 
-use crate::{Ctx, njoin, read_json, slash};
+use crate::{Ctx, njoin, read_json, skills, slash};
 
 const FIRST_SETTING_MAX: usize = 20;
 
@@ -93,16 +93,66 @@ pub(crate) fn strings(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+/// The last name of a skill that is MARVIN's or the user's own. A project's
+/// copy takes the place of MARVIN's. Another plugin's skill can have the same
+/// last name and be anything.
+pub fn own_name(skill: &str) -> Option<&str> {
+    let name = js::trim(skill);
+    let name = ["marvin:", "marvin-project-local:"]
+        .iter()
+        .find_map(|own| name.strip_prefix(own))
+        .unwrap_or(name);
+    (!name.contains(':')).then_some(name)
+}
+
 /// The names this install cannot run; empty when that is not known.
 pub fn unavailable(ctx: &Ctx, project_id: &str, work_dir: &Path, names: &[String]) -> Vec<String> {
+    not_known(ctx, project_id, work_dir, names, |name| {
+        Some(normalise_skill_name(name))
+    })
+}
+
+/// The same for the reviews of a commit, for which only an own skill counts.
+pub fn reviews_unavailable(
+    ctx: &Ctx,
+    project_id: &str,
+    work_dir: &Path,
+    names: &[String],
+) -> Vec<String> {
+    not_known(ctx, project_id, work_dir, names, |name| {
+        own_name(name).map(str::to_string)
+    })
+}
+
+/// Whether a skill of exactly this name is installed: on disk, or a plugin's.
+pub fn installed(ctx: &Ctx, project_id: &str, work_dir: &Path, name: &str) -> bool {
+    let blocked = skills::blocked(ctx, work_dir);
+    let captured = slash::read(ctx, project_id).map_or_else(Vec::new, |c| c.commands);
+    slash::filesystem_catalog(ctx, work_dir)
+        .iter()
+        .filter(|c| !blocked.contains(&c.name))
+        // Without a plugin before it the name can be a command and no skill.
+        .chain(captured.iter().filter(|c| c.name.contains(':')))
+        .any(|c| c.name == name || c.name.rsplit(':').next() == Some(name))
+}
+
+fn not_known(
+    ctx: &Ctx,
+    project_id: &str,
+    work_dir: &Path,
+    names: &[String],
+    stands_for: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let Some(captured) = slash::read(ctx, project_id) else {
         return Vec::new();
     };
+    let blocked = skills::blocked(ctx, work_dir);
+    let on_disk = slash::filesystem_catalog(ctx, work_dir);
     let known: HashSet<String> = captured
         .commands
         .iter()
-        .chain(&slash::filesystem_catalog(ctx, work_dir))
-        .map(|c| normalise_skill_name(&c.name))
+        .chain(on_disk.iter().filter(|c| !blocked.contains(&c.name)))
+        .filter_map(|c| stands_for(&c.name))
         .collect();
     names
         .iter()

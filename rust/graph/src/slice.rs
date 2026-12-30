@@ -2,6 +2,7 @@
 //! (`large-change-impact.ts`): a child Python cuts out what the changed files
 //! need and exits, taking its memory with it.
 
+use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -43,6 +44,8 @@ pub struct Slice {
     pub file: String,
     pub god_ids: Vec<String>,
     pub total_nodes: f64,
+    /// Definitions per changed name in the whole graph.
+    pub defined: HashMap<String, usize>,
     pub dir: Temp,
 }
 
@@ -125,8 +128,16 @@ impl Graph {
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
+        let defined = meta
+            .get("defined")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, n)| Some((name.clone(), n.as_u64()? as usize)))
+            .collect();
         Ok(Slice {
             god_ids,
+            defined,
             total_nodes: meta
                 .get("total_nodes")
                 .and_then(Value::as_f64)

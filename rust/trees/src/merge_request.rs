@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use crate::Trees;
 use crate::git::Opts;
 use crate::lifecycle::count;
-use crate::merge::{Folded, Skipped, last_lines};
+use crate::merge::{Folded, Skipped, last_lines, unlike};
 use crate::paths::{basename, join, worktrees_dir};
+use crate::seen::{Purpose, Seen};
 use crate::worktrees::{Prepare, Record, text, worktree_slug};
 
 const MR_BRANCH_PREFIX: &str = "mr/";
@@ -25,6 +26,8 @@ pub struct MergeRequestInput<'a> {
     pub push: bool,
     pub open_merge_request: bool,
     pub target: Option<String>,
+    /// What the card was made on; without a card the branches as they stand.
+    pub seen: Option<Seen>,
     /// Prepares the temporary tree; its failure is not the request's.
     pub prepare: Option<Prepare<'a>>,
 }
@@ -314,6 +317,19 @@ impl Trees {
             .run(work_dir, &["rev-parse", "HEAD"])
             .await
             .map_err(|e| e.message)?;
+        if let Some(seen) = &input.seen {
+            let now = self
+                .seen(work_dir, Some(&input.slugs), Purpose::Integrate)
+                .await?;
+            let mut changes = seen.changes(&now);
+            if base != seen.head && changes.is_empty() {
+                changes.push(format!("{} moved", seen.target));
+            }
+            if !changes.is_empty() {
+                out.summary = unlike(&changes);
+                return Ok(out);
+            }
+        }
         let key = self.begin_creating(work_dir, &tmp, basename(&tmp), &branch);
         let added = self
             .git()
@@ -342,9 +358,12 @@ impl Trees {
                 ],
             );
             let subject = format!("squash {source}");
+            let seen = input.seen.as_ref();
+            let tip = seen.and_then(|s| s.branches.get(text(w, "slug")));
+            let what = tip.map_or(source, |b| b.tip.as_str());
             let done = match self
                 .git()
-                .run(&tmp, &["merge", "--squash", "-q", source])
+                .run(&tmp, &["merge", "--squash", "-q", what])
                 .await
             {
                 Ok(_) => {

@@ -99,3 +99,24 @@ fn a_long_project_id_has_a_plan_state_but_a_long_session_id_does_not() {
     assert!(plan_state_path(&data, &long, "sess-1").is_some());
     assert!(plan_state_path(&data, "proj-a", &long).is_none());
 }
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[test]
+fn a_plan_file_that_cannot_be_read_is_never_replaced() {
+    let (_d, data) = data();
+    write_plan_state(&data, "p", "s", &state()).unwrap();
+    let file = plan_state_path(&data, "p", "s").unwrap();
+    let refused = unreadable(&file, || write_plan_state(&data, "p", "s", &json!({})));
+    assert!(refused.unwrap_err().contains("cannot be read"));
+}

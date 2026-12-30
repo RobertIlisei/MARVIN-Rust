@@ -1,10 +1,9 @@
 //! Replays every call the original's own tests make to a ported function, and
-//! expects the original's answer byte for byte. Recorded with
-//! `difftest/record.setup.ts`.
+//! expects the original's answer byte for byte.
 
 #![allow(clippy::unwrap_used)] // Tests: a failed unwrap is a failed test.
 
-#[path = "../difftest/dispatch.rs"]
+#[path = "common/dispatch.rs"]
 mod dispatch;
 
 use marvin_policy::Unreadable;

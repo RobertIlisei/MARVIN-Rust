@@ -10,6 +10,7 @@ use marvin_base::async_lock::Locks;
 use marvin_base::paths::DataDir;
 use marvin_followups::clock::{Clock, SystemClock};
 use marvin_followups::jobs::{JobContext, Jobs};
+use marvin_followups::machine::Machine;
 use marvin_followups::supervisor::ledger::Ledger;
 use marvin_followups::wakeups::Wakeups;
 use marvin_trees::{Trees, World};
@@ -37,6 +38,7 @@ pub struct Jobbed {
     pub clock: Arc<dyn Clock>,
     pub wakeups: Wakeups,
     pub jobs: Jobs,
+    pub machine: Arc<Machine>,
     pub host: Arc<FakeHost>,
     /// Processes a test must not leave behind.
     pub mine: std::sync::Mutex<Vec<i32>>,
@@ -67,7 +69,7 @@ impl Jobbed {
             .to_string_lossy()
             .into_owned();
         let data = DataDir(root.clone().into());
-        let (clock, wakeups, jobs, host) = engine(&data);
+        let (clock, wakeups, jobs, host, machine) = engine(&data);
         Self {
             dir,
             root,
@@ -75,6 +77,7 @@ impl Jobbed {
             clock,
             wakeups,
             jobs,
+            machine,
             host,
             mine: Default::default(),
         }
@@ -146,7 +149,8 @@ impl Jobbed {
     }
 }
 
-pub fn engine(data: &DataDir) -> (Arc<dyn Clock>, Wakeups, Jobs, Arc<FakeHost>) {
+pub fn engine(data: &DataDir) -> (Arc<dyn Clock>, Wakeups, Jobs, Arc<FakeHost>, Arc<Machine>) {
+    let machine = Machine::new(data.clone());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let ledger = Arc::new(Ledger::new(data.clone(), clock.clone()));
     let wakeups = Wakeups::new(data.clone(), clock.clone(), ledger);
@@ -158,8 +162,9 @@ pub fn engine(data: &DataDir) -> (Arc<dyn Clock>, Wakeups, Jobs, Arc<FakeHost>) 
         clock.clone(),
         wakeups.clone(),
         trees(data),
+        machine.clone(),
     );
-    (clock, wakeups, jobs, host)
+    (clock, wakeups, jobs, host, machine)
 }
 
 pub fn alive(pid: i32) -> bool {

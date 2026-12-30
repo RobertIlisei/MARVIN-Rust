@@ -69,7 +69,7 @@ enum SupervisorMark {
                 Image(systemName: SupervisorMark.symbol).foregroundStyle(MarvinTheme.textMuted)
                 Text("Set up the supervisor").font(MarvinFont.headline)
             }
-            Text("It watches the tabs you delegate and answers what their plans already decide. It starts in shadow, where it only proposes — every answer stays yours until you switch a category on.")
+            Text("It watches the tabs you delegate and answers what their plans already decide. It starts in shadow, where it only proposes — every answer stays yours until you change that in Rights.")
                 .font(MarvinFont.label)
                 .foregroundStyle(MarvinTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -78,6 +78,7 @@ enum SupervisorMark {
                 Text("Charter").font(MarvinFont.detail.weight(.semibold))
                 TextEditor(text: $charter)
                     .font(MarvinFont.label)
+                    .hidesIdleScroller()
                     .frame(height: 72)
                     .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).stroke(MarvinTheme.border, lineWidth: 1))
                     .accessibilityLabel("Charter")
@@ -98,7 +99,7 @@ enum SupervisorMark {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Tabs to delegate").font(MarvinFont.detail.weight(.semibold))
                 if tabs.isEmpty {
-                    Text("No open tabs. You can delegate tabs later from the workspace's Tabs list.")
+                    Text("No open tabs. You can delegate tabs later from the workspace, in Work.")
                         .font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
                 }
                 ForEach(tabs, id: \.id) { tab in
@@ -193,11 +194,6 @@ enum SupervisorMark {
         let s = model.status
         VStack(alignment: .leading, spacing: 8) {
             if leadingDivider { MarvinDivider() }
-            Text("Autonomy").font(MarvinFont.detail.weight(.semibold)).foregroundStyle(MarvinTheme.textMuted)
-            ForEach(SupervisorStatus.categories, id: \.self) { cat in
-                autonomyRow(cat, s)
-            }
-            MarvinDivider()
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("Charter").font(MarvinFont.detail.weight(.semibold)).foregroundStyle(MarvinTheme.textMuted)
@@ -321,34 +317,6 @@ enum SupervisorMark {
                     .foregroundStyle(MarvinTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-    }
-
-    private func autonomyRow(_ cat: String, _ s: SupervisorStatus?) -> some View {
-        let on = s?.autonomy[cat] == "autonomous"
-        let line = SupervisorStatsLine(stats: s?.stats?[cat], bar: s?.suggestedBar)
-        let confirmsLocked = cat == "confirms" && s?.confirmsEligible != true
-        let name = cat.prefix(1).uppercased() + cat.dropFirst()
-        return HStack(alignment: .top, spacing: 8) {
-            PaneEnableToggle(isOn: on, name: "\(name) autonomy",
-                             help: confirmsLocked ? "Set a tab to answer confirms first" : (on ? "Back to shadow" : "Let it act on \(cat)")) { want in
-                Task { await model.setAutonomy(cat, autonomous: want) }
-            }
-            .disabled(confirmsLocked)
-            .accessibilityValue("\(on ? "autonomous" : "shadow"). \(line.text)")
-            VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textPrimary)
-                Text(confirmsLocked ? "needs a tab at answer confirms" : line.text + (line.belowBar ? " · below suggested bar" : ""))
-                    .font(MarvinFont.detail)
-                    .foregroundStyle(MarvinTheme.textMuted)
-                    .lineLimit(2)
-                if let w = line.warning {
-                    Label(w, systemImage: "exclamationmark.triangle.fill")
-                        .font(MarvinFont.detail)
-                        .foregroundStyle(MarvinTheme.warning)
-                }
-            }
-            Spacer(minLength: 0)
         }
     }
 }
@@ -490,6 +458,7 @@ enum SupervisorMark {
                 message: "What the supervisor should know about your goals. It cites the charter as a ground; it never grants an act.")
             TextEditor(text: $text)
                 .font(MarvinFont.label)
+                .hidesIdleScroller()
                 .frame(height: 160)
                 .overlay(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip).stroke(MarvinTheme.border, lineWidth: 1))
                 .accessibilityLabel("Charter")
@@ -511,13 +480,12 @@ enum SupervisorMark {
     let tabTitle: (String) -> String
     @State private var expandedRows: Set<Int> = []
 
-    private static let filters: [(String, String?)] = [("All", nil), ("Acts", "act"), ("Escalations", "escalate"),
-                                                       ("Refusals", "refuse"), ("Proposals", "propose")]
+    private static let filters: [(String, String?)] = [("All", nil), ("Done", "act"), ("Asked You", "escalate"),
+                                                       ("Refused", "refuse"), ("Proposed", "propose")]
 
     var body: some View {
-        // The workspace inspector's Log segment (brief §13.6): always open;
-        // the segment picker is its header.
-        VStack(alignment: .leading, spacing: 4) {
+        // The Log page of the workspace's inspector, which draws its head.
+        VStack(alignment: .leading, spacing: 6) {
             filterRow
             if model.ledger.isEmpty {
                 Text("Nothing logged yet. Every proposal, act, refusal and escalation lands here.")
@@ -552,41 +520,48 @@ enum SupervisorMark {
                 .accessibilityLabel("Clear the tab filter \(tabTitle(t))")
             }
         }
-        .padding(.horizontal, 14)
     }
 
     private func row(_ e: SupervisorLedgerEntry) -> some View {
         let expanded = expandedRows.contains(e.seq)
         let glyph = SupervisorLedgerGlyph.for(decision: e.decision, actor: e.actor)
-        let tab = e.tabTitle ?? e.sessionId.map(tabTitle) ?? (e.actor == "supervisor" ? "supervisor" : e.actor)
+        let beside = e.beside(tabTitle)
         return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Image(systemName: glyph)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(e.decision == "escalate" ? MarvinTheme.warning : (e.actor == "supervisor" ? MarvinTheme.textPrimary : MarvinTheme.textMuted))
                     .frame(width: 12)
                     .accessibilityHidden(true)
-                Text(e.verb).font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textPrimary).lineLimit(1)
-                Text("·").foregroundStyle(MarvinTheme.textMuted)
-                Text(tab).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted).lineLimit(1).truncationMode(.middle)
+                let title = Text(e.title).font(MarvinFont.detail.weight(.medium)).foregroundStyle(MarvinTheme.textPrimary).lineLimit(1)
+                // Who did it, and where, on a line of its own where one line is too short for both.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        title
+                        if !beside.isEmpty { Text("· " + beside).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted).lineLimit(1) }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        title
+                        Text(beside).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted).lineLimit(1).truncationMode(.tail)
+                    }
+                }
                 Spacer(minLength: 0)
-                Text(clock(e.at)).font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textMuted)
+                Text(clock(e.at)).font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textMuted).fixedSize()
             }
             Text(line2(e))
                 .font(MarvinFont.detail)
                 .foregroundStyle(MarvinTheme.textMuted)
-                .lineLimit(expanded ? 4 : 1)
+                .lineLimit(expanded ? nil : 1)
                 .truncationMode(.tail)
                 .padding(.leading, 17)
             if expanded { detail(e).padding(.leading, 17) }
         }
-        .padding(.horizontal, 14)
         .padding(.vertical, 2)
         .contentShape(Rectangle())
         .onTapGesture { toggle(e.seq) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(spokenDecision(e)) \(e.verb), \(tab), \(clock(e.at))")
+        .accessibilityLabel([e.title, beside, e.actor == "supervisor" ? "by the supervisor" : "", clock(e.at)].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityValue(line2(e))
         .accessibilityAction(named: expanded ? "Collapse" : "Expand") { toggle(e.seq) }
         .contextMenu {
@@ -597,6 +572,7 @@ enum SupervisorMark {
                 }
                 Button("Open Tab") { model.showTab(sid) }
             }
+            if let id = e.mandateId { Button("Show the Mandate") { model.show(mandate: id) } }
             Button("Copy Line as JSON") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(Self.json(e), forType: .string)
@@ -609,7 +585,7 @@ enum SupervisorMark {
     }
 
     private func line2(_ e: SupervisorLedgerEntry) -> String {
-        var text = e.reason?.text ?? e.argSummary ?? ""
+        var text = e.why
         if let p = e.pairing, p.agreement != "pending", e.mode == "shadow" {
             let ans = p.actualAnswer?.joined(separator: ", ") ?? "—"
             text += " · you answered \(ans) \(p.agreement == "agree" ? "✓" : "✗")"
@@ -620,23 +596,20 @@ enum SupervisorMark {
     @ViewBuilder
     private func detail(_ e: SupervisorLedgerEntry) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            if let s = e.argSummary { Text(s).font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textMuted) }
-            if let d = e.argDigest { Text("digest \(d.prefix(12))").font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textMuted) }
-            Text([e.mode, e.wakeId.map { "wake \($0.prefix(8))" }, e.costUsd.map { String(format: "$%.3f", $0) }]
-                .compactMap { $0 }.joined(separator: " · "))
-                .font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textMuted)
+            if let s = e.argSummary, s != e.why { Text(s).font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textMuted) }
+            let facts = [e.mode == "shadow" ? "in shadow" : nil, e.costUsd.map { String(format: "cost $%.3f", $0) }].compactMap { $0 }
+            if !facts.isEmpty {
+                Text(facts.joined(separator: " · ")).font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
+            }
+            if let under = e.under {
+                WrapLayout(spacing: MarvinSpace.s, lineSpacing: 2) {
+                    SupervisorNote(under + ".")
+                    if let id = e.mandateId {
+                        Button("Show in Rights") { model.show(mandate: id) }.buttonStyle(.link).font(MarvinFont.detail)
+                    }
+                }
+            }
             if !e.grounds.isEmpty { SupervisorGroundsList(grounds: e.grounds) }
-        }
-    }
-
-    private func spokenDecision(_ e: SupervisorLedgerEntry) -> String {
-        switch e.decision {
-        case "act": return "Acted"
-        case "propose": return "Proposed"
-        case "escalate": return "Escalated"
-        case "refuse": return "Refused"
-        case "drop": return "Dropped"
-        default: return e.actor == "user" ? "You" : "Runtime"
         }
     }
 
@@ -650,7 +623,12 @@ enum SupervisorMark {
     private static func json(_ e: SupervisorLedgerEntry) -> String {
         var d: [String: Any] = ["seq": e.seq, "at": e.at, "actor": e.actor, "verb": e.verb]
         d["decision"] = e.decision
+        d["kind"] = e.kind
         d["sessionId"] = e.sessionId
+        d["mandateId"] = e.mandateId
+        d["grantId"] = e.grantId
+        d["category"] = e.category
+        if !e.triggers.isEmpty { d["triggers"] = e.triggers }
         d["mode"] = e.mode
         d["argDigest"] = e.argDigest
         d["argSummary"] = e.argSummary

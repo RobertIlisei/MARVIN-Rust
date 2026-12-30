@@ -1,163 +1,53 @@
-# ADR-0081 — Implementer subagents on isolated worktrees: the one amendment to Golden Rule 1
+# ADR-0081 — An implementer writes only in a worktree MARVIN made for it
 
-- **Status:** Accepted
-- **Date:** 2026-08-29
-- **Related:** [ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md) (the `agentID` invariant this amends),
-  [ADR-0077](./0077-ai-native-sdlc-selective-adoption.md) (N human-steered sessions on separate trees — the topology this automates),
-  [ADR-0079](./0079-subagent-tool-rename-and-rails.md), [ADR-0080](./0080-background-subagents-and-builtin-readonly-agents.md) (the two steps that made this possible)
+**Status:** Accepted · **Date:** 2026-08-29
 
 ## Context
 
-> "I want our Marvin to work faster. Currently waiting for 1 agent to finish
-> something and then continuing with something else kills our speed."
+Parallel implementation fails when agents share state: they overwrite each other, pick the same names and build on each other's mistakes. A git worktree removes the sharing. Each one has its own files and its own branch. With that, two independent tasks can be built at the same time without breaking the rule of [ADR-0001](./0001-single-assistant.md).
 
-ADR-0080 fixed the half of that which was a wiring bug: research no longer
-blocks the turn. This ADR is the other half — letting MARVIN **build** two
-things at once — and it is the first change to Golden Rule 1 since it was
-written.
-
-### What changed in the evidence
-
-The rule was written against Anthropic's June 2025 finding that "most coding
-tasks involve fewer truly parallelizable tasks than research" and against the
-flat-swarm failures of the 2026 literature. Since then:
-
-- Anthropic's **2026-08-13** *Patterns and problems in multiagent systems*
-  measured collaborative coding across model generations: Sonnet 4.6 / Opus
-  4.6 merged "a very low fraction" of PRs; Opus 4.8 avoided conflicts by
-  "hardly working together at all"; **Sonnet 5 achieved "high code sharing"
-  while "maintaining a high PR throughput."**
-- The same paper's failure modes are **all shared-state failures**: "when one
-  agent makes a bad decision, it is likely that many agents will make that
-  same bad decision" — 18 of 30 agents chose the identical branch name;
-  2.4 M job requests for 117 accepted jobs.
-- Claude Code's own **Agent Teams** — the shared-task-list, self-claiming
-  shape Golden Rule 1 calls camp 2 — is experimental, documents "two
-  teammates editing the same file leads to overwrites", and is **unavailable
-  to Agent SDK sessions** entirely.
-
-So the rule's target was always the *sharing*, and the sharing can now be
-removed mechanically.
-
-### What was verified live (all 2026-08-29, SDK 0.3.245)
-
-| Claim | Result |
-|---|---|
-| `EnterWorktree` from inside a subagent | **Refused**: "would mutate the parent session's process-wide working directory … spawn an Agent with `cwd` set to it" |
-| `cwd` input on the `Agent` dispatch | **Accepted, not honoured** — Sonnet passed the worktree path correctly; the subagent's `pwd` was still the main tree and its file landed there |
-| A subagent's `Write` reaches `canUseTool` | Yes, with `agentID` **equal to `task_started.task_id`**, and with the path already **resolved to absolute** even when the model passed a relative one |
-| Read-only Bash / Read from a subagent | Auto-allowed by the CLI **without** consulting `canUseTool` |
-
-| `runAgent` with a string prompt (single-message mode) | **Every** subagent tool call after the first `result` is denied by the SDK with its generic "the user doesn't want to take this action" — before MARVIN's hooks or gate. Four live runs died on the implementer's first call before this was isolated; `runAgent` now always uses a `TurnInputChannel` |
-
-The last two rows of the table above are the design: MARVIN can identify the agent and see the
-absolute target of every write; it cannot see reads, and it cannot rely on
-the SDK to place the agent in the tree.
+Claude Code does not place a subagent in a folder that MARVIN chooses, so the gate has to keep it there.
 
 ## Decision
 
-**Golden Rule 1's invariant becomes: a subagent cannot mutate the *main*
-working tree.** Everything else about the rule stands — no supervisor, no
-swarm, no self-claiming task list, no model commanding a model.
-
-1. **MARVIN creates the worktree and names the branch.** `worktree_create`
-   on `marvin-control`: `<workDir>/.marvin/worktrees/<slug>` on
-   `marvin/<slug>`, cut from the current `HEAD` (not `origin/<default>` — the
-   implementer must see the user's unpushed work), excluded via
-   `.git/info/exclude`, registered in `.marvin/worktrees.json`. The subagent
-   never chooses a name; that is the conformity failure, removed at source.
-
-2. **An `implementer` agent, bound at dispatch.** `task_started` carries the
-   `task_id` and the dispatch prompt; a `SubagentRegistry` maps `agentID` →
-   type and binds an implementer to the **one** registered worktree its
-   prompt names. Naming none or several leaves it unbound, and an unbound
-   implementer gets the ordinary read-only collapse.
-
-3. **Containment at the gate, on absolute paths.** For a bound implementer:
-   `Edit`/`Write` allowed iff the resolved target is inside its worktree
-   (a relative path resolves against the main tree and is denied with the
-   reason); `Bash` is **rewritten** to `cd '<worktree>' && (<cmd>)` via
-   `updatedInput`, and denied on `..`, `~`, or an absolute path outside the
-   tree other than toolchain prefixes; the destructive / publish hard-deny
-   floor applies unchanged. Not granted in Ask mode.
-
-4. **The deliverable is a branch. The user merges.** `worktree_list` reports
-   commits ahead of base; `worktree_remove` drops the checkout and keeps the
-   branch. Nothing auto-merges.
-
-5. Background (ADR-0080), `maxTurns: 60`, model inherited, `WebFetch` and
-   `NotebookEdit` disallowed, `marvin-graph` attached.
-
-### Considered and not taken
-
-- **Relying on the SDK's `isolation: worktree`** — frontmatter only; MARVIN
-  runs in isolation mode and does not load agent files. And `cwd` on the
-  dispatch is ignored, so there is no API-level placement to lean on.
-- **Remapping the implementer's *reads* into the worktree** — `PreToolUse`
-  hooks carry no agent id, so a remap would hit the main session too. Reads
-  of the main tree are stale, not harmful; the prompt demands absolute paths
-  and the write-deny message teaches the rule on first contact.
-- **Auto-merge on green tests** — the user asked to decide merges
-  ("i will be the one deciding if we move with the merge").
+1. **MARVIN makes the worktree and the names.** `worktree_create` takes one line that describes the task. It creates `.marvin/worktrees/<slug>` on the branch `marvin/<slug>`, cut from the current `HEAD`, so commits that were not pushed are included. The folder is excluded through `.git/info/exclude` and the tree is registered in `.marvin/worktrees.json`. Creation is complete or is rolled back, and it needs free disk space (10 GB, `MARVIN_WORKTREE_MIN_FREE_GB`). The subagent never chooses a name.
+2. **Bound at the start.** When an `implementer` starts, its agent id is bound to the worktree whose path its brief contains. It must contain exactly one registered worktree. With none or several it is not bound, and it is read-only like every other subagent.
+3. **The gate keeps a bound implementer inside its tree.** This does not hold in an Ask or Plan turn, where it is read-only.
+   - **`Edit`, `Write`, `NotebookEdit`:** allowed when the target, with links followed, is in the worktree or in one of its linked dependency folders (`node_modules`, `.venv`, `venv`, `vendor`, `.cache`). A relative path counts from the main tree and is refused, with the reason. A call without a path is refused.
+   - **`Bash`:** the hard refusals apply as for everyone, publishing included. An allowed command is changed to `cd '<worktree>' && (<command>)`.
+   - Refused: `..` in a path, `~`, a build that runs outside the worktree (`make -C`), and an absolute path outside the worktree, also one glued to a short option (`-C/path`) when it is in the main tree or the home folder. Allowed are `/usr/`, `/opt/`, `/bin/`, `/sbin/`, `/etc/`, `/dev/null`, `/tmp/` and `/private/tmp/`.
+   - Every write of the command is resolved as the shell would do it: `cd`, `$HOME`, variables the line sets, links, redirections. A target outside the worktree is refused. A target that cannot be told from the command is refused too: the path has to be written out. What the line itself sets can be followed: a variable set from literals, a loop over words, `$(mktemp …)`, `$(dirname …)` of a literal, `${TMPDIR:-/tmp}`. Scratch files in `/tmp`, `/var/tmp` and `/var/folders` are allowed, unless the project itself is there.
+   - A program that only looks (`[ test ls cat head tail wc grep stat file cut cmp jq basename dirname realpath readlink`) may name an ordinary file through `$HOME` or `$OLDPWD`. Not a secret, not the home folder itself, not `~/.marvin` or `~/.config`, and nothing recursive.
+   - A command that is too long to follow is refused ([ADR-0030](./0030-dynamic-workflows-read-only-fan-out.md), rules 19 and 20).
+   - MARVIN's own plan and memory files are refused to it, as to every caller.
+4. **The result is a branch, and the user decides about it.** Nothing merges by itself. An implementer may not push, may not open or merge a request, and may not call the worktree tools. The main session reports the finished branch and how to review it. When the user wants it, `worktree_merge` merges it into the current branch, locally; it never pushes. **Without a card a tab merges only the trees it made itself**, and only while they hold no commit of a branch that is not its own. Everything else is the user's card, in every strategy, `full` included: another tab's branch, an implementer of another tab, a tree whose maker is not recorded, a branch git cannot read. The card names the branch, the reason, the number of commits and the newest one. If the branch changed while the card waited, nothing is merged. With nobody there to ask, it is denied. **The shell gets the same card:** `git merge`, `pull`, `rebase`, `cherry-pick`, `reset`, `checkout -B` and `switch -C` ask when they take in a commit that such a tree holds and that is neither in `HEAD` nor on a branch of the user, here or on a remote. A branch of the user, and the main line taken into a tab's own tree, ask nothing. A name that does not stand in the command (`git merge "$B"`, `git reset --soft "$B"`) asks while such commits exist. `worktree_remove` removes the checkout and keeps the branch; it refuses while the implementer works or when the checkout holds work that no branch has, and `force` asks the user. The states of a branch are in [ADR-0103](./0103-implementer-branch-lifecycle.md).
+5. **The agent:** in the background, at most 60 turns, the session's model, no `WebFetch`, `marvin-graph` attached.
+6. **When to use one:** independent tasks on different files. Not for files that are being changed elsewhere, work that needs the user half-way, or small edits.
+7. **It commits on its branch and reports** the branch, what it built, how it checked it, and what it left out. An empty branch is reported as empty.
 
 ## Consequences
 
-- MARVIN can run N independent builds while continuing in the main loop;
-  each is an ADR-0077 "separate session on a separate tree", spawned instead
-  of typed.
-- The main tree is exactly as protected as before this ADR — the collapse
-  is untouched for every non-implementer call and for every implementer call
-  outside its tree; pinned under both `Task` and `Agent` spellings.
-- Cost: each implementer is a full agent loop on the executor's model.
-  Bounded by `maxTurns`, but real; the prompt's MUST-NOT list is the brake.
-- Known limitation: an implementer that uses relative paths reads the main
-  tree. Its own writes are denied with an explanatory reason, so the failure
-  is loud, not silent.
+- The main session can go on while independent parts are built.
+- The main tree is as protected as without this exception.
+- For the tab's own implementer `worktree_merge` shows no card in an ordinary turn. That the user is asked first is then an instruction to the model. A turn that the supervisor started or answered into treats it as an act of the user ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)).
+- An implementer can read the whole disk like any subagent. With a relative path it reads the main tree, not its own; its prompt asks for absolute paths.
+- The rule that refuses weakened tests holds in its tree as everywhere else ([ADR-0077](./0077-ai-native-sdlc-selective-adoption.md)).
+- Two readings of a command are assumptions: a name from a `while read` loop is taken as a name below the current folder, and in `D=${D:-dist}` the environment is taken not to set `D`.
+- **Gap: copied commits.** The card is decided by the commits a branch holds. The same change made again, by hand or with `cherry-pick`, is a new commit and counts as the implementer's own. By the shell, a branch made in an earlier command from another tab's work counts as the user's, and `git update-ref`, `git branch -f`, `git checkout <branch> -- <path>`, `git am` and `git apply` are not asked about.
+- The maker of a tree stands in `.marvin/worktrees.json`. The gate refuses every write to that file that it can see; a program that hides its target is outside it, as for the other files MARVIN owns.
+- The tree gets none of the project's setup for tabs, so dependencies may have to be installed in it.
+- Ports, databases and caches are shared with everything else on the machine ([ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md)).
+- Each implementer is a full agent run and costs as much.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `worktree_create` / `worktree_list` / `worktree_remove` on `marvin-control`
-- [x] `implementer` registered; bound from `task_started`; gate opens only its tree
-- [x] Bash pinned by rewrite; escapes and the hard-deny floor denied
-- [x] Golden Rule 1 amended in `CLAUDE.md` and the implementer protocol in `personality.ts`
-- [x] Pinned by tests, including real-git lifecycle
-- [x] Verified live through `runAgent` (streaming input): `greeting.js` written in the worktree only, `node` verified it, commit `afc7ee7` on `marvin/add-greeting-module`, main `HEAD` unchanged and status clean
-- [ ] Not in scope: auto-merge, read remapping, more than one implementer per worktree
+- `rust/followups/src/control_tools.json` and `rust/followups/src/control.rs`: the worktree tools. `rust/trees/src/worktrees.rs`: `create_worktree`, `bind_task`, `mark_finished`, `remove_worktree`. Tests: `rust/trees/tests/atomic.rs`, `rust/trees/tests/lifecycle.rs`.
+- `rust/turns/src/subagents.rs`: `Subagents::bind`. `rust/runner/src/run.rs`: `subagents`.
+- `rust/policy/src/containment.rs`: `implementer_worktree_policy`, `local_only_integration_policy`. `rust/policy/src/shell_writes.rs`: where a command writes. Tests: `rust/policy/tests/hardening.rs`, `rust/policy/tests/regressions.rs`.
+- `rust/trees/src/merge.rs`: `merge_is_the_users`; `rust/trees/src/shell_merge.rs`: `shell_merge_is_the_users`; `rust/policy/src/taken_in.rs`: what a command takes in; `rust/runner/src/gate.rs`: the rule `worktree-merge`; `rust/policy/src/gate.rs`: the list of worktrees. Tests: `rust/app/tests/rust_turns.rs` (`a_tab_merges_only_what_its_own_implementer_wrote`), `rust/trees/tests/integration.rs`, `rust/policy/tests/hardening.rs`, `rust/policy/tests/shell_gate.rs`.
+- `rust/runner/src/agents.json`: the `implementer` entry. `rust/context/src/texts.rs`: `CORE_BEHAVIOR` ("Subagents").
 
+## Alternatives not taken
 
-## Amendment — 2026-09-01: the branch got a lifecycle
-
-Decision 4 above — *"The deliverable is a branch. The user merges."* — was right
-and stayed unbuilt. `worktree_list` reported commits-ahead and nothing else; no
-event fired when an implementer finished; `worktree_remove` was gated on a
-merge MARVIN never learned about. On a real project that left five branches
-(three merged, two with zero commits), 3.1 GB and 159,358 files of checkouts,
-and two branches that had fallen out of the registry and become permanently
-invisible.
-
-[ADR-0103](./0103-implementer-branch-lifecycle.md) supplies the mechanism: state
-derived from git on every read (so a merge performed in a terminal or another
-session is seen), `task_notification` consumed for identity, automatic
-reclamation of `empty` and `merged` trees, and a local `worktree_merge` that
-never pushes.
-
-The policy in Decision 4 is unchanged. Nothing auto-merges; the user still
-decides. What changed is that MARVIN now tells them there is something to decide
-about, and clears up once they have.
-
-## Addendum 2026-12-27 — what the gate cannot read is not inside
-
-An implementer's Bash writes and home-folder references are resolved as the
-shell would (`~`, `$HOME`, `..`, links, `cd`). A target that stays unknown —
-a variable the command does not set — is refused; name the path inside the
-worktree. Its plain reads are decided by the proven-read rule (ADR-0030).
-A variable the line itself sets from literals, a glob or a loop over words is
-read, every value of it. A name begun in `/tmp` (`/tmp/x.$$`) is a scratch
-file. `cat`, `ls`, `[` and the other commands that only look may name an
-ordinary file through `$HOME` or `$OLDPWD`; a secret, MARVIN's data folder,
-`~/.config`, the home folder itself and anything recursive stay refused.
-Also read from the line: `$(mktemp …)` in `/tmp`, `$(dirname …)` of a literal
-path or `$0`, a numeric `$(date +…)`, a suffix taken off a name, brace lists,
-`D=${D:-dist}`, `pushd`/`popd`. Two of these are assumptions: the name a
-`while read` loop takes is treated as a name below the current folder, and in
-`D=${D:-dist}` the environment is taken not to set `D`.
+- **Merge when the tests pass:** the user decides what enters the branch.
+- **Redirect the implementer's reads into its tree:** a stale read does no harm, and a silent change of a path would hide a mistake in the brief.

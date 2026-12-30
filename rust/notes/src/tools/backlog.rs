@@ -149,6 +149,8 @@ pub struct BacklogTools {
     pub project_id: Option<String>,
     /// The other tabs, for the notice of a resolution.
     pub tabs: Option<Arc<dyn Tabs>>,
+    /// The one item the runtime started this tab for (ADR-0139).
+    pub pulled: Option<String>,
 }
 
 struct Args<'a>(&'a Map<String, Value>);
@@ -409,6 +411,11 @@ impl BacklogTools {
 
     fn claim(&self, args: &Args) -> ToolResult {
         let id = args.text("id").unwrap_or_default();
+        if let Some(own) = self.pulled.as_deref().filter(|own| *own != id) {
+            return ToolResult::error(format!(
+                "Refused: this tab was started for the backlog item `{own}` and takes no other one (ADR-0139). Leave `{id}` where it is."
+            ));
+        }
         let Some(session) = self.session() else {
             return ToolResult::error("claiming needs a session; this caller has none.");
         };
@@ -436,6 +443,9 @@ impl BacklogTools {
         let resolution = args.text("resolution").unwrap_or_default();
         let note = args.text("note");
         let keep = resolution == "keep";
+        if let Some(own) = &self.pulled {
+            return self.propose(own, id, resolution, note);
+        }
         let outcome = if keep {
             backlog::set_backlog_status(&self.cwd, id, Status::Open, note, None)
                 .map(|item| (item, Vec::new()))
@@ -481,6 +491,23 @@ impl BacklogTools {
             "{head}{}",
             overlap_note(&related, "Still open \u{2014}")
         ))
+    }
+
+    /// A pulled tab closes nothing, not its own item either.
+    fn propose(&self, own: &str, id: &str, resolution: &str, note: Option<&str>) -> ToolResult {
+        let status = Status::parse(resolution);
+        let (Some(status), Some(session)) = (status.filter(|_| own == id), self.session()) else {
+            return ToolResult::error(format!(
+                "Refused: this tab was started for the backlog item `{own}`; it can only propose that one as done or dismissed (ADR-0139). The user or the supervisor decides about the others."
+            ));
+        };
+        let now = js::now_iso();
+        match backlog::propose_resolution(&self.cwd, id, session, status, note, &now) {
+            Ok(()) => ToolResult::text(format!(
+                "Recorded as a proposal: `{id}` {resolution}. The item stays `doing` and closes when a commit with the line `Fixes-Backlog: {id}` is on the project's branch, or when the user or the supervisor resolves it."
+            )),
+            Err(fail) => ToolResult::error(fail.message()),
+        }
     }
 
     fn update(&self, args: &Args) -> ToolResult {

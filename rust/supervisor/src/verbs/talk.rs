@@ -10,7 +10,7 @@ use super::{MAX_MESSAGE_CHARS, UNWRITTEN, Verbs, head, new_id, put, trimmed_arg}
 use crate::follows::{Opened, REQUEST_WINDOW_MS};
 use crate::messages::MAX_REPLY_REFS;
 use crate::policy::{GroundRef, resolve_ground};
-use crate::util::str_of;
+use crate::util::{str_of, too_long};
 
 impl Verbs {
     /// The links of a reply, built from what exists: never from the model's
@@ -97,7 +97,10 @@ impl Verbs {
             }
         }
         let text = trimmed_arg(args, "text");
-        if text.is_empty() || js::len(&text) > MAX_MESSAGE_CHARS {
+        if let Some(why) = too_long("the reply", &text, MAX_MESSAGE_CHARS) {
+            return refuse("text", &why);
+        }
+        if text.is_empty() {
             return refuse(
                 "text",
                 &format!("a reply needs 1–{MAX_MESSAGE_CHARS} characters"),
@@ -162,7 +165,7 @@ impl Verbs {
         } else {
             format!("; refs {}", refs.len())
         };
-        let mut entry = json!({"id": line, "kind": "message", "verb": verb, "tab": tab,
+        let mut entry = json!({"id": line, "kind": "message", "verb": verb, "by": "supervisor", "tab": tab,
             "wakeId": self.cx.wake_id,
             "reason": if followed.is_some() { "supervisor: reported on a followed tab" } else { "supervisor: replied to the user" },
             "reasonCode": verb,
@@ -229,8 +232,8 @@ impl Verbs {
                         .split_once('#')
                         .map_or(g.reference.as_str(), |(id, _)| id);
                     let id = js::trim(id);
-                    let (at, _) = self.cx.deps.user_request(id)?;
-                    let at = js::date_parse(&at)?;
+                    let said = self.cx.deps.message(id).filter(|m| !m.external)?;
+                    let at = js::date_parse(&said.at)?;
                     (now - at <= REQUEST_WINDOW_MS).then(|| id.to_string())
                 })
         });

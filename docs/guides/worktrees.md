@@ -43,7 +43,7 @@ MARVIN checks out the ordinary way, with no sharing, when it cannot be sure the
 two would give the same tree: a volume that is not APFS, submodules, content
 filters (Git LFS included), CRLF conversion (`eol=crlf`, `core.autocrlf`), a
 sparse main checkout, or file names that differ only in case. The
-`worktree.checkout` telemetry line says which (`method`, `reason`).
+engine's log says which.
 
 ## Closing a tab, and what survives
 
@@ -73,7 +73,7 @@ The Sessions pane has a **Ready to integrate** section: every closed tab whose b
 
 Branches are named by their first commit, not by the first message: `marvin/tab/add-webhook-retry` rather than `marvin/tab/users-me-project-attachments-6b`. The rename happens once, on the first turn that leaves a commit; the worktree directory keeps its original name.
 
-Sending a message to a closed tab whose branch was already integrated starts it on a fresh worktree cut from your current HEAD. A kept, unmerged tab reopens where it was.
+Sending a message to a closed tab whose branch was already integrated starts it on a fresh worktree cut from your current HEAD, and so does one whose branch is gone. The answer says so. A kept, unmerged tab reopens where it was. When only its folder is gone, its branch is checked out again, with its commits; uncommitted work went with the folder. If git cannot do that, for example because the branch is checked out somewhere else, nothing starts, the tab stays closed, and the message says why.
 
 ## The backlog is shared; the worktree's copy is not
 
@@ -135,6 +135,19 @@ The written file carries `"detected": true` so you can tell it was MARVIN's
 guess. Edit it and the next tab uses your version; MARVIN never re-detects
 over a file that exists. Build output is never symlinked, whatever git ignores.
 
+### The graph is copied, never linked
+
+`graphify-out` is not a dependency directory. Each tab gets its own copy of the
+project's graph in its first turn, and only that copy is updated by the tab.
+This also holds when your `symlinkDirectories` names `graphify-out`: the entry
+is left out. A link that an existing worktree already has is removed at the
+tab's next turn and replaced by a copy; the project's graph behind it is not
+touched.
+
+On APFS the copy takes no space until something in it changes. Below the free
+space the project asks for (`minFreeGb`) no copy is made, and the tab reads the
+project's graph, with a note that its own changes are not in it.
+
 ### Configuring it yourself
 
 `<project>/.marvin/worktree.json`:
@@ -171,9 +184,6 @@ there is nothing half-built to reconcile later. Free the space and send again,
 or open a **shared-checkout** chat from the `+` menu if that is what you want —
 a shared tab only ever exists because you chose it. (A project with no commit
 yet has nothing to branch from, so a default tab there is shared and says so.)
-
-Until 2026-10-06 a failed creation silently ran the tab in your main checkout,
-alongside every other tab. That is gone.
 
 ### Disk floor
 
@@ -219,29 +229,16 @@ Rules, because the file lives in the repository and a repository can be hostile:
 
 ## A worktree isolates the filesystem, not the machine
 
-This is the sharp edge, and it has bitten once already.
-
 Each tab gets its own checkout and its own branch. It does **not** get its own
 Docker daemon, host ports, databases, global caches, or anything keyed on
 `$HOME`. Those are shared by every session on the machine, and by anything else
 you happen to be running.
 
-The real case, 2026-09-10. Three tabs were running Java integration tests at
-once. `~/.testcontainers.properties` — a HOME-level file, nothing to do with
-the project — had:
-
-```properties
-testcontainers.reuse.enable=true
-```
-
-Reusable containers are keyed by a config hash and shared across every JVM on
-the same Docker daemon, so all three tabs were handed the **same** Postgres
-container. Two of the suites `DROP TABLE` in their schema setup. They corrupted
-each other's runs, and the failure surfaced as a connection refused when one
-suite's lifecycle management tore the container down mid-run in another.
-
-Nothing was wrong with the worktrees. The tests were sharing a resource that
-lives outside them.
+An example: three tabs run integration tests at once, and a file in the home
+folder tells the test library to reuse its database container. All three are
+handed the same container, and each suite clears the tables the others are
+using. Nothing is wrong with the worktrees. The tests share something that lives
+outside them.
 
 ### Making per-session runs independent
 
@@ -313,7 +310,7 @@ program is not already using one.
   directory (`copyIgnored` on a directory pattern) or run that build on the
   main checkout after merging.
 - **Nested `.git` and submodules** are not handled: creating the worktree
-  fails, and the tab is **refused** (see below) — it is never quietly run in the
+  fails, and the tab is **refused** (see above) — it is never quietly run in the
   shared checkout.
 - **Ignored data you did not list** (databases, caches, uploaded fixtures) is
   simply absent in the worktree. Add a pattern or a symlink for it.
@@ -324,5 +321,3 @@ program is not already using one.
 - **Sessions** pane (left rail): every tab's state, what it is doing now
   (thinking / writing / using a tool), diff size, plan progress, cost.
 - Source Control → Worktrees: every session worktree with its lifecycle state.
-- Telemetry: `worktree.session.created` carries `detected`, `symlinked`,
-  `copied`, `skipped` counts.

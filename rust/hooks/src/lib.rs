@@ -8,6 +8,7 @@ mod adr;
 mod advisor;
 mod arrivals;
 mod bash_search;
+mod brake;
 mod commit;
 mod commit_command;
 mod design;
@@ -18,6 +19,8 @@ mod guard;
 mod nested;
 mod numbered;
 mod posix;
+mod reminders;
+mod reviewed;
 mod search_stdin;
 mod state;
 #[rustfmt::skip]
@@ -43,6 +46,7 @@ pub use bash_search::{
     Access, BACKGROUND_JOB_TOOL, Kind, NARROW_READ_MAX_LINES, ShellCall, as_shell_call,
     bash_search_target, classify_bash_source_access, is_inside_cwd, is_source_file, truncate,
 };
+pub use brake::Loaded;
 pub use commit::{Need, Review, ShipDiff, classify_ship_diff};
 pub use commit_command::{CommitCommand, parse_commit_command};
 pub use design::{ADVISOR_SUBAGENT_TYPE, turn_summary};
@@ -152,7 +156,11 @@ pub async fn post_tool_use(ctx: &mut DesignCtx, input: &Value) -> PreAnswer {
             });
         let response = input.get("tool_response").unwrap_or(&Value::Null);
         design::note_graph_result(ctx, tool, response);
-        governed.or(verdict).or(nested)
+        let answer = governed.or(verdict).or(nested);
+        match reminders::after_call(ctx, input) {
+            Some(text) => Some(with_context(answer, "PostToolUse", text)),
+            None => answer,
+        }
     }));
     let output = match answer {
         Ok(output) => output.unwrap_or_else(|| json!({})),
@@ -164,10 +172,36 @@ pub async fn post_tool_use(ctx: &mut DesignCtx, input: &Value) -> PreAnswer {
     PreAnswer { output, effects }
 }
 
+/// A graph answer the engine gave the model itself: the files it names count
+/// as places the graph pointed to.
+pub fn note_graph_answer(ctx: &mut DesignCtx, tool: &str, answer: &serde_json::Value) {
+    design::note_graph_result(ctx, tool, answer);
+}
+
+/// An answer with a further text for the model.
+fn with_context(answer: Option<Value>, event: &str, text: String) -> Value {
+    let mut out = answer.unwrap_or_else(|| json!({}));
+    let inner = &mut out["hookSpecificOutput"];
+    let text = match inner["additionalContext"].as_str() {
+        Some(before) if !before.is_empty() => format!("{before}\n\n{text}"),
+        _ => text,
+    };
+    inner["hookEventName"] = event.into();
+    inner["additionalContext"] = text.into();
+    out
+}
+
 /// The `PostToolUseFailure` hook.
-pub fn tool_failed(ctx: &mut DesignCtx, input: &Value) {
-    // A failure here only loses one retry hint.
-    let _ = catch_unwind(AssertUnwindSafe(|| design::failed(ctx, input)));
+pub fn tool_failed(ctx: &mut DesignCtx, input: &Value) -> Value {
+    // A failure here only loses one retry hint and one reminder.
+    let said = catch_unwind(AssertUnwindSafe(|| {
+        design::failed(ctx, input);
+        reminders::after_failure(ctx, input)
+    }));
+    match said {
+        Ok(Some(text)) => with_context(None, "PostToolUseFailure", text),
+        _ => json!({}),
+    }
 }
 
 /// The `Stop` hook. A panic blocks the close once.
@@ -184,6 +218,7 @@ pub fn turn_close(ctx: &mut DesignCtx, facts: &CloseFacts) -> PreAnswer {
         let reason = util::fill(texts::FAIL_CLOSED, &["turn-close check", &why]);
         json!({"decision": "block", "reason": reason})
     });
+    ctx.close_refused = output["decision"] == "block";
     PreAnswer { output, effects }
 }
 
@@ -198,6 +233,26 @@ pub async fn collect_commit_diff(
     commit::collect_commit_diff(reads, cwd, commit)
         .await
         .unwrap_or(None)
+}
+
+/// What a call that has run changes for the review rules: a review that
+/// succeeded counts, and commits a shell call made are judged by what is in
+/// them. For the event after a call, also a failed one.
+pub async fn after_call(ctx: &mut DesignCtx, marks: &Marks, event: &Value) -> Vec<Effect> {
+    Caught(Box::pin(reviewed::after_call(ctx, marks, event)))
+        .await
+        .unwrap_or_default()
+}
+
+/// The reviews that the work of `tip` beside `target` needs and did not get.
+/// `reviewed` is the session's record of them. Nothing when git cannot say.
+pub async fn missing_reviews(
+    dir: &str,
+    target: &str,
+    tip: &str,
+    reviewed: &Value,
+) -> Option<Vec<String>> {
+    reviewed::missing(dir, target, tip, reviewed).await
 }
 
 /// Counts a call the runner made itself, as an allowed tool call.

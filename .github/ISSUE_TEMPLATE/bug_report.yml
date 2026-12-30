@@ -1,0 +1,64 @@
+name: Bug report
+description: Something does not work as described.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report vulnerabilities here. Use the private form linked from the issue chooser.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit you built
+      description: The output of `git rev-parse --short HEAD` in your clone. The About window shows it too.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Access to the model
+      options:
+        - Claude Code login
+        - Anthropic API key
+        - OpenRouter
+        - Not relevant
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        The relevant lines from the logs in `~/Library/Logs/MARVIN/`.
+        Logs can contain file paths, project names, code and prompts. Read them and remove anything private, including keys and tokens, before pasting.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues and the troubleshooting guide (docs/guides/troubleshooting.md).
+          required: true
+        - label: I removed keys, tokens and private content from everything above.
+          required: true

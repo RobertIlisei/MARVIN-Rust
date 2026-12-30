@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use common::{Fixture, read, url, write};
 use marvin_settings::safety::{self, check_package, remove_installed};
-use marvin_settings::{honeycomb, plugin_installer as pi, plugin_loader, registry, skills};
+use marvin_settings::{
+    honeycomb, library, plugin_installer as pi, plugin_loader, registry, skills,
+};
 use marvin_settings::{skill_installer as si, slash};
 use serde_json::{Value, json};
 
@@ -56,15 +58,13 @@ fn add(f: &Fixture, repo: &Path, only: &[&str]) -> Value {
     si::add(&f.ctx(), &input).unwrap()
 }
 
-fn update(f: &Fixture, name: &str, check_only: bool) -> Value {
-    let input = si::Update {
-        name,
-        project: false,
-        work_dir: None,
-        url: None,
-        check_only,
-    };
-    si::update(&f.ctx(), &input).unwrap()
+/// The row of a skill after a check.
+fn checked(f: &Fixture, name: &str) -> Value {
+    library::check(&f.ctx(), None, None).unwrap();
+    let all = library::status(&f.ctx(), None);
+    let mut rows = all["items"].as_array().unwrap().iter();
+    let id = format!("skill:{name}");
+    rows.find(|r| r["id"] == *id).unwrap().clone()
 }
 
 fn install(f: &Fixture, repo: &Path, plugin: Option<&str>) -> Value {
@@ -142,14 +142,23 @@ fn plugin_names_that_leave_the_cache_are_refused() {
 }
 
 #[test]
-fn an_update_renamed_to_dot_dot_keeps_the_old_copy() {
+fn an_update_renamed_to_dot_dot_stays_in_its_folder() {
     let f = fixture();
     let r = f.repo("s", &[("SKILL.md", &skill("one"))]);
     assert_eq!(add(&f, &r, &[])["ok"], true);
     write(&r.join("SKILL.md"), &skill(".."));
     f.commit(&r);
-    assert_eq!(update(&f, "one", false)["status"], "error");
-    assert!(f.home.join(".claude/skills/one/SKILL.md").exists());
+    assert_eq!(checked(&f, "one")["state"], "update");
+    let ctx = f.ctx();
+    let seen = library::preview(&ctx, None, "skill:one").unwrap();
+    let yes = library::Yes {
+        id: "skill:one",
+        tree: seen["tree"].as_str().unwrap(),
+        base: seen["base"].as_str().unwrap(),
+        replace: false,
+    };
+    library::apply(&ctx, None, &yes).unwrap();
+    assert_eq!(names(&f.home.join(".claude/skills")), ["mine", "one"]);
     untouched(&f);
 }
 
@@ -207,7 +216,7 @@ fn a_refused_new_version_keeps_the_installed_one() {
     symlink(f.home.join("Documents"), r.join("out")).unwrap();
     write(&r.join("data.txt"), "v2");
     f.commit(&r);
-    assert_eq!(add(&f, &r, &[])["ok"], false);
+    assert!(error_of(&add(&f, &r, &[])).contains("link"));
     let skills = f.home.join(".claude/skills");
     assert_eq!(read(&skills.join("one/data.txt")), "v1");
     assert_eq!(names(&skills), ["mine", "one"]);
@@ -220,9 +229,12 @@ fn an_update_refuses_a_link_to_the_root_before_hashing() {
     assert_eq!(add(&f, &r, &[])["ok"], true);
     symlink("/", r.join("all")).unwrap();
     f.commit(&r);
-    let row = update(&f, "one", true);
-    assert_eq!(row["status"], "error");
-    assert!(row["error"].as_str().unwrap().contains("link all"), "{row}");
+    let row = checked(&f, "one");
+    assert_eq!(row["state"], "refused");
+    assert!(
+        row["reason"].as_str().unwrap().contains("link all"),
+        "{row}"
+    );
 }
 
 #[test]

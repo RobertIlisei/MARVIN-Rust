@@ -11,7 +11,8 @@ use marvin_turns::supervisor::human_only;
 use serde_json::{Map, Value, json};
 
 use crate::Supervisor;
-use crate::util::str_of;
+use crate::mandate::Category;
+use crate::util::{since_today, str_of};
 
 pub const STALE_AFTER_MS: i64 = 5 * 60_000;
 
@@ -101,6 +102,58 @@ pub fn stats(entries: &[Value]) -> Value {
     Value::Object(all)
 }
 
+/// The most frequent reasons, for the user to see what to loosen.
+fn reasons<'a>(misses: impl Iterator<Item = &'a Value>) -> Vec<Value> {
+    const SHOWN: usize = 5;
+    let mut all: Vec<(&str, &str, u64)> = Vec::new();
+    for miss in misses {
+        let (code, what) = (str_of(&miss["why"], "code"), str_of(&miss["why"], "what"));
+        match all.iter_mut().find(|r| r.0 == code && r.1 == what) {
+            Some(r) => r.2 += 1,
+            None => all.push((code, what, 1)),
+        }
+    }
+    all.sort_by_key(|r| std::cmp::Reverse(r.2));
+    all.truncate(SHOWN);
+    all.iter()
+        .map(|(code, what, count)| json!({"code": code, "what": what, "count": count}))
+        .collect()
+}
+
+/// Of each category, what a mandate covered and what it did not, and how often
+/// one in shadow would have done what the user then chose.
+pub fn mandate_stats(entries: &[Value]) -> Value {
+    let mut all = Map::new();
+    for category in Category::ALL {
+        let of = |kind: &'static str| {
+            entries
+                .iter()
+                .filter(move |e| e["kind"] == kind && e["category"] == category.as_str())
+        };
+        let would = of(MANDATE_SHADOW).count();
+        let did = of("verb").filter(|e| e["decision"] == "act").count();
+        let paired = of(MANDATE_PAIRING).count();
+        let agreed = of(MANDATE_PAIRING)
+            .filter(|e| e["pairing"]["agreement"] == "agree")
+            .count();
+        #[allow(clippy::cast_precision_loss)]
+        let rate = (paired > 0).then(|| crate::util::number(agreed as f64 / paired as f64));
+        all.insert(
+            category.as_str().into(),
+            json!({"would": would, "paired": paired, "agreed": agreed, "agreementRate": rate,
+                "covered": would + did, "notCovered": of(MANDATE_MISS).count(),
+                "reasons": reasons(of(MANDATE_MISS))}),
+        );
+    }
+    Value::Object(all)
+}
+
+/// An act a standing mandate left to the user, and why.
+pub const MANDATE_MISS: &str = "mandate-miss";
+/// What a mandate in shadow would have done, and what the user then did.
+pub const MANDATE_SHADOW: &str = "mandate-shadow";
+const MANDATE_PAIRING: &str = "mandate-pairing";
+
 /// `supervisorModelInfo`: the model and effort the role runs on.
 pub fn model_info(ctx: &Ctx) -> Value {
     let choice = marvin_settings::roles::read_models(ctx)
@@ -138,7 +191,9 @@ impl Supervisor {
         let entries = self.followups.ledger.read(&project, None, None);
         let now = self.now_ms();
         let today = js::iso(now)[..10].to_string();
-        let current = state["spend"]["day"].as_str() == Some(&today);
+        let spent_on = str_of(&state["spend"], "day");
+        let current = since_today(spent_on, &today);
+        let day = if current { spent_on } else { &today };
         let part = |key: &str| {
             if current {
                 state["spend"][key].as_f64().unwrap_or(0.0)
@@ -155,6 +210,7 @@ impl Supervisor {
         } else {
             "ok"
         };
+        let stop = self.stop_view(&project);
         let last = &state["lastWake"];
         let mut health = "ok";
         let mut since = if last["at"].is_null() {
@@ -169,6 +225,7 @@ impl Supervisor {
             since = last["at"].clone();
         } else if state["mode"] != "off"
             && !paused
+            && stop.is_none()
             && loop_["currentWake"].is_null()
             && queued > 0
             && let Some(oldest) = loop_["oldestQueuedAt"].as_i64()
@@ -181,8 +238,8 @@ impl Supervisor {
             .as_object()
             .map(|m| m.values().collect())
             .unwrap_or_default();
-        let reset = js::date_parse(&format!("{today}T00:00:00.000Z"))
-            .map(|t| js::iso(t + 24 * 3600 * 1000));
+        let reset =
+            js::date_parse(&format!("{day}T00:00:00.000Z")).map(|t| js::iso(t + 24 * 3600 * 1000));
         let run = if paused {
             "paused"
         } else if loop_["currentWake"].is_null() {
@@ -191,7 +248,7 @@ impl Supervisor {
             "waking"
         };
         let number = crate::util::number;
-        json!({
+        let mut out = json!({
             "projectId": project,
             "revision": state["revision"],
             "mode": state["mode"],
@@ -205,6 +262,7 @@ impl Supervisor {
             "health": health,
             "healthSince": since,
             "watchedTabs": delegations.iter().filter(|d| **d != "off").count(),
+            "newTabs": self.new_tabs_view(&project),
             "openEscalations": self.open_inbox(&project).len(),
             "budget": {
                 "capUsd": state["caps"]["dailyBudgetUsd"],
@@ -228,7 +286,14 @@ impl Supervisor {
                 "perTabRate": state["caps"]["perTabActsPer10Min"],
                 "globalRate": state["caps"]["globalActsPer10Min"],
             },
-        })
+        });
+        if let Some(stop) = stop {
+            out["stop"] = stop;
+        }
+        if let Some(counts) = self.mandate_counts(&project) {
+            out["mandates"] = counts;
+        }
+        out
     }
 
     /// A card of the tab was answered: how the answer compares with the
@@ -244,6 +309,21 @@ impl Supervisor {
     ) -> Option<Value> {
         let by = answered_by?;
         let entries = self.followups.ledger.read(project, None, Some(session));
+        if by == "user" {
+            self.pair_shadow(
+                project,
+                &entries,
+                |e| e["toolUseId"] == tool_use,
+                |e| {
+                    let said = &e["answer"];
+                    if e["verb"] == "confirm" {
+                        *said == json!([if allowed { "allow" } else { "deny" }])
+                    } else {
+                        allowed && *said == json!(answer_values)
+                    }
+                },
+            );
+        }
         let proposal = entries.iter().rev().find(|e| {
             e["kind"] == "verb"
                 && !str_of(e, "id").is_empty()
@@ -306,6 +386,56 @@ impl Supervisor {
         )
     }
 
+    /// The user clicked on the card of an act that is not a question or a
+    /// confirm of a tab.
+    pub(crate) fn pair_click(&self, project: &str, item: &Value, same: bool) {
+        let digest = &item["rawAct"]["digest"];
+        if !digest.is_string() || item["linkedConfirm"].is_object() {
+            return;
+        }
+        let entries = self.followups.ledger.read(project, None, None);
+        self.pair_shadow(
+            project,
+            &entries,
+            |e| e["toolUseId"].is_null() && e["rawAct"]["digest"] == *digest,
+            |_| same,
+        );
+    }
+
+    /// The newest act a shadow mandate would have done, compared once.
+    fn pair_shadow(
+        &self,
+        project: &str,
+        entries: &[Value],
+        pick: impl Fn(&Value) -> bool,
+        same: impl Fn(&Value) -> bool,
+    ) {
+        let Some(would) = entries
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == MANDATE_SHADOW && pick(e))
+        else {
+            return;
+        };
+        let paired = |e: &Value| e["kind"] == MANDATE_PAIRING && e["proposalId"] == would["id"];
+        if entries.iter().any(paired) {
+            return;
+        }
+        let (agreement, did) = if same(would) {
+            ("agree", "agreed with")
+        } else {
+            ("disagree", "differed from")
+        };
+        self.followups.ledger.append(
+            project,
+            &json!({"kind": MANDATE_PAIRING, "verb": would["verb"], "tab": would["tab"],
+                "wakeId": null, "category": would["category"], "mandateId": would["mandateId"],
+                "proposalId": would["id"],
+                "reason": format!("the user {did} what the mandate would have done"),
+                "pairing": {"answeredBy": "user", "agreement": agreement}}),
+        );
+    }
+
     /// The user opened a shadow proposal before answering.
     pub fn reveal_proposal(&self, project: &str, ledger_id: &str) -> Result<(), (u16, String)> {
         let entries = self.followups.ledger.read(project, None, None);
@@ -330,7 +460,7 @@ impl Supervisor {
         if has("reveal") {
             return Ok(());
         }
-        let mut line = json!({"kind": "reveal", "verb": "reveal", "tab": p["tab"], "wakeId": null,
+        let mut line = json!({"kind": "reveal", "verb": "reveal", "by": "user", "tab": p["tab"], "wakeId": null,
             "reason": "the user revealed the proposal before answering", "proposalId": ledger_id});
         if !str_of(p, "toolUseId").is_empty() {
             line["toolUseId"] = p["toolUseId"].clone();

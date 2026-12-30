@@ -51,7 +51,7 @@ Libraries need a permissive licence (no GPL) and a reason. No `unsafe` in our ow
 
 ## RUST-005: The Claude Agent SDK
 Status: accepted (2026-12-27), confirmed the same day: 6 scenarios with the real program gave the same
-messages in the same order as the TypeScript SDK ([research](research/claude-protocol.md))
+messages in the same order as the TypeScript SDK ([research](claude-cli/PROTOCOL.md))
 Context: Anthropic publishes no Rust SDK. The TypeScript SDK starts the bundled `claude` program and
 talks JSON lines with it: messages, permission questions, hooks and in-process MCP servers.
 Decision: A crate of ours, `marvin-claude`, starts the SAME bundled program and speaks the same
@@ -168,3 +168,46 @@ Another variable naming another port or folder refuses the start. One engine per
 answering on the port (both address families) refuses the start before any write, then `engine.lock`.
 The app is built without `MARVIN_RUST`, so it is MARVIN but for the engine it starts. Details, the way
 back and what is not detected: `REPLACE.md`.
+
+## RUST-016: Where the supervisor differs from the original on purpose (2026-12-28)
+
+ADR-0151 gives this engine's supervisor abilities the original does not have (RUST-003 asks for a
+decision here). The comparisons in `supervisor/difftest` still generate only what both have, and must
+stay without a difference. Not in the original:
+
+- Wake reasons `silent`, `unqueued`, `merge-failed`, `job-ended` and `question-lost`, the lines about a
+  wake that was cut off, and "What you already did for this message" in the packet.
+- Once a plan, a scope or an attention item woke it, a restart does not wake it with the same again
+  (`wakes.json`); in the original it does.
+- The verb `notes` (after the original's 22 in the listing), the routes `/api/supervisor/notes`, the
+  packet's block "Your own notes" and the ground kind `note`, which is always weak.
+- Lengths, in characters: charter 32,000; the user's message, the supervisor's message, brief, review
+  and reply 16,000 (4,000 there). Longer is refused with both numbers; the original cuts a charter
+  silently and refuses the rest without the length. The packet shows a tab's first message up to 16,000
+  and says where it, or an earlier message of the conversation, is cut. A resume prompt: 16,000,
+  refused beyond (the original cuts at 4,000).
+- Over a restart: the acts of the last ten minutes are stored (`acts.json`); unreadable, or an act that
+  cannot be written down, means nothing is done. A predicted conflict is told to a tab once, not once per
+  start. The packet of a wake the user's message starts also names what the restart left for the next wake
+  (a lost question, a wake that was cut off).
+- A session is replaced at the original's threshold, but never before it has grown by half of it beyond
+  its own first call, so a large first packet does not replace it at every wake. A packet above half the
+  threshold (counted as 3 characters a token) leaves out the oldest lines of the conversation, then the
+  transcripts, and names both. A fresh session without a message is given the 20 newest open cards.
+- A limit on working tabs, and one for each kind of work the user names (`places.json`, the queue's actions
+  `working` and `kind-limit`). Turns that start by themselves wait for a place; without a limit all is as in
+  the original. The turn of the resume button is such a turn; the user's own message never waits.
+- A start is written down before its tree is made (`starts.json`, `startKey` on the session). One cut off by a
+  restart goes on by itself; the original holds the entry for the user.
+- The backlog pull (ADR-0139, not built in the original): `pull-policy.json` and `pulls.json`, the verbs
+  `mark_ready` and `resolve_item`, the route `/api/supervisor/pull`, and on an item `ready`, `readyReason`,
+  `claimedVia`, `claimedLedger` and `proposed`. Those lines on an item only show what `pulls.json` holds.
+- Templates and standing text (`templates.json`, `/api/supervisor/templates`, `template` on a queue entry and
+  on `new_session`).
+- Mandates (ADR-0151 decisions 1 to 10): the verbs `approve_plan` and `mandate`, the routes under
+  `/api/supervisor/mandates`, the packet's block "Mandates the user gave you", and the acts the
+  supervisor does under one. Without a mandate, and so without the user's key, nothing of it happens.
+  The same holds for one-time permissions (`/api/supervisor/grants`) and for the switch that lets another
+  program allow a card (`program` in a mandate). `/api/supervisor/decided` lists what was done.
+- One sentence in a tab's own prompt says how an approval under a mandate arrives (`personality.rs`,
+  beside the original's words about the supervisor). `context/difftest` takes it out before it compares.

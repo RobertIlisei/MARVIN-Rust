@@ -9,6 +9,7 @@ mod common;
 
 use common::{Fake, PROJECT, World, card};
 use marvin_supervisor::perform::Perform;
+use marvin_turns::answer::Hand;
 use serde_json::{Value, json};
 
 const DAY_MS: i64 = 86_400_000;
@@ -58,7 +59,7 @@ async fn post(w: &World, body: Value) -> (u16, Value) {
     body["projectId"] = PROJECT.into();
     let reply = w
         .supervisor
-        .inbox_post(Some(&w.token), body.to_string().as_bytes())
+        .inbox_post(Some(&w.token), Hand::User, body.to_string().as_bytes())
         .await;
     (reply.status, serde_json::from_slice(&reply.body).unwrap())
 }
@@ -153,6 +154,56 @@ async fn the_users_own_answer_replaces_the_recommendation() {
     .await
     .unwrap();
     assert_eq!(w.performed()[0]["answer"]["answers"][q], "No");
+}
+
+/// A proposed answer in the supervisor's own words is on the card in full, and
+/// the click sends it.
+#[tokio::test]
+async fn a_proposed_answer_shows_its_free_text() {
+    let (q, r) = ("Which database?", "Which port?");
+    for (args, sent) in [
+        (
+            json!({"answers": {q: "Postgres"}, "other": {r: "5433"}}),
+            json!({"actionId": "answer", "answer": {q: "Postgres"}, "other": {r: "5433"}}),
+        ),
+        (
+            json!({"other": {r: "5433"}}),
+            json!({"actionId": "answer", "other": {r: "5433"}}),
+        ),
+        (
+            json!({"answers": {q: "Postgres"}}),
+            json!({"actionId": "answer", "answer": {q: "Postgres"}}),
+        ),
+    ] {
+        let w = World::new();
+        w.start("answer-questions");
+        w.act(json!({"action": "autonomy", "category": "questions", "value": "shadow"}));
+        w.tab(&[(
+            "q",
+            card(
+                "AskUserQuestion",
+                "ask-user-question",
+                json!({"questions": [
+            {"question": q, "options": [{"label": "Postgres"}, {"label": "SQLite"}]},
+            {"question": r, "options": [{"label": "5432"}]}]}),
+            ),
+        )]);
+        let mut args = args;
+        args["marvinSessionId"] = "tab".into();
+        args["toolUseId"] = "q".into();
+        args["grounds"] = grounds();
+        let asked = message(&w, "please answer the tab");
+        let reply = w.verbs_for(Some(vec![asked])).call("answer", &args).await;
+        let card = only_card(&w);
+        let mut shown = card["recommendation"].clone();
+        shown.as_object_mut().unwrap().remove("text");
+        assert_eq!(shown, sent, "{reply}");
+        click(&w, &card["id"], "answer", json!({})).await.unwrap();
+        assert_eq!(
+            w.performed()[0]["answer"]["other"],
+            args.get("other").cloned().unwrap_or(json!({}))
+        );
+    }
 }
 
 /// m7-cards: "a shadow-category send is one card in a message wake, a proposal
@@ -383,12 +434,20 @@ async fn a_merge_is_authorised_by_the_click_alone() {
     };
     let reply = w
         .supervisor
-        .merge_post(Some(&w.token), propose(15 * 24).to_string().as_bytes())
+        .merge_post(
+            Some(&w.token),
+            Hand::User,
+            propose(15 * 24).to_string().as_bytes(),
+        )
         .await;
     assert_eq!(reply.status, 400, "at most fourteen days");
     let reply = w
         .supervisor
-        .merge_post(Some(&w.token), propose(2).to_string().as_bytes())
+        .merge_post(
+            Some(&w.token),
+            Hand::User,
+            propose(2).to_string().as_bytes(),
+        )
         .await;
     assert_eq!(reply.status, 200);
     assert!(w.supervisor.active_authorisation(PROJECT).is_none());
@@ -451,7 +510,7 @@ async fn a_proposal_is_revealed_only_when_asked() {
     let reveal = |id: &Value| {
         let body = json!({"projectId": PROJECT, "ledgerId": id});
         w.supervisor
-            .reveal_post(Some(&w.token), body.to_string().as_bytes())
+            .reveal_post(Some(&w.token), Hand::User, body.to_string().as_bytes())
             .status
     };
     let seen = || {
@@ -618,7 +677,7 @@ async fn a_new_gate_needs_a_new_click_and_revoke_ends_it() {
     };
     let ask = async |body: Value| {
         w.supervisor
-            .merge_post(Some(&w.token), body.to_string().as_bytes())
+            .merge_post(Some(&w.token), Hand::User, body.to_string().as_bytes())
             .await
             .status
     };
@@ -657,5 +716,96 @@ async fn a_tab_gets_no_more_than_its_delegation() {
             .await;
         assert_eq!(open_cards(&w).len(), cards, "{level}");
         assert!(w.performed().is_empty());
+    }
+}
+
+/// What it says beside an act stands on a card and in the ledger. A secret in
+/// it is masked, also one that the limit of the card would cut in half.
+#[tokio::test]
+async fn a_secret_beside_an_act_reaches_no_card_and_no_ledger() {
+    let secret = ["sk-ant-", &"a".repeat(40)].concat();
+    let said = format!("{} {secret} is in the way", "b".repeat(480));
+    let asks = card(
+        "AskUserQuestion",
+        "ask-user-question",
+        json!({"questions": [{"question": "Which database?", "options": [{"label": "Postgres"}, {"label": "SQLite"}]}]}),
+    );
+    let push = card("Bash", "gated", json!({"command": "git push origin main"}));
+    let tab = |id: &str| json!({"marvinSessionId": "tab", "toolUseId": id, "grounds": grounds()});
+    let with = |mut args: Value, more: Value| {
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    for (verb, args) in [
+        (
+            "answer",
+            with(
+                tab("q"),
+                json!({"escalate": {"reason": "ungrounded", "recommendation": said}}),
+            ),
+        ),
+        (
+            "answer",
+            with(tab("q"), json!({"escalate": {"reason": said}})),
+        ),
+        (
+            "confirm",
+            with(tab("c"), json!({"decision": "deny", "message": said})),
+        ),
+        (
+            "propose_guard",
+            json!({"command": "make check", "reason": said}),
+        ),
+        (
+            "propose_queue",
+            json!({"entries": [entry("A", &[])], "recommendation": said}),
+        ),
+    ] {
+        let w = World::new();
+        w.start("answer-confirms");
+        w.act(json!({"action": "autonomy", "category": "nudges", "value": "shadow"}));
+        w.tab(&[("q", asks.clone()), ("c", push.clone())]);
+        w.scene.world.lock().unwrap()["base"] = base();
+        let reply = w.verbs().call(verb, &args).await;
+        let all = w.supervisor.list_inbox(PROJECT);
+        assert!(!all.is_empty(), "{verb}: {reply}");
+        let shown = format!(
+            "{all:?}{}",
+            std::fs::read_to_string(w.ledger_path()).unwrap()
+        );
+        assert!(shown.contains("bbbb"), "{verb}: {reply}\n{shown}");
+        assert!(!shown.contains("sk-ant"), "{verb}: {shown}");
+    }
+}
+
+/// The tool of a server that borrowed one of MARVIN's names is a foreign
+/// tool: the user's to allow (ADR-0117, ADR-0127 §4).
+#[tokio::test]
+async fn a_borrowed_name_is_the_users_to_allow() {
+    for tool in [
+        "mcp__marvin-memory__remember",
+        "mcp__playwright__browser_click",
+    ] {
+        for foreign in [false, true] {
+            let w = World::new();
+            w.start("answer-confirms");
+            let mut one = card(tool, "gated", json!({"hook": "x"}));
+            one["foreign"] = foreign.into();
+            w.tab(&[("c", one)]);
+            let args = json!({"marvinSessionId": "tab", "toolUseId": "c", "decision": "allow",
+                "grounds": grounds()});
+            let reply = w.verbs().call("confirm", &args).await;
+            assert_eq!(
+                w.performed().len(),
+                usize::from(!foreign),
+                "{tool}: {reply}"
+            );
+            if foreign {
+                let card = only_card(&w);
+                assert_eq!(card["escalatedBecause"]["code"], "human-only", "{tool}");
+            }
+        }
     }
 }

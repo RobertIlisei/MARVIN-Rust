@@ -16,8 +16,9 @@ use crate::git::status_path;
 use crate::git::{GitFail, Opts};
 use crate::lifecycle::count;
 use crate::paths::{canonical, join};
+use crate::seen::{Purpose, Seen};
 use crate::worktrees::git_reason;
-use crate::worktrees::{Record, list_worktrees, text};
+use crate::worktrees::{Record, SESSION_BRANCH_PREFIX, is_session, list_worktrees, text};
 
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -168,6 +169,14 @@ pub(crate) fn skip_reason(w: &Record) -> Option<String> {
     })
 }
 
+/// Why an act on a card is not done.
+pub(crate) fn unlike(changes: &[String]) -> String {
+    format!(
+        "It changed since the card was made: {}. Nothing was done.",
+        changes.join("; ")
+    )
+}
+
 pub(crate) fn last_lines(said: &str, n: usize) -> String {
     let lines: Vec<&str> = js::trim(said)
         .split('\n')
@@ -253,10 +262,12 @@ impl Trees {
         }
     }
 
-    async fn branch_changed_paths(&self, work_dir: &str, branch: &str) -> Vec<String> {
+    /// Nothing at all when git could not list them.
+    async fn branch_changed_paths(&self, work_dir: &str, branch: &str) -> Option<Vec<String>> {
         let range = format!("HEAD...{branch}");
         let args = ["diff", "--name-only", "--no-renames", "-z", &range];
-        self.git().fields(work_dir, &args).await
+        let out = self.git().raw(work_dir, &args, Opts::default()).await;
+        out.map(|o| nul_fields(&o.stdout)).ok()
     }
 
     fn bookkeeping_attributes_file(&self) -> String {
@@ -292,7 +303,9 @@ impl Trees {
         if dirty.is_empty() {
             return out;
         }
-        for path in self.branch_changed_paths(work_dir, branch).await {
+        // Left where they are when they cannot be listed: git's refusal names them.
+        let changed = self.branch_changed_paths(work_dir, branch).await;
+        for path in changed.unwrap_or_default() {
             if !dirty.contains(path.as_str()) {
                 continue;
             }
@@ -301,7 +314,11 @@ impl Trees {
                 continue;
             };
             let spec = format!("HEAD:{path}");
-            let base = match self.git().run(work_dir, &["show", &spec]).await {
+            let base = match self
+                .git()
+                .run(work_dir, &["show", "--no-ext-diff", "--no-textconv", &spec])
+                .await
+            {
                 Err(e) if e.code.is_none() => continue,
                 out => out.unwrap_or_default(),
             };
@@ -358,8 +375,73 @@ impl Trees {
             .map(|o| o.stdout)
     }
 
+    /// Why merging this branch is the user's decision and not this tab's, with
+    /// the commit it would take. Nothing for a tree the tab made, whose commits
+    /// are on no branch but its own trees' (ADR-0081).
+    pub async fn merge_is_the_users(
+        &self,
+        work_dir: &str,
+        slug: &str,
+        session: &str,
+    ) -> Option<String> {
+        let all = list_worktrees(work_dir);
+        // The tool itself says that there is none.
+        let record = all.iter().find(|w| text(w, "slug") == slug)?;
+        let branch = text(record, "branch");
+        let of_a_tab =
+            |w: &Record| is_session(w) || text(w, "branch").starts_with(SESSION_BRANCH_PREFIX);
+        let mine = |w: &Record| !session.is_empty() && !of_a_tab(w) && text(w, "madeBy") == session;
+        let git = self.git();
+        let at = format!("refs/heads/{branch}");
+        let beyond = async |args: &[&str]| {
+            let args = [&["rev-list", "--count", at.as_str(), "--not", "HEAD"], args].concat();
+            git.read(work_dir, &args).await.ok()
+        };
+        let commits = beyond(&[]).await;
+        let why = if of_a_tab(record) {
+            "It is the work of a chat tab."
+        } else if !mine(record) {
+            "This tab did not make that worktree."
+        } else {
+            let own = all.iter().filter(|w| mine(w));
+            let mut others: Vec<String> = own
+                .map(|w| format!("--exclude={}", text(w, "branch")))
+                .collect();
+            others.push("--branches".into());
+            let others: Vec<&str> = others.iter().map(String::as_str).collect();
+            let alone = beyond(&others).await;
+            if commits.is_some() && commits == alone {
+                return None;
+            }
+            if commits.is_some() && alone.is_some() {
+                "It also holds commits of another branch."
+            } else {
+                "git could not say whose commits it holds."
+            }
+        };
+        let commits = commits.map_or_else(|| "?".into(), |n| js::trim(&n).to_string());
+        let tip = git
+            .read_or(work_dir, &["rev-parse", "--short", &at], "?")
+            .await;
+        Some(format!(
+            "Merge {branch} into the current branch, locally? {why} It brings {commits} commit(s); the newest is {}.",
+            js::trim(&tip)
+        ))
+    }
+
     /// Merges one branch into the current one, or changes nothing.
     pub async fn merge_worktree(&self, work_dir: &str, slug: &str) -> MergeOutcome {
+        self.merge_as_seen(work_dir, slug, None).await
+    }
+
+    /// The same for a card: the commit it was made on is merged, into the
+    /// commit it was made on, or nothing is.
+    pub async fn merge_as_seen(
+        &self,
+        work_dir: &str,
+        slug: &str,
+        seen: Option<&Seen>,
+    ) -> MergeOutcome {
         let _held = self
             .inner
             .locks
@@ -394,7 +476,7 @@ impl Trees {
                     branch: String::new(),
                 };
             }
-            out => out.map(|o| nul_fields(o.as_bytes())).unwrap_or_default(),
+            out => out.map(|o| nul_fields(o.as_bytes())).ok(),
         };
         let Some(w) = w else {
             return MergeOutcome {
@@ -411,14 +493,36 @@ impl Trees {
             slug: slug.into(),
             branch: branch.clone(),
         };
-        if let Some(why) = self.merge_refusal(work_dir, &w, &status).await {
+        // A status that failed is not a checkout without changes.
+        let Some(status) = status else {
+            return outcome(
+                false,
+                "Nothing merged: git could not say whether this checkout has uncommitted changes. Try again.".into(),
+            );
+        };
+        let what = match seen {
+            None => branch.clone(),
+            Some(seen) => {
+                let one = [slug.to_string()];
+                let now = self.seen(work_dir, Some(&one), Purpose::Integrate).await;
+                let card = seen.of(slug);
+                match (now, card.branches.get(slug)) {
+                    (Ok(now), Some(b)) if now == card => b.tip.clone(),
+                    (Ok(now), _) => return outcome(false, unlike(&card.changes(&now))),
+                    (Err(why), _) => {
+                        return outcome(false, format!("Nothing merged: {why}. Try again."));
+                    }
+                }
+            }
+        };
+        if let Some(why) = self.merge_refusal(work_dir, &w, &what, &status).await {
             return outcome(false, why);
         }
         let onto = self
             .git()
             .or(work_dir, &["rev-parse", "--abbrev-ref", "HEAD"], "HEAD")
             .await;
-        let set_aside = self.set_aside_bookkeeping(work_dir, &branch, &status).await;
+        let set_aside = self.set_aside_bookkeeping(work_dir, &what, &status).await;
         let attributes = format!("core.attributesFile={}", self.bookkeeping_attributes_file());
         let subject = format!("Merge branch '{branch}'");
         let args = [
@@ -430,7 +534,7 @@ impl Trees {
             &subject,
             "-m",
             text(&w, "task"),
-            &branch,
+            &what,
         ];
         match self.git().run(work_dir, &args).await {
             Ok(_) => self.restore_bookkeeping(work_dir, set_aside, true).await,
@@ -476,7 +580,13 @@ impl Trees {
         )
     }
 
-    async fn merge_refusal(&self, work_dir: &str, w: &Record, status: &[String]) -> Option<String> {
+    async fn merge_refusal(
+        &self,
+        work_dir: &str,
+        w: &Record,
+        what: &str,
+        status: &[String],
+    ) -> Option<String> {
         let branch = text(w, "branch");
         let session = text(w, "sessionId");
         match text(w, "state") {
@@ -499,12 +609,12 @@ impl Trees {
         if dirty.is_empty() {
             return None;
         }
-        let blocking: Vec<String> = self
-            .branch_changed_paths(work_dir, branch)
-            .await
-            .into_iter()
-            .filter(|p| dirty.contains(p))
-            .collect();
+        let Some(changed) = self.branch_changed_paths(work_dir, what).await else {
+            return Some(format!(
+                "git could not list the files that branch changes ({branch}), so uncommitted work might be overwritten. Nothing merged — try again."
+            ));
+        };
+        let blocking: Vec<String> = changed.into_iter().filter(|p| dirty.contains(p)).collect();
         (!blocking.is_empty()).then(|| {
             format!(
                 "Uncommitted changes to {} would be overwritten by {branch} — commit or stash {} before merging.",
@@ -516,11 +626,23 @@ impl Trees {
 
     /// Every finished branch, oldest first, up to the first that will not go.
     pub async fn merge_all(&self, work_dir: &str) -> Result<MergeAllOutcome, String> {
+        self.merge_all_as_seen(work_dir, None).await
+    }
+
+    /// The same for a card: only the branches on it, each at its commit.
+    pub async fn merge_all_as_seen(
+        &self,
+        work_dir: &str,
+        seen: Option<&Seen>,
+    ) -> Result<MergeAllOutcome, String> {
         let all = self.reconcile(work_dir, js::now_ms()).await?;
         let mut skipped = Vec::new();
         let mut candidates = Vec::new();
+        let on_card = |w: &Record| seen.is_none_or(|s| s.branches.contains_key(text(w, "slug")));
         for w in &all {
-            let Some(reason) = skip_reason(w) else {
+            let Some(reason) = skip_reason(w).or_else(|| {
+                (!on_card(w)).then(|| "was not ready when the card was made".to_string())
+            }) else {
                 candidates.push(w);
                 continue;
             };
@@ -564,6 +686,7 @@ impl Trees {
         }
         let mut merged: Vec<Folded> = Vec::new();
         let mut stopped = None;
+        let mut seen = seen.cloned();
         for w in candidates {
             self.note_integration_progress(
                 work_dir,
@@ -573,7 +696,13 @@ impl Trees {
                     ("done", merged.len().into()),
                 ],
             );
-            let out = self.merge_worktree(work_dir, text(w, "slug")).await;
+            let slug = text(w, "slug");
+            let out = self.merge_as_seen(work_dir, slug, seen.as_ref()).await;
+            // The next one goes onto the merge just made.
+            if let (true, Some(seen)) = (out.ok, seen.as_mut()) {
+                let head = self.git().or(work_dir, &["rev-parse", "HEAD"], "").await;
+                seen.head = head;
+            }
             let branch = if out.branch.is_empty() {
                 text(w, "branch").to_string()
             } else {

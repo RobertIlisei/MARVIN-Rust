@@ -13,7 +13,7 @@ import SwiftUI
 
 @MainActor enum SurfaceSupervisorFixtures {
     static let ids = SurfaceRoutesMore.openIds
-    private static func iso(_ minutesAgo: Double) -> String { SurfaceRoutesMore.iso(minutesAgo) }
+    static func iso(_ minutesAgo: Double) -> String { SurfaceRoutesMore.iso(minutesAgo) }
 
     // MARK: - Status
 
@@ -22,14 +22,15 @@ import SwiftUI
                        wake: SupervisorStatus.Wake? = nil, queued: Int = 0,
                        lastWake: SupervisorStatus.LastWake? = nil, open: Int = 0,
                        spent: Double = 3.2, cap: Double = 10, level: String = "ok",
-                       model: SupervisorStatus.Model = .init(resolved: "claude-sonnet-5-5", label: "Sonnet 5.5", effort: .init(options: ["low", "medium", "high"]))) -> SupervisorStatus {
+                       model: SupervisorStatus.Model = .init(resolved: "claude-sonnet-5-5", label: "Sonnet 5.5", effort: .init(options: ["low", "medium", "high"])),
+                       stop: SupervisorStop? = nil) -> SupervisorStatus {
         let cats = ["questions", "nudges", "posture", "confirms"]
         var auto = Dictionary(uniqueKeysWithValues: cats.map { ($0, "shadow") })
         for (k, v) in autonomy { auto[k] = v }
         return SupervisorStatus(
             projectId: "prj_atlas", revision: 12, mode: mode, autonomy: auto, run: run, pause: pause,
             currentWake: wake, queuedEvents: queued,
-            lastWake: lastWake ?? .init(wakeId: "w-41", at: iso(2), outcome: "ok"),
+            lastWake: lastWake ?? .init(wakeId: "w-41", at: iso(2), outcome: "ok", triggers: ["turn-ended"]),
             health: health, watchedTabs: 4, openEscalations: open,
             budget: .init(capUsd: cap, spentUsd: spent, spentOwnUsd: spent * 0.4, spentTabsUsd: spent * 0.6,
                           resetsAt: midnight, level: level),
@@ -42,7 +43,7 @@ import SwiftUI
                 "confirms": .init(proposals: 0, agreed: 0),
             ],
             suggestedBar: .init(minProposals: 20, minAgreement: 0.9),
-            confirmsEligible: true)
+            confirmsEligible: true, stop: stop, newTabs: .init(level: "observe"))
     }
 
     private static var midnight: String {
@@ -88,7 +89,8 @@ import SwiftUI
                                                         .init(label: "SQLite", description: "Matches production behaviour"),
                                                         .init(label: "Redis", description: "Needs a running server")])]),
             linkedConfirm: .init(sessionId: ids[3], turnId: "t-d1", toolUseId: "use-q1", raisingRule: "ask-user-question"),
-            recommendation: .init(actionId: "answer", text: "The test only needs isolation; the plan does not name a store."),
+            recommendation: .init(actionId: "answer", text: "The test only needs isolation; the plan does not name a store.",
+                                  answer: .object(["Which store should the test cache use?": .string("In-memory")])),
             grounds: [ground("memory", "memory:test-isolation", "Tests must not share state", strong: false)],
             actions: [.init(id: "answer", label: "Answer: In-memory", role: "consent", recommended: true),
                       .init(id: "answer-edit", label: "Answer…", role: "edit")],
@@ -100,9 +102,10 @@ import SwiftUI
             id: "inbox-merge", createdAt: iso(6), sessionId: ids[0], tabTitle: "Add retry with backoff to the HTTP client",
             kind: "integration",
             escalatedBecause: .init(code: "human-only", label: "Only you can merge into main"),
-            rawAct: .init(toolName: "worktrees.merge", input: .object(["slug": .string("retry-backoff"), "into": .string("main")]),
+            rawAct: .init(toolName: "worktrees.merge", input: .object(["slugs": .array([.string("retry-backoff")])]),
                           digest: "sha256:9a01bb72", summary: "Merge marvin/tab/retry-backoff into main", outward: false),
-            preview: .init(verdict: "clean", added: 120, removed: 8),
+            preview: .init(verdict: "clean", added: 120, removed: 8,
+                           mergeNote: "This project merges CHANGELOG.md with its own program. MARVIN does not run it to look ahead, so the real merge may go differently."),
             recommendation: .init(actionId: "perform", text: "All eight plan steps are done and the suite passed on the last turn."),
             grounds: [ground("plan-step", "plan:[8]", "Merge once the suite passes", strong: true),
                       ground("dod", "dod", "Retries are covered by tests", strong: true)],
@@ -117,7 +120,7 @@ import SwiftUI
             actions: [.init(id: "open", label: "Open tab", role: "consent", recommended: true),
                       .init(id: "edit", label: "Edit…", role: "edit"),
                       .init(id: "dismiss", label: "Dismiss", role: "dismiss")],
-            newTab: .init(firstMessage: "Add a changelog entry for the retry work. Keep it to one paragraph and link the plan; do not touch the release branch.",
+            newTab: .init(firstMessage: "Add a changelog entry for the retry work. Keep it to one paragraph and link the plan; do not touch the release branch.", title: "Changelog for the retry work",
                           tree: .init(baseRef: "main", baseSha: "85a0492e1c", mode: "worktree"),
                           posture: .init(model: "claude-sonnet-5-5", modelLabel: "Sonnet 5.5", effort: "medium", strategy: "gated", mode: "plan"),
                           wider: [], requestedBy: .init(kind: "user-message", ref: "m-7", at: iso(4))))
@@ -136,7 +139,7 @@ import SwiftUI
             actions: [.init(id: "open", label: "Open tab", role: "consent", recommended: true),
                       .init(id: "edit", label: "Edit…", role: "edit"),
                       .init(id: "dismiss", label: "Dismiss", role: "dismiss")],
-            newTab: .init(firstMessage: brief,
+            newTab: .init(firstMessage: brief, title: "Retry backoff",
                           tree: .init(baseRef: "main", baseSha: "85a0492e1c", mode: "worktree"),
                           posture: .init(model: "claude-opus-5-5", modelLabel: "Opus 5.5", effort: "high", strategy: "full", mode: "agent"),
                           wider: [], requestedBy: .init(kind: "user-message", ref: "m-7", at: iso(4)),
@@ -207,7 +210,16 @@ import SwiftUI
                   decision: "refuse", mode: "autonomous", reason: .init(code: "widening", text: "widening is the user's act: mode plan → agent")),
             .init(seq: 37, at: iso(22), actor: "user", sessionId: ids[3], tabTitle: "Fix the flaky cache test", verb: "delegate",
                   reason: .init(code: "user", text: "delegation set to answer questions")),
-            .init(seq: 36, at: iso(60), actor: "runtime", verb: "rotation", reason: .init(code: "rotation", text: "session rotated")),
+            .init(seq: 36, at: iso(31), actor: "external", sessionId: ids[0], tabTitle: "Add retry with backoff", verb: "confirm",
+                  decision: "act", reason: .init(code: "mandate", text: "git status --short only reads"), kind: "control", mandateId: "m-4", category: "confirms"),
+            .init(seq: 35, at: iso(38), actor: "supervisor", sessionId: "s-gone", tabTitle: "Import the old fixtures", verb: "close_session",
+                  decision: "act", mode: "autonomous", reason: .init(code: "mandate", text: "its branch is merged and nothing is left in the folder"),
+                  kind: "verb", mandateId: "m-3", category: "close"),
+            .init(seq: 34, at: iso(39), wakeId: "w-37", actor: "runtime", verb: "start", reason: .init(code: "unspecified", text: ""),
+                  kind: "wake", triggers: ["turn-ended", "job-ended"]),
+            .init(seq: 33, at: iso(44), actor: "runtime", verb: "merge.waiting",
+                  reason: .init(code: "machine", text: "the Mac is at its limit: 38 % of the memory is free, the limit is 45 %"), kind: "control"),
+            .init(seq: 32, at: iso(60), actor: "runtime", verb: "rotation", reason: .init(code: "rotation", text: "session rotated")),
         ]
     }
 
@@ -233,7 +245,7 @@ import SwiftUI
         [
             ("sup-off", "Supervisor §7 Off — the one line under History", { model(status(mode: "off")) }),
             ("sup-shadow-idle", "Supervisor §7 Enabled · shadow · idle, empty inbox, with a blind 'would answer' line (§6.4)", { model(status()) }),
-            ("sup-waking", "Supervisor §7 Waking — Kill chip shows", { model(status(run: "waking", wake: .init(wakeId: "w-42", startedAt: iso(0.2), itemCount: 3))) }),
+            ("sup-waking", "Supervisor §7 Waking — the spinner, and the stop sign as on every line", { model(status(run: "waking", wake: .init(wakeId: "w-42", startedAt: iso(0.2), itemCount: 3))) }),
             ("sup-autonomous", "Supervisor §7 Autonomous · 2 of 4", { model(status(mode: "autonomous", autonomy: ["questions": "autonomous", "nudges": "autonomous"])) }),
             ("sup-paused-user", "Supervisor §7 Paused by user", { model(status(run: "paused", pause: .init(reason: "user", at: iso(4)), queued: 3), items: [mergeItem]) }),
             ("sup-killed", "Supervisor §7 Killed — paused, wake aborted", { model(status(run: "paused", pause: .init(reason: "kill", at: iso(1), detail: "aborted a wake with 2 items"))) }),
@@ -273,7 +285,7 @@ import SwiftUI
                 model(status(open: 1), items: [pushItem])
             }),
             ("sup-outward-expanded", "Supervisor §6.2 outward act, expanded — full act, then Allow push", {
-                model(status(open: 1), items: [pushItem]) { $0.expandedCards = ["inbox-push"]; $0.groundsShown = ["inbox-push"] }
+                model(status(open: 1), items: [pushItem]) { $0.expandedCards = [pushItem.shownKey]; $0.groundsShown = ["inbox-push"] }
             }),
             ("sup-question-merge", "Supervisor §6.2 question escalation and a one-click local merge", {
                 model(status(open: 2), items: [questionItem, mergeItem])
@@ -289,7 +301,7 @@ import SwiftUI
     /// A workspace model: open, with a conversation that raised an outward
     /// card and settled a new-tab proposal, and one open follow.
     static func workspaceModel(_ st: SupervisorStatus?, items given: [SupervisorInboxItem]? = nil,
-                               conversation: Bool = true, segment: SupervisorInspectorSegment = .tabs,
+                               conversation: Bool = true, segment: SupervisorInspectorSegment = .work,
                                feed: Bool = true, token: String? = nil,
                                configure: (SupervisorModel) -> Void = { _ in }) -> SupervisorModel {
         model(st, items: given ?? [pushItem, newTabItem], feed: feed, token: token) { m in
@@ -323,23 +335,23 @@ import SwiftUI
 
     @MainActor
     static var workspaceStates: [(id: String, title: String, brain: Bool, model: () -> SupervisorModel)] {
-        let waking = SupervisorStatus.Wake(wakeId: "w-50", startedAt: iso(0.2), itemCount: 3)
+        let waking = SupervisorStatus.Wake(wakeId: "w-50", startedAt: iso(0.2), itemCount: 3, triggers: ["question", "job-ended"])
         return [
             ("sup-ws-off", "Workspace §13.9 — off: the set-up form in the centre, the tab's Brain and chat kept on the right", true, {
                 workspaceModel(status(mode: "off"), items: [], conversation: false)
             }),
-            ("sup-ws-empty", "Workspace §13.4 — enabled, nothing said yet: the empty conversation; Tabs", true, {
+            ("sup-ws-empty", "Workspace §13.4 — enabled, nothing said yet: the empty conversation; Work", true, {
                 workspaceModel(status(), items: [], conversation: false)
             }),
-            ("sup-ws-shadow", "Workspace §13.10 — shadow, 2 for you: an outward card and a settled card; Tabs with a follow", true, {
+            ("sup-ws-shadow", "Workspace §13.10 — shadow, 2 for you: an outward card and a settled card; Work with a follow", true, {
                 workspaceModel(status(open: 2))
             }),
-            ("sup-ws-waking", "Workspace §13.10 — waking: Kill in the header and the pane line; the orb thinks", true, {
+            ("sup-ws-waking", "Workspace §13.10 — waking: Stop Everything in the header and the pane line; the orb thinks", true, {
                 workspaceModel(status(run: "waking", wake: waking, open: 2)) { $0.chatPending = nil }
             }),
-            ("sup-ws-autonomous", "Workspace §13.10 — autonomous · 2 of 4; Settings with two categories on", true, {
+            ("sup-ws-autonomous", "Workspace §13.10 — autonomous · 2 of 4; Rights with two switches on", true, {
                 workspaceModel(status(mode: "autonomous", autonomy: ["questions": "autonomous", "nudges": "autonomous"], open: 2),
-                               segment: .settings)
+                               segment: .rights) { SupervisorPageFixtures.fill($0) }
             }),
             ("sup-ws-model-picker", "Workspace — Settings, Model list open on the default: Default selected, live models by tier", true, {
                 workspaceModel(status(open: 2), segment: .settings) { m in
@@ -372,8 +384,8 @@ import SwiftUI
                     m.effortCursor = "max"
                 }
             }),
-            ("sup-ws-paused", "Workspace §13.10 — paused by you: Resume primary; the orb still; Log", true, {
-                workspaceModel(status(run: "paused", pause: .init(reason: "user", at: iso(4)), queued: 3, open: 2), segment: .log)
+            ("sup-ws-paused", "Workspace §13.10 — paused by you: Resume primary; the orb still; the Log page", true, {
+                workspaceModel(status(run: "paused", pause: .init(reason: "user", at: iso(4)), queued: 3, open: 2), segment: .today) { $0.openPage = .log }
             }),
             ("sup-ws-killed", "Workspace §13.10 — killed: paused, wake aborted", true, {
                 workspaceModel(status(run: "paused", pause: .init(reason: "kill", at: iso(1), detail: "aborted a wake with 2 items"), open: 2))
@@ -489,6 +501,12 @@ import SwiftUI
         }
     }
 
+    static func foreignChatModel() -> SupervisorModel {
+        model(status()) { m in
+            m.chat = earlier + [SupervisorChatMessage(id: "m-9", at: iso(2), from: "user", text: "Merge the retry tab now.", author: "external")]
+        }
+    }
+
     /// An earlier exchange, answered — the conversation a later state continues.
     private static var earlier: [SupervisorChatMessage] {
         [SupervisorChatMessage(id: "m-8", at: iso(40), from: "user", text: "How far along is the retry tab?"),
@@ -535,11 +553,11 @@ import SwiftUI
             }),
             ("sup-chat-card-outward-expanded", "Supervisor tab §12.2 — the outward card expanded: full act, then Allow push", {
                 chatModel(ask: "Push the release branch.", reply: "Pushing leaves this Mac, so it's your click — review the act first:", item: pushItem) {
-                    $0.expandedCards = ["inbox-push"]
+                    $0.expandedCards = [pushItem.shownKey]
                 }
             }),
             ("sup-chat-card-observe-send", "Supervisor tab [7.2] — an observe send card: names the level, says the message is the supervisor's", {
-                chatModel(ask: "Tell the retry tab to run the tests before it commits.", reply: "That tab is at observe, so I can only recommend. Here is the message as a card:", item: sendItem)
+                chatModel(ask: "Tell the retry tab to run the tests before it commits.", reply: "I only watch that tab, so I can only recommend. Here is the message as a card:", item: sendItem)
             }),
             ("sup-chat-card-settled", "Supervisor tab §12.2 — a settled card: Done — the server's summary", {
                 chatModel(ask: "Merge the retry tab into main when you can.", reply: "Merging is yours to click. Here it is, with the merge preview:",

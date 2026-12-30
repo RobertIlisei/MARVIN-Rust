@@ -12,8 +12,8 @@ use crate::auth::Secret;
 use crate::project_write::WriteError;
 use crate::skill_installer::{self, Thrown};
 use crate::{
-    Ctx, auth, honeycomb, models, plugin_installer, plugin_loader, registry, roles, show, skills,
-    slash,
+    Ctx, auth, honeycomb, library, models, plugin_installer, plugin_loader, registry, roles, show,
+    skills, slash,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,8 +228,8 @@ pub fn honeycomb_test(ctx: &Ctx, sandbox: &marvin_files::ctx::Ctx, body: &Value)
     };
     use marvin_files::fs_sandbox;
     match fs_sandbox::check_fs_path(sandbox, cwd, cwd, true, true) {
-        Err(_) => Reply::Thrown,
-        Ok(Err(refusal)) => failed(400, refusal.error.code()),
+        Err(why) => failed(500, why.0),
+        Ok(Err(refusal)) => outside(refusal.error, cwd),
         Ok(Ok(found)) => match honeycomb::test(ctx, Path::new(&found.absolute_path), body) {
             Some((status, value)) => Reply::Json(status, value),
             None => Reply::Thrown,
@@ -251,11 +251,16 @@ fn honeycomb_view(ctx: &Ctx, work_dir: Option<&Path>) -> Value {
     view
 }
 
+fn outside(error: marvin_files::fs_sandbox::SandboxError, cwd: &str) -> Reply {
+    let reason = marvin_files::fs_sandbox::describe(error, cwd);
+    Reply::Json(400, json!({ "error": error.code(), "reason": reason }))
+}
+
 /// `validateFsPath` of a folder that is its own root.
 fn own_folder(sandbox: &marvin_files::ctx::Ctx, cwd: &str) -> Result<String, Reply> {
     match marvin_files::fs_sandbox::check_fs_path(sandbox, cwd, cwd, true, true) {
-        Err(_) => Err(Reply::Thrown),
-        Ok(Err(refusal)) => Err(failed(400, refusal.error.code())),
+        Err(why) => Err(failed(500, why.0)),
+        Ok(Err(refusal)) => Err(outside(refusal.error, cwd)),
         Ok(Ok(found)) => Ok(found.absolute_path),
     }
 }
@@ -434,7 +439,7 @@ pub fn unpark(ctx: &Ctx, raw: Option<&str>) -> Reply {
 fn saved(result: Result<(), WriteError>) -> Result<(), Reply> {
     result.map_err(|e| match e {
         WriteError::Refused(message) => failed(400, message),
-        WriteError::Failed(_) => Reply::Thrown,
+        WriteError::Failed(message) => failed(500, message),
     })
 }
 
@@ -518,10 +523,13 @@ pub fn add_skill(ctx: &Ctx, body: &Value) -> Reply {
         plugin: trimmed(body, "plugin"),
     };
     thrown(skill_installer::add(ctx, &input), |result| {
+        let error = result["error"].as_str().unwrap_or("add failed");
         if result["ok"] == true {
             ok(result)
+        } else if let Some(code) = result["code"].as_str() {
+            Reply::Json(409, json!({ "error": error, "code": code }))
         } else {
-            failed(400, result["error"].as_str().unwrap_or("add failed"))
+            failed(400, error)
         }
     })
 }
@@ -538,46 +546,6 @@ pub fn enable_skills(ctx: &Ctx, body: &Value) -> Reply {
     or_reply!(saved(skills::set_enabled(&dir, &enabled, &js::now_iso())));
     let (active, explicit, _) = or_thrown!(skills::compute_active(ctx, &dir));
     ok(json!({ "ok": true, "active": active, "explicit": explicit }))
-}
-
-pub fn update_skills(ctx: &Ctx, body: &Value) -> Reply {
-    if body.is_null() {
-        return Reply::Thrown;
-    }
-    let (project, dir) = or_reply!(project_scope(ctx, body));
-    let check_only = get(body, "checkOnly") == Some(&Value::Bool(true));
-    let url = trimmed(body, "url");
-    if get(body, "all") == Some(&Value::Bool(true)) {
-        if url.is_some() {
-            return failed(
-                400,
-                "`url` cannot be combined with `all` — rebind one skill at a time.",
-            );
-        }
-        let result = skill_installer::update_all(ctx, project, dir.as_deref(), check_only);
-        return thrown(result, |result| {
-            if result["ok"] == true {
-                ok(result)
-            } else {
-                failed(400, result["error"].as_str().unwrap_or("update failed"))
-            }
-        });
-    }
-    let Some(name) = trimmed(body, "name") else {
-        return failed(400, "`name` (or `all: true`) is required");
-    };
-    let input = skill_installer::Update {
-        name,
-        project,
-        work_dir: dir.as_deref(),
-        url,
-        check_only,
-    };
-    thrown(skill_installer::update(ctx, &input), outcome)
-}
-
-fn outcome(row: Value) -> Reply {
-    ok(json!({ "ok": row["status"] != "error", "results": [row] }))
 }
 
 // ── /api/plugins… ──
@@ -643,25 +611,144 @@ pub fn install_plugin(ctx: &Ctx, body: &Value) -> Reply {
     )
 }
 
-pub fn update_plugins(ctx: &Ctx, body: &Value) -> Reply {
-    if body.is_null() {
-        return Reply::Thrown;
+// ── /api/library… (ADR-0154) ──
+
+pub const LIBRARY_MAX_BYTES: f64 = 65536.0;
+
+/// The project of a request that may have none: only its own skills need one.
+fn own_dir(ctx: &Ctx, raw: Option<&Value>) -> Result<Option<PathBuf>, Reply> {
+    match raw.and_then(Value::as_str).map(js::trim) {
+        None | Some("") => Ok(None),
+        Some(dir) => work_dir(ctx, Some(&dir.into())).map(Some),
     }
-    let check_only = get(body, "checkOnly") == Some(&Value::Bool(true));
-    let url = trimmed(body, "url");
-    if get(body, "all") == Some(&Value::Bool(true)) {
-        if url.is_some() {
-            return failed(
-                400,
-                "`url` cannot be combined with `all` — rebind one plugin at a time.",
+}
+
+fn no(no: library::No) -> Reply {
+    Reply::Json(no.status, json!({ "error": no.message, "code": no.code }))
+}
+
+/// What was done, and the state after it.
+fn after(ctx: &Ctx, dir: Option<&Path>, done: Result<Value, library::No>) -> Reply {
+    match done {
+        Ok(mut answer) => {
+            answer["state"] = library::status(ctx, dir);
+            ok(answer)
+        }
+        Err(e) => no(e),
+    }
+}
+
+pub fn get_library(ctx: &Ctx, raw: Option<&str>) -> Reply {
+    let dir = or_reply!(own_dir(ctx, raw.map(Value::from).as_ref()));
+    ok(library::status(ctx, dir.as_deref()))
+}
+
+/// `{ ids?, workDir? }`
+pub fn check_library(ctx: &Ctx, body: &Value) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let ids = strings(body, "ids");
+    let done = library::check(ctx, dir.as_deref(), ids.as_deref());
+    after(ctx, dir.as_deref(), done.map(|()| json!({ "ok": true })))
+}
+
+/// `{ id, workDir? }`
+pub fn preview_library(ctx: &Ctx, body: &Value) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let Some(id) = trimmed(body, "id") else {
+        return failed(400, "`id` is required");
+    };
+    library::preview(ctx, dir.as_deref(), id).map_or_else(no, ok)
+}
+
+/// `{ id, tree, base, replace?, workDir? }` or `{ all: [{ id, tree }], workDir? }`
+pub fn apply_library(ctx: &Ctx, body: &Value) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let dir = dir.as_deref();
+    if let Some(all) = get(body, "all").and_then(Value::as_array) {
+        let shown: Vec<(&str, &str)> = all
+            .iter()
+            .filter_map(|one| Some((text(one, "id")?, text(one, "tree")?)))
+            .collect();
+        let results = library::apply_all(ctx, dir, &shown);
+        return after(ctx, dir, Ok(json!({ "ok": true, "results": results })));
+    }
+    let (Some(id), Some(tree), Some(base)) =
+        (text(body, "id"), text(body, "tree"), text(body, "base"))
+    else {
+        return failed(
+            400,
+            "`id`, `tree` and `base` of the version that was shown are required",
+        );
+    };
+    let yes = library::Yes {
+        id,
+        tree,
+        base,
+        replace: get(body, "replace") == Some(&Value::Bool(true)),
+    };
+    let done = library::apply(ctx, dir, &yes);
+    after(ctx, dir, done.map(|()| json!({ "ok": true })))
+}
+
+/// `{ id, kept, replace?, workDir? }`
+pub fn library_back(ctx: &Ctx, body: &Value) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let (Some(id), Some(kept)) = (text(body, "id"), text(body, "kept")) else {
+        return failed(400, "`id` and `kept` are required");
+    };
+    let replace = get(body, "replace") == Some(&Value::Bool(true));
+    let done = library::back(ctx, dir.as_deref(), id, kept, replace);
+    after(ctx, dir.as_deref(), done.map(|()| json!({ "ok": true })))
+}
+
+/// `{ confirm: [ids] | true }`, `{ id, url }` or `{ compare: url }`
+pub fn library_source(ctx: &Ctx, body: &Value) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let at = dir.as_deref();
+    let done = if let Some(url) = trimmed(body, "compare") {
+        library::compare(ctx, at, url).map(|n| json!({ "ok": true, "found": n }))
+    } else if let (Some(id), Some(url)) = (trimmed(body, "id"), trimmed(body, "url")) {
+        library::set_source(ctx, at, id, url).map(|()| json!({ "ok": true }))
+    } else {
+        let ids = match get(body, "confirm") {
+            Some(Value::Bool(true)) => None,
+            Some(Value::Array(_)) => strings(body, "confirm"),
+            _ => return failed(400, "`confirm`, `compare` or `id` with `url` is required"),
+        };
+        library::confirm(ctx, at, ids.as_deref()).map(|n| json!({ "ok": true, "recorded": n }))
+    };
+    after(ctx, at, done)
+}
+
+/// `{ look }` or `{ id, auto?, hold?, skip?, workDir? }`. `owned` is whether
+/// the request is shown to be the user's: without that nothing may be let to
+/// update by itself.
+pub fn library_prefs(ctx: &Ctx, body: &Value, owned: bool) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let flag = |key: &str| get(body, key).and_then(Value::as_bool);
+    let done = if let Some(look) = flag("look") {
+        library::set_look(ctx, look)
+    } else {
+        let Some(id) = trimmed(body, "id") else {
+            return failed(400, "`id` or `look` is required");
+        };
+        let prefs = library::Prefs {
+            auto: flag("auto"),
+            hold: flag("hold"),
+            skip: text(body, "skip"),
+        };
+        if prefs.auto == Some(true) && !owned {
+            return Reply::Json(
+                403,
+                json!({
+                    "error": "Only the MARVIN app can let something update by itself.",
+                    "code": "user-only",
+                }),
             );
         }
-        return thrown(plugin_installer::update_all(ctx, check_only), ok);
-    }
-    let Some(key) = trimmed(body, "key") else {
-        return failed(400, "`key` (or `all: true`) is required");
+        library::set_prefs(ctx, dir.as_deref(), id, &prefs)
     };
-    thrown(plugin_installer::update(ctx, key, url, check_only), outcome)
+    after(ctx, dir.as_deref(), done.map(|()| json!({ "ok": true })))
 }
 
 // ── /api/commands ──

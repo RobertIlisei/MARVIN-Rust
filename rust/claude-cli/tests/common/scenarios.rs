@@ -41,6 +41,7 @@ fn one(matcher: Option<&str>, timeout: Option<u64>, callback: HookCallback) -> V
         matcher: matcher.map(str::to_owned),
         hooks: vec![callback],
         timeout,
+        block_on_failure: false,
     }]
 }
 

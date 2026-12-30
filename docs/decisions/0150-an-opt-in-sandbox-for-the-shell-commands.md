@@ -1,106 +1,44 @@
-# ADR-0150 — An opt-in OS sandbox for the shell commands
+# ADR-0150 — An opt-in sandbox for the shell commands
 
-- Status: accepted
-- Date: 2026-12-27
+**Status:** Accepted · **Date:** 2026-12-27
 
 ## Context
 
-The permission gate judges a command by its text. A command that passes can
-still write anywhere the user can, and read anything the user can. The Agent SDK
-has a `sandbox` option (Seatbelt on macOS) that confines Bash at the OS level.
+The permission gate reads what a command says. It cannot know what `npm test` or a build script does after it has started, and in `auto` and `full` nobody is asked. macOS can limit a process and everything it starts. The `claude` program can put its shell commands under such a limit, with settings the host gives it.
 
-Measured on SDK 0.3.354 before building, because the defaults are not what one
-would guess:
-
-- Writes are limited to the working folder, a private temp folder and, in a
-  linked worktree, the main `.git`. `/tmp` and package caches are not writable.
-- Reads are open except common credential folders (`~/.ssh`, `~/.aws`, …).
-- Binding a port is refused unless `allowLocalBinding` is set.
-- `dangerouslyDisableSandbox` reaches `canUseTool`, where MARVIN's `auto`
-  strategy would have allowed it.
-- `curl https://…` fails: macOS certificate checks need
-  `com.apple.TrustEvaluationAgent`.
-- A sandbox that cannot start fails the command; it does not run unconfined.
+A sandbox also stops things people need: Docker, git over SSH, some package managers. Switched on for everyone, it would be switched off by most.
 
 ## Decision
 
-**A setting, off by default, that runs the model's shell commands inside an OS
-sandbox.** Off, a turn's options are what they were before.
-
-- **App-wide, stored in `<data dir>/sandbox.json`** (`enabled`, `allowWrite`),
-  written by Settings and read by the sidecar at the start of every turn and
-  job. App-wide because it is a statement about this machine, and the one
-  project-side alternative is a file in the repository, which whoever wrote the
-  repository controls. No HTTP route writes it: a sandboxed command can reach
-  localhost but not the data directory. A damaged file means **on**.
-- **The gate keeps deciding.** `autoAllowBashIfSandboxed: false`.
-- **No escape hatch.** `allowUnsandboxedCommands: false`. A confirm card was the
-  alternative, but an allow rule in the user's Claude settings would skip
-  `canUseTool`, so a card could not be promised in every posture.
-- **Fail closed.** `failIfUnavailable: true`.
-- **Writes:** the tab's checkout, the git directory, `/private/tmp`, `$TMPDIR`,
-  the cache folders of npm, pnpm, cargo, SwiftPM, Gradle and Maven, the
-  dependency folders MARVIN linked into the worktree, and the user's own list.
-  Not a tool's whole home: `~/.cargo/bin`, `~/.gradle/init.d` and `~/.npm/_npx`
-  hold code that later runs unconfined. The linked folders come from
-  `.marvin/worktree.json`, so only known dependency names that resolve inside
-  the project are opened.
-- **Reads denied:** the credential preset, MARVIN's data directory (except its
-  skill scripts and the session's own long outputs) and `~/Library/Keychains`.
-- **Network open.** Any host, through the SDK's proxy, and ports on localhost.
-  The point is what a command can change on this machine; a host list would
-  break installs on day one.
-- **Edit / Write** are not sandboxed. While it is on, deny rules keep them off
-  the data directory and `~/.claude/settings*.json`, either of which could
-  switch the sandbox off.
-- **Background jobs** (`run_background_job`) spawn outside the SDK, so they run
-  under `sandbox-exec` with MARVIN's own profile: the same folders and denied
-  reads; no Apple Events, app launching, launchd jobs or preference writes; no
-  Docker or SSH-agent socket. It allows everything else, so it is weaker than
-  the SDK's deny-by-default profile.
+1. **Off by default.** The switch is "Sandbox shell commands" in Settings ▸ Permissions, with a field for extra writable folders. It applies to every project and changes nothing in the permission strategy.
+2. **The setting is `sandbox.json` in MARVIN's data directory**, with `enabled` and `allowWrite`. It is read at the start of each turn and of each background job. No file means off. A file that cannot be read, or an `enabled` that is anything but `false`, means on. Extra folders must be absolute or start with `~/`. Nothing in a project can change it, and the engine has no route that writes it.
+3. **No way around it.** If the sandbox cannot start, the command does not run. The model cannot ask for a command outside the sandbox. A sandboxed command is not allowed because it is sandboxed: the gate decides as before.
+4. **It covers** the shell commands of a turn, subagents included, and the commands of background jobs.
+5. **Writing** is possible in the tab's checkout and its git data, `/private/tmp` and the temporary folder, the package caches listed in the guide, the user's extra folders, and in a worktree tab the linked dependency folders (`node_modules`, `.venv`, `venv`, `.pnpm-store`, `vendor`, `.yarn/cache`, `.gradle`), if they really lie inside the project and not under `.git` or `.marvin`.
+6. **Never written:** MARVIN's data directory, other tabs' worktrees from a tab in the shared checkout, the `.git` file that links a worktree to its repository, and the user's Claude settings. For jobs also git's hooks and config, and the project's `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json`.
+7. **Never read:** the data directory, except MARVIN's own skills and the tool output of this session; `~/Library/Keychains`; and the usual credential places, such as `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud` and `~/.gnupg`.
+8. **The network stays open**, to any host and to local ports. MARVIN does not filter by host.
+9. **Jobs have a profile of MARVIN's own.** They run under `/usr/bin/sandbox-exec`, because no `claude` program is there to do it. The profile allows by default, refuses writes outside rule 5 and reads of rule 7, and blocks Apple events, opening apps, registering launch jobs, changing preferences, and the sockets of Docker and of launch agents. It is weaker than the sandbox of a turn, which refuses by default.
+10. The full list, with what stops working, is the guide [Command sandbox](../security/command-sandbox.md). The app says the short form next to the switch.
 
 ## Consequences
 
-- Positive: a mistaken or injected command cannot change files outside the tab's
-  work, or read the usual secrets from disk.
-- Negative: this is damage limitation, not a security boundary.
-  - A command can reach every localhost service, **MARVIN's own API included**,
-    and ask it to do what the sandbox refuses. The text rule of ADR-0127 §5 is
-    all that stands there, and a script hides its text.
-  - Keychain items are served by a system daemon and stay readable.
-  - Writable caches are shared with unsandboxed builds.
-  - MCP servers, hooks in the user's Claude settings, and `excludedCommands` or
-    `allow` entries there are outside it or widen it. They are the user's files.
-- What stops working while it is on: git over SSH; Docker and Testcontainers;
-  Chromium started from a command (`marvin:browser` recordings, `playwright
-  test`; the Playwright MCP still works); `git config`, `git remote add`, `git
-  init` or `clone` inside the checkout; SwiftPM without `--disable-sandbox`;
-  drivers that ignore the proxy. Node prints an `EnvHttpProxyAgent is
-  experimental` warning. An implementer subagent (ADR-0081) cannot write its own
-  worktree from a command.
-- Follow-ups: a launch secret on MARVIN's API would close the localhost route.
+- A script that goes wrong can still damage the checkout, but not the home folder, other projects or MARVIN's data.
+- **Not covered:** the `Read`, `Edit` and `Write` tools, MCP servers, the Terminal pane, passwords that the Keychain service hands out, and services on this machine that listen on a port, MARVIN's own API included. The user's key ([ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md)) keeps the answers that only the user may give out of a command's reach; other routes stay reachable.
+- It does not stop data from leaving: a command can read the project and has the network.
+- Package caches are shared with everything else on the machine. A command can change what another project installs later.
+- The user's own Claude settings can widen the sandbox of a turn.
+- **What stops working in a command:** git over SSH, Docker, starting Chromium, `git config`, `git init` and `git clone` inside the checkout, `swift build` without `--disable-sandbox`, and programs that ignore the proxy settings. An implementer subagent cannot write in its worktree from a command.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] With no `sandbox.json`, a turn has no `sandbox` option and a job spawns as before.
-- [x] With it on, a real turn in a linked worktree writes inside, is refused outside, and commits.
-- [x] The same turn cannot read a secret in a denied folder, and can bind a localhost port.
-- [x] `dangerouslyDisableSandbox` does not run a command unconfined.
-- [x] A background job cannot write outside.
-- [x] Files in the project cannot turn it off or widen it.
-- [ ] Settings shows the toggle with what it does and does not cover.
+- `rust/runner/src/sandbox.rs`: the settings of a turn; `rust/runner/src/run.rs`: `sandbox::turn`.
+- `rust/followups/src/sandbox.rs`: the profile of a job; `rust/followups/src/jobs.rs`: where a job starts.
+- `macos/MARVIN/CommandSandboxSettingsRows.swift`, `macos/MARVINLogic/CommandSandboxSetting.swift`: the switch and the file; tests in the suite `command-sandbox-setting` of `macos/MARVINTests/main.swift`.
 
-## Alternatives considered
+## Alternatives not taken
 
-- Per-project setting: nowhere to keep it that the repository cannot write,
-  short of a second per-project store for one boolean.
-- A field on each chat request: server-started turns would need it remembered,
-  and a command could post a request without it.
-- `@anthropic-ai/sandbox-runtime` for jobs: a second copy of the SDK's sandbox
-  as a new dependency.
-- Refusing background jobs while on: builds longer than the Bash timeout would
-  have nowhere to run.
-
-## Related
-
-[Guide](../security/command-sandbox.md), ADR-0107, ADR-0110, ADR-0127.
+- On by default: it breaks Docker and git over SSH without a word of warning.
+- A setting for each project in the project's folder: a cloned repository could switch it off.
+- Fall back to an unsandboxed run when a command fails: every failure would become a way out.
+- A list of allowed hosts: package registries, mirrors and private servers differ for each project.

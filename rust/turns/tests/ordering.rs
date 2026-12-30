@@ -45,7 +45,8 @@ fn asking(engine: Slot) -> Script {
                 timeout_message: None,
             });
             host.confirm_request(
-                json!({"turnId": input.turn_id, "toolUseId": id, "toolName": "Bash", "input": {}}),
+                json!({"turnId": input.turn_id, "toolUseId": id, "toolName": "Bash",
+                    "input": {"command": "make"}, "reason": "It writes."}),
             );
             let allowed = matches!(card.answer().await, PermissionResult::Allow { .. });
             host.event(json!({"type": "user", "allowed": allowed}));
@@ -83,6 +84,7 @@ async fn the_orders_hold_over_a_thousand_turns() {
         let engine = engine.clone();
         tokio::spawn(async move {
             let (mut ended, mut answered) = (0, 0);
+            let mut poor = Vec::new();
             let mut resolved: HashMap<String, usize> = HashMap::new();
             while ended < TURNS {
                 let event = feed.recv().await.expect("feed");
@@ -95,6 +97,10 @@ async fn the_orders_hold_over_a_thousand_turns() {
                     "turn.registered" => assert!(engine.turns.get(&session).is_some(), "O3"),
                     "confirm.pending" => {
                         answered += 1;
+                        let line = ["excerpt", "whole", "reason", "raisedBy"].map(|k| &data[k]);
+                        if json!(line) != json!(["make", true, "It writes.", "gated"]) {
+                            poor.push(data.clone());
+                        }
                         let (engine, n) = (engine.clone(), answered);
                         let turn = data["turnId"].as_str().expect("turn").to_string();
                         let tool_use = data["toolUseId"].as_str().expect("id").to_string();
@@ -129,6 +135,9 @@ async fn the_orders_hold_over_a_thousand_turns() {
                     _ => {}
                 }
             }
+            // Enough to show the card, and to offer Allow on it. Said last:
+            // a watcher that stops here would leave the cards unanswered.
+            assert_eq!(poor.first(), None, "{} of {TURNS}", poor.len());
         })
     };
 

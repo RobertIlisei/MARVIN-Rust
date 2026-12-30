@@ -7,13 +7,15 @@
 //! ran: those are remembered while their parent lives.
 
 use marvin_base::spawn::Start as _;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use marvin_base::paths::DataDir;
+use marvin_base::proc;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getuid};
 use serde_json::json;
@@ -24,16 +26,26 @@ use crate::telemetry;
 pub const ENGINE_CHILD_ENV: &str = "MARVIN_ENGINE_CHILD";
 pub const TERM_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(250);
+/// `top` answers within a second or two; a busy Mac takes longer.
+const SIZES_WAIT: Duration = Duration::from_secs(10);
+const MAX_SIZES_BYTES: u64 = 1 << 20;
 
 /// The programs this process started and still runs. Their path says nothing:
 /// `claude` can be a script, and runs as its interpreter.
-static RUNNING: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+static RUNNING: Mutex<BTreeMap<i32, Tab>> = Mutex::new(BTreeMap::new());
+
+/// Whose turn a program runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tab {
+    pub project: String,
+    pub session: String,
+}
 
 pub struct Own(i32);
 
-pub fn own(pid: u32) -> Own {
+pub fn own(pid: u32, tab: Tab) -> Own {
     let pid = i32::try_from(pid).unwrap_or(0);
-    running().insert(pid);
+    running().insert(pid, tab);
     Own(pid)
 }
 
@@ -43,7 +55,7 @@ impl Drop for Own {
     }
 }
 
-fn running() -> MutexGuard<'static, BTreeSet<i32>> {
+fn running() -> MutexGuard<'static, BTreeMap<i32, Tab>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -54,7 +66,7 @@ pub fn own_programs(rows: &[Row], paths: &[&Path]) -> HashSet<i32> {
     let noted = running();
     rows.iter()
         .filter(|r| r.ppid == me)
-        .filter(|r| noted.contains(&r.pid) || paths.contains(&Path::new(&r.path)))
+        .filter(|r| noted.contains_key(&r.pid) || paths.contains(&Path::new(&r.path)))
         .map(|r| r.pid)
         .collect()
 }
@@ -139,6 +151,12 @@ fn by_pid(out: &str) -> impl Iterator<Item = (i32, &str)> {
 
 /// Which of `pids` carry this marker, with the tab each one says it is.
 fn marked(pids: &HashSet<i32>, marker: &str) -> HashMap<i32, Option<String>> {
+    carrying(pids, &format!("{ENGINE_CHILD_ENV}={marker}"))
+}
+
+/// Which of `pids` have this word in their environment, with the tab each one
+/// says it is.
+fn carrying(pids: &HashSet<i32>, want: &str) -> HashMap<i32, Option<String>> {
     if pids.is_empty() {
         return HashMap::new();
     }
@@ -152,12 +170,11 @@ fn marked(pids: &HashSet<i32>, marker: &str) -> HashMap<i32, Option<String>> {
         (plain.join().unwrap_or_default(), full)
     });
     let commands: HashMap<i32, &str> = by_pid(&plain).collect();
-    let want = format!("{ENGINE_CHILD_ENV}={marker}");
     by_pid(&full)
         .filter(|(pid, _)| pids.contains(pid))
         .filter_map(|(pid, with_env)| {
             let words = environment_words(commands.get(&pid)?, with_env)?;
-            words.contains(&want.as_str()).then(|| {
+            words.contains(&want).then(|| {
                 let session = words
                     .iter()
                     .filter_map(|w| w.strip_prefix("MARVIN_SESSION_ID="))
@@ -325,6 +342,176 @@ pub fn stop_leftovers_telling(
     (stopped, Signalled(signalled))
 }
 
+/// Processes that belong to a run and are not in its group.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Strays(Vec<Row>);
+
+/// What runs below `leader` in another group, and every orphan that carries
+/// `word` in its environment.
+pub fn strays(leader: i32, word: &str) -> Strays {
+    let rows = list();
+    let uid = getuid().as_raw();
+    let mine = own_line(&rows);
+    let usable = |r: &&Row| r.uid == uid && r.pid > 1 && !mine.contains(&r.pid);
+    let orphans = rows.iter().filter(usable).filter(|r| r.ppid == 1);
+    let mut roots: HashSet<i32> = carrying(&orphans.map(|r| r.pid).collect(), word)
+        .into_keys()
+        .collect();
+    let marked = roots.clone();
+    if leader > 1 {
+        roots.insert(leader);
+    }
+    let below: HashSet<i32> = descendants(&rows, &roots).iter().map(|r| r.pid).collect();
+    let away = |r: &&Row| {
+        let group = nix::unistd::getpgid(Some(Pid::from_raw(r.pid)));
+        group.is_ok_and(|g| g.as_raw() != leader)
+    };
+    Strays(
+        rows.iter()
+            .filter(usable)
+            .filter(|r| marked.contains(&r.pid) || below.contains(&r.pid))
+            .filter(away)
+            .cloned()
+            .collect(),
+    )
+}
+
+impl Strays {
+    /// Asks each to end, and kills what is left after `wait`.
+    pub fn end(self, wait: Duration) {
+        let told = self
+            .0
+            .into_iter()
+            .filter(|r| signal_if_same(r, Signal::SIGTERM))
+            .collect();
+        Signalled(told).finish(wait);
+    }
+}
+
+/// Something a tab started, with all that runs below it.
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub tab: Tab,
+    /// Memory of all of it. Pages that two of them share count twice.
+    pub bytes: u64,
+    root: Row,
+}
+
+/// Memory by process id, with what the system has compressed or swapped out.
+/// `ps` shows only what is resident, and on a Mac short of memory a large
+/// program that idles looks small there.
+fn sizes() -> Result<HashMap<i32, u64>, String> {
+    let mut top = marvin_base::spawn::command("/usr/bin/top", None);
+    top.args(["-l", "1", "-stats", "pid,mem"])
+        .env("LC_ALL", "C");
+    sizes_from(top, SIZES_WAIT)
+}
+
+fn sizes_from(top: Command, limit: Duration) -> Result<HashMap<i32, u64>, String> {
+    let read = footprints(&proc::output(top, limit, MAX_SIZES_BYTES)?);
+    if read.is_empty() {
+        return Err("the list of processes shows no memory".into());
+    }
+    Ok(read)
+}
+
+/// The table below the line `PID MEM`: `96921  8576K`.
+fn footprints(out: &str) -> HashMap<i32, u64> {
+    let mut lines = out.lines();
+    let _ = lines.find(|l| l.split_whitespace().eq(["PID", "MEM"]));
+    by_pid(&lines.collect::<Vec<_>>().join("\n"))
+        .filter_map(|(pid, size)| Some((pid, bytes_of(size.trim())?)))
+        .collect()
+}
+
+fn bytes_of(size: &str) -> Option<u64> {
+    let size = size.trim_end_matches(['+', '-']);
+    let (number, unit) = size.split_at(size.len().checked_sub(1)?);
+    let shift = match unit {
+        "B" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => return None,
+    };
+    Some(number.parse::<u64>().ok()? << shift)
+}
+
+/// What the tabs of this process run now: the children of their `claude`
+/// programs, which are not among them, and `jobs`, the leaders this process
+/// started for a tab. Each is proven by the chain of parents up to this
+/// process; one that left its chain is not in the list.
+///
+/// An error says why nobody knows what they take.
+pub fn tab_programs(jobs: &[(i32, Tab)]) -> Result<Vec<Program>, String> {
+    let claudes = running().clone();
+    if claudes.is_empty() && jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rows, sizes) = (list(), sizes()?);
+    let me = i32::try_from(std::process::id()).unwrap_or(0);
+    let mine = own_line(&rows);
+    let uid = getuid().as_raw();
+    let ours = |pid: i32| rows.iter().any(|r| r.pid == pid && r.ppid == me);
+    let tab_of = |r: &Row| {
+        let below = claudes.get(&r.ppid).filter(|_| ours(r.ppid));
+        let job = jobs.iter().find(|(pid, _)| *pid == r.pid && r.ppid == me);
+        below.or(job.map(|(_, tab)| tab)).cloned()
+    };
+    let found = rows
+        .iter()
+        .filter(|r| r.uid == uid && r.pid > 1 && !mine.contains(&r.pid))
+        .filter_map(|r| {
+            let tab = tab_of(r)?;
+            let below = descendants(&rows, &HashSet::from([r.pid]));
+            let all = std::iter::once(r).chain(below);
+            Some(Program {
+                tab,
+                bytes: all.filter_map(|r| sizes.get(&r.pid)).sum(),
+                root: r.clone(),
+            })
+        });
+    Ok(found.collect())
+}
+
+impl Program {
+    pub fn pid(&self) -> i32 {
+        self.root.pid
+    }
+
+    /// The last part of its path.
+    pub fn name(&self) -> &str {
+        self.root.path.rsplit('/').next().unwrap_or_default()
+    }
+
+    /// Tells it from another process that gets the same id later.
+    pub fn key(&self) -> String {
+        format!("{}@{}", self.root.pid, self.root.started)
+    }
+
+    /// Ends it with all that runs below it now, if it is still the same one
+    /// under the same parent. False when nothing was signalled.
+    pub fn stop(&self, wait: Duration) -> bool {
+        let rows = list();
+        let same = |r: &&Row| is_same(r, &self.root) && r.ppid == self.root.ppid;
+        let Some(root) = rows.iter().find(same) else {
+            return false;
+        };
+        let mine = own_line(&rows);
+        let told: Vec<Row> = std::iter::once(root)
+            .chain(descendants(&rows, &HashSet::from([root.pid])))
+            .filter(|r| r.uid == root.uid && r.pid > 1 && !mine.contains(&r.pid))
+            .filter(|r| signal_if_same(r, Signal::SIGTERM))
+            .cloned()
+            .collect();
+        let any = !told.is_empty();
+        Signalled(told).finish(wait);
+        any
+    }
+}
+
 /// The engine's shutdown: this process's own programs and what runs below
 /// them. Once a program is gone its children are no longer
 /// known as its own.
@@ -378,4 +565,42 @@ pub fn watch(input: impl BufRead, data: &DataDir) {
         note_stopped(data, sessions);
     });
     signalled.finish(TERM_WAIT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_table_is_read_with_its_units() {
+        let out = "Processes: 3 total \nPhysMem: 35G used (4952M wired), 314M unused.\n\n\
+            PID    MEM  \n96921  8576K\n412    295M+\n7      3G   \n8      0B\n9      N/A\n";
+        let read = footprints(out);
+        let of = |pid| read.get(&pid).copied();
+        assert_eq!(of(96921), Some(8576 << 10));
+        assert_eq!(
+            (of(412), of(7), of(8)),
+            (Some(295 << 20), Some(3 << 30), Some(0))
+        );
+        assert_eq!(of(9), None);
+        assert_eq!(read.len(), 4);
+        assert!(footprints("no table").is_empty());
+    }
+
+    #[test]
+    fn a_list_that_hangs_or_fails_is_an_error_in_time() {
+        let of = |program: &str, args: &[&str]| {
+            let mut c = Command::new(program);
+            c.args(args);
+            let began = Instant::now();
+            let read = sizes_from(c, Duration::from_millis(200));
+            assert!(began.elapsed() < Duration::from_secs(5), "{program}");
+            read
+        };
+        assert!(of("/bin/sleep", &["30"]).is_err());
+        assert!(of("/usr/bin/false", &[]).is_err());
+        assert!(of("/bin/echo", &["no table"]).is_err());
+        let table = of("/bin/echo", &["PID MEM\n12 3M"]);
+        assert!(table.is_ok_and(|t| t.get(&12) == Some(&(3 << 20))));
+    }
 }

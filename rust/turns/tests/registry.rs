@@ -14,6 +14,7 @@ fn new_turn(turn: &str, session: &str, project: &str) -> NewTurn {
         project: project.into(),
         kind: Kind::Human,
         by_supervisor: false,
+        external: false,
     }
 }
 

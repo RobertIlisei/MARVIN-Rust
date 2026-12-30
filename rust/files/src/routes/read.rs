@@ -55,7 +55,8 @@ async fn check_root(ctx: Arc<Ctx>, cwd: String) -> Step<Result<CheckOk, CheckErr
     .await;
     match done {
         Ok(Ok(checked)) => Ok(checked),
-        _ => stop(Reply::thrown()),
+        Ok(Err(why)) => Err(why.into()),
+        Err(_) => stop(Reply::thrown()),
     }
 }
 
@@ -91,12 +92,12 @@ pub async fn tree(ctx: Arc<Ctx>, walks: &Walks, query: Query) -> Reply {
                 | PathEscapesCwd => 400,
                 _ => 500,
             };
-            return Reply::error(status, refused.error.code());
+            return fs_sandbox::refused(status, refused.error, cwd);
         }
         Err(reply) => return *reply,
     };
     if !check.is_directory {
-        return Reply::error(400, "not a directory");
+        return Reply::error(400, marvin_base::projects::NOT_A_FOLDER);
     }
     let root = check.absolute_path;
     let opts = TreeOptions {
@@ -274,7 +275,7 @@ fn reveal_step(ctx: &Ctx, body: &[u8]) -> Step<Reply> {
     };
     let check = match fs_sandbox::check_fs_path(ctx, cwd, target, true, true)? {
         Ok(check) => check,
-        Err(e) => return Ok(Reply::error(400, e.error.code())),
+        Err(e) => return Ok(fs_sandbox::refused(400, e.error, target)),
     };
     let path = check.absolute_path;
     let (platform, program, args) = if cfg!(target_os = "macos") {
@@ -340,7 +341,7 @@ async fn search_step(ctx: Arc<Ctx>, query: Query) -> Step<Reply> {
     }
     let root = match check_root(ctx.clone(), cwd.to_string()).await? {
         Ok(check) => check.absolute_path,
-        Err(e) => return stop(Reply::error(400, e.error.code())),
+        Err(e) => return stop(fs_sandbox::refused(400, e.error, cwd)),
     };
 
     let program = ctx.var("RG_PATH").unwrap_or("rg");

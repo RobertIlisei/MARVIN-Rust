@@ -5,7 +5,7 @@ are not roles played by different agents. See
 [Single assistant](./single-assistant.md).
 
 The steps are written in
-[`personality.ts`](../../sidecar/packages/runtime/src/personality.ts), which is
+[`personality.rs`](../../rust/context/src/personality.rs), which is
 authoritative. This page explains what to expect.
 
 ## The problem they address

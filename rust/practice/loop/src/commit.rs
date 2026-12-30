@@ -92,6 +92,10 @@ pub fn cleanup(raw: &str) -> String {
 }
 
 pub(crate) fn cli_args(prompt: &str, model: &str) -> Vec<String> {
+    let mut settings = serde_json::Map::new();
+    settings.insert("disableAllHooks".into(), true.into());
+    settings.extend(marvin_claude::isolation());
+    let settings = json::stringify(&Value::Object(settings));
     [
         "-p",
         prompt,
@@ -104,7 +108,7 @@ pub(crate) fn cli_args(prompt: &str, model: &str) -> Vec<String> {
         "",
         "--strict-mcp-config",
         "--settings",
-        r#"{"disableAllHooks":true}"#,
+        &settings,
         "--setting-sources",
         "user",
     ]
@@ -232,8 +236,8 @@ fn default_model(host: &Host) -> String {
         .filter(|m| !m.is_empty())
         .map(str::to_string)
         .or_else(|| marvin_settings::models::fallback_newest_of_tier(host.ctx, "opus"))
-        .or_else(|| host.provider_id(Some("claude-opus-4-8".into())))
-        .unwrap_or_else(|| "claude-opus-4-8".into())
+        .or_else(|| host.provider_id(Some("claude-opus-5-6".into())))
+        .unwrap_or_else(|| "claude-opus-5-6".into())
 }
 
 /// The request after the CSRF guard. `files` is the sandbox's context.
@@ -249,16 +253,26 @@ pub async fn route(host: &Host<'_>, files: &marvin_files::ctx::Ctx, body: &[u8])
     };
     let amend = body["amend"] == true;
     let checked = match marvin_files::fs_sandbox::check_fs_path(files, cwd, cwd, true, true) {
-        Err(_) => return Reply::thrown(),
+        Err(why) => return *Box::<Reply>::from(why),
         Ok(c) => c,
     };
     let root = match checked {
-        Err(e) => return Reply::error(400, e.error.code()),
-        Ok(ok) if !ok.is_directory => return Reply::error(400, "cwd is not a directory"),
+        Err(e) => return marvin_files::fs_sandbox::refused(400, e.error, cwd),
+        Ok(ok) if !ok.is_directory => {
+            return Reply::error(400, marvin_base::projects::NOT_A_FOLDER);
+        }
         Ok(ok) => ok.absolute_path,
     };
     let range = if amend { "HEAD~1" } else { "--cached" };
-    let argv = ["diff", range, "--no-color", "--stat", "-p"];
+    let argv = [
+        "diff",
+        range,
+        "--no-color",
+        "--stat",
+        "-p",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
     let (mut diff, subjects) = tokio::join!(
         git(&root, &argv, 15_000.0),
         git(&root, &["log", "-5", "--pretty=format:%s"], 5_000.0)

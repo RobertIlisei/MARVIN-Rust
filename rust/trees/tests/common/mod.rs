@@ -76,6 +76,7 @@ impl World for Fake {
         _project: &'a str,
         session: &'a str,
         prompt: &'a str,
+        _external: bool,
     ) -> BoxFuture<'a, Result<(), Refused>> {
         self.resumed
             .lock()
@@ -173,9 +174,14 @@ pub fn environment(home: &str) -> Vec<(String, String)> {
         .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
         .collect();
     env.push(("HOME".into(), home.into()));
-    env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+    env.push(("GIT_CONFIG_GLOBAL".into(), users_config(home)));
     env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
     env
+}
+
+/// The user's own git configuration: a file that is there once a test writes it.
+pub fn users_config(home: &str) -> String {
+    format!("{home}/user.gitconfig")
 }
 
 /// An empty folder that resolves to itself.
@@ -224,6 +230,21 @@ impl Repo {
         }
     }
 
+    /// The user has a filter that takes `seconds`, for every `*.slow` here.
+    pub fn slow_filter(&self, seconds: u32) {
+        write(&self.dir, ".git/info/attributes", "*.slow filter=slow\n");
+        let filter = format!("[filter \"slow\"]\n\tclean = \"sleep {seconds}; cat\"\n");
+        fs::write(self.users_config(), filter).unwrap();
+    }
+
+    pub fn no_filter(&self) {
+        fs::remove_file(self.users_config()).unwrap();
+    }
+
+    pub fn users_config(&self) -> String {
+        users_config(self.dir.strip_suffix("/repo").unwrap())
+    }
+
     /// Another engine over the same folders, as after a restart.
     pub fn restarted(&self, env: Vec<(String, String)>) -> Trees {
         Trees::new(
@@ -247,15 +268,16 @@ impl Repo {
     }
 
     pub async fn tab(&self, session: &str, title: Option<&str>) -> Record {
+        self.try_tab(session, title).await.unwrap()
+    }
+
+    pub async fn try_tab(&self, session: &str, title: Option<&str>) -> Result<Record, String> {
         let input = SessionInput {
             session_id: session,
             title,
             ..SessionInput::default()
         };
-        self.trees
-            .create_session_worktree(&self.dir, input)
-            .await
-            .unwrap()
+        self.trees.create_session_worktree(&self.dir, input).await
     }
 
     pub fn close(&self, session: &str) {

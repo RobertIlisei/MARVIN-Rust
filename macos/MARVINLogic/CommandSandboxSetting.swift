@@ -3,7 +3,7 @@
 //
 // The app writes `<data dir>/sandbox.json` and the sidecar reads it at the start
 // of every turn and background job. A file and not an HTTP route on purpose: a
-// command inside the sandbox can reach localhost, but it cannot write the data
+// command inside the sandbox can reach the ports of this Mac, but it cannot write the data
 // directory. The reading rules mirror `readCommandSandbox` in the runtime, so
 // the toggle shows what will actually happen.
 

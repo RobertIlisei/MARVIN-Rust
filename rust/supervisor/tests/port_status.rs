@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{PROJECT, World};
+use common::{PROJECT, World, card, scenes::grounds};
 use marvin_supervisor::status::stats;
 use marvin_turns::confirms::Rule;
 use serde_json::{Value, json};
@@ -133,6 +133,42 @@ async fn the_watch_row_hides_the_proposal_until_it_is_revealed() {
     assert_eq!(
         seen["grounds"],
         json!([{"kind": "charter", "ref": "Postgres", "provenance": "strong"}])
+    );
+}
+
+/// The labels and the words beside them are one text in `answer`; `other` says
+/// which are the supervisor's own, and only after the reveal.
+#[tokio::test]
+async fn a_revealed_proposal_names_its_free_text() {
+    let w = World::new();
+    w.start("answer-questions");
+    w.act(json!({"action": "autonomy", "category": "questions", "value": "shadow"}));
+    let (q, r) = ("Which database?", "Which port?");
+    let free = format!("5433{}", " and more".repeat(60));
+    w.tab(&[(
+        "q",
+        card(
+            "AskUserQuestion",
+            "ask-user-question",
+            json!({"questions": [
+        {"question": q, "options": [{"label": "Postgres"}, {"label": "SQLite"}]},
+        {"question": r, "options": [{"label": "5432"}]}]}),
+        ),
+    )]);
+    let args = json!({"marvinSessionId": "tab", "toolUseId": "q", "answers": {q: "Postgres"},
+        "other": {r: free}, "grounds": grounds()});
+    let reply = w.verbs().call("answer", &args).await;
+    let (blind, _) = marvin_followups::proposal_view(&read(&w), "q");
+    assert_eq!(blind["actionId"], "answer", "{reply}");
+    assert_eq!((blind.get("answer"), blind.get("other")), (None, None));
+    let id = blind["ledgerId"].as_str().unwrap();
+    w.supervisor.reveal_proposal(PROJECT, id).unwrap();
+    let (seen, _) = marvin_followups::proposal_view(&read(&w), "q");
+    assert_eq!(seen["answer"][0], "Postgres");
+    assert_eq!(
+        seen["other"],
+        json!({r: free}),
+        "whole, because it is what would be sent"
     );
 }
 
@@ -390,4 +426,19 @@ fn chat_origin_lines_leave_the_agreement_stats() {
         (&json!(1), &json!(1), &json!(1))
     );
     assert_eq!(s["confirms"]["humanOnlyProposedAsAct"], 1);
+}
+
+/// Not in the original: another program's answer is paired and shown, and says
+/// nothing about how often the user agrees.
+#[tokio::test]
+async fn another_programs_answer_is_no_agreement_of_the_user() {
+    let w = World::new();
+    propose(&w, "tu-1", &["Postgres"], json!({}));
+    let line = resolved(&w, "tu-1", &["Postgres"], "external", true).unwrap();
+    assert_eq!(line["pairing"]["answeredBy"], "external");
+    let rate = || stats(&read(&w))["questions"]["agreementRate"].clone();
+    assert_eq!(rate(), Value::Null);
+    propose(&w, "tu-2", &["Postgres"], json!({}));
+    answered(&w, "tu-2", &["Postgres"]);
+    assert_eq!(rate(), 1);
 }

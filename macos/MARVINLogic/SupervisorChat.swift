@@ -46,11 +46,13 @@ public struct SupervisorChatMessage: Decodable, Equatable, Identifiable, Sendabl
     public let refs: [Ref]?
     /// ADR-0129 — a user message's images.
     public let attachments: [SupervisorChatAttachment]?
+    /// `external`: it came without the app's key, so it is not the user's.
+    public let author: String?
 
     public init(id: String, at: String, from: String, text: String, kind: String? = nil, wakeId: String? = nil, origin: Origin? = nil, items: [String]? = nil, refs: [Ref]? = nil,
-                attachments: [SupervisorChatAttachment]? = nil) {
+                attachments: [SupervisorChatAttachment]? = nil, author: String? = nil) {
         self.id = id; self.at = at; self.from = from; self.text = text; self.kind = kind; self.wakeId = wakeId; self.origin = origin; self.items = items; self.refs = refs
-        self.attachments = attachments
+        self.attachments = attachments; self.author = author
     }
 
     public var isReply: Bool { from == "supervisor" }
@@ -81,6 +83,11 @@ public struct SupervisorFollows: Decodable, Equatable, Sendable {
 public struct SupervisorConversation: Decodable, Equatable, Sendable {
     public let messages: [SupervisorChatMessage]
     public init(messages: [SupervisorChatMessage]) { self.messages = messages }
+
+    private enum CodingKeys: String, CodingKey { case messages }
+    public init(from decoder: Decoder) throws {
+        messages = try decoder.container(keyedBy: CodingKeys.self).decode(ReadableList<SupervisorChatMessage>.self, forKey: .messages).items
+    }
 }
 
 public enum SupervisorChat {
@@ -134,6 +141,7 @@ public enum SupervisorChat {
         let what = i.rawAct?.summary ?? i.escalatedBecause.label
         switch (i.state, i.resolvedBy) {
         case ("resolved", "user"): return "Done — \(what)"
+        case ("resolved", "external"): return "Settled by another program — \(what)"
         case ("resolved", "tab"): return "Answered in the tab — \(what)"
         case ("dismissed", _): return "Dismissed — \(what)"
         default: return "No longer needed — \(what)"
@@ -151,7 +159,7 @@ public enum SupervisorChat {
     public static func sendNote(_ i: SupervisorInboxItem) -> String? {
         guard i.rawAct?.toolName == "send" else { return nil }
         let arrives = "Sent, it arrives in the tab as the supervisor's message, not yours."
-        return i.escalatedBecause.code == "delegation-observe" ? "The tab is at observe. \(arrives)" : arrives
+        return i.escalatedBecause.code == "delegation-observe" ? "The supervisor only watches this tab. \(arrives)" : arrives
     }
 
     /// The text a send card would deliver — what its "Edit…" sheet starts from.
@@ -198,7 +206,7 @@ public enum SupervisorChat {
     /// Brief §12.7 — what VoiceOver reads for one line. The user's is "You"; the
     /// supervisor's always names the supervisor and is never read as the user's.
     public static func accessibilityLabel(_ m: SupervisorChatMessage, reportTab: String?) -> String {
-        guard m.isReply else { return "You: \(m.text)" }
+        guard m.isReply else { return m.author == nil ? "You: \(m.text)" : "Another program, not from you: \(m.text)" }
         if m.isReport { return "Supervisor report\(reportTab.map { " on \($0)" } ?? ""), not from you: \(m.text)" }
         return "Supervisor reply, not from you: \(m.text)"
     }

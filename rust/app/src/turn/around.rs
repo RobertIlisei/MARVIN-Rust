@@ -16,6 +16,7 @@ use marvin_settings::models;
 use marvin_turns::host::{BoxFuture, Prompts, Surroundings};
 use serde_json::Value;
 
+use super::chat::default_model;
 use crate::config::Config;
 use crate::settings::with_ctx;
 
@@ -54,6 +55,16 @@ impl Surroundings for Around {
         })
     }
 
+    fn default_model(&self) -> BoxFuture<'_, String> {
+        Box::pin(async {
+            settings(&self.0, |ctx| {
+                default_model(ctx, &models::list_models_cached(ctx), "opus")
+            })
+            .await
+            .unwrap_or_default()
+        })
+    }
+
     fn provider_is_openrouter(&self) -> bool {
         provider(&self.0) == "openrouter"
     }
@@ -82,6 +93,11 @@ impl Surroundings for Around {
             },
             source,
         );
+    }
+
+    fn prose_question_off(&self, project: &str) -> bool {
+        let rules = marvin_practice::Rules::new(&self.0.data_dir);
+        rules.gate(project, "builtin:prose-question").off
     }
 
     fn touch_project(&self, project: &str) {
@@ -172,12 +188,16 @@ impl Extras for ContextPlugins {
             node: self.node.as_deref(),
             well_known_dirs: None,
         };
+        let off = marvin_practice::Rules::new(&self.data)
+            .off(&marvin_base::projects::slugify_work_dir(work_dir));
+        let off: Vec<String> = off.into_iter().map(Into::into).collect();
         [
             core_skills_plugin_with(&CoreSkills {
                 data: &self.data,
                 root: Some(root),
                 claude_dir: &claude_dir(&self.home),
                 adopted: self.adopted.as_deref(),
+                off: &off,
             }),
             project_skills_plugin(root),
             code_nav_plugin(nav),

@@ -513,7 +513,10 @@ struct FindFileResult: Identifiable {
                 queryItems.append(URLQueryItem(name: "include", value: trimmedGlob))
             }
             components.queryItems = queryItems
-            let (data, _) = try await URLSession.shared.data(from: components.url!)
+            let (data, response) = try await URLSession.shared.data(from: components.url!)
+            if let status = (response as? HTTPURLResponse)?.statusCode, status != 200 {
+                throw FilesServiceError.httpStatus(status, body: String(data: data, encoding: .utf8))
+            }
             let decoded = try JSONDecoder().decode(SearchAPIResponse.self, from: data)
             results = decoded.results.map { r in
                 let full = cwd + "/" + r.file
@@ -599,7 +602,7 @@ struct FindFileResult: Identifiable {
 
 // MARK: - API response models
 
-private struct SearchAPIResponse: Decodable {
+struct SearchAPIResponse: Decodable {
     let results: [APIFileResult]
     let truncated: Bool
 

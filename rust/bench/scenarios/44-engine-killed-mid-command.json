@@ -1,7 +1,7 @@
 {
  "id": 44,
  "group": "switch",
- "title": "The engine is killed during a shell command; the command goes on; the next start marks the turn",
+ "title": "The engine is killed during a shell command; the command ends with it; the next start marks the turn",
  "program": {
   "scripts": [
    {
@@ -55,12 +55,14 @@
  ],
  "expect": [
   [
-   "file proj/late.txt",
-   "finished"
-  ],
-  [
    "file data/sessions/bench/",
    "interrupted"
+  ]
+ ],
+ "absent": [
+  [
+   "file proj/late.txt",
+   "finished"
   ]
  ]
 }

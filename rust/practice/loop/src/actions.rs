@@ -7,9 +7,15 @@ use std::io;
 use marvin_base::{js, json, path_glob};
 use serde_json::{Map, Value, json};
 
-use crate::run::{empty_finding, entries, has_template, object, remove};
-use crate::{Store, num, number, text, texts};
+use marvin_practice::sets::NOT_OWN;
 
+use crate::choice;
+use crate::run::{empty_finding, entries, has_template, object, remove};
+use crate::{Store, draft, num, number, own, project_line, text, texts};
+
+const TEXT_CHANGED: &str =
+    "The rule's text changed after it was shown. Read the new text and approve again.";
+const ONLY_ADVICE: &str = "MARVIN cannot see when this rule is broken, so it can only be advice";
 const TIERS: [&str; 3] = ["prompt", "nudge", "deny"];
 const RULE_SKILLS_MAX: usize = 10;
 const DAY_MS: f64 = 86_400_000.0;
@@ -36,6 +42,8 @@ pub struct Approve<'a> {
     pub tier: Option<&'a str>,
     pub message: Option<&'a str>,
     pub global: bool,
+    /// The words the user was shown: the rule gets these or none.
+    pub rule_text: Option<&'a Value>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -55,6 +63,8 @@ pub struct RulePatch<'a> {
     pub status: Option<&'a str>,
     pub message: Option<&'a str>,
     pub global: Option<bool>,
+    /// Of a rule the user wrote: `always` or `twice`.
+    pub brake: Option<&'a str>,
 }
 
 fn base36(mut n: u128) -> String {
@@ -120,6 +130,108 @@ fn accept(f: &mut Value, rule_id: &Value, now: &str) {
     f["recurrenceAfter"] = 0.into();
 }
 
+/// The kind whose rule is the user's own sentence.
+const CORRECTION: &str = "user.correction";
+
+/// The detail of the newest occurrence.
+fn latest_words(f: &Value) -> &str {
+    entries(f)
+        .max_by(|a, b| js::cmp_utf16(text(a, "lastAt"), text(b, "lastAt")))
+        .map_or("", |e| text(e, "detail"))
+}
+
+/// The words the rule of a finding stops or reminds with: the user's own, or
+/// the ones MARVIN proposes.
+fn rule_text(f: &Value, own: Option<&str>) -> String {
+    let kind = text(f, "kind");
+    let proposed = text(&texts::get().templates[kind], "message");
+    let proposed = match text(f, "id").strip_prefix("hook.deny.repeated:") {
+        _ if kind == CORRECTION => latest_words(f).to_string(),
+        Some(rest) => {
+            let gate = rest.split(':').next().unwrap_or_default();
+            proposed.replacen("One of MARVIN's gates", &format!("The {gate} gate"), 1)
+        }
+        None => proposed.to_string(),
+    };
+    words(own, &proposed, 1200)
+}
+
+/// Whether a finding has a rule that stands.
+fn has_rule(f: &Value) -> bool {
+    matches!(text(f, "state"), "active" | "confirmed")
+}
+
+/// What the pane says about a finding, and where a rule for it can work.
+fn describe(f: &mut Value, ledger: &Value) {
+    let t = texts::get();
+    let kind = text(f, "kind").to_string();
+    let name = text(f, "id")
+        .split_once(':')
+        .map_or("", |(_, rest)| rest)
+        .to_string();
+    if let Some(say) = t.say[&kind].as_str() {
+        f["say"] = say
+            .replace("{name}", &name)
+            .replace("{words}", latest_words(f))
+            .into();
+    }
+    if t.advice[&kind].is_string() {
+        f["advice"] = t.advice[&kind].clone();
+    }
+    if t.about_marvin.contains(&kind) {
+        f["aboutMarvin"] = true.into();
+    }
+    let template = &t.templates[&kind];
+    let trigger = Some(&template["trigger"]).filter(|t| t.is_object());
+    let mut places = Vec::new();
+    if template.is_object() {
+        places.push("prompt");
+        if trigger.is_some() {
+            places.push("nudge");
+        }
+        if marvin_practice::has_discharge(trigger) {
+            places.push("deny");
+        }
+        places.push("file");
+        f["recommended"] = template["tier"].clone();
+        if !has_rule(f) {
+            f["ruleText"] = rule_text(f, None).into();
+            f["tier"] = template["tier"].clone();
+        }
+    }
+    f["places"] = places.into();
+    if kind == "plan.horizontal" {
+        f["compared"] = compared(ledger, "plan.horizontal", "plan.vertical");
+    }
+}
+
+/// How sessions with a finding ended beside sessions with its opposite, by the
+/// failures of the same ledger. A session with both says nothing.
+fn compared(ledger: &Value, with: &str, without: &str) -> Value {
+    const TROUBLE: [&str; 5] = [
+        "plan.stale",
+        "scope.met.missing",
+        "turn.stalled",
+        "review.ignored",
+        "command.retried",
+    ];
+    let of = |id: &str| -> HashSet<&str> {
+        let sessions = ledger["findings"][id]["sessions"].as_object();
+        sessions
+            .into_iter()
+            .flat_map(|m| m.keys().map(String::as_str))
+            .collect()
+    };
+    let (a, b) = (of(with), of(without));
+    let trouble: HashSet<&str> = TROUBLE.iter().flat_map(|id| of(id)).collect();
+    let side = |own: &HashSet<&str>, other: &HashSet<&str>| {
+        let only: Vec<&&str> = own.difference(other).collect();
+        let bad = only.iter().filter(|s| trouble.contains(**s)).count();
+        json!({ "sessions": only.len(), "trouble": bad })
+    };
+    json!({ "with": side(&a, &b), "without": side(&b, &a) })
+}
+
 impl Store {
     fn ledger_verb<T>(
         &self,
@@ -145,22 +257,33 @@ impl Store {
             };
             let kind = text(f, "kind");
             let template = &texts::get().templates[kind];
+            let in_file = options.tier == Some("file");
+            if !in_file && !self.rules.own_rules_work(project_id) {
+                return no(NOT_OWN);
+            }
             if !template.is_object() {
                 return no(format!("{kind} is report-only — no rule template"));
             }
-            if matches!(text(f, "state"), "active" | "confirmed") {
+            if has_rule(f) {
                 return no("already has an active rule");
             }
             let now = js::now_iso();
-            let mut message = words(options.message, text(template, "message"), 1200);
-            if let Some(rest) = finding_id.strip_prefix("hook.deny.repeated:") {
-                let gate = rest.split(':').next().unwrap_or_default();
-                message = message.replacen("One of MARVIN's gates", &format!("The {gate} gate"), 1);
+            let title = if kind == CORRECTION {
+                latest_words(f).into()
+            } else {
+                template["title"].clone()
+            };
+            let message = rule_text(f, options.message);
+            if options
+                .rule_text
+                .is_some_and(|shown| shown.as_str().map(js::trim) != Some(js::trim(&message)))
+            {
+                return no(TEXT_CHANGED);
             }
             let rule = json!({
                 "id": new_rule_id(),
                 "fingerprint": finding_id,
-                "title": template["title"],
+                "title": title,
                 "tier": options.tier.map_or_else(|| template["tier"].clone(), Value::from),
                 "trigger": template["trigger"],
                 "message": message,
@@ -198,6 +321,9 @@ impl Store {
         project_id: &str,
         spec: &NewSkillRule,
     ) -> Result<Value, Refused> {
+        if !self.rules.own_rules_work(project_id) {
+            return no(NOT_OWN);
+        }
         let mut skills: Vec<String> = Vec::new();
         for s in spec.skills.iter().filter_map(Value::as_str).map(js::trim) {
             if marvin_settings::brief::is_skill_name(s) && !skills.iter().any(|k| k == s) {
@@ -275,6 +401,47 @@ impl Store {
             ((), true)
         })?;
         Ok(rule)
+    }
+
+    /// ADR-0156 rule 4: a rule the user wrote.
+    pub fn create_own_rule(&self, project_id: &str, spec: &own::OwnRule) -> Result<Value, Refused> {
+        let mut rule = own::build(spec).map_err(Refused::No)?;
+        if text(&rule, "tier") != "file" && !self.rules.own_rules_work(project_id) {
+            return no(NOT_OWN);
+        }
+        let now = js::now_iso();
+        let scope = if spec.global {
+            Value::Null
+        } else {
+            project_id.into()
+        };
+        let row = json!({
+            "id": new_rule_id(),
+            "fingerprint": format!("manual:own:{}", js::slice_to(text(&rule, "title"), 100)),
+            "status": "active",
+            "scope": { "projectId": scope },
+            "provenance": { "findingId": "manual", "distinctSessions": 0, "costTotal": 0, "value": 0 },
+            "metrics": metrics(),
+            "createdAt": now,
+            "acceptedAt": now,
+            "updatedAt": now,
+        });
+        for (key, value) in json::spread(&row) {
+            rule[key] = value;
+        }
+        self.rules.update(|rules| {
+            let same = |r: &Value| {
+                text(r, "status") == "active"
+                    && ["message", "form", "scope"]
+                        .iter()
+                        .all(|k| r[*k] == rule[*k])
+            };
+            if rules.iter().any(same) {
+                return (no("you already have this rule"), false);
+            }
+            rules.push(rule.clone());
+            (Ok(rule.clone()), true)
+        })?
     }
 
     /// "I changed MARVIN's code for this": verified like a rule, without one.
@@ -375,14 +542,20 @@ impl Store {
             if rule_id.is_empty() {
                 return no("no rule to escalate");
             }
+            if !self.rules.own_rules_work(project_id) {
+                return no(NOT_OWN);
+            }
             let now = js::now_iso();
             let rule = self.rules.update(|rules| {
                 let Some(rule) = rules.iter_mut().find(|r| text(r, "id") == rule_id) else {
                     return (no("rule not found"), false);
                 };
+                if !rule["trigger"].is_object() {
+                    return (no(ONLY_ADVICE), false);
+                }
+                // The project's file is advice, as the prompt is.
                 let at = TIERS.iter().position(|t| *t == text(rule, "tier"));
-                let next = at.map_or(0, |i| i + 1);
-                let Some(tier) = TIERS.get(next) else {
+                let Some(tier) = TIERS.get(at.unwrap_or(0) + 1) else {
                     return (no("already at the top tier"), false);
                 };
                 rule["tier"] = (*tier).into();
@@ -416,6 +589,13 @@ impl Store {
             }
             if let Some(status) = patch.status {
                 rule["status"] = status.into();
+            }
+            // "Always" without a way out is read as "twice" by the gate too.
+            let ends = marvin_practice::has_discharge(Some(&rule["trigger"]));
+            if let Some(brake) = patch.brake.filter(|b| *b != "always" || ends)
+                && !json::truthy(rule.get("builtin"))
+            {
+                rule["brake"] = brake.into();
             }
             if let Some(message) = patch.message.map(js::trim).filter(|m| !m.is_empty()) {
                 rule["message"] = js::slice_to(message, 1200).into();
@@ -484,16 +664,34 @@ impl Store {
     }
 
     pub fn view(&self, project_id: &str) -> io::Result<Value> {
-        self.ensure_builtin_rules()?;
+        // Rules that cannot be read are said, and the rest is still shown.
+        let unreadable = self.ensure_builtin_rules().err().map(|e| e.to_string());
+        let kept = self
+            .rules
+            .kept()
+            .map(|(file, at)| json!({ "file": file.to_string_lossy(), "at": js::iso(at) }));
+        let dir = draft::work_dir(self, project_id);
         let ledger = self.ledger(project_id);
+        let mut off_findings = 0;
         let mut findings: Vec<Value> = ledger["findings"]
             .as_object()
             .into_iter()
             .flat_map(Map::values)
             .filter(|f| f.is_object())
+            // What was said once is no finding to look at.
+            .filter(|f| text(f, "kind") != CORRECTION || text(f, "state") != "observed")
+            .filter(|f| {
+                let rule = choice::rule_of(text(f, "kind"));
+                let shown = rule.is_none_or(|id| !self.rules.gate(project_id, id).off);
+                off_findings += usize::from(!shown);
+                shown
+            })
             .map(|f| {
                 let kind = text(f, "kind");
                 let mut f = f.clone();
+                describe(&mut f, &ledger);
+                let kind = kind.to_string();
+                let kind = kind.as_str();
                 let unit = texts::get().units[kind].clone();
                 if !unit.is_null() {
                     f["unit"] = unit;
@@ -520,6 +718,24 @@ impl Store {
                 r["scope"].is_object() && (scope.is_null() || scope.as_str() == Some(project_id))
             })
             .map(|mut r| {
+                let id = text(&r, "id");
+                if json::truthy(r.get("builtin"))
+                    && Some(text(&r, "message")) == marvin_practice::builtin_seed_message(id)
+                {
+                    r["message"] = marvin_practice::builtin_shown_message(id).into();
+                }
+                let say = &texts::get().say[text(&r, "id")];
+                if say.is_string() {
+                    r["say"] = say.clone();
+                }
+                if !json::truthy(r.get("builtin"))
+                    && text(&r, "status") == "active"
+                    && let Some(file) = dir
+                        .as_deref()
+                        .and_then(|dir| project_line::holds(dir, text(&r, "message")))
+                {
+                    r["inFile"] = file.into();
+                }
                 if json::truthy(r.get("builtin"))
                     || r["scope"]["projectId"].is_null()
                     || text(&r, "status") != "active"
@@ -540,7 +756,7 @@ impl Store {
             .collect();
         let runs = ledger["runs"].as_array().map_or(&[][..], Vec::as_slice);
         let recent: Vec<Value> = runs.iter().rev().take(20).cloned().collect();
-        Ok(json!({
+        let mut view = json!({
             "projectId": project_id,
             "config": self.config(),
             "sessionsSeen": ledger["watermarks"].as_object().map_or(0, Map::len),
@@ -549,7 +765,15 @@ impl Store {
             "rules": rules,
             "runs": recent,
             "lastRun": runs.last(),
-        }))
+            "rulesKept": kept,
+            "rulesUnreadable": unreadable,
+            // Findings about a rule that is off here: no failure of anything.
+            "offFindings": off_findings,
+        });
+        for (key, value) in choice::view(self, project_id) {
+            view[key] = value;
+        }
+        Ok(view)
     }
 
     /// Cold start: rules confirmed in the user's other projects, offered here.
@@ -603,6 +827,9 @@ impl Store {
         self.ledger_verb(project_id, |ledger| {
             if !ledger["findings"].is_object() {
                 return Err(crate::broken().into());
+            }
+            if !self.rules.own_rules_work(project_id) {
+                return no(NOT_OWN);
             }
             let now = js::now_iso();
             let rule = self.rules.update(|rules| {

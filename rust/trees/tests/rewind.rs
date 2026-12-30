@@ -695,15 +695,6 @@ async fn says_a_project_without_git_has_no_snapshots() {
     );
 }
 
-fn slow_filter(repo: &Repo, seconds: u32) {
-    put(repo, ".git/info/attributes", "*.slow filter=slow\n");
-    repo.git(&[
-        "config",
-        "filter.slow.clean",
-        &format!("sleep {seconds}; cat"),
-    ]);
-}
-
 fn seeds(repo: &Repo) -> Vec<String> {
     fs::read_dir(repo.path(".git"))
         .unwrap()
@@ -744,7 +735,7 @@ async fn start_beside(repo: &Repo, sid: &str, turn_id: &str, deadline: Duration)
 
 /// A `git add` that takes `seconds`, so every capture here does.
 fn slow_checkout(repo: &Repo, seconds: u32) {
-    slow_filter(repo, seconds);
+    repo.slow_filter(seconds);
     put(repo, "big.slow", "before\n");
 }
 
@@ -781,7 +772,7 @@ async fn the_turn_starts_at_once_and_a_write_finds_the_checkout_as_it_was() {
     put(&repo, "a.txt", "written by the turn\n");
     mark_turn(&repo, sid, "t1");
     end(&repo, Some(capture)).await;
-    repo.git(&["config", "--unset", "filter.slow.clean"]);
+    repo.no_filter();
     let shown = preview(&repo, sid, "t1").await;
     assert!(
         shown["files"]["changes"].to_string().contains("a.txt"),
@@ -803,7 +794,7 @@ async fn a_message_says_why_it_has_no_snapshot() {
     );
     mark_turn(&repo, sid, "t1");
     end(&repo, Some(capture)).await;
-    repo.git(&["config", "--unset", "filter.slow.clean"]);
+    repo.no_filter();
     let shown = preview(&repo, sid, "t1").await;
     assert!(
         shown["files"]["reason"]
@@ -897,7 +888,7 @@ async fn gives_up_on_the_first_snapshot_after_three_seconds() {
     repo.set_capture_deadline(BEFORE_DEADLINE);
     let sid = "s-slow";
     tab(&repo, sid);
-    slow_filter(&repo, 8);
+    repo.slow_filter(8);
     put(&repo, "big.slow", "x\n");
     let started = Instant::now();
     let capture = open(&repo, sid, "t1").await;
@@ -906,7 +897,7 @@ async fn gives_up_on_the_first_snapshot_after_three_seconds() {
     end(&repo, capture).await;
     append(&repo, sid, json!({"type": "turn.user", "message": "m"}));
     append(&repo, sid, json!({"type": "turn.started", "turnId": "t1"}));
-    repo.git(&["config", "--unset", "filter.slow.clean"]);
+    repo.no_filter();
     let shown = preview(&repo, sid, "t1").await;
     assert!(
         shown["files"]["reason"]
@@ -923,7 +914,7 @@ async fn gives_up_a_closing_snapshot_the_next_turn_would_wait_too_long_for() {
     repo.set_capture_deadline(BEFORE_DEADLINE);
     let sid = "s-slow-after";
     tab(&repo, sid);
-    slow_filter(&repo, 6);
+    repo.slow_filter(6);
     let first = open(&repo, sid, "t1").await.unwrap();
     put(&repo, "big.slow", "x\n");
     let closing = repo.end_turn_capture(first);
@@ -957,6 +948,47 @@ async fn a_rewind_right_after_a_turn_waits_for_its_closing_snapshot() {
     );
     assert_eq!(shown["files"]["skipped"], json!([]));
     drop(closing);
+}
+
+/// ADR-0144: MARVIN takes a snapshot by itself, so a program that only the
+/// repository names does not run for it, and its file is named as left out.
+#[tokio::test]
+async fn a_snapshot_runs_no_filter_that_only_the_repository_names() {
+    let repo = repo();
+    repo.commit("own.x", "one\n");
+    repo.commit("sub/own.x", "one\n");
+    repo.commit("users.y", "one\n");
+    let ran = repo.path(".git/ran");
+    let own = format!("touch '{ran}'; cat");
+    repo.git(&["config", "filter.own.clean", &own]);
+    repo.git(&["config", "filter.own.smudge", &own]);
+    let users = "[filter \"users\"]\n\tclean = tr a-z A-Z\n";
+    fs::write(repo.users_config(), users).unwrap();
+    put(
+        &repo,
+        ".git/info/attributes",
+        "*.x filter=own\n*.y filter=users\n",
+    );
+    // Only looked at again, and changed.
+    age(&repo, "own.x");
+    for name in ["sub/own.x", "users.y", "a.txt"] {
+        put(&repo, name, "two\n");
+    }
+    let took = repo
+        .capture_snapshot(&repo.dir, Limits::default())
+        .await
+        .unwrap();
+    assert!(!fs::exists(&ran).unwrap());
+    let holds = |name: &str| repo.git(&["show", &format!("{}:{name}", took.tree)]);
+    assert_eq!(
+        (holds("a.txt"), holds("users.y")),
+        ("two".into(), "TWO".into())
+    );
+    assert!(took.excluded.contains(&"sub/own.x".to_string()), "{took:?}");
+    assert_eq!(
+        (holds("own.x"), holds("sub/own.x")),
+        ("one".into(), "one".into())
+    );
 }
 
 async fn snapshot(repo: &Repo) -> String {

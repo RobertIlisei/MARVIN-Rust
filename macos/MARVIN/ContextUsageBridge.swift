@@ -47,7 +47,6 @@ extension ToolUseCounter {
         if delta == ToolUseCounts() { return }
         bridge.sessionGraphCalls += delta.graphCalls
         bridge.sessionFileReadCalls += delta.fileReadCalls
-        bridge.sessionGraphSummaryCalls += delta.graphSummaryCalls
     }
 }
 

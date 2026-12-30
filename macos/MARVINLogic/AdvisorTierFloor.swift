@@ -28,6 +28,7 @@ public enum AdvisorTierFloor {
         "haiku": 0,
         "sonnet": 1,
         "opus": 2,
+        "fable": 3,
     ]
 
     /// How much cheaper the advisor must be before price is treated as signal.

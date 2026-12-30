@@ -6,7 +6,7 @@ use std::path::Path;
 
 use marvin_base::{fsx, js, json};
 use marvin_files::ctx::Ctx;
-use marvin_files::fs_sandbox::{SandboxError, check_fs_path};
+use marvin_files::fs_sandbox::{check_fs_path, refused};
 use marvin_files::reply::Reply;
 use serde_json::{Value, json};
 
@@ -125,8 +125,8 @@ pub fn html(ctx: &Ctx, query: &str) -> Reply {
     };
     let project = match check_fs_path(ctx, &cwd, &cwd, true, true) {
         Ok(Ok(found)) => found.absolute_path,
-        Ok(Err(refused)) => return Reply::error(400, SandboxError::code(refused.error)),
-        Err(_) => return Reply::thrown(),
+        Ok(Err(no)) => return refused(400, no.error, &cwd),
+        Err(why) => return *Box::<Reply>::from(why),
     };
     let page = crate::path::join(&project, "graphify-out/graph.html");
     let page = match check_fs_path(ctx, &project, &page, true, false) {

@@ -20,7 +20,7 @@ const SHARED: (&str, &str) = ("/repo", "shared");
 const TREE: (&str, &str) = ("/repo/.marvin/worktrees/tab-x", "worktree");
 
 fn item(tool: &str, input: Value, place: (&str, &str)) -> Option<&'static str> {
-    classify_human_only_act(tool, &input, place.0, Some(place.1)).map(|a| a.item)
+    classify_human_only_act(tool, &input, place.0, Some(place.1), false).map(|a| a.item)
 }
 
 fn bash(command: &str, place: (&str, &str)) -> Option<&'static str> {
@@ -76,6 +76,7 @@ async fn gits_global_options_hide_no_subcommand() {
         &json!({"command": "git -c alias.p=push p"}),
         TREE.0,
         Some(TREE.1),
+        false,
     )
     .unwrap();
     assert_eq!(alias.item, "integration");
@@ -184,6 +185,9 @@ async fn external_tools_are_the_users_and_own_servers_are_not() {
         "mcp__playwright__browser_click",
     ] {
         assert_eq!(item(tool, json!({}), SHARED), None, "{tool}");
+        // The same name on a server that is not MARVIN's.
+        let borrowed = classify_human_only_act(tool, &json!({}), SHARED.0, Some(SHARED.1), true);
+        assert_eq!(borrowed.unwrap().item, "external-mcp", "{tool}");
     }
 }
 
@@ -301,4 +305,39 @@ async fn the_ledger_appends_reads_back_and_skips_a_torn_line() {
     let one = digest_args(&json!({"a": 1, "b": "secret text"}));
     assert_eq!(one, digest_args(&json!({"b": "secret text", "a": 1})));
     assert!(!one.contains("secret"));
+}
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_that_could_not_be_read_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("supervisor").join(PROJECT);
+    std::fs::create_dir_all(&project).unwrap();
+    let file = project.join("state.json");
+    std::fs::write(&file, json!({"delegation": {"s2": "observe"}}).to_string()).unwrap();
+    let (data, clock) = stored(dir.path());
+    let ledger = Ledger::new(data.clone(), clock.clone());
+    let state = SupervisorState::new(data, clock);
+    let commit = || state.commit(PROJECT, state.get(PROJECT)).unwrap_err();
+    let refused = unreadable(&file, || {
+        state.boot(&ledger).unwrap();
+        commit()
+    });
+    assert!(refused.contains("cannot be read"), "{refused}");
+    // Readable again, but what is held here was not made from it.
+    assert!(commit().contains("Restart MARVIN"));
+    state.boot(&ledger).unwrap();
+    let kept = state.commit(PROJECT, state.get(PROJECT)).unwrap();
+    assert_eq!(kept["delegation"]["s2"], "observe");
 }

@@ -5,7 +5,7 @@
 //
 //   Installed   ~/.claude/plugins, the registry Claude Code's `/plugin` writes too;
 //               a switch per project (`.marvin/plugins.json`)
-//   Updates     what `/api/plugins/update` said, for plugins MARVIN installed
+//   Updates     what waits, and sources to confirm (`LibraryUpdatesModel`, ADR-0154)
 //   Browse      the catalogs of the known marketplaces
 //
 // A plugin brings skills, slash commands, MCP servers (each call asks first) and
@@ -19,13 +19,13 @@ import SwiftUI
 
 // MARK: - Wire types (decoded from /api/plugins)
 
-private struct PluginsResponse: Decodable {
+struct PluginsResponse: Decodable {
     let plugins: [PluginSummary]
     /// Browseable marketplace catalog (absent on the POST-toggle echo).
     let catalog: [CatalogPlugin]?
 }
 
-private struct CatalogPlugin: Decodable, Identifiable {
+struct CatalogPlugin: Decodable, Identifiable {
     let marketplace: String
     let name: String
     let displayName: String?
@@ -38,7 +38,7 @@ private struct CatalogPlugin: Decodable, Identifiable {
     var isAnthropic: Bool { (author ?? "").caseInsensitiveCompare("Anthropic") == .orderedSame }
 }
 
-private struct PluginSummary: Decodable, Identifiable {
+struct PluginSummary: Decodable, Identifiable {
     let key: String
     let name: String
     let marketplace: String?
@@ -50,46 +50,21 @@ private struct PluginSummary: Decodable, Identifiable {
     let agents: [String]
     let hasMcp: Bool
     let hasHooks: Bool
+    /// Servers it brings under a name of MARVIN's own. The engine leaves them out.
+    let refusedServers: [String]?
+    /// What the engine loads for no tab, or why it loads nothing of it.
+    let leftOut: [String]?
     let enabled: Bool
-    /// Where MARVIN installed this from (ADR-0071). Absent for plugins that
-    /// arrived through the Claude Code /plugin UI — not ours to update.
+    /// Where it was installed from (ADR-0071); nil when nothing is recorded.
     let source: SourceInfo?
     var id: String { key }
 }
 
 /// Recorded install provenance (ADR-0071).
-private struct SourceInfo: Decodable {
+struct SourceInfo: Decodable {
     let url: String?
-    let marketplace: String?
-    let plugin: String?
     let installedAt: String
     let lastUpdated: String
-    /// False when the record exists but can't be re-fetched from.
-    let updatable: Bool
-}
-
-/// One row's result from POST /api/plugins/update.
-private struct UpdateOutcome: Decodable, Identifiable {
-    let key: String
-    let name: String
-    /// "updated" | "up-to-date" | "update-available" | "error"
-    let status: String
-    let error: String?
-    let fromVersion: String?
-    let toVersion: String?
-    var id: String { key }
-}
-
-private extension LibraryUpdate {
-    static func from(_ o: UpdateOutcome) -> LibraryUpdate {
-        from(status: o.status, error: o.error, fromVersion: o.fromVersion, toVersion: o.toVersion)
-    }
-}
-
-private struct UpdateResponse: Decodable {
-    let ok: Bool?
-    let error: String?
-    let results: [UpdateOutcome]?
 }
 
 // MARK: - View
@@ -109,17 +84,8 @@ private struct UpdateResponse: Decodable {
     /// The tab, the filter, the selected row and whether its detail is open.
     @State private var place: LibraryPlace
     @State private var groups = PaneCollapseStore(pane: "plugins")
-    /// "Update all" is at entry `done` of `total`.
-    @State private var bulk: (done: Int, total: Int)?
     /// The one catalog entry currently installing.
     @State private var installingFromCatalog: String?
-
-    // Update state (ADR-0071): last check result per plugin key, plus which
-    // key is mid-update so its button can spin.
-    @State private var updates: [String: LibraryUpdate] = [:]
-    @State private var updatingKey: String?
-    @State private var checkingUpdates = false
-    @State private var checkedAt: Date?
 
     // Install sheet state.
     @State private var installSheetOpen = false
@@ -129,11 +95,13 @@ private struct UpdateResponse: Decodable {
     @State private var marketplacePlugins: [InstallCandidate] = []
     @State private var marketplaceName: String?
 
-    /// The snapshot harness shows the pane after an update check ran and at a
-    /// place in it (`SurfaceSnapshotPaneKit`); nothing else passes arguments.
-    init(seedUpdates: [String: LibraryUpdate] = [:], seedCheckedAt: Date? = nil, seedPlace: LibraryPlace = LibraryPlace()) {
-        _updates = State(initialValue: seedUpdates)
-        _checkedAt = State(initialValue: seedCheckedAt)
+    /// New versions: the shared model, and this pane's sheets and outcomes.
+    @State private var desk: LibraryUpdateDesk
+
+    /// The snapshot harness shows the pane with a fixed answer of the engine and
+    /// at a place in it (`SurfaceSnapshotPaneKit`); nothing else passes arguments.
+    init(library: LibraryUpdatesModel = .shared, seedPlace: LibraryPlace = LibraryPlace()) {
+        _desk = State(initialValue: LibraryUpdateDesk(one: "plugin", model: library))
         _place = State(initialValue: seedPlace)
     }
 
@@ -151,6 +119,7 @@ private struct UpdateResponse: Decodable {
             await refresh()
         }
         .sheet(isPresented: $installSheetOpen) { installSheet }
+        .libraryUpdateSheets(desk) { await refresh() }
         // A pane absorbs compression and clips; it never negotiates for
         // width. All seven stay mounted in one ZStack, so the widest
         // intrinsic minimum among them becomes the sidebar's, and the
@@ -170,7 +139,7 @@ private struct UpdateResponse: Decodable {
         browseAbout: ["Installing copies a plugin into ~/.claude/plugins and runs nothing. It is off in every project until you switch it on there."],
         nothingYet: "Look under Browse, or add one from a repository. Plugins installed with Claude Code's /plugin command show up here too.",
         browseEmpty: ("Nothing to browse", "Every plugin of your marketplaces is installed, or no marketplace is set up. Claude Code adds one with /plugin marketplace add."),
-        nothingToCheck: "MARVIN can only update plugins it installed itself. The ones here came through Claude Code's /plugin command, which updates them.",
+        nothingToCheck: "No installed plugin has a source. Choose Set Source… in a plugin's details, and MARVIN looks there for new versions.",
         groupHelp: [
             "attention": "Installed, but not working as it should.",
             "enabled": "Loaded into this project: skills, slash commands, MCP servers (each call asks first) and read-only agents.",
@@ -179,8 +148,8 @@ private struct UpdateResponse: Decodable {
 
     private var model: PaneLibraryModel {
         var m = PaneLibraryModel(phase: .ready)
-        m.notice = notice
-        m.onDismissNotice = { withAnimation { notice = nil } }
+        m.notice = notice ?? desk.notice
+        m.onDismissNotice = { withAnimation { notice = nil; desk.notice = nil } }
         m.onRefresh = { Task { await refresh() } }
         m.onAdd = { openInstallSheet() }
         guard bridge.projectWorkDir != nil else { m.phase = .noProject; return m }
@@ -193,67 +162,54 @@ private struct UpdateResponse: Decodable {
         m.items = plugins.map { item($0) } + offered.map { item($0) }
         m.offers = Set(offered.map(\.marketplace)).sorted().map { LibraryGroup(key: "marketplace:\($0)", title: $0) }
         m.offered = offered.count
-        m.checkable = updatableCount
-        m.checkedAt = checkedAt
-        m.checking = checkingUpdates
-        m.bulk = bulk
+        m.extras = desk.extras(project: shownProject)
+        m.checkable = desk.model.state.checkable("plugin")
+        m.checkedAt = desk.model.checkedAt
+        m.checking = desk.model.checking || desk.model.state.checking
+        m.looks = desk.model.state.look
+        m.bulk = desk.model.bulk
         m.isStale = loadError != nil
-        m.onCheck = { Task { await checkAllUpdates() } }
-        m.onUpdateAll = { ids in Task { await updateAll(ids) } }
+        m.onCheck = { desk.check(project: shownProject) }
+        m.onUpdateAll = { keys in
+            desk.updateAll(keys.compactMap { desk.model.row(LibraryRow.pluginID(key: $0)) }, project: shownProject) { await refresh() }
+        }
         return m
     }
 
-    /// How many installed plugins have a source to look at.
-    private var updatableCount: Int { plugins.filter { $0.source?.updatable == true }.count }
+    /// The open project, when the list on screen is its own.
+    private var shownProject: String? { sync.shows(bridge.projectWorkDir) ? bridge.projectWorkDir : nil }
 
     // MARK: Installed
 
     private func item(_ p: PluginSummary) -> PaneLibraryItem {
         let on = sync.isOn(p.name, in: sync.readFor)
-        let update = updates[p.key] ?? .none
-        let updatable = p.source?.updatable == true
+        let refused = PluginLeftOut(p.leftOut).whole
+        let row = desk.model.row(LibraryRow.pluginID(key: p.key))
         let summary = (p.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let entry = LibraryEntry(id: p.key, name: p.name, summary: summary, publisher: p.author ?? "",
-                                 keywords: [p.marketplace ?? ""], place: .installed(on: on), update: update)
+                                 keywords: [p.marketplace ?? ""], place: .installed(on: on), issue: refused, update: row.map(desk.model.update(of:)) ?? .none,
+                                 proposed: row?.proposalSentence != nil)
         var item = PaneLibraryItem(entry: entry)
         item.isAnthropic = Self.isAnthropic(p.author)
         let version = p.version.flatMap { $0.isEmpty || $0 == "unknown" ? nil : $0 }
         item.kind = Self.kind(author: p.author, p.marketplace, version.map { "version \($0)" })
-        item.updateLine = update.line(fetched: p.source?.lastUpdated)
-        item.updateSentence = update.sentence(fetched: p.source?.lastUpdated)
-        item.busy = updatingKey == p.key
         item.onToggle = { on in Task { await toggle(p.name, on: on) } }
         item.switchNote = on ? "MARVIN loads it in this project." : "Installed, but not loaded in this project."
-        if entry.failure != nil { item.remedy = "Check that its source is still there, then try again." }
-
-        let idle = updatingKey == nil && !checkingUpdates && bulk == nil
-        let refetch = { (title: String, main: Bool) in
-            PaneRowItem(id: "update", title: title, systemImage: "arrow.triangle.2.circlepath", role: main ? .primary : .normal, enabled: idle,
-                        help: "Fetch the newest version from \(p.source?.url ?? p.source?.marketplace ?? "its recorded source").", menuOnly: !main,
-                        perform: { Task { await updateOne(p) } })
+        if refused != nil {
+            item.switchNote = "MARVIN loads nothing of it, on or off."
+            item.remedy = "An update of the plugin can correct this."
         }
-        if entry.isWaiting { item.actions.append(refetch("Update", true)) }
-        if entry.failure != nil { item.actions.append(refetch("Try Again", true)) }
+
         // `/api/plugins` sends no install path, so this opens the folder every
         // plugin lives in rather than inventing a field.
         item.actions.append(PaneRowItem(id: "reveal", title: "Show Plugins Folder", systemImage: "folder", perform: {
             let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/plugins")
             NSWorkspace.shared.activateFileViewerSelecting([root])
         }))
-        if !updatable {
-            item.actions.append(PaneRowItem(
-                id: "source", title: "Set Source…", systemImage: "link",
-                help: "MARVIN did not install this one, so it knows no address to fetch updates from. Installing it through MARVIN once records it.",
-                perform: { openInstallSheet(url: p.source?.url ?? "") }))
-        }
-        if updatable, !entry.isWaiting, entry.failure == nil { item.actions.append(refetch("Fetch Again", false)) }
         item.actions.append(copy("Copy Name", p.name))
         if let url = p.source?.url, !url.isEmpty { item.actions.append(copy("Copy Source URL", url)) }
 
-        item.loads = Self.loads(p)
-        item.facts = [PaneLibraryFact(label: "Source", value: p.source.map { $0.url.map(PaneLibraryFact.address) ?? $0.marketplace ?? "Recorded, without an address" }
-                                      ?? "Installed through Claude Code, which updates it", mono: p.source?.url != nil)]
-        if let version { item.facts.append(PaneLibraryFact(label: "Version", value: version)) }
+        item.loads = refused == nil ? Self.loads(p) : []
         if let source = p.source {
             item.facts.append(PaneLibraryFact(label: "Added", value: FriendlyDate.day(source.installedAt)))
             item.facts.append(PaneLibraryFact(label: "Last fetched", value: FriendlyDate.day(source.lastUpdated)))
@@ -262,6 +218,7 @@ private struct UpdateResponse: Decodable {
         // Claude Code's and both tools read it; removing an entry there is a
         // destructive edit across tools.
         item.facts.append(PaneLibraryFact(label: "To remove it", value: "Use /plugin in Claude Code. Both apps read the list it keeps."))
+        desk.dress(&item, row: row, fetched: p.source?.lastUpdated, project: shownProject) { await refresh() }
         return item
     }
 
@@ -276,6 +233,13 @@ private struct UpdateResponse: Decodable {
         add("Agents", p.agents, " (read-only: they look and report)")
         if p.hasMcp { out.append(PaneLibraryFact(label: "MCP servers", value: "Yes. Each call asks you first.")) }
         if out.isEmpty { out.append(PaneLibraryFact(label: "Nothing", value: "It has no part that MARVIN loads.")) }
+        if let refused = p.refusedServers, !refused.isEmpty {
+            out.append(PaneLibraryFact(label: "Refused servers",
+                                       value: "\(refused.joined(separator: ", ")). MARVIN has a server of this name of its own.", caution: true))
+        }
+        if let parts = PluginLeftOut(p.leftOut).parts {
+            out.append(PaneLibraryFact(label: "Left out", value: "\(parts). MARVIN does not load these.", caution: true))
+        }
         if p.hasHooks { out.append(PaneLibraryFact(label: "Hooks", value: "Not loaded. MARVIN never runs a plugin's hooks.", caution: true)) }
         return out
     }
@@ -401,10 +365,11 @@ private struct UpdateResponse: Decodable {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, _) = try await UserKey.send(req)
             let parsed = try JSONDecoder().decode(PluginsResponse.self, from: data)
             guard take(parsed, from: read) else { return }
             loadError = nil
+            await desk.model.load(project: workDir)
         } catch {
             // The project changed under the request; the new one reads for itself.
             guard !Task.isCancelled, sync.isCurrent(read, open: bridge.projectWorkDir) else { return }
@@ -436,7 +401,7 @@ private struct UpdateResponse: Decodable {
             withJSONObject: ["marketplace": c.marketplace, "plugin": c.name]
         )
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 let detail = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
                     ?? "HTTP \(http.statusCode)"
@@ -497,7 +462,7 @@ private struct UpdateResponse: Decodable {
         )
         let refused: String
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200..<300).contains(status) {
                 let place = elsewhere(write.project)
@@ -541,7 +506,7 @@ private struct UpdateResponse: Decodable {
             struct Marketplace: Decodable { let name: String; let plugins: [InstallCandidate] }
         }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             let decoded = try? JSONDecoder().decode(InstallResponse.self, from: data)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 await MainActor.run { installError = decoded?.error ?? "Install failed (HTTP \(http.statusCode))." }
@@ -565,94 +530,5 @@ private struct UpdateResponse: Decodable {
         } catch {
             await MainActor.run { installError = ErrorText.plain(error) }
         }
-    }
-
-    // MARK: - Updates (ADR-0071)
-
-    /// POST /api/plugins/update. `checkOnly` reports without installing.
-    private func postUpdate(body: [String: Any]) async -> UpdateResponse? {
-        var req = URLRequest(url: apiBase.appendingPathComponent("api/plugins/update"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("1", forHTTPHeaderField: "X-Marvin-Client")
-        // A bulk check shallow-clones once per plugin — generous, but bounded.
-        req.timeoutInterval = 180
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            return try? JSONDecoder().decode(UpdateResponse.self, from: data)
-        } catch {
-            await MainActor.run { fail("Update check failed", ErrorText.plain(error)) }
-            return nil
-        }
-    }
-
-    /// Check every plugin with a recorded source. Installs nothing; Update
-    /// does that, so a check is always safe to run.
-    private func checkAllUpdates() async {
-        await MainActor.run { checkingUpdates = true }
-        defer { Task { @MainActor in checkingUpdates = false } }
-
-        guard let resp = await postUpdate(body: ["all": true, "checkOnly": true]) else { return }
-        let results = resp.results ?? []
-        await MainActor.run {
-            for r in results { updates[r.key] = .from(r) }
-            if !results.isEmpty { checkedAt = Date() }
-            let available = results.filter { $0.status == "update-available" }.count
-            let failed = results.filter { $0.status == "error" }.count
-            // The tab says how many wait and what is up to date; only what went
-            // wrong needs a notice as well.
-            if available == 0, failed > 0 {
-                show(PaneNotice(kind: .warning, headline: "\(failed) plugin\(failed == 1 ? "" : "s") could not be checked.",
-                                detail: "Each says why, under Could not be updated."))
-            }
-        }
-    }
-
-    /// Update the given plugins one after another, and say once what happened.
-    private func updateAll(_ ids: [String]) async {
-        let targets = plugins.filter { ids.contains($0.key) }
-        guard !targets.isEmpty, bulk == nil else { return }
-        await MainActor.run { bulk = (0, targets.count) }
-        defer { Task { @MainActor in bulk = nil; updatingKey = nil } }
-        var run = LibraryUpdateRun(project: nil)
-        for (i, p) in targets.enumerated() {
-            await MainActor.run { bulk = (i, targets.count); updatingKey = p.key }
-            let outcome = await postUpdate(body: ["key": p.key])?.results?.first
-            await MainActor.run { updates[p.key] = outcome.map { .from($0) } ?? .failed("MARVIN's server did not answer.") }
-            run.record(worked: outcome != nil && outcome?.status != "error")
-        }
-        let end = run.outcome(one: "plugin", open: bridge.projectWorkDir)
-        show(PaneNotice(kind: run.failed == 0 ? .success : .warning, headline: end.headline, detail: end.detail))
-        await refresh()
-    }
-
-    /// Fetch and install the latest for one plugin.
-    private func updateOne(_ p: PluginSummary) async {
-        await MainActor.run { updatingKey = p.key }
-        defer { Task { @MainActor in updatingKey = nil } }
-
-        guard let resp = await postUpdate(body: ["key": p.key]) else {
-            await MainActor.run { updates[p.key] = .failed("MARVIN's server did not answer.") }
-            return
-        }
-        guard let outcome = resp.results?.first else {
-            let why = resp.error ?? "The update returned nothing."
-            await MainActor.run { updates[p.key] = .failed(why); fail("Could not update \(p.name)", why) }
-            return
-        }
-        await MainActor.run {
-            updates[p.key] = .from(outcome)
-            switch outcome.status {
-            case "updated":
-                let to = outcome.toVersion.map { " → v\($0)" } ?? ""
-                flash("Updated \(outcome.name)\(to).")
-            case "up-to-date":
-                flash("\(outcome.name) is already up to date.")
-            default:
-                fail("Could not update \(outcome.name)", outcome.error ?? "unknown error")
-            }
-        }
-        if outcome.status == "updated" { await refresh() }
     }
 }

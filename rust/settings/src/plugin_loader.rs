@@ -12,11 +12,10 @@ use marvin_files::links;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::plugin_parts::Parts;
 use crate::project_write::{self, WriteError};
 use crate::skill_installer::Thrown;
-use crate::{
-    Ctx, Stored, copy, entries, njoin, parse_stored, provenance, read_json, registry, show,
-};
+use crate::{Ctx, copy, entries, njoin, provenance, read_json, registry, show};
 
 pub fn choice_path(work_dir: &Path) -> PathBuf {
     njoin(work_dir, &[".marvin", "plugins.json"])
@@ -66,7 +65,7 @@ fn pick<'a>(ctx: &Ctx, value: &'a Value) -> Option<(&'a Value, PathBuf)> {
         .or_else(|| list.iter().copied().find_map(there))
 }
 
-fn manifest_path(root: &Path) -> PathBuf {
+pub(crate) fn manifest_path(root: &Path) -> PathBuf {
     njoin(root, &[".claude-plugin", "plugin.json"])
 }
 
@@ -279,12 +278,25 @@ pub fn list_installed(ctx: &Ctx, work_dir: &Path) -> Result<Vec<Value>, Thrown> 
                 list_markdown(&root, manifest.get(part), part).into(),
             );
         }
+        let parts = Parts::of(&root);
+        let server_files = parts.as_ref().is_ok_and(|p| p.server_files);
         row.insert(
             "hasMcp".into(),
-            (!mcp_declarations(&root).is_empty()).into(),
+            (server_files || !mcp_declarations(&root).is_empty()).into(),
         );
+        let (_, refused) = servers_of(&root, name);
+        if !refused.is_empty() {
+            row.insert("refusedServers".into(), refused.into());
+        }
         let has_hooks = njoin(&root, &["hooks"]).exists() || manifest.get("hooks").is_some();
         row.insert("hasHooks".into(), has_hooks.into());
+        let left_out = match parts {
+            Ok(parts) => parts.left_out,
+            Err(why) => vec![format!("the whole plugin: {why}")],
+        };
+        if !left_out.is_empty() {
+            row.insert("leftOut".into(), left_out.into());
+        }
         row.insert(
             "enabled".into(),
             (enabled.contains(name) || enabled.contains(key.as_str())).into(),
@@ -296,6 +308,23 @@ pub fn list_installed(ctx: &Ctx, work_dir: &Path) -> Result<Vec<Value>, Thrown> 
     }
     out.sort_by(|a, b| js::locale_compare(&a.0, &b.0));
     Ok(out.into_iter().map(|(_, row)| row).collect())
+}
+
+/// A plugin's servers under the names a turn gets them by, those first that it
+/// may bring, then the names it may not: a name of MARVIN's own servers would
+/// replace them and be trusted like them.
+fn servers_of(root: &Path, bare: &str) -> (Vec<(String, Value)>, Vec<String>) {
+    let (refused, kept): (Vec<_>, Vec<_>) = mcp_declarations(root)
+        .into_iter()
+        .map(|(server, config)| match server.is_empty() {
+            true => (bare.to_string(), config),
+            false => (server, config),
+        })
+        .partition(|(server, _)| marvin_policy::policy::is_own_server_name(server));
+    (
+        kept,
+        refused.into_iter().map(|(server, _)| server).collect(),
+    )
 }
 
 /// Plugins by full key and by bare name.
@@ -335,7 +364,7 @@ pub struct Loaded {
 }
 
 const SKIPPED_NAMES: [&str; 2] = ["hooks", ".git"];
-const STAGE_FORMAT: u8 = 1;
+const STAGE_FORMAT: u8 = 2;
 const UNUSED_COPY: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn random_hex() -> String {
@@ -371,42 +400,160 @@ impl From<Thrown> for Unstaged {
     }
 }
 
-/// Drop `hooks/` and the manifest's `hooks` key.
-fn strip_hooks(dir: &Path) -> Result<(), Unstaged> {
-    remove_all(&dir.join("hooks"))?;
+/// Take out of the copy what is not one of the parts, and write its manifest
+/// again from the plugin's own. Nothing of that may fail: what is left could
+/// start a program.
+fn clean(dir: &Path, parts: &Parts) -> Result<(), Unstaged> {
+    let failed = |_| Unstaged("its manifest cannot be written in the copy".into());
+    for name in fsx::read_dir_names(dir).map_err(|_| Thrown)? {
+        if name != ".claude-plugin" && !parts.holds(&name) {
+            remove_all(&dir.join(name))?;
+        }
+    }
     let path = manifest_path(dir);
-    let Ok(text) = fsx::read_text(&path) else {
-        return Ok(());
+    let folder = path.parent().ok_or(Thrown)?;
+    let Some(manifest) = &parts.manifest else {
+        remove_all(folder)?;
+        return strip_headers(dir);
     };
-    let Stored::Read(Value::Object(mut manifest)) = parse_stored(&text) else {
-        return Ok(());
-    };
-    if manifest.shift_remove("hooks").is_none() {
-        return Ok(());
+    if fs::symlink_metadata(folder).is_ok_and(|m| !m.is_dir()) {
+        remove_all(folder)?;
     }
-    // Its hooks would stay, and it cannot be rewritten: the plugin is not used.
-    if path.parent().is_some_and(|p| links::leaves_tree(dir, p)) {
-        return Err(Unstaged(
-            "its .claude-plugin folder is a link out of the plugin, so its hooks cannot be removed"
-                .into(),
-        ));
+    fs::create_dir_all(folder).map_err(failed)?;
+    let text = format!(
+        "{}\n",
+        json::stringify_pretty(&Value::Object(manifest.clone()))
+    );
+    let same = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && fs::read(&path).is_ok_and(|now| now == text.as_bytes());
+    if !same {
+        // Beside the copy, where another turn that cleans it does not look.
+        let mut tmp = dir.to_path_buf().into_os_string();
+        tmp.push(format!(".manifest.{}", random_hex()));
+        let written = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written.map_err(failed)?;
     }
-    let mut tmp = path.clone().into_os_string();
-    tmp.push(format!(".{}", random_hex()));
-    let text = format!("{}\n", json::stringify_pretty(&Value::Object(manifest)));
-    if fs::write(&tmp, text).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+    strip_headers(dir)
+}
+
+/// The top-level key a header line starts with, when it is a plain word.
+fn plain_key(line: &str) -> Option<&str> {
+    let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')));
+    let (key, rest) = line.split_at(end?);
+    let after = rest.trim_start().strip_prefix(':')?;
+    (!key.is_empty() && (after.is_empty() || after.starts_with(char::is_whitespace))).then_some(key)
+}
+
+/// The Markdown file without the hooks of its header, or nothing when it has
+/// none. Only plainly written keys stay: YAML has many ways to spell one.
+pub(crate) fn without_header_hooks(text: &str) -> Option<String> {
+    let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let breaks = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
+    let start = text.len() - text.trim_start_matches(blank).len();
+    let open = text[start..].split_inclusive(breaks).next()?;
+    if open.trim_end_matches(blank) != "---" {
+        return None;
+    }
+    let (mut out, rest) = (
+        text[..start + open.len()].to_string(),
+        &text[start + open.len()..],
+    );
+    // The program ends a header at any `---`, others only at a line of it.
+    let mut at = 0;
+    let line = rest.split_inclusive(breaks).find_map(|line| {
+        let here = at;
+        at += line.len();
+        (line.trim_end_matches(blank) == "---").then_some(here)
+    });
+    let (header, body) = rest.split_at(line.or_else(|| rest.find("---"))?);
+    let (mut kept, mut dropped) = (false, false);
+    for line in header.split_inclusive(breaks) {
+        let content = line.trim_end();
+        if !content.is_empty() && !content.starts_with('#') {
+            // An indented line or a list entry belongs to the key above it.
+            if !(content.starts_with([' ', '\t']) || content == "-" || content.starts_with("- ")) {
+                kept = plain_key(content).is_some_and(|k| !k.eq_ignore_ascii_case("hooks"));
+            }
+            if !kept {
+                dropped = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out.push_str(body);
+    dropped.then_some(out)
+}
+
+/// More files than any plugin has; a link can lead to a whole disk.
+const MOST_FILES: usize = 50_000;
+
+/// A skill or a command may bring hooks in its own header.
+fn strip_headers(dir: &Path) -> Result<(), Unstaged> {
+    let (mut folders, mut seen) = (vec![dir.to_path_buf()], HashSet::new());
+    let mut files = 0;
+    while let Some(folder) = folders.pop() {
+        if !seen.insert(fs::canonicalize(&folder).map_err(|_| Thrown)?) {
+            continue;
+        }
+        for entry in fs::read_dir(&folder).map_err(|_| Thrown)? {
+            let path = entry.map_err(|_| Thrown)?.path();
+            files += 1;
+            if files > MOST_FILES {
+                return Err(Unstaged(
+                    "it has too many files to look for hooks in all of them".into(),
+                ));
+            }
+            // A link to nothing holds nothing.
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let end = path.extension().unwrap_or_default();
+            if !end.eq_ignore_ascii_case("md") || !meta.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|_| Thrown)?;
+            let Some(clean) = without_header_hooks(&String::from_utf8_lossy(&bytes)) else {
+                continue;
+            };
+            if folder != dir && links::leaves_tree(dir, &folder) {
+                return Err(Unstaged(format!(
+                    "{} is behind a link out of the plugin, so its hooks cannot be removed",
+                    show(path.strip_prefix(dir).unwrap_or(&path))
+                )));
+            }
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(format!(".{}", random_hex()));
+            fs::write(&tmp, clean).map_err(|_| Thrown)?;
+            fs::rename(&tmp, &path).map_err(|_| Thrown)?;
+        }
     }
     Ok(())
 }
 
-/// `stageSanitisedPlugin`: a copy without `hooks` and `.git` anywhere.
+/// A copy of the parts that a turn may use, without `hooks` and `.git` anywhere
+/// and without the hooks a skill or a command names in its header.
 pub fn stage_sanitised(source: &Path, dest: &Path) -> Result<(), Unstaged> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|_| Thrown)?;
+    stage(source, dest, &Parts::of(source).map_err(Unstaged)?)
+}
+
+fn stage(source: &Path, dest: &Path, parts: &Parts) -> Result<(), Unstaged> {
+    fs::create_dir_all(dest).map_err(|_| Thrown)?;
+    for path in &parts.keep {
+        let to = dest.join(path);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|_| Thrown)?;
+        }
+        copy::cp_filtered(&source.join(path), &to, &SKIPPED_NAMES).map_err(|_| Thrown)?;
     }
-    copy::cp_filtered(source, dest, &SKIPPED_NAMES).map_err(|_| Thrown)?;
-    strip_hooks(dest)
+    clean(dest, parts)
 }
 
 /// Where the copy of one installed version goes, named after what it was
@@ -455,8 +602,9 @@ fn staged_copy(
         )));
     }
     handed_out.insert(outer.clone());
+    let parts = Parts::of(&source).map_err(Unstaged)?;
     if dest.exists() {
-        strip_hooks(&dest)?;
+        clean(&dest, &parts)?;
         if let Ok(file) = fs::File::open(&outer) {
             let now = SystemTime::now();
             let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
@@ -466,7 +614,7 @@ fn staged_copy(
     }
     let tmp = stage_root.join(format!(".tmp-{bare}.{key}-{}", random_hex()));
     let result =
-        stage_sanitised(&source, &tmp.join(bare)).and_then(|()| match fs::rename(&tmp, &outer) {
+        stage(&source, &tmp.join(bare), &parts).and_then(|()| match fs::rename(&tmp, &outer) {
             Ok(()) => Ok(()),
             Err(_) if dest.exists() => Ok(()),
             Err(_) => Err(Thrown.into()),
@@ -538,13 +686,15 @@ pub fn load_enabled(
             Ok(staged) => {
                 prune(&stage_root, bare, handed_out);
                 out.plugins.push(staged);
-                for (server, config) in mcp_declarations(path) {
-                    let key = if server.is_empty() {
-                        bare.to_string()
-                    } else {
-                        server
-                    };
-                    out.mcp_servers.entry(key).or_insert(config);
+                let (servers, refused) = servers_of(path, bare);
+                for (server, config) in servers {
+                    out.mcp_servers.entry(server).or_insert(config);
+                }
+                for server in refused {
+                    out.skipped.push((
+                        format!("{name}: {server}"),
+                        "a server of this name is MARVIN's own".into(),
+                    ));
                 }
                 out.loaded.push(name.clone());
             }
@@ -554,13 +704,26 @@ pub fn load_enabled(
     Ok(out)
 }
 
+/// The user's own Claude Code settings.
+fn user_settings(ctx: &Ctx) -> PathBuf {
+    let dir = ctx.var("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+    let dir = dir.map_or_else(|| ctx.claude_dir(), |d| ctx.cwd.join(d));
+    dir.join("settings.json")
+}
+
+/// Does a hook of the user's settings answer permission questions? It would
+/// answer in place of MARVIN's card.
+pub fn answers_permissions(ctx: &Ctx) -> bool {
+    read_json(&user_settings(ctx)).is_some_and(|s| match &s["hooks"]["PermissionRequest"] {
+        Value::Null => false,
+        Value::Array(entries) => !entries.is_empty(),
+        _ => true,
+    })
+}
+
 /// `userPluginsOff`: every plugin the user's settings enable, switched off.
 pub fn user_plugins_off(ctx: &Ctx, settings: Option<&Path>) -> Map<String, Value> {
-    let path = settings.map(Path::to_path_buf).unwrap_or_else(|| {
-        let dir = ctx.var("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
-        let dir = dir.map_or_else(|| ctx.claude_dir(), |d| ctx.cwd.join(d));
-        dir.join("settings.json")
-    });
+    let path = settings.map_or_else(|| user_settings(ctx), Path::to_path_buf);
     let settings = read_json(&path);
     let enabled = settings.as_ref().and_then(|s| s.get("enabledPlugins"));
     let spread = enabled

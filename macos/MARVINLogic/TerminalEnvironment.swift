@@ -26,6 +26,17 @@ public enum TerminalEnvironment {
         "MARVIN_APP_VERSION",
     ]
 
+    /// Also what a language server or a linter gets: it reads the project's code.
+    public static func withoutSecrets(_ source: [String: String]) -> [String: String] {
+        source.filter { !scrubbed.contains($0.key) }
+    }
+
+    /// A printed sequence may fill the clipboard only as the answer to the
+    /// user's own key or click in this terminal, not because a file was shown.
+    public static func mayFillClipboard(isFocused: Bool, sinceInput: TimeInterval) -> Bool {
+        isFocused && sinceInput <= 1
+    }
+
     /// Build the shell's environment from `source` (normally
     /// `ProcessInfo.processInfo.environment`).
     ///
@@ -41,7 +52,7 @@ public enum TerminalEnvironment {
         columns: Int,
         rows: Int
     ) -> [String: String] {
-        var env = source.filter { !scrubbed.contains($0.key) }
+        var env = withoutSecrets(source)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["TERM_PROGRAM"] = "MARVIN"

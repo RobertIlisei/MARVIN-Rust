@@ -64,11 +64,15 @@ impl GraphUsage {
     }
 
     fn stored(&self, project: &str, session: &str) -> Counts {
-        let Some(raw) = self
+        let held = self
             .path(project, session)
             .and_then(|p| fsx::read_text(&p).ok())
-            .and_then(|t| json::parse(&t))
-        else {
+            .and_then(|t| json::parse(&t));
+        Self::counts(held)
+    }
+
+    fn counts(held: Option<Value>) -> Counts {
+        let Some(raw) = held else {
             return Counts::default();
         };
         let n = |k: &str| {
@@ -101,7 +105,14 @@ impl GraphUsage {
             return;
         };
         let _held = lock(&self.files);
-        let next = self.stored(project, session).plus(turn);
+        let held = match fsx::read_to_change(&path, Value::is_object) {
+            Ok(held) => held,
+            Err(why) => {
+                crate::warn(&format!("[graph-usage] not counted: {why}"));
+                return;
+            }
+        };
+        let next = Self::counts(held).plus(turn);
         let text = json::stringify(&json!({
             "graphCalls": next.graph_calls,
             "fileReads": next.file_reads,

@@ -9,7 +9,8 @@ shift
 mkdir -p "$LAB_DIR"
 LAB_DIR=$(cd "$LAB_DIR" && pwd -P)
 export LAB_DIR
-MARVIN_SDK_DIR=${MARVIN_SDK_DIR:-$(ls -d "$repo"/node_modules/.pnpm/@anthropic-ai+claude-agent-sdk@*/node_modules/@anthropic-ai/claude-agent-sdk | tail -1)}
+MARVIN_SDK_DIR=${MARVIN_SDK_DIR:-$repo/vendor/claude/node_modules/@anthropic-ai/claude-agent-sdk}
+[ -f "$MARVIN_SDK_DIR/sdk.mjs" ] || { echo "no SDK there: run scripts/fetch-claude.sh --sdk" >&2; exit 1; }
 export MARVIN_SDK_DIR
 [ $# -gt 0 ] || set -- join env stop
 for s in "$@"; do

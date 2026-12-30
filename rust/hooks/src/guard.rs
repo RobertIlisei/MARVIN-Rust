@@ -320,8 +320,7 @@ pub fn build_reconcile_prompt(gap: &WorkflowGap) -> (String, String) {
         prompt.push_str(texts::R_CONDITION_HOW);
     }
     if !own.is_empty() {
-        let max = OWN_CONSEQUENCE_MAX_BLOCKS.to_string();
-        prompt.push_str(&fill(texts::R_OWN_HOW, &[&max]));
+        prompt.push_str(texts::R_OWN_HOW);
     }
     let reason = if !own.is_empty() {
         texts::R_REASON_OWN

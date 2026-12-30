@@ -1,30 +1,33 @@
-//! The graph tools as the MCP server `marvin-graph` (`mcp-server.ts`). Names,
-//! descriptions, schemas and texts are the original's: the model reads them.
+//! The graph tools as the MCP server `marvin-graph`. The model reads the names,
+//! descriptions, schemas and texts.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use marvin_base::{fsx, js};
+use marvin_base::js;
 use marvin_claude::{McpServer, Tool, ToolResult};
 use marvin_notes::tools::schema::{self, Field, Kind, optional, required};
 use serde_json::{Map, Value, json};
 
 use crate::Graph;
-use crate::calls::callers_of;
+use crate::callers::{self, Question, Sources};
 use crate::cross;
 use crate::doc::{self, Node};
 use crate::exec::{self, Failure, Output, Run};
 use crate::graphify::{self, MISSING_HINT, extras_hint, var};
 use crate::impact;
-use crate::path::join;
+use crate::names::FORMER;
 use crate::read::{self, Scope};
 use crate::refresh::{GraphRoot, resolve_graph_root};
+use crate::search;
 use crate::slice::SliceError;
+use crate::stale;
 use crate::terse::{AffectedRequest, TerseRun};
+use crate::text;
 
-/// The listing the original sends, recorded from it.
+/// What the model is told about each tool.
 const LISTING: &str = include_str!("tools.json");
 
 /// The server of one turn: `root` is the project, `cwd` the checkout the
@@ -36,18 +39,21 @@ pub fn graph_server(graph: Arc<Graph>, root: PathBuf, cwd: PathBuf) -> McpServer
         cwd: cwd.display().to_string(),
     });
     let listed: Vec<Value> = serde_json::from_str(LISTING).unwrap_or_default();
-    let tools = listed
+    let tool = |name: String, description: String, input: Value| {
+        let (session, called) = (session.clone(), name.clone());
+        Tool::new(name, description, input, move |args| {
+            let (session, called) = (session.clone(), called.clone());
+            async move { session.call(&called, &args).await }
+        })
+    };
+    let mut tools: Vec<Tool> = listed
         .into_iter()
         .filter_map(|entry| {
             let name = entry.get("name")?.as_str()?.to_string();
             let description = entry.get("description")?.as_str()?.to_string();
             let input = entry.get("inputSchema")?.clone();
             let loaded = entry.get("_meta")?.get("anthropic/alwaysLoad")?.as_bool()?;
-            let (session, called) = (session.clone(), name.clone());
-            let tool = Tool::new(name, description, input, move |args| {
-                let (session, called) = (session.clone(), called.clone());
-                async move { session.call(&called, &args).await }
-            });
+            let tool = tool(name, description, input);
             // The server is `always_load`: only the deferred tools say otherwise.
             Some(if loaded {
                 tool
@@ -56,9 +62,84 @@ pub fn graph_server(graph: Arc<Graph>, root: PathBuf, cwd: PathBuf) -> McpServer
             })
         })
         .collect();
+    tools.extend(
+        FORMER
+            .iter()
+            .map(|f| tool(f.name.to_string(), String::new(), json!({"type": "object"})).unlisted()),
+    );
     let mut server = McpServer::new("marvin-graph", "0.0.4", tools);
     server.always_load = true;
     server
+}
+
+/// What became of a tool that is no longer listed: a resumed session or a
+/// project's own rule may still name it.
+enum Renamed {
+    To(&'static str, Value),
+    Gone(&'static str),
+}
+
+fn renamed(tool: &str, args: &Value) -> Option<Renamed> {
+    let with = |set: &[(&str, Value)], from: &[(&str, &str)]| {
+        let mut out = Map::new();
+        for (key, value) in set {
+            out.insert(key.to_string(), value.clone());
+        }
+        for (key, held) in from {
+            if let Some(value) = args.get(held) {
+                out.insert(key.to_string(), value.clone());
+            }
+        }
+        Value::Object(out)
+    };
+    let scope = ("scope", "scope");
+    Some(match tool {
+        "graph_neighbors" | "graph_explain" => Renamed::To(
+            "graph_lookup",
+            with(
+                &[("kind", "neighbors".into())],
+                &[("target", "node"), ("limit", "limit"), scope],
+            ),
+        ),
+        "graph_community" => Renamed::To(
+            "graph_summary",
+            with(
+                &[],
+                &[("community", "community"), ("limit", "limit"), scope],
+            ),
+        ),
+        "graph_god_nodes" => Renamed::To(
+            "graph_summary",
+            with(&[("show", "hubs".into())], &[("limit", "top")]),
+        ),
+        "graph_cycles" => Renamed::To(
+            "graph_summary",
+            with(&[("show", "cycles".into())], &[("limit", "limit"), scope]),
+        ),
+        "graph_diagnose" => Renamed::To(
+            "graph_summary",
+            with(
+                &[("show", "duplicates".into())],
+                &[("limit", "maxExamples")],
+            ),
+        ),
+        "graph_save_result" | "graph_reflect" => Renamed::Gone(
+            "This tool is gone: no session read the saved answers back. Nothing to do. For a fact the next session needs use `remember`, for work left over `backlog_add`. Files under graphify-out/memory and graphify-out/reflections stay as they are.",
+        ),
+        "graph_benchmark" => Renamed::Gone(
+            "This tool is gone. In a shell from the project root: `graphify benchmark graphify-out/graph.json`.",
+        ),
+        "graph_export_callflow" => Renamed::Gone(
+            "This tool is gone. In a shell from the project root: `graphify export callflow-html` writes the page under graphify-out/.",
+        ),
+        _ => return None,
+    })
+}
+
+/// What a slice says about the graph it was cut from.
+struct Whole {
+    gods: HashSet<String>,
+    defined: HashMap<String, usize>,
 }
 
 pub struct Session {
@@ -101,11 +182,6 @@ fn scopes(args: &Args) -> &'static [Scope] {
         Some("knowledge") => &[Scope::Knowledge],
         _ => &[Scope::Code],
     }
-}
-
-/// The scope of a tool that takes only one graph.
-fn one_scope(args: &Args) -> Scope {
-    scopes(args)[0]
 }
 
 /// Cut long labels so one sample line cannot fill the context.
@@ -168,20 +244,6 @@ fn spawn_message((message, missing): &(String, bool)) -> String {
     }
 }
 
-fn memory_dir(scope: Scope) -> &'static str {
-    match scope {
-        Scope::Knowledge => "graphify-out/knowledge/memory",
-        Scope::Code => "graphify-out/memory",
-    }
-}
-
-fn reflections_path(scope: Scope) -> &'static str {
-    match scope {
-        Scope::Knowledge => "graphify-out/knowledge/reflections/LESSONS.md",
-        Scope::Code => "graphify-out/reflections/LESSONS.md",
-    }
-}
-
 const BUDGET: i64 = 2000;
 const MB: usize = 1024 * 1024;
 
@@ -194,13 +256,8 @@ fn dsn_name(name: &str) -> bool {
 }
 
 const SCOPES: Field = optional("scope", Kind::Enum(&["code", "knowledge", "all"]));
-const ONE_SCOPE: Field = optional("scope", Kind::Enum(&["code", "knowledge"]));
 const TEXT: Kind = Kind::Str {
     min: Some(1),
-    max: None,
-};
-const ANY_TEXT: Kind = Kind::Str {
-    min: None,
     max: None,
 };
 
@@ -218,14 +275,17 @@ const fn texts(max: Option<u32>) -> Kind {
 /// What each tool accepts, in the order zod reports it.
 fn fields(tool: &str) -> Vec<Field> {
     match tool {
-        "graph_summary" => vec![SCOPES],
+        "graph_summary" => vec![
+            SCOPES,
+            optional(
+                "show",
+                Kind::Enum(&["overview", "hubs", "cycles", "duplicates"]),
+            ),
+            optional("community", Kind::IntOrStr),
+            optional("limit", up_to(1, 200)),
+        ],
         "graph_search" => vec![
             required("query", TEXT),
-            optional("limit", up_to(1, 50)),
-            SCOPES,
-        ],
-        "graph_neighbors" => vec![
-            required("node", TEXT),
             optional("limit", up_to(1, 50)),
             SCOPES,
         ],
@@ -248,10 +308,8 @@ fn fields(tool: &str) -> Vec<Field> {
             required("target", TEXT),
             optional("target2", TEXT),
             optional("depth", up_to(1, 3)),
-        ],
-        "graph_cycles" => vec![
+            optional("limit", up_to(1, 100)),
             SCOPES,
-            optional("limit", up_to(1, graphify::CYCLES_MAX_LIMIT)),
         ],
         "graph_affected" => vec![
             required("symbol", TEXT),
@@ -263,33 +321,6 @@ fn fields(tool: &str) -> Vec<Field> {
             optional("base", TEXT),
             optional("limit", up_to(1, 200)),
         ],
-        "graph_community" => vec![
-            required("community", Kind::IntOrStr),
-            optional("limit", up_to(1, 200)),
-            SCOPES,
-        ],
-        "graph_save_result" => vec![
-            required("question", TEXT),
-            required("answer", TEXT),
-            optional("type", Kind::Enum(&["query", "path_query", "explain"])),
-            optional(
-                "nodes",
-                Kind::Strings {
-                    each: None,
-                    max: None,
-                },
-            ),
-            optional("outcome", Kind::Enum(&["useful", "dead_end", "corrected"])),
-            optional("correction", ANY_TEXT),
-            ONE_SCOPE,
-        ],
-        "graph_reflect" => vec![
-            ONE_SCOPE,
-            optional("halfLifeDays", up_to(1, 365)),
-            optional("minCorroboration", up_to(1, 10)),
-        ],
-        "graph_god_nodes" => vec![optional("top", up_to(1, 50))],
-        "graph_diagnose" => vec![optional("maxExamples", up_to(1, 20))],
         "graph_index_schema" => vec![optional(
             "dsnEnv",
             Kind::Pattern {
@@ -297,7 +328,6 @@ fn fields(tool: &str) -> Vec<Field> {
                 matches: dsn_name,
             },
         )],
-        "graph_explain" => vec![required("node", TEXT)],
         _ => Vec::new(),
     }
 }
@@ -349,24 +379,50 @@ impl Session {
         .await
     }
 
-    /// One call: the arguments checked, the answer, and on a worktree session
-    /// the note that says which graph spoke.
+    /// One call: the arguments checked, the answer, and the notes that say
+    /// which graph spoke and what it does not know yet. A name MARVIN offered
+    /// before answers under the new one.
     pub async fn call(self: &Arc<Self>, tool: &str, args: &Value) -> Answer {
+        let (now, moved) = match renamed(tool, args) {
+            None => (None, None),
+            Some(Renamed::Gone(why)) => return error(why),
+            Some(Renamed::To(name, args)) => {
+                let kind = ["kind", "show"].iter().find_map(|k| args.get(k)?.as_str());
+                let with = kind.map_or(String::new(), |k| format!(" ({k})"));
+                (
+                    Some((name, args)),
+                    Some(format!("({tool} is now {name}{with}; call that.)")),
+                )
+            }
+        };
+        let (tool, args) = match &now {
+            Some((name, args)) => (*name, args),
+            None => (tool, args),
+        };
         let fields = fields(tool);
         let args = schema::validate(tool, &fields, args)?;
         let knowledge =
             fields.iter().any(|f| f.name == "scope") && string(args, "scope") == Some("knowledge");
-        let mut answer = self.run(tool, args).await?;
         let root = self.root();
-        let notes = [root.note, self.graph.stale_note(&root.root)];
+        let (answer, edited) = tokio::join!(self.run(tool, args), async {
+            if knowledge || tool == "graph_index_schema" {
+                return None;
+            }
+            stale::edited_note(&self.graph.env, &root.root, &self.text_root()).await
+        });
+        let mut answer = answer?;
+        let mut notes = vec![moved];
         if !knowledge {
-            answer.content.extend(
-                notes
-                    .into_iter()
-                    .flatten()
-                    .map(|note| json!({"type": "text", "text": note})),
-            );
+            notes.push(root.note.map(str::to_string));
+            notes.push(self.graph.stale_note(&root.root).map(str::to_string));
+            notes.push(edited);
         }
+        answer.content.extend(
+            notes
+                .into_iter()
+                .flatten()
+                .map(|note| json!({"type": "text", "text": note})),
+        );
         Ok(answer)
     }
 
@@ -374,31 +430,30 @@ impl Session {
         match tool {
             "graph_query" => self.query(args).await,
             "graph_lookup" => self.lookup(args).await,
-            "graph_cycles" => self.cycles(args).await,
             "graph_search" => self.search(args).await,
             "graph_affected" => self.affected(args).await,
             "graph_change_impact" => self.change_impact(args).await,
-            "graph_save_result" => self.save_result(args).await,
-            "graph_reflect" => self.reflect(args).await,
-            "graph_god_nodes" => self.god_nodes(args).await,
-            "graph_diagnose" => self.diagnose(args).await,
             "graph_index_schema" => self.index_schema(args).await,
-            "graph_explain" => self.explain(args).await,
-            "graph_benchmark" => self.benchmark().await,
-            "graph_export_callflow" => self.callflow().await,
-            _ => {
-                // The graph is parsed here: off the async threads.
-                let (session, tool, args) = (self.clone(), tool.to_string(), args.clone());
-                tokio::task::spawn_blocking(move || match tool.as_str() {
-                    "graph_summary" => session.summary(&args),
-                    "graph_neighbors" => session.neighbors(&args),
-                    "graph_path" => session.path(&args),
-                    _ => session.community(&args),
-                })
-                .await
-                .map_err(|e| e.to_string())?
+            "graph_summary" if args.get("community").is_some_and(|c| !c.is_null()) => {
+                self.aside(args, Session::community).await
             }
+            "graph_summary" => match string(args, "show") {
+                Some("hubs") => self.god_nodes(args).await,
+                Some("cycles") => self.cycles(args).await,
+                Some("duplicates") => self.diagnose(args).await,
+                _ => self.aside(args, Session::summary).await,
+            },
+            "graph_path" => self.aside(args, Session::path).await,
+            _ => error(format!("There is no graph tool named {tool}.")),
         }
+    }
+
+    /// The graph is parsed here: off the async threads.
+    async fn aside(self: &Arc<Self>, args: &Args, answer: fn(&Session, &Args) -> Answer) -> Answer {
+        let (session, args) = (self.clone(), args.clone());
+        tokio::task::spawn_blocking(move || answer(&session, &args))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     fn summary(&self, args: &Args) -> Answer {
@@ -413,14 +468,14 @@ impl Session {
             if let Some(mb) = self.too_large(&path) {
                 sections.push(format!(
                     "[{sc} graph] {}",
-                    self.too_large_message(&path, mb, "use graph_god_nodes (hubs, via the CLI) and graph_query for orientation, or `graphify god-nodes --top 20 --graph <path>` in a shell.")
+                    self.too_large_message(&path, mb, "use `show: \"hubs\"` (answers through the CLI) and graph_query for orientation.")
                 ));
                 continue;
             }
             let summary = read::summarize(&graph.memo, &graph.env, &path)?;
             if !summary.ok {
                 let fix = if scope == Scope::Knowledge {
-                    "\n  MARVIN builds it automatically at the start of a turn after the next commit; if it stays missing, check `[knowledge-watchdog]` in ~/Library/Logs/MARVIN/sidecar.log"
+                    "\n  MARVIN builds it at the start of a turn when a document changed; if it stays missing, look for `[knowledge-watchdog]` in MARVIN's log (~/Library/Logs/MARVIN)"
                 } else {
                     "\n  Build it with: /graphify ."
                 };
@@ -490,7 +545,7 @@ impl Session {
 
     async fn search(self: &Arc<Self>, args: &Args) -> Answer {
         let query = string(args, "query").unwrap_or_default().to_string();
-        let limit = int(args, "limit").unwrap_or(10) as f64;
+        let limit = int(args, "limit").unwrap_or(10).max(0) as usize;
         let mut sections = Vec::new();
         for &scope in scopes(args) {
             let path = self.path_for(scope);
@@ -502,10 +557,15 @@ impl Session {
             }
             let (graph, asked) = (self.graph.clone(), query.clone());
             let hits = tokio::task::spawn_blocking(move || {
-                match read::load(&graph.memo, &graph.env, &path) {
-                    Some(doc) => read::rank(&doc, &asked, limit),
-                    None => Ok(Vec::new()),
+                let Some(doc) = read::load(&graph.memo, &graph.env, &path) else {
+                    return Ok(Vec::new());
+                };
+                let hits = search::search(&doc, &asked, limit)?;
+                if hits.is_empty() {
+                    // Perhaps a part of a word.
+                    return read::rank(&doc, &asked, limit as f64);
                 }
+                Ok(hits)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -515,11 +575,7 @@ impl Session {
             }
             let mut lines = vec![format!("[{sc}] hits for \"{query}\":")];
             for h in hits {
-                let src = h
-                    .source_file
-                    .as_deref()
-                    .filter(|f| !f.is_empty())
-                    .map_or(String::new(), |f| format!(" · {f}"));
+                let src = h.place().map_or(String::new(), |p| format!(" · {p}"));
                 let community = h.community.map_or(String::new(), |c| {
                     format!(" · community {}", js::number_to_string(c))
                 });
@@ -558,7 +614,7 @@ impl Session {
     }
 
     fn neighbors(&self, args: &Args) -> Answer {
-        let node = string(args, "node").unwrap_or_default();
+        let node = string(args, "target").unwrap_or_default();
         let cap = int(args, "limit").unwrap_or(20).max(0) as usize;
         let mut sections = Vec::new();
         let mut found_any = false;
@@ -567,7 +623,7 @@ impl Session {
             let sc = scope.name();
             if let Some(mb) = self.too_large(&path) {
                 let hint = format!(
-                    "use graph_explain \"{node}\" (answers through the CLI), or in a shell from the project root: graphify callers \"{node}\" / graphify callees \"{node}\" --graph {path}."
+                    "use graph_lookup with kind 'callers' or 'callees' (answers through the CLI), or in a shell from the project root: graphify explain \"{node}\" --graph {path}."
                 );
                 sections.push(format!(
                     "[{sc}] {}",
@@ -756,8 +812,45 @@ impl Session {
         ))
     }
 
-    async fn lookup(&self, args: &Args) -> Answer {
+    async fn lookup(self: &Arc<Self>, args: &Args) -> Answer {
         let kind = string(args, "kind").unwrap_or_default();
+        let target = string(args, "target").unwrap_or_default();
+        let limit = int(args, "limit");
+        match kind {
+            "callers" | "tests" => {
+                let depth = int(args, "depth").unwrap_or(1);
+                return self.callers(target, depth, limit, kind == "tests").await;
+            }
+            "neighbors" => {
+                return self.aside(args, Session::neighbors).await;
+            }
+            "implements" | "depends_on" => {
+                let path = self.path_for(Scope::Code);
+                if let Some(mb) = self.too_large(&path) {
+                    let relation = if kind == "implements" {
+                        "implements"
+                    } else {
+                        "depends_on"
+                    };
+                    return error(self.too_large_message(&path, mb, &format!(
+                        "in a shell from the project root: graphify affected \"{target}\" --relation {relation} --graph {path}."
+                    )));
+                }
+                let (target, implements) = (target.to_string(), kind == "implements");
+                let limit = limit.unwrap_or(30).max(0) as usize;
+                let files = text::files(&self.graph.env, &self.text_root()).await;
+                return self
+                    .with_sources(files, move |s| {
+                        if implements {
+                            callers::implementing(s, &target, limit)
+                        } else {
+                            callers::depending(s.doc, s.graph_root, &target, limit)
+                        }
+                    })
+                    .await;
+            }
+            _ => {}
+        }
         let bin = self.graph.graphify_bin().await;
         let found = self.graph.graphify_version(&bin).await;
         if found.is_some_and(|v| v < graphify::LOOKUP_MIN_VERSION) {
@@ -765,20 +858,32 @@ impl Session {
         }
         let built = graphify::lookup_args(
             kind,
-            string(args, "target").unwrap_or_default(),
+            target,
             string(args, "target2"),
-            int(args, "depth"),
             &self.path_for(Scope::Code),
         );
-        let call = match built {
+        let mut call = match built {
             Ok(call) => call,
             Err(why) => return error(why),
         };
-        let run = self.graph.run_terse(&call, &self.work_dir).await;
+        let mut run = self.graph.run_terse(&call, &self.work_dir).await;
+        // One real definition and an import of its name: asked again by file.
+        if run.code == Some(3)
+            && let Some(place) = run.only_definition()
+        {
+            call[1] = place;
+            run = self.graph.run_terse(&call, &self.work_dir).await;
+        }
         if run.code != Some(0) {
             return self.terse_failure(kind, &run, graphify::lookup_version_message(None));
         }
         let out = js::trim(&run.stdout);
+        if kind == "chain" && out.starts_with("no call path") {
+            let end = js::trim(string(args, "target2").unwrap_or_default());
+            return text(format!(
+                "{out} in the graph. The graph misses calls, for example into another crate or package, in a macro or through a closure, so this is no proof that there is none. A path goes from the caller to what it calls. graph_affected on '{end}' searches the text as well."
+            ));
+        }
         if !out.is_empty() {
             return text(out);
         }
@@ -795,7 +900,7 @@ impl Session {
     async fn cycles(&self, args: &Args) -> Answer {
         if string(args, "scope") == Some("knowledge") {
             return error(
-                "graph_cycles reads import edges, which only the code graph has; use scope 'code'.",
+                "Import cycles are read from import links, which only the code graph has; use scope 'code'.",
             );
         }
         let bin = self.graph.graphify_bin().await;
@@ -818,120 +923,36 @@ impl Session {
         text("graphify cycles returned no output.")
     }
 
-    async fn save_result(&self, args: &Args) -> Answer {
-        let scope = one_scope(args);
-        let sc = scope.name();
-        let outcome = string(args, "outcome");
-        let correction = string(args, "correction").unwrap_or_default();
-        if outcome == Some("corrected") && js::trim(correction).is_empty() {
-            return error(
-                "outcome='corrected' requires `correction` — state what the right answer actually was, \
-otherwise the lesson records only that the graph was wrong and not what is true.",
-            );
-        }
-        let mut call = [
-            "save-result",
-            "--question",
-            string(args, "question").unwrap_or_default(),
-            "--answer",
-            string(args, "answer").unwrap_or_default(),
-            "--type",
-            string(args, "type").unwrap_or("query"),
-            "--memory-dir",
-            memory_dir(scope),
-        ]
-        .map(String::from)
-        .to_vec();
-        if let Some(outcome) = outcome {
-            call.extend(["--outcome".to_string(), outcome.to_string()]);
-        }
-        if outcome == Some("corrected") && !correction.is_empty() {
-            call.extend(["--correction".to_string(), correction.to_string()]);
-        }
-        let nodes = strings(args, "nodes");
-        if !nodes.is_empty() {
-            call.push("--nodes".into());
-            call.extend(nodes);
-        }
-        match self
-            .graphify(&call, &self.work_dir, Duration::from_secs(15), MB)
-            .await
-        {
-            Ok(out) => {
-                let said = [js::trim(&out.stdout), js::trim(&out.stderr)]
-                    .into_iter()
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("saved");
-                text(format!("[{sc}] {said}"))
-            }
-            Err(f) => error(format!(
-                "[{sc}] graphify save-result failed: {}",
-                error_message(&f)
-            )),
-        }
-    }
-
-    async fn reflect(&self, args: &Args) -> Answer {
-        let scope = one_scope(args);
-        let sc = scope.name();
-        let graph = self.path_for(scope);
-        let mut call = [
-            "reflect",
-            "--memory-dir",
-            memory_dir(scope),
-            "--out",
-            reflections_path(scope),
-            "--graph",
-            &graph,
-        ]
-        .map(String::from)
-        .to_vec();
-        for (flag, key) in [
-            ("--half-life-days", "halfLifeDays"),
-            ("--min-corroboration", "minCorroboration"),
-        ] {
-            if let Some(n) = int(args, key) {
-                call.extend([flag.to_string(), n.to_string()]);
-            }
-        }
-        let run = self
-            .graphify(&call, &self.work_dir, Duration::from_secs(60), 4 * MB)
-            .await;
-        let out = match run {
-            Ok(out) => out,
-            Err(f) => {
-                return error(format!(
-                    "[{sc}] graphify reflect failed: {}",
-                    error_message(&f)
-                ));
-            }
-        };
-        let said = [js::trim(&out.stdout), js::trim(&out.stderr)]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or("reflect produced no lessons");
-        // A run that wrote no file is still reported as what it was.
-        let lessons = fsx::read_text(Path::new(&join(&self.work_dir, reflections_path(scope))))
-            .unwrap_or_default();
-        let lessons = js::trim(&lessons);
-        if lessons.is_empty() {
-            return text(format!(
-                "[{sc}] {said} — there is not enough outcome signal yet. Lessons need graph_save_result calls that carry an `outcome`; saves without one contribute nothing here."
-            ));
-        }
-        text(format!(
-            "[{sc}] lessons written to {}\n\n{}",
-            reflections_path(scope),
-            trunc_label(lessons, 6000)
-        ))
+    /// The checkout whose text is searched: a tab's own, also while the
+    /// project's graph answers for it.
+    fn text_root(&self) -> String {
+        let root = self.root();
+        root.worktree.unwrap_or(root.root)
     }
 
     async fn affected(self: &Arc<Self>, args: &Args) -> Answer {
-        let symbol = string(args, "symbol").unwrap_or_default().to_string();
-        let depth = int(args, "depth").unwrap_or(1);
-        let cap = int(args, "limit").unwrap_or(30).max(0) as usize;
+        self.callers(
+            string(args, "symbol").unwrap_or_default(),
+            int(args, "depth").unwrap_or(1),
+            int(args, "limit"),
+            false,
+        )
+        .await
+    }
+
+    /// Who calls a symbol; with `tests`, only the calls that tests make.
+    async fn callers(
+        self: &Arc<Self>,
+        symbol: &str,
+        depth: i64,
+        limit: Option<i64>,
+        tests: bool,
+    ) -> Answer {
+        let limit = limit.unwrap_or(30).max(0) as usize;
         let path = self.path_for(Scope::Code);
         let root = self.root().root;
+        let text_root = self.text_root();
+        let files = text::files(&self.graph.env, &text_root).await;
         if let Some(mb) = self.too_large(&path) {
             // The same question, answered in another process.
             let (out, failed) = self
@@ -940,17 +961,77 @@ otherwise the lesson records only that the graph was wrong and not what is true.
                     root: &root,
                     graph_path: &path,
                     mb,
-                    symbol: &symbol,
+                    symbol,
                     depth,
-                    limit: cap,
+                    limit,
+                    tests,
+                    text_root: &text_root,
+                    text_files: &files,
                 })
                 .await;
             return if failed { error(out) } else { text(out) };
         }
-        let graph = self.graph.clone();
-        tokio::task::spawn_blocking(move || affected(&graph, &root, &path, &symbol, depth, cap))
-            .await
-            .map_err(|e| e.to_string())?
+        let symbol = symbol.to_string();
+        self.with_sources(files, move |sources| {
+            callers::answer(
+                sources,
+                &Question {
+                    symbol: &symbol,
+                    depth,
+                    limit,
+                    tests,
+                },
+            )
+        })
+        .await
+    }
+
+    /// Runs `answer` over the graph, its calls and the project's text.
+    async fn with_sources(
+        self: &Arc<Self>,
+        files: Vec<String>,
+        answer: impl FnOnce(&Sources) -> String + Send + 'static,
+    ) -> Answer {
+        let (graph, path) = (self.graph.clone(), self.path_for(Scope::Code));
+        let (root, text_root) = (self.root().root, self.text_root());
+        tokio::task::spawn_blocking(move || {
+            let index = graph
+                .indexes
+                .build(&graph.memo, &graph.env, &root, None)?;
+            let doc = read::load(&graph.memo, &graph.env, &path);
+            // The extraction cache alone has calls, too.
+            let doc = doc.or_else(|| (index.files > 0).then(Arc::default));
+            let Some(doc) = doc.filter(|d| index.files > 0 || !d.nodes.is_empty()) else {
+                return error(
+                    "No call data: graphify-out/graph.json is missing or empty. Build the code graph first: `graphify . --code-only` (no model, no cost).",
+                );
+            };
+            // Outside git: the files the graph knows.
+            let files = if files.is_empty() {
+                let mut known: Vec<String> = doc
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.file())
+                    .map(|f| callers::rel(&root, f))
+                    .collect();
+                known.sort_unstable();
+                known.dedup();
+                known
+            } else {
+                files
+            };
+            let resolver = graph.resolvers.get(&graph.memo, &graph.env, &path);
+            text(answer(&Sources {
+                doc: &doc,
+                index: &index,
+                resolver: &resolver,
+                graph_root: &root,
+                text_root: &text_root,
+                files: &files,
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn change_impact(self: &Arc<Self>, args: &Args) -> Answer {
@@ -1019,9 +1100,12 @@ otherwise the lesson records only that the graph was wrong and not what is true.
                             &root,
                             Some(&slice.file),
                         )?;
-                        let gods = slice.god_ids.iter().cloned().collect();
+                        let whole = Whole {
+                            gods: slice.god_ids.iter().cloned().collect(),
+                            defined: slice.defined.clone(),
+                        };
                         let report = self
-                            .report(&root, &slice.file, index, &changed, Some(gods))
+                            .report(&root, &slice.file, index, &changed, Some(whole))
                             .await?;
                         note.push_str(&format!(
                             "Large graph ({mb} MB): analysed from a subprocess slice of its {} nodes.\n\n",
@@ -1061,8 +1145,10 @@ otherwise the lesson records only that the graph was wrong and not what is true.
         graph_path: &str,
         index: Arc<crate::calls::CallIndex>,
         files: &[String],
-        gods: Option<HashSet<String>>,
+        whole: Option<Whole>,
     ) -> Result<impact::Impact, String> {
+        let text_root = self.text_root();
+        let text_files = text::files(&self.graph.env, &text_root).await;
         let (graph, root, path, files) = (
             self.graph.clone(),
             root.to_string(),
@@ -1079,13 +1165,12 @@ otherwise the lesson records only that the graph was wrong and not what is true.
                 None => &[],
             };
             let resolver = graph.resolvers.get(&graph.memo, &graph.env, &path);
-            let god_ids = match gods {
-                Some(gods) => gods,
-                None => read::summarize(&graph.memo, &graph.env, &path)?
-                    .god_nodes
-                    .into_iter()
-                    .map(|g| g.id)
-                    .collect(),
+            let (god_ids, defined) = match whole {
+                Some(whole) => (whole.gods, Some(whole.defined)),
+                None => {
+                    let gods = read::summarize(&graph.memo, &graph.env, &path)?.god_nodes;
+                    (gods.into_iter().map(|g| g.id).collect(), None)
+                }
             };
             Ok(impact::change_impact(impact::Change {
                 work_dir: &root,
@@ -1094,6 +1179,9 @@ otherwise the lesson records only that the graph was wrong and not what is true.
                 index: &index,
                 files: &files,
                 god_ids: &god_ids,
+                text_root: &text_root,
+                text_files: &text_files,
+                defined: defined.as_ref(),
             }))
         })
         .await
@@ -1208,12 +1296,12 @@ otherwise the lesson records only that the graph was wrong and not what is true.
     }
 
     async fn god_nodes(&self, args: &Args) -> Answer {
-        let top = int(args, "top").unwrap_or(10).to_string();
+        let top = int(args, "limit").unwrap_or(10).to_string();
         let path = self.path_for(Scope::Code);
         let call = ["god-nodes", "--top", &top, "--graph", &path, "--json"].map(String::from);
         let root = self.root().root;
         self.passed_through(
-            "graph_god_nodes",
+            "graphify god-nodes",
             &call,
             &root,
             20,
@@ -1224,7 +1312,7 @@ otherwise the lesson records only that the graph was wrong and not what is true.
     }
 
     async fn diagnose(&self, args: &Args) -> Answer {
-        let max = int(args, "maxExamples").unwrap_or(5).to_string();
+        let max = int(args, "limit").unwrap_or(5).to_string();
         let path = self.path_for(Scope::Code);
         let call = [
             "diagnose",
@@ -1237,7 +1325,7 @@ otherwise the lesson records only that the graph was wrong and not what is true.
         .map(String::from);
         let root = self.root().root;
         self.passed_through(
-            "graph_diagnose",
+            "graphify diagnose",
             &call,
             &root,
             60,
@@ -1251,7 +1339,7 @@ otherwise the lesson records only that the graph was wrong and not what is true.
         let name = string(args, "dsnEnv").unwrap_or("MARVIN_GRAPH_POSTGRES_DSN");
         let Some(dsn) = var(&self.graph.env, name).filter(|d| !d.is_empty()) else {
             return error(format!(
-                "{name} is not set in the sidecar's environment, so there is no database to index. \
+                "{name} is not set in MARVIN's environment, so there is no database to index. \
 Ask the user to export it (e.g. {name}=postgresql://user:pass@host:5432/db) and restart MARVIN. \
 Do not ask them to paste the DSN into the chat — it would be written to the transcript."
             ));
@@ -1282,143 +1370,4 @@ Do not ask them to paste the DSN into the chat — it would be written to the tr
             )),
         }
     }
-
-    async fn explain(&self, args: &Args) -> Answer {
-        let node = string(args, "node").unwrap_or_default();
-        let path = self.path_for(Scope::Code);
-        let call = ["explain", node, "--graph", &path].map(String::from);
-        let root = self.root().root;
-        match self
-            .graphify(&call, &root, Duration::from_secs(30), 4 * MB)
-            .await
-        {
-            Ok(out) => text(match js::trim(&out.stdout) {
-                "" => format!("No node matching \"{node}\"."),
-                out => out.to_string(),
-            }),
-            Err(f) => error(failure_text("graph_explain", &f)),
-        }
-    }
-
-    async fn benchmark(&self) -> Answer {
-        let call = ["benchmark", &self.path_for(Scope::Code)].map(String::from);
-        let root = self.root().root;
-        self.passed_through(
-            "graph_benchmark",
-            &call,
-            &root,
-            120,
-            4 * MB,
-            "No benchmark output.",
-        )
-        .await
-    }
-
-    async fn callflow(&self) -> Answer {
-        let call = ["export", "callflow-html"].map(String::from);
-        self.passed_through(
-            "graph_export_callflow",
-            &call,
-            &self.work_dir,
-            120,
-            8 * MB,
-            "Call-flow HTML written under graphify-out/.",
-        )
-        .await
-    }
-}
-
-/// `graph_affected` from the call index.
-fn affected(
-    graph: &Graph,
-    root: &str,
-    graph_path: &str,
-    symbol: &str,
-    depth: i64,
-    cap: usize,
-) -> Answer {
-    let index = graph.indexes.build(&graph.memo, &graph.env, root, None)?;
-    if index.files == 0 {
-        return error(
-            "No call data — neither `calls` edges in graphify-out/graph.json nor an extraction cache. Blast radius needs one. Build the code graph first: `graphify . --code-only` (AST-only, no LLM cost).",
-        );
-    }
-    // The cache's caller ids and graph.json's node ids differ in their prefix.
-    let resolver = graph.resolvers.get(&graph.memo, &graph.env, graph_path);
-    let label_of = |nid: &str| resolver.label(nid);
-    let result = callers_of(&index, symbol, depth, Some(&label_of));
-    if result.callers.is_empty() {
-        return text(format!(
-            "No callers of '{}' found in {} indexed call edges.\n\
-Either it is genuinely uncalled (dead code, an entry point, or reached only dynamically/by reflection), or it is spelled differently in the source. Confirm with graph_search before concluding it is dead.",
-            result.symbol, index.edges
-        ));
-    }
-    // One label twice in a file reads as a duplicate row: merge them.
-    let mut rows: Vec<(String, String, Vec<Arc<str>>, i64)> = Vec::new();
-    let mut at: HashMap<(String, String), usize> = HashMap::new();
-    for c in &result.callers {
-        let relative = match c.file.strip_prefix(root) {
-            Some(rest) => rest.get(1..).unwrap_or_default(),
-            None => &c.file,
-        };
-        let name = resolver.label(&c.nid).unwrap_or(&c.nid);
-        let key = (name.to_string(), relative.to_string());
-        match at.get(&key) {
-            Some(i) => {
-                let row = &mut rows[*i];
-                for line in &c.lines {
-                    if !row.2.contains(line) {
-                        row.2.push(line.clone());
-                    }
-                }
-                row.3 = row.3.min(c.depth);
-            }
-            None => {
-                at.insert(key.clone(), rows.len());
-                rows.push((key.0, key.1, c.lines.clone(), c.depth));
-            }
-        }
-    }
-    let shown = &rows[..rows.len().min(cap)];
-    let mut lines = vec![format!(
-        "Callers of '{}' — {} function(s) across {} direct call site(s):",
-        result.symbol,
-        rows.len(),
-        result.direct_sites
-    )];
-    for (name, file, sites, hop) in shown {
-        let ordered = if sites.is_empty() {
-            String::new()
-        } else {
-            format!(":{}", impact::lines_in_order(sites))
-        };
-        let hop = if *hop > 1 {
-            format!("  [depth {hop}]")
-        } else {
-            String::new()
-        };
-        lines.push(format!("  - {name} — {file}{ordered}{hop}"));
-    }
-    if rows.len() > shown.len() {
-        lines.push(format!(
-            "  … {} more (raise `limit`)",
-            rows.len() - shown.len()
-        ));
-    }
-    if result.ambiguous {
-        lines.push(String::new());
-        lines.push(format!(
-            "WARNING: '{}' is a common name — these {} call sites almost certainly include unrelated symbols that merely share it. Treat this as a starting point, not a blast radius, and narrow with graph_search or a scoped grep. Depth traversal was skipped for the same reason.",
-            result.symbol, result.direct_sites
-        ));
-    }
-    if index.stale > 0 {
-        lines.push(String::new());
-        lines.push(format!(
-            "({} cached call site(s) ignored — their source files no longer exist. Rebuild with `graphify . --code-only` to prune them.)",
-            index.stale
-        ));
-    }
-    text(lines.join("\n"))
 }

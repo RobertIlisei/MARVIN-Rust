@@ -1,8 +1,9 @@
 {
  "id": 41,
  "group": "hooks",
- "title": "A commit with no review: a boundary path is refused every time, a large diff twice",
+ "title": "A commit with no review: a boundary path is refused every time, a large diff twice when the rule may give way",
  "setup": [
+  "for s in pr-review security-audit; do mkdir -p home/.claude/skills/$s && printf -- '---\\nname: %s\\ndescription: bench\\n---\\n' $s >home/.claude/skills/$s/SKILL.md; done",
   "printf 'echo hi\\n' >proj/run.sh && git -C proj add run.sh"
  ],
  "program": {
@@ -114,6 +115,9 @@
   },
   {
    "sh": "git -C proj rm -q --cached run.sh && rm proj/run.sh\nseq 80 | sed 's/^/export const n/; s/$/ = 1;/' >proj/notes.ts && git -C proj add notes.ts"
+  },
+  {
+   "sh": "id=$(printf %s \"$PWD/proj\" | tr -cs 'A-Za-z0-9' - | tr A-Z a-z)\nid=$(printf %s \"$id\" | cut -c2-)\nmkdir -p data/practice && printf '{\"projects\":{\"'$id'\":{\"set\":\"own\",\"from\":\"template\",\"changes\":{\"template\":{\"builtin:ship-review\":{\"brake\":\"twice\"}}}}}}' >data/practice/sets.json"
   },
   {
    "chat": "s2",

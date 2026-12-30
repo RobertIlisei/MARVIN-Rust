@@ -25,6 +25,7 @@ macos/build-spm/
 # commit (~90 MB stripped) and reproducible from the pinned SHA.
 # Lives only inside the .app bundle in the release artefact.
 vendor/node/
+vendor/claude/
 
 # OS / editor
 .DS_Store

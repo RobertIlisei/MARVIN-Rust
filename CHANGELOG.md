@@ -1,0 +1,66 @@
+# Changelog
+
+Notable changes to MARVIN. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions will follow [Semantic Versioning](https://semver.org/).
+
+There is no release yet. This part lists what MARVIN can do today.
+
+## [Unreleased]
+
+### Added
+
+**Workspace**
+
+- File tree, editor with syntax highlighting, project-wide search and replace, quick open, symbol search and a command palette.
+- Source control: stage, commit, push, pull, fetch, branches, diffs and history.
+- Terminal, problems panel and preview pane.
+- Review of the assistant's edits by hunk, file or all at once, with line comments sent back as one message.
+
+**Assistant**
+
+- Ask, Plan and Agent modes, chosen per tab.
+- Plans saved in the project, with progress tracked across turns.
+- Read-only helpers for research and for a second opinion, and an implementer that works in its own git worktree.
+- A model for each role, and an effort level for the assistant and its advisor, from the levels the model has.
+- A plain message when a session was started with another account, and nothing sent on the new one unless you say so.
+- Background jobs and wakeups that start a new turn when they are due.
+- Definitions, references and types from the language servers installed on the Mac.
+- Browser checks that leave a video and screenshots.
+
+**Tabs**
+
+- A git worktree, a branch and a block of ten ports for each new tab.
+- A Sessions pane that shows which tabs are working, waiting or need you.
+- A trial merge before every merge, local merges, and one merge request for several finished branches.
+- Rewind to any of your messages: the chat, the files or both.
+
+**Control**
+
+- A permission gate for every tool call, with three postures: asks first, auto-approve and full auto.
+- Only you give a tab more freedom: a message from another program that would do so is refused, and a message that says nothing about it leaves the tab as it is.
+- Commands that are refused in every posture, such as a force push or publishing a package.
+- A review that must run before a commit on sensitive paths.
+- An optional sandbox for shell commands.
+- A question in every posture before a tool that MARVIN does not know.
+- A turn that runs without the hooks of your Claude Code settings when one of them would answer permission questions, and says so.
+- Turns that no other Claude session on the Mac can write into, and that load nothing from the Claude account: no synced skills, plugins or connectors.
+- Plugin servers that cannot take the name of one of MARVIN's own.
+- Programs that come with a project, such as its linters and language servers, run only after you allow them for that project.
+
+**Project knowledge**
+
+- Durable facts that show up beside the file or the failure they are about, a backlog and plans as Markdown files in the project's `.marvin/` folder.
+- A code graph and a document graph, if graphify is installed.
+- Skills and Claude Code plugins, switched on per project.
+- Working rules: MARVIN's, your own in plain words, or none. A rule can be tried on past sessions before it counts.
+- Practice: rules proposed from repeated mistakes, which you accept, solve another way or dismiss.
+
+**Supervisor**
+
+- An optional session that watches tabs, answers questions, nudges, and brings the rest to an inbox.
+- A list of briefs approved once and opened one by one, and a standing merge behind a test command.
+- In the engine, without a screen yet: mandates with an end date, one-time permissions, a list of what was decided for you, notes, and an emergency stop.
+
+**Costs**
+
+- Cost and tokens per turn, day and model, with a label that says whether the figure is a bill or an estimate.
+- How full the context is, and what fills it.

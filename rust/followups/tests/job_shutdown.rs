@@ -27,7 +27,7 @@ async fn quitting_ends_and_keeps(command: &str) {
     assert!(j.wakeups.list(Some("proj"), None).is_empty());
     assert_eq!(j.ledger_ids(), [id]);
 
-    let (_, _, next, _) = engine(&j.data);
+    let (_, _, next, ..) = engine(&j.data);
     assert_eq!(next.recover_interrupted().0, 1);
 }
 

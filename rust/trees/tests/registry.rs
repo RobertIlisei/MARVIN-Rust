@@ -164,3 +164,24 @@ async fn closing_a_tab_keeps_a_row_that_is_not_a_record_and_refuses_over_a_null(
     let after = std::fs::read_to_string(registry_path(&repo.dir)).unwrap();
     assert_eq!(after, held);
 }
+
+#[tokio::test]
+async fn a_registry_that_cannot_be_read_is_never_replaced() {
+    let repo = Repo::new();
+    repo.tab("s1", Some("one")).await;
+    let file = registry_path(&repo.dir);
+    let before = std::fs::read(&file).unwrap();
+    let allow = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o000);
+    let refused = repo.try_tab("s2", Some("two")).await.unwrap_err();
+    allow(0o600);
+    assert!(refused.contains("cannot be read"), "{refused}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let trees = list_worktrees(&repo.dir);
+    assert_eq!(trees.len(), 1);
+    // Nothing is left of the tree that was refused.
+    assert!(!std::path::Path::new(&repo.path(".marvin/worktrees/tab-two")).exists());
+}

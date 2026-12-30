@@ -72,6 +72,12 @@ pub fn write(
             .filter(|m| m.is_file())
             .map(|m| m.permissions().mode() & 0o777)
     });
+    // What it holds was not seen by whoever asked, so it is not replaced.
+    if let Err(why) = fs::File::open(&target)
+        && why.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(WriteError::Failed(fsx::cannot_be_read(&target, &why)));
+    }
     let mut tmp = target.clone().into_os_string();
     tmp.push(format!(".{}.tmp", safety::unique()));
     let tmp = PathBuf::from(tmp);

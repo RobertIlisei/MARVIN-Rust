@@ -93,7 +93,10 @@ impl Tab {
 
     async fn ran(&self, ctx: &mut DesignCtx, skills: &[&str]) {
         for skill in skills {
-            assert_eq!(self.call(ctx, "Skill", json!({"skill": skill})).await, None);
+            let input = json!({"skill": skill});
+            assert_eq!(self.call(ctx, "Skill", input.clone()).await, None);
+            // A review counts when it has run.
+            self.p.after(ctx, "Skill", input, true).await;
         }
     }
 
@@ -145,8 +148,9 @@ async fn the_start_skills_gate() {
 }
 
 #[tokio::test]
-async fn two_refusals_a_session_unless_strict() {
+async fn two_refusals_a_session_when_it_gives_way_unless_strict() {
     let t = Tab::briefed(&["ponytail"], &["ponytail"]);
+    t.p.gives_way("builtin:skills-first");
     assert!(t.edit(&mut t.turn(), "a.ts").await.is_some());
     assert!(t.edit(&mut t.turn(), "a.ts").await.is_some());
     assert_eq!(t.get()["skills"]["firstBlocks"], 2);
@@ -156,6 +160,7 @@ async fn two_refusals_a_session_unless_strict() {
         (json!({"strict": true}), true),
     ] {
         let t = Tab::briefed(&["ponytail"], &["ponytail"]);
+        t.p.gives_way("builtin:skills-first");
         t.settings(setting);
         for _ in 0..2 {
             assert!(t.edit(&mut t.turn(), "a.ts").await.is_some());
@@ -330,6 +335,7 @@ fn blocked(a: &PreAnswer) -> bool {
 #[test]
 fn the_skills_stop_hook() {
     let t = Tab::briefed(&[], &["ponytail"]);
+    t.p.gives_way("builtin:skills-named");
     let mut ctx = t.turn();
     let facts = owed(&["ponytail"]);
     let first = stop(&t, &mut ctx, MET, &facts, false, false);
@@ -504,6 +510,7 @@ async fn a_commit_owes_the_profile_skills() {
 #[tokio::test]
 async fn profile_brakes_and_the_cases_it_stays_out_of() {
     let t = profiled(json!({}));
+    t.p.gives_way("builtin:skills-first");
     t.stage(&["README.md", "apps/api/src/A.java"]);
     assert_eq!(t.commit(&mut t.turn()).await, None);
     t.stage(&["apps/web/src/a.tsx"]);

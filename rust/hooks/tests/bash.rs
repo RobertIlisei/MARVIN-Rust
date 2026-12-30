@@ -186,7 +186,6 @@ fn an_answered_item_and_a_spent_one() {
     for part in [
         "Handed over: <item-id> to <who> — <reason>",
         "stays provisional",
-        "After 2 refusals",
     ] {
         assert!(prompt.contains(part), "{part}");
     }
@@ -214,6 +213,7 @@ async fn commit(p: &Project, ctx: &mut DesignCtx, open: &[&str]) -> Option<Strin
 #[tokio::test]
 async fn the_plan_spine_gate() {
     let p = Project::new();
+    p.gives_way("builtin:plan-spine");
     let open = ["[1] a"];
     let mut ctx = seeded(&p, "s1");
     assert_eq!(commit(&p, &mut ctx, &open).await, None);
@@ -266,6 +266,13 @@ fn a_close_with_seeded_steps_open() {
         };
         turn_close(ctx, &facts).output
     };
+    assert_eq!(stop(&mut ctx, false)["decision"], "block");
+    for _ in 0..4 {
+        assert_eq!(stop(&mut ctx, true)["decision"], "block");
+    }
+    // Two refusals a turn when the user lets it give way.
+    p.gives_way("builtin:plan-spine");
+    let mut ctx = p.ctx();
     assert_eq!(stop(&mut ctx, false)["decision"], "block");
     assert_eq!(stop(&mut ctx, true)["decision"], "block");
     assert_eq!(stop(&mut ctx, true), json!({}));

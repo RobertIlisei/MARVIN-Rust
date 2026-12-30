@@ -113,3 +113,54 @@ fn the_stored_key_is_private_and_masked() {
     assert!(status.contains("…MNOP") && !status.contains("ABCD"));
     assert!(!auth::payload(&ctx).to_string().contains("ABCDEFGH"));
 }
+
+/// What `change` answers while the file cannot be read; it is there as before.
+fn unreadable<T>(file: &std::path::Path, change: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode));
+    let before = std::fs::read(file).unwrap();
+    allow(0o000).unwrap();
+    let answer = change();
+    allow(0o600).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), before, "{}", file.display());
+    answer
+}
+
+#[test]
+fn settings_that_cannot_be_read_are_never_replaced() {
+    let f = Fixture::new();
+    let ctx = f.ctx();
+    let save = |key: &str| auth::write_config(&ctx, "api-key", None, Some(key), "now");
+    save("one").unwrap();
+    let refused = unreadable(&auth::config_path(&ctx), || save("two"));
+    let Err(auth::WriteError::Refused(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("cannot be read"), "{why}");
+
+    let roles = |id: &str| {
+        let map = serde_json::json!({"scout": id});
+        marvin_settings::roles::write_models(&ctx, map.as_object().unwrap())
+    };
+    roles("a").unwrap();
+    let file = marvin_settings::roles::models_path(&ctx);
+    assert!(unreadable(&file, || roles("b")).is_err());
+
+    let look = |on| marvin_settings::library::store::change(&ctx, |s| s.look = Some(on));
+    look(false).unwrap();
+    let file = ctx.data_file("library/state.json");
+    assert!(unreadable(&file, || look(true)).is_err());
+
+    let project = f.project("p");
+    let plugins =
+        |name: &str| marvin_settings::plugin_loader::set_enabled(&project, &[name.to_string()]);
+    plugins("a").unwrap();
+    let file = marvin_settings::plugin_loader::choice_path(&project);
+    assert!(unreadable(&file, || plugins("b")).is_err());
+
+    let skills =
+        |name: &str| marvin_settings::skills::set_enabled(&project, &[name.to_string()], "now");
+    skills("a").unwrap();
+    let file = marvin_settings::skills::skills_json_path(&project);
+    assert!(unreadable(&file, || skills("b")).is_err());
+}

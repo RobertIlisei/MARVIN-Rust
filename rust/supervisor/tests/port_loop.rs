@@ -19,6 +19,7 @@ use marvin_supervisor::Loop;
 use marvin_supervisor::dispatch::{Abort, WakeResult};
 use marvin_supervisor::inbox::{Draft, build_raw_act};
 use marvin_supervisor::verbs::Verbs;
+use marvin_turns::answer::Hand;
 use marvin_turns::confirms::{Card, Rule};
 use marvin_turns::host::BoxFuture;
 use marvin_turns::registry::{Event, Kind, LiveTurn, NewTurn};
@@ -27,12 +28,16 @@ use tokio::sync::Notify;
 
 const DEBOUNCE: u64 = 5_000;
 const IDLE: u64 = 60_000;
+const SILENT: u64 = 600_000;
+const MINUTE: i64 = 60_000;
 const SCOPE_AT: &str = "2026-11-02T10:00:00.000Z";
 const DB: &str = "Which database should the billing tables use?";
 
 #[derive(Default)]
 struct Model {
     wakes: Mutex<Vec<(Vec<Value>, Abort)>>,
+    /// The wake that came as far as the model.
+    reached: Mutex<Option<Value>>,
     hold: Mutex<bool>,
     release: Notify,
     fail: Mutex<bool>,
@@ -53,10 +58,7 @@ impl Lab {
             .start_supervisor(json!({"charter": "Postgres, not SQLite.", "delegations": [
             {"sessionId": "tab-1", "level": "answer-questions"},
             {"sessionId": "tab-2", "level": "answer-questions"}]}));
-        lab.w.state_edit(|s| {
-            s["caps"]["debounceMs"] = DEBOUNCE.into();
-            s["caps"]["idleMs"] = IDLE.into();
-        });
+        lab.quick();
         lab.w.runtime.ensure();
         lab
     }
@@ -66,12 +68,33 @@ impl Lab {
         for tab in ["tab-1", "tab-2", "tab-3", "tab-off"] {
             w.tab(tab, "gated");
         }
+        Self::over(w)
+    }
+
+    /// The engine starts again over the same files.
+    fn restarted(self) -> Self {
+        let lab = Self::over(self.w.restarted());
+        lab.quick();
+        lab.w.runtime.ensure();
+        lab
+    }
+
+    fn quick(&self) {
+        self.w.state_edit(|s| {
+            s["caps"]["debounceMs"] = DEBOUNCE.into();
+            s["caps"]["idleMs"] = IDLE.into();
+            s["caps"]["silentMs"] = SILENT.into();
+        });
+    }
+
+    fn over(w: World) -> Self {
         let model = Arc::new(Model::default());
         let m = model.clone();
         w.runtime.stand_in_for_wakes(Box::new(
             move |items, verbs: Arc<Verbs>, abort| -> BoxFuture<'static, WakeResult> {
                 let m = m.clone();
                 Box::pin(async move {
+                    *m.reached.lock().unwrap() = verbs.cx.wake_id.as_deref().map(Value::from);
                     m.wakes.lock().unwrap().push((items, abort));
                     if *m.hold.lock().unwrap() {
                         m.release.notified().await;
@@ -102,10 +125,90 @@ impl Lab {
     }
 
     async fn breathe(&self) {
-        for _ in 0..150 {
+        let start = std::time::Instant::now();
+        let mut turns = 0;
+        while turns < 150 || (self.on_its_way() && start.elapsed() < Duration::from_secs(20)) {
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+            turns += 1;
+        }
+    }
+
+    /// A wake that began and is not at rest: its packet is still being read, or
+    /// the model that nothing holds has not ended. A busy Mac takes longer to
+    /// start git than any fixed time.
+    fn on_its_way(&self) -> bool {
+        let now = self.w.runtime.snapshot(PROJECT)["currentWake"]["wakeId"].clone();
+        let reached = self.model.reached.lock().unwrap().as_ref() == Some(&now);
+        now.is_string() && !(reached && *self.model.hold.lock().unwrap())
+    }
+
+    /// The wall clock, which the limits of a reason are counted on.
+    fn later(&self, ms: i64) {
+        self.w
+            .ahead
+            .0
+            .fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn now(&self) -> String {
+        let ahead = self.w.ahead.0.load(std::sync::atomic::Ordering::SeqCst);
+        marvin_base::js::iso(marvin_base::js::now_ms() + ahead)
+    }
+
+    /// Git takes real time while the timers' clock stands still.
+    async fn soon(&self, what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "never: {what}\n{}",
+                self.w.dump()
+            );
             std::thread::sleep(Duration::from_millis(1));
             tokio::task::yield_now().await;
         }
+    }
+
+    fn waits(&self) -> u64 {
+        self.w.runtime.snapshot(PROJECT)["queuedEvents"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// The tab falls silent; the timers go to the look at its tree and no
+    /// further, and something is found.
+    async fn found_silent(&self, tab: &str) {
+        self.ended(tab, "human");
+        self.settle(SILENT).await;
+        self.soon("a silent tab is found", || self.waits() == 1)
+            .await;
+    }
+
+    /// `tab-1` in a worktree of its own, with `commits` on its branch.
+    fn own_tree(&self, commits: usize) -> std::path::PathBuf {
+        let repo = self.w.repo();
+        let path = repo.join(".marvin/worktrees/one");
+        let shown = path.display().to_string();
+        git(&repo, &["worktree", "add", "-q", "-b", "side", &shown]);
+        for n in 0..commits {
+            std::fs::write(path.join(format!("part{n}.txt")), "made up\n").unwrap();
+            git(&path, &["add", "."]);
+            git(&path, &["commit", "-qm", "part"]);
+        }
+        let tree = json!({"mode": "worktree", "path": shown, "branch": "side", "base": "main"});
+        self.meta("tab-1", &[("tree", Some(tree))]);
+        path
+    }
+
+    fn merge_record(&self, record: Value) {
+        self.w
+            .supervisor
+            .update_merge(PROJECT, "branch", |m| {
+                m["branches"] = json!([record]);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// One wake's items as `trigger:toolUseId`, or the trigger alone.
@@ -231,6 +334,7 @@ impl Lab {
             project: PROJECT.into(),
             kind: Kind::Human,
             by_supervisor: false,
+            external: false,
         })
     }
 
@@ -315,6 +419,57 @@ paused!(what_arrives_during_a_wake_reaches_the_next, async {
     lab.settle(DEBOUNCE + 100).await;
     assert_eq!(lab.wakes()[1], ["question:q2"]);
 });
+
+// The emergency stop (ADR-0151).
+paused!(what_arrives_during_a_stop_waits_for_the_release, async {
+    let lab = Lab::new();
+    lab.apply(json!({"action": "stop-all"}));
+    let _q = lab.asks("tab-1", "q1");
+    lab.settle(DEBOUNCE * 3).await;
+    assert!(lab.wakes().is_empty());
+    lab.apply(json!({"action": "release"}));
+    lab.settle(DEBOUNCE + 200).await;
+    assert_eq!(lab.wakes(), [["question:q1"]]);
+});
+
+paused!(a_wake_a_stop_ended_comes_back_after_the_release, async {
+    let lab = Lab::new();
+    *lab.model.hold.lock().unwrap() = true;
+    lab.ended("tab-1", "human");
+    lab.settle(DEBOUNCE + 200).await;
+    assert_eq!(lab.wakes(), [["turn-ended"]]);
+    lab.apply(json!({"action": "stop-all"}));
+    assert!(lab.model.wakes.lock().unwrap()[0].1.aborted());
+    *lab.model.hold.lock().unwrap() = false;
+    lab.model.release.notify_waiters();
+    lab.settle(DEBOUNCE * 3).await;
+    assert_eq!(lab.wakes().len(), 1);
+    lab.apply(json!({"action": "release"}));
+    lab.settle(DEBOUNCE + 200).await;
+    assert_eq!(lab.wakes(), [["turn-ended"], ["turn-ended"]]);
+});
+
+paused!(
+    a_release_before_the_wake_has_ended_loses_no_message,
+    async {
+        let lab = Lab::new();
+        *lab.model.hold.lock().unwrap() = true;
+        let body = json!({"projectId": PROJECT, "text": "How far are you?"}).to_string();
+        let sent = lab
+            .w
+            .supervisor
+            .message_post(Some(&lab.w.token), Hand::User, body.as_bytes());
+        assert_eq!(sent.status, 200);
+        lab.settle(200).await;
+        assert_eq!(lab.wakes().len(), 1);
+        lab.apply(json!({"action": "stop-all"}));
+        lab.apply(json!({"action": "release"}));
+        *lab.model.hold.lock().unwrap() = false;
+        lab.model.release.notify_waiters();
+        lab.settle(200).await;
+        assert_eq!(lab.wakes().len(), 2);
+    }
+);
 
 paused!(off_it_reads_and_starts_nothing, async {
     let lab = Lab::new();
@@ -601,12 +756,31 @@ paused!(the_snapshot_shows_the_wake_and_the_last_one, async {
         lab.w.runtime.snapshot(PROJECT)["currentWake"]["itemCount"],
         1
     );
+    let woke = json!(["turn-ended"]);
+    assert_eq!(
+        lab.w.runtime.snapshot(PROJECT)["currentWake"]["triggers"],
+        woke
+    );
     assert!(lab.w.supervisor.state(PROJECT)["lastWake"].is_null());
+    // These wait for the wake that runs.
+    let _a = lab.asks("tab-1", "q1");
+    let _b = lab.asks("tab-2", "q2");
+    lab.ended("tab-2", "human");
+    lab.settle(DEBOUNCE + 100).await;
     *lab.model.hold.lock().unwrap() = false;
     lab.model.release.notify_waiters();
-    lab.settle(100).await;
+    lab.settle(1).await;
     assert!(lab.w.runtime.snapshot(PROJECT)["currentWake"].is_null());
-    assert_eq!(lab.w.supervisor.state(PROJECT)["lastWake"]["outcome"], "ok");
+    let last = lab.w.supervisor.state(PROJECT)["lastWake"].clone();
+    assert_eq!((&last["outcome"], &last["triggers"]), (&json!("ok"), &woke));
+
+    // Each reason once, however many tabs it is about.
+    lab.settle(DEBOUNCE + 100).await;
+    let mut last = lab.w.supervisor.state(PROJECT)["lastWake"]["triggers"].clone();
+    last.as_array_mut()
+        .unwrap()
+        .sort_by_key(|t| t.as_str().unwrap().to_string());
+    assert_eq!(last, json!(["question", "turn-ended"]));
 });
 
 paused!(queued_events_are_counted_with_their_age, async {
@@ -694,7 +868,8 @@ paused!(a_finished_idle_tab_is_offered_for_closing_once, async {
     lab.settle(IDLE + 100).await;
     lab.w
         .supervisor
-        .propose_close_keep(PROJECT, "tab-3", SCOPE_AT);
+        .propose_close_keep(PROJECT, "tab-3", SCOPE_AT)
+        .await;
     assert_eq!(lab.w.supervisor.list_inbox(PROJECT).len(), 1);
     assert_eq!(lab.ledger(|l| l["verb"] == "propose-close").len(), 1);
 });
@@ -1027,4 +1202,236 @@ paused!(status_reads_stale_when_events_wait_with_no_wake, async {
     assert_eq!(s["queuedEvents"], 1, "{s}");
     assert_eq!(s["health"], "stale");
     assert!(s["healthSince"].is_string());
+});
+
+// ── The reasons of the mandate's step 2.2 ───────────────────────────────────
+
+fn detail(lab: &Lab, wake: usize) -> Value {
+    lab.model.wakes.lock().unwrap()[wake].0[0]["detail"].clone()
+}
+
+paused!(a_silent_tab_with_uncommitted_work_wakes_once, async {
+    let lab = Lab::new();
+    std::fs::write(lab.w.repo().join("half done.txt"), "x\n").unwrap();
+    lab.found_silent("tab-1").await;
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), [["turn-ended"], ["silent"]]);
+    let told = detail(&lab, 1);
+    assert_eq!(told["files"], json!(["half done.txt"]), "{told}");
+    assert_eq!(told["count"], 1);
+    // The same tree again, a day later: nothing new.
+    lab.later(24 * 60 * MINUTE);
+    lab.ended("tab-1", "machine");
+    lab.settle(SILENT + DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes().len(), 2, "{:?}", lab.wakes());
+});
+
+paused!(a_silent_tab_with_a_clean_tree_wakes_nothing, async {
+    let lab = Lab::new();
+    lab.ended("tab-1", "machine");
+    lab.settle(SILENT).await;
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
+});
+
+paused!(a_tab_that_goes_on_is_not_silent, async {
+    let lab = Lab::new();
+    std::fs::write(lab.w.repo().join("half.txt"), "x\n").unwrap();
+    lab.ended("tab-1", "machine");
+    lab.settle(SILENT - 1_000).await;
+    lab.registered("tab-1", "turn-b", "human");
+    lab.settle(SILENT * 3).await;
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
+});
+
+paused!(
+    a_changed_tree_wakes_again_only_after_the_tabs_own_pause,
+    async {
+        let lab = Lab::new();
+        let file = lab.w.repo().join("half.txt");
+        std::fs::write(&file, "x\n").unwrap();
+        lab.found_silent("tab-1").await;
+        lab.settle(DEBOUNCE + 100).await;
+        assert_eq!(lab.wakes().len(), 2);
+        std::fs::write(lab.w.repo().join("more.txt"), "x\n").unwrap();
+        lab.later(20 * MINUTE);
+        lab.ended("tab-1", "machine");
+        lab.settle(SILENT + DEBOUNCE + 100).await;
+        assert_eq!(lab.wakes().len(), 2, "inside the pause");
+        // It was held back, not lost.
+        lab.later(41 * MINUTE);
+        lab.settle(41 * 60_000).await;
+        lab.settle(DEBOUNCE + 100).await;
+        assert_eq!(lab.wakes().len(), 3, "{:?}", lab.wakes());
+        assert_eq!(detail(&lab, 2)["count"], 2);
+    }
+);
+
+paused!(a_git_that_fails_wakes_nothing_and_is_said_once, async {
+    let lab = Lab::new();
+    std::fs::rename(lab.w.repo().join(".git"), lab.w.repo().join("gone")).unwrap();
+    lab.ended("tab-1", "machine");
+    for _ in 0..5 {
+        lab.settle(SILENT + 100).await;
+    }
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
+    assert_eq!(lab.w.says("look", "git-failed"), 1, "{}", lab.w.dump());
+});
+
+paused!(a_finished_branch_nobody_will_merge_wakes_once, async {
+    let lab = Lab::new();
+    lab.own_tree(2);
+    lab.scope_met("tab-1");
+    lab.ended("tab-1", "human");
+    lab.settle(IDLE).await;
+    lab.soon("the branch is found", || lab.waits() == 1).await;
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), [["scope-met"], ["unqueued"]]);
+    assert_eq!(detail(&lab, 1), json!({"branch": "side", "commits": 2}));
+    lab.later(24 * 60 * MINUTE);
+    lab.ended("tab-1", "machine");
+    lab.settle(IDLE + DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes().len(), 2);
+});
+
+paused!(a_branch_the_merge_answers_for_wakes_nothing, async {
+    let lab = Lab::new();
+    let path = lab.own_tree(1);
+    lab.scope_met("tab-1");
+    for (status, code) in [
+        ("held", "window"),
+        ("skipped", "conflict"),
+        ("failed", "gate-failed"),
+    ] {
+        // Older than what a failed merge is told for.
+        lab.merge_record(json!({"branch": "side", "status": status, "code": code,
+            "reason": "r", "at": "2026-01-01T00:00:00.000Z"}));
+        lab.ended("tab-1", "machine");
+        lab.settle(IDLE + DEBOUNCE + 100).await;
+        assert_eq!(lab.wakes(), Vec::<Vec<String>>::new(), "{status}");
+    }
+    // Merged by hand: git says so.
+    lab.merge_record(
+        json!({"branch": "other", "status": "merged", "code": "merged",
+        "reason": "r", "at": lab.now()}),
+    );
+    git(&lab.w.repo(), &["merge", "-q", "side"]);
+    assert!(path.is_dir());
+    lab.ended("tab-1", "machine");
+    lab.settle(IDLE + DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
+});
+
+paused!(a_merge_that_failed_wakes_once_even_without_a_tab, async {
+    let lab = Lab::new();
+    let at = lab.now();
+    let record = json!({"branch": "gone", "status": "failed", "code": "gate-failed",
+        "reason": "the gate said no", "at": at});
+    lab.merge_record(record.clone());
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), [["merge-failed"]]);
+    assert_eq!(detail(&lab, 0)["reason"], "the gate said no");
+    lab.merge_record(record);
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes().len(), 1);
+    // A skip that is no conflict is no failure.
+    lab.merge_record(json!({"branch": "b", "status": "skipped", "code": "scope",
+        "reason": "r", "at": at}));
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes().len(), 1);
+});
+
+paused!(a_job_that_ended_wakes_and_a_plain_wakeup_does_not, async {
+    let lab = Lab::new();
+    let says = |message: &str| {
+        lab.w
+            .engine
+            .append(
+                PROJECT,
+                "tab-1",
+                &marvin_turns::orch::user_record(message, false),
+            )
+            .unwrap();
+    };
+    says("[scheduled wakeup — look at the build]\n\nGo on.");
+    lab.ended("tab-1", "machine");
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
+    says(
+        "[scheduled wakeup — background job done: build]\n\nA background job you started earlier has finished.\n\nCommand: `make`\nResult: exited with code 2\n\nLast output:\n```\nsecret noise\n```\n\nGo on.",
+    );
+    lab.ended("tab-1", "machine");
+    lab.soon("the job's end is found", || lab.waits() == 1)
+        .await;
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), [["job-ended"]]);
+    let report = detail(&lab, 0)["report"].as_str().unwrap().to_string();
+    assert!(
+        report.contains("exited with code 2") && !report.contains("noise"),
+        "{report}"
+    );
+    // What a person typed is no report of the runtime's.
+    lab.ended("tab-1", "human");
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes()[1], ["turn-ended"]);
+});
+
+paused!(a_source_has_its_own_limit_per_hour, async {
+    let lab = Lab::new();
+    let fails = |n: usize| {
+        let at = lab.now();
+        lab.merge_record(json!({"branch": format!("b{n}"), "status": "failed",
+            "code": "gate-failed", "reason": "r", "at": at}));
+    };
+    for n in 0..8 {
+        fails(n);
+        lab.settle(DEBOUNCE + 100).await;
+    }
+    assert_eq!(lab.wakes().len(), 6, "{:?}", lab.wakes());
+    // The hour is not begun anew by a restart, and what waited comes later.
+    let lab = lab.restarted();
+    lab.settle(DEBOUNCE * 2).await;
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
+    lab.later(61 * MINUTE);
+    lab.settle(61 * 60_000).await;
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes().iter().flatten().count(), 2, "{:?}", lab.wakes());
+});
+
+paused!(what_the_reasons_find_at_once_is_one_wake, async {
+    let lab = Lab::new();
+    std::fs::write(lab.w.repo().join("half.txt"), "x\n").unwrap();
+    lab.ended("tab-1", "machine");
+    lab.ended("tab-2", "machine");
+    lab.settle(SILENT).await;
+    lab.soon("both are found", || lab.waits() == 2).await;
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), [["silent", "silent"]]);
+});
+
+paused!(a_quiet_hour_costs_no_wake, async {
+    let lab = Lab::new();
+    std::fs::write(lab.w.repo().join("half.txt"), "x\n").unwrap();
+    lab.own_tree(1);
+    lab.scope_met("tab-1");
+    lab.ended("tab-1", "machine");
+    lab.ended("tab-2", "machine");
+    for _ in 0..4 {
+        lab.later(5 * MINUTE);
+        lab.settle(300_000).await;
+    }
+    let before = lab.wakes().len();
+    assert!(before > 0);
+    for _ in 0..12 {
+        lab.later(5 * MINUTE);
+        lab.settle(300_000).await;
+    }
+    assert_eq!(lab.wakes().len(), before, "{:?}", lab.wakes());
+    // Nor does a restart of the engine.
+    let lab = lab.restarted();
+    for _ in 0..12 {
+        lab.later(5 * MINUTE);
+        lab.settle(300_000).await;
+    }
+    assert_eq!(lab.wakes(), Vec::<Vec<String>>::new());
 });

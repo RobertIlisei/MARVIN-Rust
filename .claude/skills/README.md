@@ -1,19 +1,17 @@
 # Vendored skills
 
-Only the **MARVIN-adopted** skills are vendored here — ports of third-party
-open-source skills that have **no upstream `anthropics/skills` source**, so the
-repo is their only home:
+Only the skills MARVIN adopted are kept here. They are adapted from other
+open-source projects, are not part of `anthropics/skills`, and ship inside the app:
 
 | Skill | Source |
 |---|---|
 | `pr-review` | adapted from Garry Tan's gstack (`garrytan/gstack`) |
 | `security-audit` | adapted from gstack |
 | `systematic-debugging` | merges Jesse Vincent's Superpowers (`obra/superpowers`) + gstack; sibling files for root-cause tracing, condition-based waiting, defense in depth |
-| `test-driven-development` | ported from Superpowers; `writing-good-tests.md` beside it |
+| `test-driven-development` | adapted from Superpowers; `writing-good-tests.md` beside it |
 | `verification-before-completion` | adapted from Superpowers (no prompt line; named in briefs, ADR-0138) |
 
-Attribution lives at the bottom of each `SKILL.md` (Superpowers ports refreshed
-against v7.0.2, 2026-11-25).
+Attribution is at the bottom of each `SKILL.md`.
 
 ## Upstream Anthropic skills are NOT vendored
 
@@ -24,7 +22,7 @@ The upstream skills MARVIN also uses (`frontend-design`, `canvas-design`,
 belong to [anthropics/skills](https://github.com/anthropics/skills). They're
 `.gitignore`d here and **fetched on demand** by `scripts/install-skills.sh`,
 which shallow-clones `anthropics/skills` for any skill missing from this
-directory. (Open-source tidy, 2026-06-15.)
+directory.
 
 If you want the upstream copies present locally — e.g. to pick them up while
 running Claude Code *inside* the MARVIN repo, or for an offline install — drop

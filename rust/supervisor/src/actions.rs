@@ -3,13 +3,14 @@
 use marvin_base::js;
 use marvin_sessions::posture::{self, Direction};
 use marvin_sessions::secrets::contains_secret_shape;
+use marvin_trees::seen::Seen;
 use serde_json::{Map, Value, json};
 
 use crate::Supervisor;
 use crate::inbox::actions_for;
 use crate::perform::{Act, Done, Failed, NewTab, Perform, Performed, failed, failed_as};
 use crate::send::MAX_SUPERVISOR_MESSAGE_CHARS;
-use crate::util::{lock, str_of};
+use crate::util::{lock, str_of, too_long};
 
 /// Highest first: an edit of a new tab may only move down.
 pub const NEW_TAB_DELEGATIONS: [&str; 3] = ["answer-questions", "observe", "off"];
@@ -38,6 +39,17 @@ fn as_other(v: Option<&Value>) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// The identity of the start a new-tab card asks for.
+pub(crate) fn start_key(item: &Value) -> String {
+    if item["act"]["pull"].is_string() {
+        return str_of(&item["act"], "requestId").into();
+    }
+    match str_of(&item["act"], "requestId") {
+        "" => format!("card:{}", str_of(item, "id")),
+        request => format!("request:{request}"),
+    }
+}
+
 fn object_of(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
@@ -48,8 +60,14 @@ fn owned(v: &Value) -> Option<String> {
 
 /// A message the user wrote, or why it is not one.
 fn edited_text(v: &Value, what: &str) -> Result<String, Failed> {
+    if let Some(why) = v
+        .as_str()
+        .and_then(|t| too_long(what, t, MAX_SUPERVISOR_MESSAGE_CHARS))
+    {
+        return Err(failed(400, why));
+    }
     v.as_str()
-        .filter(|t| !js::trim(t).is_empty() && js::len(t) <= MAX_SUPERVISOR_MESSAGE_CHARS)
+        .filter(|t| !js::trim(t).is_empty())
         .map(|t| js::trim(t).to_string())
         .ok_or_else(|| {
             failed(
@@ -117,6 +135,7 @@ impl Supervisor {
                     turn: text("turnId"),
                     tool_use: text("toolUseId"),
                     allow: action != "deny",
+                    message: None,
                 })
                 .await
             }
@@ -190,6 +209,36 @@ impl Supervisor {
                         }
                         p.perform(Act::ApproveMerge(card["proposal"].clone())).await
                     }
+                    "grant" => {
+                        if card["kind"] != "grant" {
+                            return Err(failed(409, "this card carries no permission"));
+                        }
+                        p.perform(Act::GiveGrant {
+                            proposal: card["proposal"].clone(),
+                            card: str_of(item, "id").into(),
+                        })
+                        .await
+                    }
+                    "command" => {
+                        if card["kind"] != "command" {
+                            return Err(failed(409, "this card carries no command"));
+                        }
+                        p.perform(Act::GiveCommand {
+                            proposal: card["proposal"].clone(),
+                            card: str_of(item, "id").into(),
+                        })
+                        .await
+                    }
+                    "mandate" => {
+                        if card["kind"] != "mandate" {
+                            return Err(failed(409, "this card carries no mandate"));
+                        }
+                        p.perform(Act::GiveMandate {
+                            proposal: card["proposal"].clone(),
+                            card: str_of(item, "id").into(),
+                        })
+                        .await
+                    }
                     _ => {
                         if card["kind"] != "entries" {
                             return Err(failed(409, "this card carries no entries"));
@@ -223,6 +272,13 @@ impl Supervisor {
                 }
             }
             "cancel" => p.perform(Act::Cancel(text("sessionId"))).await,
+            "plan" => {
+                p.perform(Act::ApprovePlan {
+                    session: text("sessionId"),
+                    digest: text("digest"),
+                })
+                .await
+            }
             "worktrees" => {
                 p.perform(Act::Worktrees {
                     op: text("op"),
@@ -234,6 +290,7 @@ impl Supervisor {
                         .collect(),
                     push: act["push"] == true,
                     open_merge_request: act["openMergeRequest"] == true,
+                    seen: Seen::read(&act["seen"]),
                 })
                 .await
             }
@@ -241,6 +298,7 @@ impl Supervisor {
                 p.perform(Act::Close {
                     session: text("sessionId"),
                     worktree: text("worktree"),
+                    seen: Seen::read(&act["seen"]),
                 })
                 .await
             }
@@ -350,7 +408,10 @@ impl Supervisor {
             ));
         }
         let title = match edits["title"].as_str() {
-            Some(t) => Some(js::slice_to(js::trim(t), 120)),
+            Some(t) => match too_long("the title", js::trim(t), 120) {
+                Some(why) => return Err(failed(400, why)),
+                None => Some(js::trim(t).to_string()),
+            },
             None => owned(&act["title"]),
         };
         let follow = (delegation != "off" && act["follow"].is_object()).then(|| {
@@ -361,6 +422,7 @@ impl Supervisor {
         });
         let opened = p
             .perform(Act::OpenTab(Box::new(NewTab {
+                key: start_key(item),
                 edited_by_user: first != proposed,
                 first_message: first,
                 title: title.filter(|t| !t.is_empty()),
@@ -368,7 +430,9 @@ impl Supervisor {
                 grounds: act["grounds"].clone(),
                 ledger_id: owned(&item["ledgerId"]),
                 delegation,
+                kind: None,
                 follow,
+                pull: owned(&act["pull"]),
             })))
             .await?;
         Ok(Done {
@@ -382,6 +446,21 @@ impl Supervisor {
         &self,
         project: &str,
         id: &str,
+        action_id: &str,
+        edits: &Value,
+        p: &dyn Perform,
+    ) -> Result<Acted, Failed> {
+        self.act_on_state(project, id, None, action_id, edits, p)
+            .await
+    }
+
+    /// `digest`: that of the act the click answers. A card can change while it
+    /// is shown, and what was not shown is not consented to.
+    pub(crate) async fn act_on_state(
+        &self,
+        project: &str,
+        id: &str,
+        digest: Option<&str>,
         action_id: &str,
         edits: &Value,
         p: &dyn Perform,
@@ -418,30 +497,40 @@ impl Supervisor {
             supervisor: self,
             id: id.into(),
         };
-        // The card may have been settled between the read and the mark.
-        if !self
+        // The card may have been settled or renewed between the read and the mark.
+        let item = self
             .inbox_item(project, id)
-            .is_some_and(|i| i["state"] == "open")
-        {
-            return Err(failed(409, "the item was settled a moment ago"));
+            .filter(|i| i["state"] == "open")
+            .ok_or_else(|| failed(409, "the item was settled a moment ago"))?;
+        if digest.is_some_and(|d| item["rawAct"]["digest"] != d) {
+            let why = "This card changed after the state you answered. Nothing was done. It now shows how it stands.";
+            return Err(failed_as(409, "changed", why));
         }
+        let by = p.hand().name();
         if action["role"] == "dismiss" {
             let settled = self
-                .settle_inbox_item(project, id, "dismissed", "user")
+                .settle_inbox_item(project, id, "dismissed", by)
                 .ok_or_else(|| failed(409, "the item was settled a moment ago"))?;
             self.end_follow_for(project, &item, "merge-dismissed");
-            self.note_click(project, &item, action, None, false);
+            self.note_click(project, &item, action, by, None, false);
+            if by == "user" {
+                self.pair_click(project, &item, false);
+            }
             return Ok(Acted {
                 item: settled,
                 message: None,
                 session: None,
             });
         }
-        let done = self
-            .perform_item(project, &item, action_id, edits, p)
-            .await?;
+        let done = match self.perform_item(project, &item, action_id, edits, p).await {
+            Ok(done) => done,
+            Err(why) => {
+                self.renew_card(project, &item).await;
+                return Err(why);
+            }
+        };
         let settled = self
-            .settle_inbox_item(project, id, "resolved", "user")
+            .settle_inbox_item(project, id, "resolved", by)
             .or_else(|| self.inbox_item(project, id))
             .unwrap_or_else(|| item.clone());
         self.end_follow_for(project, &item, "merge-settled");
@@ -449,9 +538,23 @@ impl Supervisor {
             project,
             &item,
             action,
+            by,
             done.session.as_deref(),
             done.edited_by_user,
         );
+        // What was approved counts from its line on, so what waits for it looks again.
+        let waits = match str_of(&item["queue"], "kind") {
+            "merge" => Some(("supervisor.merge", "approved")),
+            "guard" => Some(("supervisor.queue", "guard")),
+            _ => None,
+        };
+        if let Some((event, change)) = waits {
+            self.announce(event, json!({"projectId": project, "change": change}));
+        }
+        if by == "user" {
+            let consent = action["role"] == "consent";
+            self.pair_click(project, &item, consent && !done.edited_by_user);
+        }
         Ok(Acted {
             item: settled,
             message: done.message,
@@ -476,6 +579,7 @@ impl Supervisor {
         project: &str,
         item: &Value,
         action: &Value,
+        by: &str,
         opened: Option<&str>,
         edited_by_user: bool,
     ) {
@@ -486,10 +590,11 @@ impl Supervisor {
         let tail = opened.map_or_else(String::new, |s| format!(" (opened tab {s})"));
         let mut line = json!({
             "kind": "inbox",
+            "by": by,
             "verb": format!("inbox.{}", str_of(action, "role")),
             "tab": item["sessionId"].as_str().or(opened),
             "wakeId": null,
-            "reason": format!("user: {} — {what}{tail}", str_of(action, "label")),
+            "reason": format!("{by}: {} — {what}{tail}", str_of(action, "label")),
             "reasonCode": action["id"],
         });
         if raw.is_object() {

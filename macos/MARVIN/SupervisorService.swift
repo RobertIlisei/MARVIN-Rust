@@ -21,12 +21,15 @@ import MARVINLogic
 enum SupervisorServiceError: Error, LocalizedError {
     case token(String)
     case refused(status: Int, message: String, code: String?)
+    /// The click was for a card that has changed since. Nothing was done.
+    case changed(SupervisorInboxItem)
     case transport(String)
 
     var errorDescription: String? {
         switch self {
         case .token(let path): return "MARVIN couldn't read the supervisor token at \(path)"
         case .refused(_, let message, _): return message
+        case .changed: return SupervisorInboxItem.changedNotice
         case .transport(let m): return m
         }
     }
@@ -89,6 +92,7 @@ final class SupervisorService {
             (data, status) = try await send(request(path, method: method, query: query, body: body, token: fresh, timeout: timeout))
         }
         guard (200..<300).contains(status) else {
+            if status == 409, let now = SupervisorInboxItem.changed(data) { throw SupervisorServiceError.changed(now) }
             struct Err: Decodable { let error: String?; let code: String? }
             let e = try? JSONDecoder().decode(Err.self, from: data)
             if status == 403, e?.code == nil, token(reload: true) == nil { throw SupervisorServiceError.token(tokenPath) }
@@ -99,7 +103,7 @@ final class SupervisorService {
 
     private func send(_ req: URLRequest) async throws -> (Data, Int) {
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
         } catch {
             throw SupervisorServiceError.transport(ErrorText.plain(error))
@@ -160,10 +164,7 @@ final class SupervisorService {
 
     /// POST /api/supervisor `{projectId, action, …}` → the new status.
     func control(projectId: String, action: String, extra: [String: Any] = [:]) async throws -> SupervisorStatus {
-        var body = extra
-        body["projectId"] = projectId
-        body["action"] = action
-        let data = try await call("api/supervisor", method: "POST", body: body)
+        let data = try await call("api/supervisor", method: "POST", body: SupervisorRequest.control(projectId: projectId, action: action, extra: extra))
         guard let s = SupervisorStatus.decodeEnvelope(data) else { throw SupervisorServiceError.transport("unreadable status") }
         return s
     }
@@ -176,10 +177,9 @@ final class SupervisorService {
     }
 
     /// The user's decision on an item — recorded `actor: "user"` server-side.
-    func act(projectId: String, itemId: String, actionId: String, edits: [String: Any]? = nil) async throws -> String? {
-        var body: [String: Any] = ["projectId": projectId, "id": itemId, "actionId": actionId]
-        if let edits { body["edits"] = edits }
-        let data = try await call("api/supervisor/inbox", method: "POST", body: body)
+    func act(projectId: String, item: SupervisorInboxItem, actionId: String, edits: [String: Any]? = nil) async throws -> String? {
+        let data = try await call("api/supervisor/inbox", method: "POST",
+                                  body: SupervisorRequest.click(projectId: projectId, item: item, actionId: actionId, edits: edits))
         struct Out: Decodable { struct O: Decodable { let message: String?; let marvinSessionId: String? }; let outcome: O? }
         return (try? JSONDecoder().decode(Out.self, from: data))?.outcome?.message
     }
@@ -225,7 +225,7 @@ final class SupervisorService {
     }
 
     func stopFollow(projectId: String, id: String) async throws {
-        _ = try await call("api/supervisor/follows", method: "POST", body: ["projectId": projectId, "id": id, "action": "stop"])
+        _ = try await call("api/supervisor/follows", method: "POST", body: SupervisorRequest.stopFollow(projectId: projectId, id: id))
     }
 
     // ADR-0133 — the approved queue. Reading it, and the user's own settings (cap, release, remove, a
@@ -250,6 +250,27 @@ final class SupervisorService {
 
     func mergeAction(_ body: [String: Any]) async throws {
         _ = try await call("api/supervisor/merge", method: "POST", body: body)
+    }
+
+    // ADR-0151 to ADR-0155 — the pages of the workspace: one route each, read whole and changed act by act.
+    func read(_ route: SupervisorRoute, projectId: String, query: [URLQueryItem] = []) async throws -> Data {
+        try await call(route.path, query: [URLQueryItem(name: "projectId", value: projectId)] + query)
+    }
+
+    func change(_ route: SupervisorRoute, _ body: [String: Any]) async throws {
+        _ = try await call(route.path, method: "POST", body: body)
+    }
+
+    /// ADR-0059 — the read-only check of what the supervisor did. It asks a model and costs money.
+    func audit(projectId: String) async throws -> SupervisorAudit {
+        let data = try await call("api/audit", method: "POST", body: ["target": "supervisor", "projectId": projectId], timeout: 900)
+        guard let a = SupervisorAudit.read(data) else { throw SupervisorServiceError.transport("unreadable check") }
+        return a
+    }
+
+    /// The last one that was kept; nil when there was none. It asks no model.
+    func lastAudit(projectId: String) async throws -> SupervisorAudit? {
+        SupervisorAudit.last(try await call("api/audit", query: [URLQueryItem(name: "target", value: "supervisor"), URLQueryItem(name: "projectId", value: projectId)]))
     }
 
     // ADR-0131 — project notices: the user's side of `/api/notices` (token-gated like the supervisor's routes).
@@ -293,7 +314,7 @@ final class SupervisorModel {
     /// Items whose consent is in flight: the chip spins, the card disables.
     var inFlight: Set<String> = []
     /// A refusal from the server, shown in the card; the card stays.
-    var itemErrors: [String: String] = [:]
+    var itemErrors: [String: PaneNotice] = [:]
     /// The Settings block's model list (GET /api/models); empty until it loads.
     var modelChoices: [SupervisorModelPicker.Entry] = []
     var modelListFailed = false
@@ -305,12 +326,14 @@ final class SupervisorModel {
     var modelCursor: String = ""
     /// UI state that the keyboard, VoiceOver and the snapshot fixtures all
     /// need to reach, so it lives here rather than in view `@State`.
+    /// By `shownKey`: opened for one act, not for the one that takes its place.
     var expandedCards: Set<String> = []
     var expandedTabs: Set<String> = []
+    var expandedDecisions: Set<String> = []
     var fullActShown: Set<String> = []
     var groundsShown: Set<String> = []
     /// The inspector shows the log: live ledger lines are fetched, not just counted.
-    private var logShown: Bool { workspaceOpen && inspectorSegment == .log }
+    private var logShown: Bool { workspaceOpen && openPage == .log }
     var revealed: Set<String> = []
     /// "Answer…" / "Answer differently…" — AskQuestionSheet, nothing pre-selected.
     var answerSheetItem: SupervisorInboxItem?
@@ -354,10 +377,37 @@ final class SupervisorModel {
     /// Brief §13 — the Supervisor workspace is open: the conversation in the
     /// centre and, while enabled, the Brain and inspector on the right.
     var workspaceOpen = false
-    /// §13.6 — the inspector's segment. Tabs by default; never restored to Settings.
-    var inspectorSegment: SupervisorInspectorSegment = .tabs {
-        didSet { if let pid = projectId { UserDefaults.standard.set(inspectorSegment.rawValue, forKey: Self.segmentKey(pid)) } }
+    /// §13.6 — the inspector's part. Work by default; never restored to Rights or Settings.
+    var inspectorSegment: SupervisorInspectorSegment = .work {
+        didSet {
+            if inspectorSegment != .rights { shownMandate = nil }
+            if let pid = projectId { UserDefaults.standard.set(inspectorSegment.rawValue, forKey: Self.segmentKey(pid)) }
+        }
     }
+    /// The page of that part that is open; nil shows the part itself.
+    var openPage: SupervisorPage?
+
+    // What the pages show, each as the engine last answered (docs/design/supervisor-screens.md).
+    var mandates = SupervisorAnswer<SupervisorMandates>()
+    var grants = SupervisorAnswer<SupervisorGrants>()
+    var decided = SupervisorAnswer<[SupervisorDecision]>()
+    var commands = SupervisorAnswer<SupervisorCommands>()
+    var pull = SupervisorAnswer<SupervisorPull>()
+    var templates = SupervisorAnswer<SupervisorTemplates>()
+    var notes = SupervisorAnswer<SupervisorNotes>()
+    var machine = SupervisorAnswer<SupervisorMachine>()
+    var reminders = SupervisorAnswer<SupervisorReminders>()
+    var web = SupervisorAnswer<SupervisorWeb>()
+    var report = SupervisorAnswer<SupervisorReport>()
+    /// The mandate that the user came to Rights to see.
+    var shownMandate: String?
+    /// The last check of what it decided, as the engine keeps it.
+    var audit: SupervisorAudit?
+    var auditing = false
+    var auditError: String?
+    /// The question before the stop ends is on screen.
+    var confirmRelease = false
+
     /// §13.8 — a file the workspace itself opened (a ground, a log link): the
     /// editor shows it UNDER the workspace instead of dismissing it.
     var innerOpenPath: String?
@@ -365,17 +415,23 @@ final class SupervisorModel {
     var composerFocusToken = 0
     private static func segmentKey(_ pid: String) -> String { "marvin.supervisor.inspector.\(pid)" }
 
-    func openWorkspace(segment: SupervisorInspectorSegment? = nil) {
-        if let segment { inspectorSegment = segment }
+    func openWorkspace(segment: SupervisorInspectorSegment? = nil, page: SupervisorPage? = nil) {
+        if let page { inspectorSegment = page.segment; openPage = page }
+        else if let segment { inspectorSegment = segment; openPage = nil }
         workspaceOpen = true
         composerFocusToken &+= 1
         // The desk's inbox is the Sessions pane (§13.8, open decision 1).
         MarvinBridge.shared.selectLeftTabIfVisible("sessions")
-        if inspectorSegment == .log { Task { await refreshLedger() } }
-        if inspectorSegment == .queue { Task { await refreshQueue() } }
+        Task { await refreshShown() }
         // The standing merge is shown at all times, so it is read on every open.
         Task { await refreshMerge() }
         Task { await refreshChat() }
+    }
+
+    /// A page of the open workspace; the inspector reads it as it appears.
+    func show(_ page: SupervisorPage) {
+        inspectorSegment = page.segment
+        openPage = page
     }
 
     func closeWorkspace() {
@@ -398,10 +454,13 @@ final class SupervisorModel {
     var follows: [SupervisorFollow] = []
     /// ADR-0133 — `GET /api/supervisor/queue`: order, cap, holds and the reason for each.
     var queue: SupervisorQueueView?
+    /// Why there is no newer answer; the old one stays beside it.
+    var queueProblem: SupervisorProblem?
     /// The server's refusal of a queue setting (a cap out of range, an unknown entry).
     var queueError: String?
     /// ADR-0134 — `GET /api/supervisor/merge`: the authorisation (shown at all times), holds and what the pass did.
     var merge: SupervisorMergeView?
+    var mergeProblem: SupervisorProblem?
     /// The server's refusal of a merge act (a target that is not a local branch, a gate that is too long).
     var mergeError: String?
     /// The card a successful "Review on a card" raised — the form says where to click.
@@ -413,10 +472,10 @@ final class SupervisorModel {
             let m = try await SupervisorService.shared.merge(projectId: pid)
             guard projectId == pid else { return }
             merge = m
-        } catch SupervisorServiceError.token(let path) {
-            tokenError = path
+            mergeProblem = nil
         } catch {
-            NSLog("[SupervisorModel] merge failed: \(error)")
+            guard projectId == pid else { return }
+            mergeProblem = problem(error)
         }
     }
 
@@ -444,10 +503,10 @@ final class SupervisorModel {
             let q = try await SupervisorService.shared.queue(projectId: pid)
             guard projectId == pid else { return }
             queue = q
-        } catch SupervisorServiceError.token(let path) {
-            tokenError = path
+            queueProblem = nil
         } catch {
-            NSLog("[SupervisorModel] queue failed: \(error)")
+            guard projectId == pid else { return }
+            queueProblem = problem(error)
         }
     }
 
@@ -520,11 +579,10 @@ final class SupervisorModel {
             showTab(id)
         case .item(let id):
             // Needs you is the one inbox (§13.7): the card opens there.
-            expandedCards.insert(id)
+            if let item = inbox.first(where: { $0.id == id }) ?? chatItems[id] { expandedCards.insert(item.shownKey) }
             MarvinBridge.shared.revealLeftTab("sessions")
         case .ledger:
-            inspectorSegment = .log
-            Task { await refreshLedger() }
+            show(.log)
         case nil:
             break
         }
@@ -593,12 +651,19 @@ final class SupervisorModel {
         chatError = nil
         workspaceOpen = false
         innerOpenPath = nil
+        openPage = nil
+        mandates = .init(); grants = .init(); decided = .init(); commands = .init(); pull = .init(); templates = .init()
+        notes = .init(); machine = .init(); reminders = .init(); web = .init(); report = .init()
+        audit = nil; auditing = false; auditError = nil; shownMandate = nil
+        expandedDecisions = []
         inspectorSegment = SupervisorInspectorSegment.restored(UserDefaults.standard.string(forKey: Self.segmentKey(pid)))
         chatItems = [:]
         follows = []
         queue = nil
+        queueProblem = nil
         queueError = nil
         merge = nil
+        mergeProblem = nil
         mergeError = nil
         mergeCardRaised = false
         chatSheet = nil
@@ -628,7 +693,7 @@ final class SupervisorModel {
     }
 
     func refreshInbox() async {
-        guard !offline, let pid = projectId, isEnabled || !inbox.isEmpty else { return }
+        guard !offline, let pid = projectId else { return }
         do {
             let items = try await SupervisorService.shared.inbox(projectId: pid)
             guard projectId == pid else { return }
@@ -686,10 +751,15 @@ final class SupervisorModel {
             Task { await refreshFollows() }
         case .queue:
             // Read only while the workspace shows it, or once it has been read.
-            if inspectorSegment == .queue || queue != nil { Task { await refreshQueue() } }
+            if openPage == .queue || queue != nil { Task { await refreshQueue() } }
         case .merge:
             // Shown at all times once the workspace has read it.
             if workspaceOpen || merge != nil { Task { await refreshMerge() } }
+        case .page(let page):
+            // Only what has been read, or is on screen.
+            if workspaceOpen || wasRead(page) { Task { await refresh(page) } }
+        case .reminder(let text):
+            VoiceOver.announce(text)
         }
     }
 
@@ -722,8 +792,9 @@ final class SupervisorModel {
         } catch SupervisorServiceError.token(let path) {
             tokenError = path
             announceStripChange()
-        } catch SupervisorServiceError.refused(_, let message, _) {
-            controlNotice = PaneNotice(kind: .error, headline: "\(failureVerb) was refused", detail: message)
+        } catch SupervisorServiceError.refused(let status, let message, _) {
+            // From 500 on the engine tried: a stop that was not written down did stop.
+            controlNotice = PaneNotice(kind: .error, headline: status >= 500 ? "\(failureVerb) did not go through completely" : "\(failureVerb) was refused", detail: message)
         } catch {
             controlNotice = PaneNotice(kind: .error,
                                        headline: "\(failureVerb) didn't reach MARVIN's engine — the supervisor may still be running",
@@ -786,6 +857,14 @@ final class SupervisorModel {
         }
     }
 
+    /// Everything at once; it never asks. `tabs` ends the work in the tabs it opened too.
+    func stopAll(tabs: Bool = false) async {
+        await control("stop-all", extra: tabs ? ["tabs": true] : [:], failureVerb: "Stop Everything")
+        SessionRegistry.shared.refreshSnapshot()
+    }
+    /// The end of the stop. The caller has asked the user.
+    func release() async { await control("release", failureVerb: "Release"); await refreshShown() }
+    func setNewTabs(_ level: String) async { await control("new-tabs", extra: ["level": level], failureVerb: "Setting the level of new tabs") }
     func pause() async { await control("pause", failureVerb: "Pause") }
     func resume() async { await control("resume", failureVerb: "Resume") }
     func kill() async { await control("kill", failureVerb: "Kill") }
@@ -819,22 +898,33 @@ final class SupervisorModel {
     // MARK: - Inbox
 
     /// The click on the raw act is the consent (brief §2). No batch path exists.
+    /// `item` is the card the button was drawn with, never the one in the list now.
     func act(_ item: SupervisorInboxItem, actionId: String, edits: [String: Any]? = nil) async {
         guard let pid = projectId, !inFlight.contains(item.id) else { return }
         inFlight.insert(item.id)
         itemErrors[item.id] = nil
         defer { inFlight.remove(item.id) }
         do {
-            _ = try await SupervisorService.shared.act(projectId: pid, itemId: item.id, actionId: actionId, edits: edits)
+            _ = try await SupervisorService.shared.act(projectId: pid, item: item, actionId: actionId, edits: edits)
             inbox.removeAll { $0.id == item.id }
             await refreshInbox()
             if chatItems[item.id] != nil { await refreshChatItems() }
             SessionRegistry.shared.refreshSnapshot()
         } catch SupervisorServiceError.token(let path) {
             tokenError = path
+        } catch SupervisorServiceError.changed(let now) {
+            show(changed: now)
         } catch {
-            itemErrors[item.id] = ErrorText.plain(error)
+            itemErrors[item.id] = PaneNotice(kind: .error, headline: "Refused", detail: ErrorText.plain(error))
         }
+    }
+
+    /// The card as it is now takes the place of the old one, closed (`shownKey`): the user has not read it.
+    func show(changed now: SupervisorInboxItem) {
+        inbox = inbox.compactMap { $0.id != now.id ? $0 : now.isOpen ? now : nil }
+        if chatItems[now.id] != nil { chatItems[now.id] = now }
+        itemErrors[now.id] = PaneNotice(kind: .warning, headline: SupervisorInboxItem.changedNotice)
+        VoiceOver.announce(SupervisorInboxItem.changedNotice)
     }
 
     func reveal(ledgerId: String) async {

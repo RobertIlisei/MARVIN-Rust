@@ -7,7 +7,7 @@ MARVIN can send a turn's metrics and logs to Honeycomb. It takes the first of:
 3. `~/.marvin/honeycomb.json`.
 
 Each turn reads the config of its own project. Nothing is written to the
-server's environment, so one project's key never reaches another's turns.
+engine's environment, so one project's key never reaches another's turns.
 
 ## A file that came with a repository
 

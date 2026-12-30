@@ -9,7 +9,7 @@ use marvin_settings::provenance::hash_tree;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{PluginRef, plugin_dir, texts};
+use crate::{PluginRef, plugin_dir, rules_off, texts};
 
 const ADOPTED: [&str; 5] = [
     "pr-review",
@@ -34,6 +34,7 @@ const FILES: [(&str, &str, &str); 1] =
     [("browser", "record.mjs", include_str!("texts/record.mjs"))];
 
 const PLUGIN: &str = "marvin";
+const FOLDER: &str = "core-skills";
 
 /// Where to read from and write to.
 pub struct CoreSkills<'a> {
@@ -44,6 +45,8 @@ pub struct CoreSkills<'a> {
     pub claude_dir: &'a Path,
     /// The adopted skills of this install; none are served without it.
     pub adopted: Option<&'a Path>,
+    /// The working rules that are off: MARVIN's skills for them stay out.
+    pub off: &'a [String],
 }
 
 /// `skills/` of the app bundle or `.claude/skills/` of a checkout, looked for
@@ -71,11 +74,24 @@ pub fn core_skills_plugin(data: &Path, root: &Path) -> Option<PluginRef> {
     let adopted = std::env::current_dir()
         .ok()
         .and_then(|cwd| adopted_skills_dir(&cwd));
+    let project = marvin_base::projects::slugify_work_dir(&root.to_string_lossy());
+    let off = marvin_practice::Rules::new(data).off(&project);
+    let off: Vec<String> = off.into_iter().map(Into::into).collect();
     core_skills_plugin_with(&CoreSkills {
         data,
         root: Some(root),
         claude_dir: &claude_dir,
         adopted: adopted.as_deref(),
+        off: &off,
+    })
+}
+
+/// The core skills among a turn's plugins: their folder has another name for
+/// each choice of skills.
+pub fn core_skills_of<'a>(data: &Path, plugins: &'a [PluginRef]) -> Option<&'a PluginRef> {
+    plugins.iter().find(|dir| {
+        let name = dir.file_name().and_then(|n| n.to_str());
+        dir.parent() == Some(data) && name.is_some_and(|n| n.starts_with(FOLDER))
     })
 }
 
@@ -108,15 +124,16 @@ pub fn core_skills_plugin_with(input: &CoreSkills) -> Option<PluginRef> {
         })
         .unwrap_or_default();
 
-    let name = if left.is_empty() {
-        "core-skills".to_string()
+    let out = rules_off::own_skills(input.off);
+    let name = if left.is_empty() && out.is_empty() {
+        FOLDER.to_string()
     } else {
-        let tag = sha(&left.join(","));
-        format!("core-skills-{}", tag.get(..8).unwrap_or(&tag))
+        let tag = sha(&[left, out.clone()].concat().join(","));
+        format!("{FOLDER}-{}", tag.get(..8).unwrap_or(&tag))
     };
     plugin_dir::folder(input.data, &[])?;
     let dir = input.data.join(name);
-    let hash = content_hash(&adopted)?;
+    let hash = content_hash(&adopted, &out)?;
     let current = plugin_dir::is_folder(&dir)
         && fs::symlink_metadata(dir.join(".content-hash")).is_ok_and(|m| m.is_file())
         && fs::read_to_string(dir.join(".content-hash")).is_ok_and(|s| s.trim() == hash);
@@ -124,7 +141,7 @@ pub fn core_skills_plugin_with(input: &CoreSkills) -> Option<PluginRef> {
         return Some(dir);
     }
     let staged = plugin_dir::staging(&dir);
-    let written = write(&staged, &adopted, &hash);
+    let written = write(&staged, &adopted, &out, &hash);
     let published = written.is_some() && plugin_dir::publish(&staged, &dir);
     if !published {
         let _ = fs::remove_dir_all(&staged);
@@ -133,9 +150,10 @@ pub fn core_skills_plugin_with(input: &CoreSkills) -> Option<PluginRef> {
 }
 
 /// The same value as the original computes, so both keep one folder.
-fn content_hash(adopted: &[(&str, PathBuf)]) -> Option<String> {
+fn content_hash(adopted: &[(&str, PathBuf)], out: &[&str]) -> Option<String> {
     let skills: Map<String, Value> = SKILLS
         .iter()
+        .filter(|(name, _)| !out.contains(name))
         .map(|(name, text)| (name.to_string(), json!(text)))
         .collect();
     let mut files = Map::new();
@@ -149,7 +167,7 @@ fn content_hash(adopted: &[(&str, PathBuf)]) -> Option<String> {
     Some(sha(&json::stringify(&json!([skills, files, adopted]))))
 }
 
-fn write(dir: &Path, adopted: &[(&str, PathBuf)], hash: &str) -> Option<()> {
+fn write(dir: &Path, adopted: &[(&str, PathBuf)], out: &[&str], hash: &str) -> Option<()> {
     fs::create_dir(dir).ok()?;
     fs::create_dir(dir.join(".claude-plugin")).ok()?;
     let manifest = json!({
@@ -160,7 +178,7 @@ fn write(dir: &Path, adopted: &[(&str, PathBuf)], hash: &str) -> Option<()> {
     let manifest = format!("{}\n", json::stringify_pretty(&manifest));
     fs::write(dir.join(".claude-plugin/plugin.json"), manifest).ok()?;
     fs::create_dir(dir.join("skills")).ok()?;
-    for (name, text) in SKILLS {
+    for (name, text) in SKILLS.into_iter().filter(|(n, _)| !out.contains(n)) {
         let skill = dir.join("skills").join(name);
         fs::create_dir(&skill).ok()?;
         fs::write(skill.join("SKILL.md"), text).ok()?;

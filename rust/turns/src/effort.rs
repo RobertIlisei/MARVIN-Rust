@@ -1,7 +1,8 @@
 //! `effort.ts`: the reasoning-effort ladder.
 
-const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+use marvin_base::models::{self, EFFORT_LEVELS as LEVELS};
 
+/// What was asked for, or the next level below that the model has.
 pub fn resolve(selection: Option<&str>, model: &str) -> &'static str {
     let raw = selection.unwrap_or("high").to_lowercase();
     let mapped = match raw.as_str() {
@@ -14,12 +15,7 @@ pub fn resolve(selection: Option<&str>, model: &str) -> &'static str {
         .find(|l| **l == mapped)
         .copied()
         .unwrap_or("high");
-    let top = matches!(level, "xhigh" | "max");
-    if top && !model.to_ascii_lowercase().contains("opus") {
-        "high"
-    } else {
-        level
-    }
+    models::effort(level, model)
 }
 
 /// What was asked for, never above the ceiling.

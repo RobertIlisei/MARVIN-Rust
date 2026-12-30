@@ -46,6 +46,27 @@ static DURATION: LazyLock<Option<Regex>> = LazyLock::new(|| {
     ))
 });
 
+/// What a promise waits for: the user (group 1), or anything else.
+static WAITS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    js_pattern(
+        r"\b(?:when|once|after|as\s+soon\s+as)\s+(you\b)?|\b(?:on|with)\s+(your\s+(?:go|word|ok|okay|approval|signal)\b)",
+    )
+});
+
+static IN_A_TIME: LazyLock<Option<Regex>> =
+    LazyLock::new(|| js_pattern(&format!(r"\bin\s+~?\s*{NUMBER}\s*(?:min|hour|h\b|sec)")));
+
+/// Only the user's word is waited for, and that word starts the next turn.
+fn waits_for_the_user(sentence: &str) -> bool {
+    let (Some(waits), Some(time)) = (WAITS.as_ref(), IN_A_TIME.as_ref()) else {
+        return false;
+    };
+    let mut waits = waits.captures_iter(sentence).peekable();
+    waits.peek().is_some()
+        && waits.all(|m| m.get(1).or(m.get(2)).is_some())
+        && !time.is_match(sentence)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
     /// The promise sentence, quoted back into the fired turn's prompt.
@@ -74,7 +95,7 @@ pub fn parse_delay_seconds(text: &str) -> Option<i64> {
     Some((n * per + 0.5).floor().clamp(MIN_DELAY, MAX_DELAY) as i64)
 }
 
-fn sentence(text: &str, at: usize) -> String {
+fn sentence(text: &str, at: usize) -> &str {
     let before = &text[..at];
     let start = ['.', '\n', '—']
         .iter()
@@ -86,23 +107,26 @@ fn sentence(text: &str, at: usize) -> String {
         .filter_map(|p| text[at..].find(p).map(|i| at + i))
         .min()
         .unwrap_or(text.len());
-    let cut = js::trim(text.get(start..end.max(start)).unwrap_or_default());
-    js::slice_to(cut, 240)
+    js::trim(text.get(start..end.max(start)).unwrap_or_default())
 }
 
 pub fn detect(final_text: &str) -> Option<Detection> {
     if js::len(final_text) < 4 {
         return None;
     }
-    let found = PROMISES.iter().find_map(|re| re.find(final_text))?;
+    let quote = PROMISES
+        .iter()
+        .flat_map(|re| re.find_iter(final_text))
+        .map(|found| sentence(final_text, found.start()))
+        .find(|sentence| !waits_for_the_user(sentence))?;
     let parsed = parse_delay_seconds(final_text);
-    let quote = sentence(final_text, found.start());
+    let quote = if quote.is_empty() {
+        js::trim(final_text)
+    } else {
+        quote
+    };
     Some(Detection {
-        quote: if quote.is_empty() {
-            js::slice_to(js::trim(final_text), 240)
-        } else {
-            quote
-        },
+        quote: js::slice_to(quote, 240),
         delay_seconds: parsed.unwrap_or(DEFAULT_DELAY),
         has_explicit_delay: parsed.is_some(),
     })
@@ -131,6 +155,6 @@ mod tests {
     #[test]
     fn every_pattern_compiles() {
         assert_eq!(PROMISES.len(), 9);
-        assert!(DURATION.is_some());
+        assert!(DURATION.is_some() && WAITS.is_some() && IN_A_TIME.is_some());
     }
 }

@@ -2,10 +2,10 @@
 
 Native SwiftUI/AppKit macOS app. The Node sidecar at `sidecar/` (Next.js
 + Agent SDK + all `/api/*` routes) is accessed via HTTP/SSE on
-`localhost:3030`. This is the "shell migrates, brain stays" shape from
-[ADR-0016](../docs/decisions/0016-swift-migration.md); the WebView
+`127.0.0.1:3030`. This is the "shell migrates, brain stays" shape from
+[ADR-0016](../docs/decisions/0016-native-app-and-local-engine.md); the WebView
 removal that completed it is captured in
-[ADR-0021](../docs/decisions/0021-webview-removal-fully-native-swift.md).
+[ADR-0021](../docs/decisions/0021-no-web-view.md).
 
 **Status:** fully native. Chat, file tree, source-control, embedded
 preview surfaces (Monaco, xterm, graph), and the brain visualisation
@@ -53,7 +53,7 @@ BUILD.md for the rationale.
 ## Architecture in one diagram
 
 ```
-MARVIN.app  ──HTTP/SSE──▶  localhost:3030  (sidecar/, spawned by the SwiftUI process)
+MARVIN.app  ──HTTP/SSE──▶  127.0.0.1:3030  (sidecar/, spawned by the SwiftUI process)
         │                         │
         │                         └── packages/runtime  (Claude CLI, sessions, cost,
         │                                                project context, personality)
@@ -64,6 +64,6 @@ MARVIN.app  ──HTTP/SSE──▶  localhost:3030  (sidecar/, spawned by the S
 
 The sidecar is bundled inside `MARVIN.app/Contents/Resources/` (Node 22.24.0
 darwin-arm64 + the Next standalone tree) and spawned by the SwiftUI process on
-launch — see [ADR-0023](../docs/decisions/0023-brew-distributable-bundled-sidecar.md).
+launch — see [ADR-0023](../docs/decisions/0023-engine-bundled-in-the-app.md).
 A launchd user agent is still available as an opt-in path via
 `bin/marvin install-macos-app --launchd`.

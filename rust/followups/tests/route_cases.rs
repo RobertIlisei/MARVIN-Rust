@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use app::{App, PROJECT, body, query, write};
 use marvin_sessions::recovery::{Find, find_interrupted_sessions, mark_interrupted_at_boot};
+use marvin_turns::answer::Hand;
 use serde_json::{Value, json};
 
 fn ago(minutes: i64) -> String {
@@ -191,7 +192,12 @@ async fn posture_changes_without_a_turn_and_the_supervisor_only_narrows() {
             request["actor"] = actor.into();
         }
         let reply = f
-            .posture_put(token, request.to_string().as_bytes(), &|_| None)
+            .posture_put(
+                token,
+                Hand::Unkeyed,
+                request.to_string().as_bytes(),
+                &|_| None,
+            )
             .await;
         (reply.status, body(&reply))
     };
@@ -227,6 +233,31 @@ async fn posture_changes_without_a_turn_and_the_supervisor_only_narrows() {
             .join(format!("sessions/{PROJECT}/tab.jsonl"))
             .exists()
     );
+}
+
+/// ADR-0108: with a key, a program that is not the app may narrow a tab, and
+/// only the user widens it.
+#[tokio::test]
+async fn another_program_never_widens_a_posture() {
+    let app = App::new();
+    app.meta("tab", json!({}));
+    let put = async |hand: Hand, posture: Value| {
+        let request = json!({"projectId": PROJECT, "marvinSessionId": "tab",
+                             "actor": "user", "posture": posture});
+        let reply = app
+            .followups
+            .posture_put(None, hand, request.to_string().as_bytes(), &|_| None)
+            .await;
+        (reply.status, body(&reply))
+    };
+    let widen = json!({"permissionStrategy": "full"});
+    let (status, told) = put(Hand::External, widen.clone()).await;
+    assert_eq!(status, 403, "{told}");
+    assert_eq!(told["widened"], json!(["permissionStrategy"]));
+    let (status, told) = put(Hand::External, json!({"mode": "ask"})).await;
+    assert_eq!(status, 200, "{told}");
+    assert_eq!(told["postureSource"], "external");
+    assert_eq!(put(Hand::User, widen).await.0, 200);
 }
 
 #[tokio::test]

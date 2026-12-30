@@ -18,11 +18,15 @@ const NOW: i64 = 1_800_000_000_000;
 
 fn lookup(id: &str) -> Option<ModelCost> {
     let (tier, prompt) = match id {
+        "claude-fable-5-2" => ("fable", None),
         "claude-opus-5-5" => ("opus", None),
         "claude-sonnet-5-5" => ("sonnet", None),
         "claude-haiku-4-5" => ("haiku", None),
         "or/cheap" => ("other", Some("0.000001")),
         "or/dear" => ("other", Some("0.00002")),
+        "elsewhere/free" => ("other", Some("0")),
+        "elsewhere/claude-haiku-4.5" => ("haiku", None),
+        "anthropic/claude-haiku-4.5" => ("haiku", None),
         _ => return None,
     };
     Some(ModelCost {
@@ -126,6 +130,16 @@ fn directions_from_other_postures() {
             with(json!({"model": "claude-haiku-4-5"})),
             json!({"model": o}),
             Widen,
+        ),
+        (
+            with(json!({"model": o})),
+            json!({"model": "claude-fable-5-2"}),
+            Widen,
+        ),
+        (
+            with(json!({"model": "claude-fable-5-2"})),
+            json!({"model": o}),
+            Narrow,
         ),
         (
             with(json!({"model": "or/dear"})),
@@ -310,6 +324,219 @@ fn a_supervisor_narrowing_is_a_performed_act() {
     assert!(ok(&got));
     assert_eq!(ledger(&got), Some("act"));
     assert_eq!(env.meta()["posture"]["mode"], "ask");
+}
+
+/// What only a message carries. Unset, the advisor is the newest Opus and thinks
+/// as hard as the assistant.
+#[test]
+fn directions_of_the_advisor_and_the_browser() {
+    use Direction::{Narrow, Same, Widen};
+    let advisor = |id: &str| Patch {
+        advisor_model: Some(id.into()),
+        ..Patch::default()
+    };
+    let effort = |level: &str| Patch {
+        advisor_thinking_mode: Some(level.into()),
+        ..Patch::default()
+    };
+    let browser = |on| Patch {
+        playwright_enabled: Some(on),
+        ..Patch::default()
+    };
+    let opus = with(json!({"advisorModel": "claude-opus-5-5"}));
+    let low = with(json!({"advisorThinkingMode": "low"}));
+    let open = with(json!({"playwrightEnabled": true}));
+    for (from, to, direction) in [
+        (&base(), advisor("claude-haiku-4-5"), Widen),
+        (&opus, advisor("claude-fable-5-2"), Widen),
+        (&opus, advisor("claude-sonnet-5-5"), Narrow),
+        (&opus, advisor("claude-opus-5-5"), Same),
+        (&opus, advisor(""), Widen),
+        (&with(json!({"advisorModel": ""})), advisor(""), Same),
+        (&base(), effort("max"), Widen),
+        (&base(), effort("high"), Same),
+        (&base(), effort("medium"), Narrow),
+        (&low, effort("medium"), Widen),
+        (&base(), browser(true), Widen),
+        (&base(), browser(false), Same),
+        (&open, browser(false), Narrow),
+        (&open, browser(true), Same),
+    ] {
+        let changes = classify_posture_change(from, &to, &lookup);
+        assert_eq!(changes[0].direction, direction, "{from} {to:?}");
+        let refused = widening(&changes, Actor::External).is_some();
+        assert_eq!(refused, direction == Widen, "{from} {to:?}");
+    }
+    // The posture route takes none of them.
+    for key in ["advisorModel", "advisorThinkingMode", "playwrightEnabled"] {
+        assert!(validate_posture_patch(&json!({ key: "low" })).is_err());
+    }
+}
+
+/// A tab in Plan on its advisor's model, with a model of its own.
+fn planning(own: &str, advisor: &str) -> Value {
+    with(json!({"mode": "plan", "model": advisor, "advisorModel": advisor, "executorModel": own}))
+}
+
+/// In Plan the model that is changed is the tab's own, not the advisor's that
+/// the turn ran with.
+#[test]
+fn a_model_is_measured_against_the_tabs_own() {
+    use Direction::{Narrow, Same, Widen};
+    let (h, s, o, f) = (
+        "claude-haiku-4-5",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+    );
+    let unknown = with(json!({"mode": "plan", "model": f, "advisorModel": f}));
+    for (from, to, direction) in [
+        (planning(s, f), o, Widen),
+        (planning(s, f), s, Same),
+        (planning(s, f), h, Narrow),
+        (planning(o, h), s, Narrow),
+        (planning(o, h), o, Same),
+        // Not recorded: what the turn ran with is all there is to compare.
+        (unknown, o, Narrow),
+    ] {
+        let changes = classify_posture_change(&from, &patch(json!({"model": to})), &lookup);
+        assert_eq!(changes[0].direction, direction, "{from} {to}");
+        let refused = widening(&changes, Actor::External).is_some();
+        assert_eq!(refused, direction == Widen, "{from} {to}");
+    }
+    assert!(validate_posture_patch(&json!({"executorModel": h})).is_err());
+}
+
+/// The way back to the tab's own model is no wider, whatever it costs.
+#[test]
+fn leaving_plan_for_ask_is_never_wider() {
+    let (h, s, o) = ("claude-haiku-4-5", "claude-sonnet-5-5", "claude-opus-5-5");
+    let mut changed = planning(o, h);
+    changed["model"] = o.into();
+    for from in [planning(o, h), changed, planning(s, o)] {
+        let direction = first_direction(&from, json!({"mode": "ask"}));
+        assert_ne!(direction, Direction::Widen, "{from}");
+    }
+}
+
+#[test]
+fn a_message_into_plan_is_measured_by_the_advisors_model() {
+    use Direction::{Narrow, Same, Widen};
+    let (s, o) = ("claude-sonnet-5-5", "claude-opus-5-5");
+    let agent = |own: &str| with(json!({"model": own, "executorModel": own, "advisorModel": "x"}));
+    for (from, to, direction) in [
+        (agent(s), o, Widen),
+        (agent(o), s, Narrow),
+        (planning(s, o), o, Same),
+        // Its own model was set in Plan, so `model` no longer is the advisor's.
+        (
+            with(json!({"mode": "plan", "model": s, "executorModel": s, "advisorModel": o})),
+            o,
+            Same,
+        ),
+    ] {
+        let to = Patch {
+            turn_model: Some(to.into()),
+            ..Patch::default()
+        };
+        let changes = classify_posture_change(&from, &to, &lookup);
+        assert_eq!(
+            (changes[0].field, changes[0].direction),
+            ("model", direction)
+        );
+    }
+}
+
+/// Whoever ends Plan, the tab is back on its own model.
+#[test]
+fn a_tab_that_leaves_plan_has_its_own_model_again() {
+    let (s, o) = ("claude-sonnet-5-5", "claude-opus-5-5");
+    let models = |env: &Env| {
+        let posture = &env.meta()["posture"];
+        ["model", "executorModel", "advisorModel"].map(|k| posture[k].clone())
+    };
+    for actor in [Actor::User, Actor::Mandated(&["mode"])] {
+        let env = Env::new(planning(s, o));
+        assert!(ok(&env.apply(json!({"mode": "agent"}), actor)));
+        assert_eq!(models(&env), [s, s, o]);
+    }
+    let env = Env::new(planning(s, o));
+    assert!(ok(&env.apply(json!({"mode": "ask"}), Actor::Supervisor)));
+    assert_eq!(models(&env), [s, s, o]);
+
+    // A change that stays in Plan leaves the turn's model alone, unless it is
+    // the model that is set: that is both.
+    let env = Env::new(planning(s, o));
+    env.apply(json!({"thinkingMode": "low"}), Actor::User);
+    assert_eq!(models(&env), [o, s, o]);
+    env.apply(json!({"model": "claude-haiku-4-5"}), Actor::User);
+    assert_eq!(models(&env), ["claude-haiku-4-5", "claude-haiku-4-5", o]);
+    env.apply(json!({"mode": "agent"}), Actor::User);
+    assert_eq!(models(&env), ["claude-haiku-4-5", "claude-haiku-4-5", o]);
+
+    // Into Plan and out again from outside the chat, on the advisor's model
+    // all along.
+    let env = Env::new(with(json!({"advisorModel": "claude-opus-5-5"})));
+    env.apply(json!({"mode": "plan"}), Actor::User);
+    env.apply(json!({"mode": "agent"}), Actor::User);
+    assert_eq!(models(&env), [o, o, o]);
+}
+
+/// A record that does not say what the tab's own model is names none, which is
+/// the default.
+#[test]
+fn a_record_without_the_tabs_own_model_leaves_plan_with_none() {
+    let o = "claude-opus-5-5";
+    let old = with(json!({"mode": "plan", "model": o, "advisorModel": o}));
+    assert_eq!(own_model(&old), None);
+    let env = Env::new(old);
+    assert!(ok(&env.apply(json!({"mode": "agent"}), Actor::User)));
+    let posture = env.meta()["posture"].clone();
+    assert_eq!(posture["model"], "");
+    assert_eq!(own_model(&posture), None);
+
+    for (posture, own) in [
+        (base(), o),
+        // Without an advisor, Plan runs on the tab's own.
+        (with(json!({"mode": "plan"})), o),
+        (planning("claude-sonnet-5-5", o), "claude-sonnet-5-5"),
+        (with(json!({"advisorModel": o})), o),
+    ] {
+        assert_eq!(own_model(&posture), Some(own), "{posture}");
+    }
+}
+
+/// What another program is told, by the posture route and the chat route alike.
+#[test]
+fn a_widening_from_outside_is_named_and_a_narrowing_is_not() {
+    let of = |to: Value| classify_posture_change(&base(), &patch(to), &lookup);
+    let mixed = of(json!({"permissionStrategy": "full", "thinkingMode": "low"}));
+    assert_eq!(
+        widening(&mixed, Actor::External).as_deref(),
+        Some("permissionStrategy auto → full")
+    );
+    assert_eq!(widening(&mixed, Actor::User), None);
+    let narrow = of(json!({"permissionStrategy": "gated"}));
+    assert_eq!(widening(&narrow, Actor::External), None);
+}
+
+/// A mandate lifts the direction for the fields it names, and for no other.
+#[test]
+fn a_mandate_widens_only_the_fields_it_names() {
+    let mandated = Actor::Mandated(&["thinkingMode"]);
+    let env = Env::new(with(
+        json!({"permissionStrategy": "gated", "thinkingMode": "low"}),
+    ));
+    assert!(ok(&env.apply(json!({"thinkingMode": "max"}), mandated)));
+    assert_eq!(env.meta()["posture"]["thinkingMode"], "max");
+    assert_eq!(env.meta()["postureSource"], "supervisor");
+    for wider in [
+        json!({"permissionStrategy": "auto"}),
+        json!({"thinkingMode": "max", "permissionStrategy": "full"}),
+    ] {
+        assert!(!ok(&env.apply(wider, mandated)));
+        assert_eq!(env.meta()["posture"]["permissionStrategy"], "gated");
+    }
 }
 
 #[test]
@@ -614,4 +841,27 @@ fn a_child_that_dies_is_forgotten_and_a_spawn_failure_is_logged() {
     assert_eq!(awake.state(), (1, false));
     assert!(log.lock().unwrap().contains_key("keepawake.error"));
     awake.turn_ended();
+}
+
+/// Another vendor reads the project's text, so cheaper is no narrower there.
+#[test]
+fn a_model_of_another_vendor_is_wider_in_both_directions() {
+    use Direction::{Narrow, Widen};
+    for (from, to, direction) in [
+        ("or/dear", "or/cheap", Narrow),
+        ("or/dear", "elsewhere/free", Widen),
+        ("elsewhere/free", "or/dear", Widen),
+        ("claude-opus-5-5", "elsewhere/claude-haiku-4.5", Widen),
+        ("elsewhere/claude-haiku-4.5", "claude-haiku-4-5", Widen),
+        // The same vendor under its two spellings.
+        ("claude-opus-5-5", "anthropic/claude-haiku-4.5", Narrow),
+        ("anthropic/claude-haiku-4.5", "claude-haiku-4-5", Narrow),
+    ] {
+        let from_posture = with(json!({"model": from}));
+        let said = first_direction(&from_posture, json!({"model": to}));
+        assert_eq!(said, direction, "{from} to {to}");
+    }
+    // From Ask to Plan the advisor reads the text.
+    let ask = with(json!({"mode": "ask", "model": "or/dear", "advisorModel": "elsewhere/free"}));
+    assert_eq!(first_direction(&ask, json!({"mode": "plan"})), Widen);
 }

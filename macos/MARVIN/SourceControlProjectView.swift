@@ -204,6 +204,13 @@ import SwiftUI
                     .foregroundStyle(MarvinTheme.textMuted)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if let note = entry.mergeNote {
+                    Text(note)
+                        .font(MarvinFont.detail)
+                        .foregroundStyle(MarvinTheme.textMuted)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 4)
             switch row.primary {
@@ -230,10 +237,10 @@ import SwiftUI
         }
         .paneRow(hovering: hovering)
         .onHover { hovering = $0 }
-        .help("\(entry.task.isEmpty ? row.branch : entry.task)\n\(row.branch)\n\(entry.path)")
+        .help("\(entry.task.isEmpty ? row.branch : entry.task)\n\(row.branch)\n\(entry.path)\(entry.mergeNote.map { "\n\($0)" } ?? "")")
         .contextMenu { menu }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(row.subtitle)")
+        .accessibilityLabel([title, row.subtitle, entry.mergeNote].compactMap { $0 }.joined(separator: ", "))
     }
 
     private var tint: Color {

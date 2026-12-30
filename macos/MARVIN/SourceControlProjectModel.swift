@@ -234,7 +234,7 @@ final class SourceControlProjectModel {
                 notice = PaneNotice(
                     kind: out.ok != true ? .warning : (out.stopped != nil ? .warning : .success),
                     text: lines.joined(separator: "\n"))
-                if let url = out.pushed?.url.flatMap(URL.init(string:)) { NSWorkspace.shared.open(url) }
+                if let url = out.pushed?.url.flatMap(URL.init(string:)) { LinkOpener.open(url) }
             } catch FilesServiceError.transport(let underlying) where (underlying as? URLError)?.code == .timedOut {
                 // The sidecar keeps going when the client stops waiting; the
                 // outcome is in its log and the branch appears on refresh.

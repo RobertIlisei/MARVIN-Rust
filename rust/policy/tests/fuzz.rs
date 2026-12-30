@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)] // Tests: a failed unwrap is a failed test.
 
-#[path = "../difftest/dispatch.rs"]
+#[path = "common/dispatch.rs"]
 mod dispatch;
 
 use serde_json::{Value, json};

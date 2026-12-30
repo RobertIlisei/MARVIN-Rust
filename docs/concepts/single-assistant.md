@@ -13,15 +13,14 @@ Not:
 
 MARVIN's "roles" are **phases** one assistant moves through in one conversation, not peers that hand off. See [How MARVIN works](./eight-phase-workflow.md).
 
-## Why — the research
+## Why
 
-Published work on 2026 sequential-coding tasks (Google, UIUC, Microsoft, Anthropic Research) shows:
-
-- Multi-agent autonomy degrades quality **up to ~70%** on sequential code work vs a single capable assistant.
-- Flat-topology "bag of agents" setups **amplify error rates 17×** through context-loss failures at every handoff.
-- The failure mode that dominates: an agent downstream of a handoff doesn't have the context it needs, makes a plausible-looking but wrong assumption, and subsequent agents compound the error.
-
-These aren't edge cases. Sequential code work is *exactly* where the handoff tax hurts most — every step depends on decisions made earlier, which means every handoff loses fidelity.
+Code work is mostly sequential: each step depends on decisions made before it. A
+hand-off between agents loses part of that context. The agent after the hand-off
+fills the gap with a guess that looks right, and the next agent builds on it. In
+a chain of agents with no human between them, errors add up instead of being
+caught. The sources behind this are in
+[ADR-0001](../decisions/0001-single-assistant.md).
 
 ## The subagent exception
 
@@ -48,11 +47,12 @@ not an agent team. See [Chat tabs](../guides/tabs-and-sessions.md).
 
 ## The supervisor — oversight, not a team
 
-Since [ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md), a project can have a **supervisor**: a session you start that watches your other tabs and answers what is already decided. It is not a lead that splits work across agents, and it is not a second writer. What keeps the rule above intact is enforced in code, not in its prompt:
+A project can have a **supervisor**: a session you start that watches your other tabs and answers what is already decided ([ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md)). It is not a lead that splits work across agents, and it is not a second writer. What keeps the rule above intact is enforced in code, not in its prompt:
 
-- **It writes nothing.** Its only tools are the policy-checked `marvin-supervise` verbs and the read-only graph. It answers grounded questions, nudges a tab inside its approved plan, narrows a posture and answers ordinary permission cards, and only in the categories you switched from shadow to autonomous.
-- **It never stands in for your consent.** Merging, pushing, requests, CI, discarding work, boundary paths, widening a posture, approving a plan, changing scope and opening a tab become items in an escalation inbox. Each shows the raw act, with the supervisor's recommendation beside it, and your click performs it as you. Inside a turn the supervisor touched, those acts ask you even in full auto.
-- **It opens a tab only when you asked**, in a fresh worktree and at no more than the posture you confirmed. One request is one tab, never a decomposition.
+- **It writes no project file.** Its only tools are the policy-checked `marvin-supervise` verbs and the read-only graph. It answers grounded questions, nudges a tab inside its approved plan, narrows a posture and answers ordinary permission cards, and only in the categories you switched from shadow to autonomous.
+- **It never stands in for your consent.** Merging, pushing, requests, CI, discarding work, boundary paths, widening a posture, approving a plan, changing scope and opening a tab become items in an inbox. Each shows the raw act, and your click performs it as you. Two things you grant beforehand are the exceptions: a standing merge authorisation, and a [mandate](../guides/supervisor.md#who-decides-what) with a scope, a limit and an end date.
+- **Some things no grant covers:** production, deploys, the main line, release tags, deleting data, throwing work away, money, credentials, and its own rights.
+- **One request is one tab**, in a fresh worktree and at no more than the posture you confirmed. It never splits a task among tabs.
 - **It is reviewed.** Every proposal, act and escalation is in an append-only ledger, and the session auditor can review it for you.
 
 So the topology is still one human steering one or more single-assistant loops. The supervisor sits beside them and holds less authority than you do. See the [supervisor guide](../guides/supervisor.md).
@@ -63,7 +63,7 @@ So the topology is still one human steering one or more single-assistant loops. 
 
 > "Let's add OAuth to the login page."
 >
-> MARVIN: *queries the graph, reads `lib/auth.ts` + callers, reads the existing ADRs, proposes a plan with trade-offs, asks for go-ahead, applies the diff, runs typecheck, offers to commit.*
+> MARVIN: *queries the graph, reads the auth module and its callers, reads the existing ADRs, proposes a plan with trade-offs, asks for go-ahead, applies the diff, runs typecheck, offers to commit.*
 
 All of that happened in one conversation, one Claude session, one continuous context.
 
@@ -78,7 +78,7 @@ All of that happened in one conversation, one Claude session, one continuous con
 > QA-agent: *reads diff, writes tests*
 > Release-agent: *writes changelog*
 
-Every arrow is a context-loss boundary. By the time the QA-agent is writing tests, it has no memory of why the tech-lead chose the OAuth flow it did. The handoff tax is paid six times.
+Every arrow is a context-loss boundary. By the time the QA-agent is writing tests, it has no memory of why the tech-lead chose the OAuth flow it did. The hand-off is paid for six times.
 
 ## User implication
 
@@ -92,7 +92,7 @@ This means:
 
 ## When this is wrong
 
-The research is on **sequential code work**. For problems that decompose cleanly into truly independent sub-problems (running 100 evals in parallel, summarizing 500 PRs), multi-agent parallelism is strictly better.
+The argument is about **sequential code work**. For problems that split cleanly into independent parts (running 100 evals, summarising 500 pull requests), many agents in parallel are the better tool.
 
 MARVIN is not the right tool for those workloads. It's built for the pair-programming loop, which is almost never cleanly decomposable.
 
@@ -100,4 +100,4 @@ MARVIN is not the right tool for those workloads. It's built for the pair-progra
 
 - [ADR-0001 — single assistant, not an agent team](../decisions/0001-single-assistant.md) — the formal decision record.
 - [How MARVIN works](./eight-phase-workflow.md) — how "roles" become steps of one loop.
-- [`personality.ts`](../../sidecar/packages/runtime/src/personality.ts) — what MARVIN's system prompt says on this.
+- [`personality.rs`](../../rust/context/src/personality.rs) — what MARVIN's system prompt says on this.

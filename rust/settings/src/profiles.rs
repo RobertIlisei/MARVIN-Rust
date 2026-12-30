@@ -278,6 +278,8 @@ fn distinct<'a>(items: impl Iterator<Item = &'a String>) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     pub items: Vec<Item>,
+    /// Skills that are still owed and are not installed.
+    pub gone: Vec<String>,
     pub blocks: f64,
     pub strict: bool,
 }
@@ -316,8 +318,9 @@ pub fn check(
         .into_iter()
         .filter(|i| !gone.contains(&i.skill))
         .collect();
-    (!items.is_empty()).then(|| Check {
+    Some(Check {
         items,
+        gone,
         blocks: count(&meta, "blocks"),
         strict: brief::read_project_strict(work_dir).0,
     })

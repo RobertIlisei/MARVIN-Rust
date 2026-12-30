@@ -4,7 +4,8 @@
 //              one secondary line, truncated
 //
 //   - leading: a glyph (a shape, never colour alone);
-//   - title: one line, the name of the thing, truncated in the middle;
+//   - title: one line, the name of the thing, truncated in the middle; a title
+//     that is a sentence takes two lines, and all of them when selected;
 //   - secondary: ONE line. What would be a second and third line is a detail,
 //     shown under the row when it is selected (`showsDetail` + `detail`);
 //   - trailing: state as TEXT, with a glyph when the state is a warning, so a
@@ -55,6 +56,9 @@ enum PaneRowSecondaryStyle { case normal, placeholder, warning, error }
     let title: String
     /// A name that is an identifier (skill, plugin, rule id) draws monospaced.
     var titleIsIdentifier: Bool = false
+    /// A title that is a sentence (a practice rule) wraps, because its end says
+    /// as much as its start.
+    var titleIsSentence: Bool = false
     var leading: PaneRowLeading = .none
     var secondary: String? = nil
     var secondaryStyle: PaneRowSecondaryStyle = .normal
@@ -167,9 +171,15 @@ enum PaneRowSecondaryStyle { case normal, placeholder, warning, error }
     /// beside "Not loaded" used to squeeze the word to "Not lo…" and keep
     /// neither.
     private func title(identifierOnly: Bool) -> some View {
-        ViewThatFits(in: .horizontal) {
-            titleLine(showText: true)
-            titleLine(showText: false)
+        Group {
+            if titleIsSentence {
+                titleLine(showText: true)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    titleLine(showText: true)
+                    titleLine(showText: false)
+                }
+            }
         }
         .accessibilityElement(children: identifierOnly ? .combine : .contain)
     }
@@ -197,13 +207,14 @@ enum PaneRowSecondaryStyle { case normal, placeholder, warning, error }
     }
 
     private func titleLine(showText: Bool) -> some View {
-        HStack(spacing: PaneSpace.compact) {
+        HStack(alignment: .firstTextBaseline, spacing: PaneSpace.compact) {
             Text(title)
                 .font(titleIsIdentifier ? PaneFont.rowTitleMono : PaneFont.rowTitle)
                 .foregroundStyle(MarvinTheme.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .layoutPriority(1)
+                .lineLimit(titleIsSentence ? (selected ? nil : 2) : 1)
+                .truncationMode(titleIsSentence ? .tail : .middle)
+                .fixedSize(horizontal: false, vertical: titleIsSentence)
+                .layoutPriority(titleIsSentence ? 0 : 1)
             if trailingText != nil || trailingSymbol != nil {
                 Spacer(minLength: 0)
                 HStack(spacing: 3) {

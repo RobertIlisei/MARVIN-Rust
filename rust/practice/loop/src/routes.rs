@@ -17,36 +17,40 @@ use serde_json::{Map, Value, json};
 
 use crate::actions::{Approve, NewSkillRule, Refused, RulePatch};
 use crate::model::Host;
+use crate::own::{self, OwnRule};
 use crate::run::RunOptions;
-use crate::{Store, audit, audit_supervisor, discover, draft, text};
+use crate::{Store, audit, audit_supervisor, discover, draft, project_line, text};
 
+/// Where a rule can work (ADR-0156 rule 1).
+const PLACES: [&str; 4] = ["prompt", "nudge", "deny", "file"];
 const MAX_AUDIT_BODY: usize = 8 * 1024;
+const NO_TOKEN: &str = "a supervisor audit needs the per-boot capability token (ADR-0127 §5)";
 
-fn answer(step: Step<Reply>) -> Reply {
+pub(crate) fn answer(step: Step<Reply>) -> Reply {
     step.unwrap_or_else(|reply| *reply)
 }
 
-fn failed(e: impl std::fmt::Display) -> Box<Reply> {
+pub(crate) fn failed(e: impl std::fmt::Display) -> Box<Reply> {
     Box::new(Reply::json(500, &json!({ "error": e.to_string() })))
 }
 
 /// A registered project's id, from the body or the query.
-fn project_id(store: &Store, body: &Value, query: Option<&str>) -> Step<String> {
+pub(crate) fn project_id(store: &Store, body: &Value, query: Option<&str>) -> Step<String> {
     let query = Query::of(query);
     let raw = body["projectId"].as_str().or(query.get("projectId"));
     let id = marvin_base::js::trim(raw.unwrap_or_default()).to_string();
     let known = !id.is_empty()
         && get_project(&store.data, &Value::from(id.as_str()))
-            .map_err(|_| Box::new(Reply::thrown()))?
+            .map_err(Box::<Reply>::from)?
             .is_some();
     if known {
         Ok(id)
     } else {
-        stop(Reply::error(400, "unknown or missing projectId"))
+        stop(Reply::error(400, marvin_base::projects::UNKNOWN_PROJECT))
     }
 }
 
-fn view(store: &Store, project: &str) -> Step<Value> {
+pub(crate) fn view(store: &Store, project: &str) -> Step<Value> {
     store.view(project).map_err(failed)
 }
 
@@ -70,7 +74,7 @@ pub fn post_practice(store: &Store, body: &[u8]) -> Reply {
         if asked["enabled"].is_boolean() {
             allowed.insert("enabled".into(), asked["enabled"].clone());
         }
-        for key in ["hour", "verifyWindow"] {
+        for key in ["hour", "verifyWindow", "windowDays"] {
             if let Some(n) = asked[key].as_f64() {
                 let n = if key == "hour" { n } else { n.max(1.0) };
                 allowed.insert(key.into(), crate::num(n));
@@ -113,11 +117,10 @@ pub fn post_findings(store: &Store, query: Option<&str>, body: &[u8]) -> Reply {
         match action {
             "approve" => {
                 let options = Approve {
-                    tier: body["tier"]
-                        .as_str()
-                        .filter(|t| ["prompt", "nudge", "deny"].contains(t)),
+                    tier: body["tier"].as_str().filter(|t| PLACES.contains(t)),
                     message: body["message"].as_str(),
                     global: body["global"] == true,
+                    rule_text: body.get("ruleText"),
                 };
                 out["rule"] = store
                     .approve(&project, &id, &options)
@@ -169,6 +172,10 @@ pub fn post_rules(store: &Store, query: Option<&str>, body: &[u8]) -> Reply {
         if !adopt.is_empty() {
             return done(store.adopt(&project, adopt).map_err(|e| refused(409, e))?);
         }
+        if body["own"].is_object() {
+            let rule = store.create_own_rule(&project, &own_rule(&body["own"]));
+            return done(rule.map_err(|e| refused(400, e))?);
+        }
         let create = &body["create"];
         if create.is_object() || create.is_array() {
             let string = |k: &str| create[k].as_str().map(str::to_string);
@@ -190,20 +197,82 @@ pub fn post_rules(store: &Store, query: Option<&str>, body: &[u8]) -> Reply {
             return stop(Reply::error(400, "id is required"));
         };
         let patch = RulePatch {
-            tier: body["tier"]
-                .as_str()
-                .filter(|t| ["prompt", "nudge", "deny"].contains(t)),
+            tier: body["tier"].as_str().filter(|t| PLACES.contains(t)),
             status: body["status"]
                 .as_str()
                 .filter(|s| ["active", "retired"].contains(s)),
             message: body["message"].as_str(),
             global: body["global"].as_bool(),
+            brake: body["brake"]
+                .as_str()
+                .filter(|b| ["always", "twice"].contains(b)),
         };
+        let warning = crate::choice::row_warning(store, &id, &patch);
+        if let Some(warning) = warning.filter(|_| body["confirm"] != true) {
+            return Ok(crate::choice::asks(warning));
+        }
         done(
             store
                 .update_rule(&id, &patch)
                 .map_err(|e| refused(404, e))?,
         )
+    })())
+}
+
+fn own_rule(form: &Value) -> OwnRule {
+    let string = |k: &str| form[k].as_str().map(str::to_string);
+    OwnRule {
+        text: string("text").unwrap_or_default(),
+        title: string("title"),
+        when: form["when"].clone(),
+        check: form["check"].clone(),
+        tier: string("tier"),
+        brake: string("brake"),
+        global: form["global"] == true,
+    }
+}
+
+/// `POST /api/practice/try`: what a rule would have done. `go_on` turns false
+/// when nobody waits for the answer any more.
+pub fn post_try(
+    store: &Store,
+    query: Option<&str>,
+    body: &[u8],
+    go_on: &dyn Fn() -> bool,
+) -> Reply {
+    answer((|| {
+        let body = body_of(body, "invalid JSON")?;
+        let project = project_id(store, &body, query)?;
+        let rule = if body["own"].is_object() {
+            own::build(&own_rule(&body["own"])).map_err(|e| refused(400, Refused::No(e)))?
+        } else {
+            let id = trimmed(body.get("id"))?.unwrap_or_default();
+            match store.rule_of_finding(&project, &id) {
+                Some(rule) => rule,
+                None => return stop(Reply::error(404, "no rule to try for that finding")),
+            }
+        };
+        let out = store
+            .try_rule(&project, &rule, marvin_base::js::now_ms(), go_on)
+            .map_err(failed)?;
+        Ok(Reply::ok(&out))
+    })())
+}
+
+/// `POST /api/practice/project-line`: how the project's rules file would look
+/// with a line, or without it. Nothing is written here.
+pub fn post_line(store: &Store, query: Option<&str>, body: &[u8]) -> Reply {
+    answer((|| {
+        let body = body_of(body, "invalid JSON")?;
+        let project = project_id(store, &body, query)?;
+        let Some(dir) = draft::work_dir(store, &project) else {
+            return stop(Reply::error(404, "the project has no folder"));
+        };
+        let file = body["file"].as_str();
+        match project_line::preview(&dir, text(&body, "text"), file, body["remove"] == true) {
+            Ok(shown) => Ok(Reply::ok(&shown)),
+            Err(why) => stop(Reply::error(400, &why)),
+        }
     })())
 }
 
@@ -297,14 +366,21 @@ pub async fn post_discover(host: &Host<'_>, files: &Ctx, body: &[u8]) -> Reply {
 
 fn project_dir(files: &Ctx, raw: Option<&str>) -> Step<String> {
     match validate_project_cwd(files, raw) {
-        Err(_) => stop(Reply::thrown()),
+        Err(why) => Err(why.into()),
         Ok(Err((status, why))) => stop(Reply::error(status, why)),
         Ok(Ok(dir)) => Ok(dir),
     }
 }
 
-/// `GET /api/audit`
-pub fn get_audit(files: &Ctx, query: Option<&str>) -> Reply {
+/// `GET /api/audit`: the reports of a project's sessions or, for whoever holds
+/// the `token`, the last check of the supervisor. `folder` is where that is
+/// kept for a project.
+pub fn get_audit(
+    files: &Ctx,
+    query: Option<&str>,
+    folder: impl Fn(&str) -> PathBuf,
+    token: bool,
+) -> Reply {
     answer((|| {
         let query = Query::of(query);
         let param = |k: &str| {
@@ -313,6 +389,17 @@ pub fn get_audit(files: &Ctx, query: Option<&str>) -> Reply {
                 .map(marvin_base::js::trim)
                 .filter(|v| !v.is_empty())
         };
+        if param("target") == Some("supervisor") {
+            if !token {
+                return Err(Box::new(Reply::error(403, NO_TOKEN)));
+            }
+            let project = param("projectId").filter(|p| is_safe_project_dir(p));
+            let Some(project) = project else {
+                return Err(Box::new(Reply::error(400, "invalid projectId")));
+            };
+            let last = audit_supervisor::last(&folder(project));
+            return Ok(Reply::ok(&json!({ "last": last })));
+        }
         let dir = project_dir(files, query.get("workDir").map(marvin_base::js::trim))?;
         if let Some(path) = param("path") {
             return Ok(match audit::read_report(&dir, path) {
@@ -379,17 +466,14 @@ pub async fn post_audit(
 
     if body["target"] == "supervisor" {
         if !around.token {
-            return Reply::error(
-                403,
-                "a supervisor audit needs the per-boot capability token (ADR-0127 §5)",
-            );
+            return Reply::error(403, NO_TOKEN);
         }
         if !is_safe_project_dir(&project) {
             return Reply::error(400, "invalid projectId");
         }
         let work_dir = match get_project(&store.data, &Value::from(project.as_str())) {
-            Err(_) => return Reply::thrown(),
-            Ok(None) => return Reply::error(404, "unknown project"),
+            Err(why) => return *Box::<Reply>::from(why),
+            Ok(None) => return Reply::error(404, marvin_base::projects::UNKNOWN_PROJECT),
             Ok(Some(p)) => text(&p, "workDir").to_string(),
         };
         for key in ["since", "until"] {

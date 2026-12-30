@@ -43,9 +43,5 @@ base64 = "0.22"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "test-util"] }
 
-[[example]]
-name = "context_call"
-path = "difftest/main.rs"
-
 [lints]
 workspace = true

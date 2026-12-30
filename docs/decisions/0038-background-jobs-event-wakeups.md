@@ -1,193 +1,60 @@
-# ADR-0038 — Background jobs with event-based completion wakeups
+# ADR-0038 — A background job starts a turn when it ends
 
-**Status:** Accepted — 2026-06-11
-**Touches:** new `background-jobs.ts` (runtime), `fireNow` export on
-`wakeup-scheduler.ts`, three new `marvin-control` MCP tools
-(`wakeup-tools.ts`), a `policy.ts` Bash deny, `personality.ts`. Builds on
-self-scheduled wakeups (ADR-0031) and the background-Bash deny (ADR-0032).
+**Status:** Accepted · **Date:** 2026-06-11
 
 ## Context
 
-MARVIN would say *"I started the build in the background, I'll be notified
-when it's done"* — and never be. Three gaps stacked up:
+A long build or test run can outlive the turn that starts it. When it is detached with `&` or `nohup`, nothing knows the process, nothing reports its end, and MARVIN has promised a result that never comes. A wakeup by time ([ADR-0031](./0031-self-scheduled-wakeups.md)) can only guess when the process is done.
 
-1. **The deny was flag-only.** ADR-0032 hard-denied the SDK Bash
-   `run_in_background: true` flag, but the gate didn't catch **shell-level**
-   backgrounding — `cmd &`, `nohup`, `setsid`, `disown`. Those detach a
-   process while the Bash tool call returns immediately, so MARVIN could
-   still orphan a job past the gate.
-2. **Wakeups were time-only.** ADR-0031's scheduler is `delaySeconds` /
-   `setTimeout` — there is no event/process-exit wakeup. Nothing watches a
-   spawned process.
-3. So the orphaned job ran, **nothing fired a turn on its exit**, and MARVIN
-   forgot. Same narration-vs-reality gap as ADR-0031, one layer deeper.
+So the engine owns the process. It keeps the output, and the end of the process starts the next turn.
 
 ## Decision
 
-Give MARVIN a **real background-job mechanism whose process EXIT fires a
-follow-up turn** — exactly the pattern an agent harness uses to re-invoke an
-agent when its background task ends. It's an **event-triggered wakeup** that
-reuses ADR-0031's entire turn-dispatch path; only the trigger differs (a
-process exit instead of a clock).
+### Starting a job
 
-- **`background-jobs.ts`** — `startBackgroundJob({command, reason, ctx})`
-  spawns `bash -lc <command>` as a **child of the long-lived sidecar** (not
-  detached: it outlives the turn but dies if the app quits), streams
-  stdout/stderr into an 8 KB in-memory tail, and registers `child.on('exit')`.
-  On exit it builds a `WakeupRecord` (prompt = command + exit status +
-  output tail + a succeed/diagnose instruction) and calls
-  `wakeup-scheduler.fireNow(record)` — the SAME shared fire handler
-  (`startScheduledTurn`) as a timed wakeup. Posture (model / strategy /
-  effort) is inherited; depth advances for the chain-depth guard. Rails: ≤3
-  concurrent per session, chain depth ≤8.
-- **`fireNow(record)`** on the scheduler — dispatch immediately, bypassing
-  the timer + persistence, so any event source can reuse the dispatch path.
-- **MCP tools** (`marvin-control`): `run_background_job`,
-  `list_background_jobs`, `cancel_background_job`. A cancelled job fires NO
-  completion turn (the user asked it to stop).
-- **Gate deny (`policy.ts`)** — `SHELL_BACKGROUND_RE` denies trailing `&`,
-  `nohup`, `setsid`, `disown` (a negative lookbehind spares `&&` and `&>`),
-  steering to `run_background_job`. The `run_in_background` flag deny now
-  points at the same tool.
-- **`personality.ts`** — the honest-follow-through options become: block
-  foreground · `run_background_job` (event, preferred when MARVIN started the
-  process) · `schedule_wakeup` (timed, for things with no process to watch —
-  a remote CI run) · hand back.
+1. **`run_background_job {command, reason}` runs a command as a child of the engine**, with `/bin/bash -lc`, no input, and its own process group. `list_background_jobs` and `cancel_background_job {id}` go with it. All are in the in-process server `marvin-control`. A subagent may list, but not start or cancel.
+2. **Shell backgrounding is refused in every posture:** a single `&` at the end of a line, `nohup`, `setsid` and `disown`. `&&` and `&>` are not touched. Claude Code's own background flag for `Bash` is refused by [ADR-0032](./0032-deny-background-bash.md).
+3. **A job's command is judged as `Bash`** before it runs: the same refusals, cards, read-only rules and commit checks. `nohup`, `setsid`, `disown` and a closing `&` are left out of what is judged, because they mean nothing for a tracked process; the job itself runs the command as written. `Monitor` and `PowerShell` are judged as `Bash` too, with the backgrounding refusal. This holds for MARVIN's own tool only: an outside MCP server with the same tool name is judged as an outside tool.
+4. **Refusals when it starts.** At most 3 running jobs per session. A chain depth of at most 8, counted together with wakeups. No job while MARVIN quits. A command that touches a protected path, or that works in another tab's worktree, is refused a second time here, and so is one that cannot be read.
+5. **Surroundings.** The job runs in the tab's checkout. In a worktree tab it gets the project's `env` map and the tab's ports ([ADR-0110](./0110-worktrees-isolate-the-filesystem-not-the-machine.md), [ADR-0143](./0143-worktrees-share-blocks-and-get-a-port-block.md)). The shell sandbox applies when it is on ([ADR-0150](./0150-an-opt-in-sandbox-for-the-shell-commands.md)).
 
-### Why not persist jobs across sidecar restarts
+### When a job ends
 
-A job is a child of the sidecar; if the sidecar dies the child dies, so
-there's nothing to re-arm (unlike a timed wakeup, which is pure data). In
-the rare restart-mid-job case the job is lost — acceptable for v1, and
-honest (no false "it'll resume" promise). Documented, not hidden.
+6. **The end starts a turn at once**, or as soon as the tab is free (the limits are in ADR-0031). Its message has the command, the exit code or signal, and the output. After a failure it asks for a diagnosis; after a success it asks MARVIN to go on with the work that waited.
+7. **The output is cut to its first 1,024 and last 2,048 characters**, with a note of how much is missing between them.
+8. **A success wakes the tab one effort level lower**, never below `low`. A failure keeps the effort.
+9. **A successful test run may close one step of the plan**, only when exactly one seeded step names it ([ADR-0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md)). The message says which.
+10. **A job that something outside MARVIN stopped is reported as stopped, not as failed.** On `SIGTERM`, `SIGINT`, `SIGHUP` or `SIGKILL` (also as exit code 143, 130, 129 or 137) the engine waits 5 seconds. If it is still running, the message says that neither MARVIN nor the user stopped the job. A crash signal is reported at once as a failure.
+11. **Cancel ends the whole group:** `SIGTERM`, then `SIGKILL` after 2 seconds for what is left. No turn follows.
+
+### When MARVIN stops
+
+12. **Quitting ends the jobs.** Each group gets `SIGTERM`, and `SIGKILL` after 1 second. The entry stays in `<data>/background-jobs.json`.
+13. **The next start cleans up and reports.** A process that a crash left behind is ended only when it is surely the same one: same user, no parent, its own group, the same start time within 2 seconds, and MARVIN's mark in its arguments. Each job that was cut off less than 6 hours ago is then reported to its tab by a wakeup after 15 seconds, outside the limits of ADR-0031. Older ones are dropped.
+14. **A start-up message does not end the turn.** When Claude Code first reports an old background task and answers with an empty result, before MARVIN has said anything, the engine goes on reading for up to 60 seconds.
+
+### What is said while a job runs
+
+15. **The app shows a wait, not a pause.** The plan banner names the job and its time and offers no Continue button, because Continue would start a second turn beside the one that the job starts. The Activity popover lists the jobs with a cancel button (`GET` and `DELETE /api/background-jobs`).
+16. **The supervisor leaves the tab alone.** It sends no message to a tab that waits on its own job or wakeup ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md)).
 
 ## Consequences
 
-- "I'll be notified when the job's done" is now true: the exit event starts
-  a real turn with the actual result. No more orphan-and-forget.
-- The wakeup architecture is complete on both axes: **time-based**
-  (ADR-0031) and **event-based** (this ADR), sharing one dispatch path.
-- Shell backgrounding is fully closed at the gate (flag + shell syntax).
+- "I'll report when the build is done" is true when a job runs.
+- A job does not survive the engine. A long run is cut off by a quit or an update and has to be started again.
+- A server that never exits holds one of the three places, and it reports nothing. For it, use a job together with a wakeup.
+- A foreground command that Claude Code moves to the background after a timeout is not tracked. The prompt says so; nothing else does.
 
-## Rejected alternatives
+## Where it is enforced
 
-- **Just tighten the prompt / deny shell `&` and poll via schedule_wakeup.**
-  Polling wastes turns and races the job; an exit event is strictly better
-  when MARVIN owns the process.
-- **Fully detached (`setsid`) jobs that survive sidecar restarts.** Then
-  nothing can watch the exit (the whole problem), and orphans accumulate.
+- `rust/followups/src/jobs.rs`: `start`, `on_exit`, `done_record`, `stopped_record`, `cancel`, `stop_for_shutdown`, `stop_leftovers`, `recover_interrupted`, `step_down`. `rust/followups/src/output.rs`: the cut. Tests: `rust/followups/tests/jobs.rs`, `rust/followups/tests/job_shutdown.rs`.
+- `rust/policy/src/policy.rs`: `shell_background`, `bash_policy`, `marvin_tool_refusal`. `rust/policy/src/gate.rs`: `as_shell_call`, `without_detaching`. `rust/runner/src/gate.rs`: `judged`; tests in `rust/runner/tests/gate.rs`.
+- `rust/turns/src/turn_end.rs`: `is_preamble_result`, `PREAMBLE_GRACE`.
+- `rust/followups/src/control.rs`: the tools. `rust/followups/src/routes.rs`: `jobs_get`, `jobs_delete`.
+- `rust/supervisor/src/send.rs`: `tab_send_refusal`.
+- `macos/MARVINLogic/PlanModel.swift`: `PlanPauseBanner`. `macos/MARVIN/PlanPauseBannerView.swift`, `macos/MARVIN/ActivityPopover.swift`.
 
-## Scope of Done
+## Alternatives not taken
 
-- [x] `run_background_job` spawns a tracked child, returns a job id, registers
-      an exit watcher; exit fires a real turn (success/failure framed).
-- [x] `fireNow` reuses the shared wakeup dispatch path.
-- [x] Shell backgrounding (`&`/nohup/setsid/disown) denied at the gate;
-      `&&`/`&>` spared.
-- [x] `list_/cancel_background_job`; concurrency + chain-depth caps; cancel
-      fires no turn.
-- [x] `personality.ts` updated; 4 unit tests (exit→turn, failure framing,
-      cancel-no-fire, concurrency cap); tools + runtime tsc clean.
-
-## Addendum — 2026-06-24: don't fire a completion turn for shutdown/stop kills
-
-**Symptom.** Every time the user quit and reopened MARVIN, the chat showed a
-"A background job you started earlier has finished … Result: killed by signal
-SIGTERM … It did NOT succeed — diagnose…" turn. One project had **174** of these
-accumulated across its session transcripts.
-
-**Root cause.** A long-running job (a Vite dev server) never exits on its own —
-it only ends when killed. On app quit the macOS app SIGTERMs the sidecar, which
-kills its child jobs (this module's documented contract: the job "dies if the
-app quits"). `onExit` only suppressed the completion turn for jobs cancelled via
-the explicit cancel tool (`rec.cancelled`), so a shutdown-SIGTERM'd job fell
-through, fired a "did NOT succeed" turn, and that prompt resurfaced in the chat
-on the next launch — regenerated every close→open cycle because the dev server
-restarts each session.
-
-**Fix.** `onExit` now also returns without firing when the job was killed by a
-**stop/shutdown signal** (`SIGTERM` / `SIGINT` / `SIGHUP` / `SIGKILL`) — these
-mean "stopped," not "finished," matching what `cancelBackgroundJob` already does
-(SIGTERM → no turn). A job that exits with a numeric **code** (success or
-failure) still fires, and genuine **crash** signals (`SIGSEGV` / `SIGABRT` /
-`SIGBUS` / `SIGFPE`) are deliberately NOT in the set, so real crashes still
-notify. Chosen over a process-level shutdown flag (which races the children's
-exit events and entangles Next's exit semantics); the signal is a robust,
-race-free proxy for "killed, not finished".
-
-**Verified.** New test: a job killed by an external `SIGTERM` (not via the cancel
-tool) fires no completion turn, while the existing exit-code-0 / exit-code-3
-tests confirm genuine completions still fire. Existing transcript noise is left
-as-is (the user's session history); the fix only stops new occurrences.
-
-## Addendum — completions that never arrived (2026-09-29)
-
-An overnight run of eight parallel tabs on a large real project lost job completions three
-ways; each left a tab idle until a human noticed.
-
-1. **The sidecar restarted or crashed while a job ran.** The running-jobs map
-   lived only in memory, so the finished job had no listener. Jobs now go into
-   an on-disk ledger (`<data>/background-jobs.json`) while they run.
-   `recoverInterruptedJobs` runs at boot and gives each leftover job's session a
-   turn saying its result is unknown: check the artefacts and re-run. Jobs
-   older than six hours are dropped rather than reported, so a dev server left
-   running doesn't resurface forever.
-2. **A job was killed from outside while MARVIN kept running.** Memory
-   pressure kills JVMs with `SIGKILL`, and the `STOP_SIGNALS` guard above read
-   that as "the app quit". A stop signal now waits five seconds. If the sidecar
-   is still alive, the kill came from outside and a "stopped, not finished"
-   turn fires. If it isn't, the ledger entry is reported at the next boot. The
-   app-quit case above still fires nothing immediately.
-3. **An empty preamble `result` ended the turn early.** A leftover
-   `task_notification` makes the SDK emit a `num_turns: 0` result before the
-   model sees the prompt (8 of 625 turns over four days). The runner took it
-   as the end, closed the channel, and the model's first tool call got the
-   SDK's generic "the user doesn't want to take this action". It is now
-   treated as a preamble (`result-preamble.ts`), with a 60-second bound so a
-   genuinely empty turn still closes.
-
-Jobs also get the worktree `env` map now (ADR-0110 addendum).
-
-## Addendum (2026-12-27) — a job's command is gated as Bash
-
-`run_background_job` spawns a shell outside the SDK and the gate let the tool
-through as one of MARVIN's own, so only the protected-path and sibling-tree checks
-in `startBackgroundJob` saw the command. The gate and the PreToolUse hooks now read
-the call as Bash (`job-gate.ts`): same hard denies, subagent and Ask / Plan
-read-only, containment, shared-tree and metered-CI cards, local-only push, gated
-card, audit line and turn marks, before the tool runs. `startBackgroundJob` keeps
-its checks as a second line.
-
-Not inherited, on purpose: the refusal of `&` / nohup / setsid / disown (those words
-are read out of the command before the other rules see it), and the refusal of a
-search that would block on stdin (a job's input is closed). Not inherited because
-the SDK applies them to the Bash tool only: `Bash(...)` rules in the user's
-`~/.claude/settings.json` and hooks there that match `Bash`, the output governor,
-and the SDK sandbox profile (a job has its own, ADR-0150).
-
-## Addendum (2026-12-27) — cancel ends the job's process group
-
-Cancel sent SIGTERM to the shell and then skipped the SIGKILL, because
-`child.killed` only records that a signal was sent. A job now runs in a process
-group of its own; cancel signals the group, sends SIGKILL after 2 s to whatever is
-left of it, and drops that timer when the group is already gone.
-
-## Addendum (2026-12-27) — the engine ends its own jobs
-
-The app's quit signals the engine's process group, which a job left when it got its
-own. On SIGTERM / SIGINT the engine now ends each job's group (TERM, 1 s, KILL)
-before anything can exit, and leaves the ledger entry, so the next boot offers the
-same recovery and no failure turn fires. An engine that was killed leaves the group
-running: the next boot ends it before reporting it, only when the ledger's PID, its
-start time and the marker all match an orphaned group leader of this user. The
-marker is the shell's last argument, not an environment variable, because macOS
-hides the environment of `/bin/bash`; a trap keeps that shell as the leader, and
-128+N from it is read as signal N. A group whose leader has already exited cannot
-be identified and is left alone.
-
-## Addendum (2026-12-27) — Monitor and PowerShell are gated as Bash
-
-Both run a shell command and met only the Bash classifier, so containment, the
-shared-tree and metered-CI cards, local-only push and the sibling-tree refusal did
-not see them. The gate and hooks now read them as Bash through the job's mapping,
-unchanged: unlike a job, they keep the backgrounding refusal.
+- **Poll with wakeups:** each look costs a turn, and the delay is a guess.
+- **Jobs that live on without the engine:** nothing would own the process, its output or its report.

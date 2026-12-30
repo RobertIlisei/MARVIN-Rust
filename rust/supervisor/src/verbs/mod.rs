@@ -1,9 +1,16 @@
 //! The verbs of `supervisor-mcp.ts`: all the supervisor can do. Each asks the
 //! policy, writes what it is about to do to the ledger, and only then does it.
 
+pub(crate) mod ask;
+pub(crate) mod command;
+pub(crate) mod investigate;
 pub mod live;
+pub(crate) mod look_up;
+mod mandated;
+pub(crate) mod notes;
+pub(crate) mod pull;
 mod queue;
-mod tabs;
+pub(crate) mod tabs;
 mod talk;
 mod trees;
 mod turns;
@@ -13,13 +20,16 @@ use std::sync::{Arc, Mutex};
 
 use marvin_base::js;
 use marvin_sessions::posture::{ModelCost, Patch};
+use marvin_sessions::secrets::redact_deep;
 use marvin_turns::confirms::Rule;
 use marvin_turns::host::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::Supervisor;
 use crate::inbox::Draft;
-use crate::policy::{GroundContext, GroundRef, Messages, Outcome, resolve_ground};
+use crate::perform::{Act, Performed, Under};
+use crate::policy::{GroundContext, GroundRef, Messages, Outcome, Said, Tab, resolve_ground};
+use crate::stop::STOP_CODE;
 use crate::util::{lock, str_of};
 
 pub const MAX_MESSAGE_CHARS: usize = crate::send::MAX_SUPERVISOR_MESSAGE_CHARS;
@@ -31,17 +41,27 @@ pub struct Pending {
     pub rule: Option<Rule>,
     pub input: Value,
     pub user_only: bool,
+    /// The tool is from an MCP server that is not MARVIN's.
+    pub foreign: bool,
 }
 
 /// What the verbs read and the hands they act with. A test stands in for it.
 pub trait Deps: std::marker::Send + Sync {
     /// The watch rows of the delegated tabs.
     fn list_rows(&self) -> BoxFuture<'_, Vec<Value>>;
+    /// The row of a tab that is to be closed, its `unreviewed` read from the
+    /// branch as a whole.
+    fn reviewed(&self, row: Value) -> BoxFuture<'_, Value> {
+        Box::pin(std::future::ready(row))
+    }
     fn pending(&self, turn: &str, tool_use: &str) -> Option<Pending>;
     fn transcript_tail(&self, session: &str) -> String;
-    fn brief(&self, session: &str) -> Option<String>;
+    /// The tab's first message that was not the supervisor's.
+    fn brief(&self, session: &str) -> Option<Said>;
     fn tab_started_at(&self, session: &str) -> Option<i64>;
     fn plan_text(&self, session: &str) -> String;
+    /// All the tab said since it was last spoken to.
+    fn last_message(&self, session: &str) -> String;
     fn model_costs(&self) -> BoxFuture<'_, HashMap<String, ModelCost>>;
     /// (code, reason).
     fn send_refusal(&self, session: &str) -> Option<(String, String)>;
@@ -54,9 +74,11 @@ pub trait Deps: std::marker::Send + Sync {
     fn model_label(&self, model: &str) -> BoxFuture<'_, String>;
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
     fn preview(&self, slugs: Option<Vec<String>>) -> BoxFuture<'_, Value>;
+    /// The commits a card about branches is made on, or nothing.
+    fn seen(&self, act: Value) -> BoxFuture<'_, Value>;
     fn sweep(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
-    /// The user's message of that id: (when, text).
-    fn user_request(&self, id: &str) -> Option<(String, String)>;
+    /// The message of that id to the supervisor.
+    fn message(&self, id: &str) -> Option<Said>;
     /// `posture`, `baseRef`, `baseSha` of a tab opened now.
     fn new_tab_base(&self) -> BoxFuture<'_, Option<Value>>;
     fn post_reply(
@@ -79,6 +101,8 @@ pub trait Deps: std::marker::Send + Sync {
         patch: Patch,
     ) -> BoxFuture<'_, Result<(), (String, String)>>;
     fn confirm(&self, confirm: Confirmed) -> Result<(), String>;
+    /// An act under a mandate, which is read against it once more there.
+    fn perform(&self, act: Act, under: Under) -> BoxFuture<'_, Performed>;
 }
 
 pub struct Answered {
@@ -230,6 +254,10 @@ impl Verbs {
 
     /// The line that says what is about to be done. Without it, nothing is.
     fn intent(&self, id: &str, verb: &str, tab: Option<&str>, extra: &Value) -> bool {
+        // The last look before the effect.
+        if self.supervisor.stopped(&self.cx.project).is_some() {
+            return false;
+        }
         let mut line = json!({"id": id, "verb": verb, "tab": tab, "wakeId": self.cx.wake_id,
             "mode": self.state()["mode"], "reason": format!("about to: {verb}")});
         if let Some(extra) = extra.as_object() {
@@ -315,6 +343,9 @@ impl Verbs {
                 escalate: false,
             })
         };
+        if let Some(why) = self.supervisor.stopped(&self.cx.project) {
+            return hold(STOP_CODE, why);
+        }
         let budget = "the daily cap was reached during this wake; nothing was performed";
         if now["mode"] == "off" {
             return hold(
@@ -345,12 +376,10 @@ impl Verbs {
     /// Counts the act against the caps, or says why it is one too many.
     fn limit(&self, tab: &str, key: &str) -> Result<(), String> {
         let caps = self.state()["caps"].clone();
-        let now = self.supervisor.now_ms();
         let mut wake = lock(&self.cx.wake);
-        let mut limiter = lock(&self.supervisor.limiter);
-        limiter.check(&self.cx.project, tab, key, wake.acts, &caps, now)?;
+        self.supervisor
+            .count_act(&self.cx.project, tab, key, wake.acts, &caps)?;
         wake.acts += 1;
-        limiter.record(&self.cx.project, tab, key, now);
         Ok(())
     }
 
@@ -360,17 +389,23 @@ impl Verbs {
         let charter = str_of(&self.state(), "charter").to_string();
         let session = row.map(|r| str_of(r, "marvinSessionId"));
         let brief = session.and_then(|s| self.cx.deps.brief(s));
-        let lookup = |id: &str| self.cx.deps.user_request(id).map(|(_, text)| text);
+        let lookup = |id: &str| self.cx.deps.message(id);
         f(&GroundContext {
             main_root: &self.cx.work_dir,
-            tab_root: row
-                .filter(|r| r["tree"]["mode"] == "worktree")
-                .and_then(|r| r["tree"]["path"].as_str()),
+            tab: row.map(|r| {
+                let tree = Some(&r["tree"]).filter(|t| t["mode"] == "worktree");
+                Tab {
+                    root: tree.and_then(|t| t["path"].as_str()),
+                    base: tree.and_then(|t| t["base"].as_str()),
+                    started_at: session.and_then(|s| self.cx.deps.tab_started_at(s)),
+                }
+            }),
             charter: &charter,
-            brief: brief.as_deref(),
+            brief: brief.as_ref(),
             plan_step_count: row.and_then(|r| r["plan"]["total"].as_u64()).unwrap_or(0),
-            plan_seeded: row.is_some_and(|r| r["plan"]["seeded"] == true),
-            tab_started_at: session.and_then(|s| self.cx.deps.tab_started_at(s)),
+            // `seededBy` names whoever it was when it was not the user.
+            plan_seeded: row
+                .is_some_and(|r| r["plan"]["seeded"] == true && r["plan"]["seededBy"].is_null()),
             messages: Messages {
                 lookup: &lookup,
                 wake_ids: self.message_ids(),
@@ -403,6 +438,10 @@ impl Verbs {
 
     /// Runs one tool.
     pub async fn call(&self, name: &str, args: &Value) -> String {
+        let args = &said_beside(args);
+        if let Some(why) = self.supervisor.stopped(&self.cx.project) {
+            return self.note(name, None, "refuse", STOP_CODE, why, json!({}));
+        }
         match name {
             "sessions" => self.sessions().await,
             "read" => self.read(args).await,
@@ -417,6 +456,7 @@ impl Verbs {
             "review_scope" => self.review_scope(args).await,
             "new_session" => self.new_session(args).await,
             "propose_queue" => self.propose_queue(args).await,
+            "approve_plan" => self.approve_plan(args).await,
             "propose_guard" => self.propose_guard(args),
             "lower_cap" => self.lower_cap(args),
             "restore_cap" => self.restore_cap(),
@@ -426,9 +466,33 @@ impl Verbs {
             "reply" => self.reply(args),
             "follow" => self.follow(args),
             "unfollow" => self.unfollow(args),
+            "notes" => self.notes(args),
+            "mark_ready" => self.mark_ready(args),
+            "resolve_item" => self.resolve_item(args),
+            "mandate" => self.mandate(args),
+            "run_command" => self.run_command(args),
+            "investigate" => self.investigate(args).await,
+            "look_up" => self.look_up(args).await,
             _ => format!("Refused: {name} is not a verb of yours."),
         }
     }
+}
+
+/// What the model says beside an act stands on cards and in the ledger, so a
+/// secret in it is masked before any verb cuts it.
+fn said_beside(args: &Value) -> Value {
+    let mut out = args.clone();
+    for place in ["", "/escalate"] {
+        let Some(map) = out.pointer_mut(place).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for key in ["reason", "recommendation"] {
+            if let Some(text) = map.get_mut(key) {
+                *text = redact_deep(text);
+            }
+        }
+    }
+    out
 }
 
 /// The reply of a proposal for a nudge, a cancel, a confirm or a notice.

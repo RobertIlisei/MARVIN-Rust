@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use common::*;
 use marvin_sessions::posture::{Actor, apply_posture_change, validate_posture_patch};
+use marvin_turns::engine::Engine;
 use marvin_turns::host::{RunInput, RunResult};
 use marvin_turns::registry::Kind;
+use marvin_turns::supervisor::TouchBy;
 use marvin_turns::turn_end::CUT_SHORT_MESSAGE;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -43,6 +45,189 @@ async fn a_cut_turn_is_interrupted_and_continues_by_a_wakeup() {
     let prompt = scheduled[0]["prompt"].as_str().expect("prompt");
     assert!(prompt.contains("was not refused by the user"));
     assert_eq!(scheduled[0]["delaySeconds"], 60);
+}
+
+/// Each turn as it ran: its message, whether the supervisor's touch was on it,
+/// and whether it counts as another program's.
+type Whose = Arc<Mutex<Vec<(String, bool, bool)>>>;
+
+/// A bench whose turns note whose they are. `during` runs inside each of them.
+fn noting(
+    result: fn() -> RunResult,
+    during: impl Fn(&Arc<Engine>, &RunInput) + Send + Sync + 'static,
+) -> (Bench, Whose) {
+    let slot: Arc<Mutex<Option<Arc<Engine>>>> = Arc::default();
+    let (of_turn, seen) = (slot.clone(), Whose::default());
+    let noted = seen.clone();
+    let bench = Bench::new(Box::new(move |input, _| {
+        let engine = of_turn.lock().expect("lock").clone().expect("engine");
+        during(&engine, &input);
+        noted.lock().expect("lock").push((
+            input.message.clone(),
+            engine.is_turn_touched(&input.turn_id),
+            input.turn.heard_external(),
+        ));
+        Box::pin(async move { result() })
+    }));
+    *slot.lock().expect("lock") = Some(bench.engine.clone());
+    bench.tab("tab", &[]);
+    (bench, seen)
+}
+
+/// ADR-0127 §5: the engine goes on by itself after a transport error, and that
+/// is no turn of the user's.
+#[tokio::test]
+async fn a_cut_turn_goes_on_as_whose_it_was() {
+    for said in ["the supervisor's", "another program's", "the user's"] {
+        let (bench, _) = noting(cut, move |engine, input| match said {
+            "the supervisor's" => {
+                engine.mark_turn_touched(PROJECT, "tab", &input.turn_id, TouchBy::Answer);
+            }
+            "another program's" => input.turn.note_external("theirs"),
+            _ => {}
+        });
+        bench.run("t1", "tab", "m").await;
+        let scheduled = bench.recorded.scheduled.lock().expect("lock")[0].clone();
+        let touched = (said == "the supervisor's").then_some("answer");
+        assert_eq!(scheduled["supervisorTouched"].as_str(), touched, "{said}");
+        let external = (said == "another program's").then_some(true);
+        assert_eq!(scheduled["external"].as_bool(), external, "{said}");
+    }
+}
+
+/// The supervisor and another program can step into a turn after it armed its
+/// wakeup. The wakeup's turn grows out of that one all the same.
+#[tokio::test]
+async fn a_wakeups_turn_is_whose_the_arming_turn_became() {
+    let (bench, seen) = noting(ok, |engine, input| match input.message.as_str() {
+        "touched" => {
+            engine.mark_turn_touched(PROJECT, "tab", &input.turn_id, TouchBy::Confirm);
+        }
+        "spoken into" => input.turn.note_external("theirs"),
+        _ => {}
+    });
+    // The two armed one after the other and both fire after a third turn.
+    bench.run("t1", "tab", "touched").await;
+    bench.run("t2", "tab", "spoken into").await;
+    bench.run("t3", "tab", "the user's").await;
+    for (marks, touched, external) in [
+        (json!({"fromTurn": "t1"}), true, false),
+        (json!({"fromTurn": "t2"}), false, true),
+        (json!({"fromTurn": "t3"}), false, false),
+        (
+            json!({"fromTurn": "gone", "supervisorTouched": "message"}),
+            true,
+            false,
+        ),
+        (json!({"fromTurn": "gone", "external": true}), false, true),
+        // The supervisor's own message is its own, whatever came before.
+        (
+            json!({"author": "supervisor", "external": true}),
+            true,
+            false,
+        ),
+    ] {
+        let done = bench
+            .engine
+            .start_scheduled(bench.wakeup("tab", marks.clone()));
+        done.await.expect("started").await.expect("turn");
+        let ran = seen.lock().expect("lock").last().cloned().expect("ran");
+        assert_eq!((ran.1, ran.2), (touched, external), "{marks}");
+    }
+    // And the turn after that one.
+    bench.run("t4", "tab", "touched").await;
+    let next = bench.wakeup("tab", json!({"fromTurn": "t4"}));
+    bench
+        .engine
+        .start_scheduled(next)
+        .await
+        .expect("started")
+        .await
+        .expect("turn");
+    let turn = bench.meta("tab")["lastTurn"]["turnId"].clone();
+    let next = bench.wakeup("tab", json!({"fromTurn": turn}));
+    bench
+        .engine
+        .start_scheduled(next)
+        .await
+        .expect("started")
+        .await
+        .expect("turn");
+    assert!(seen.lock().expect("lock").last().expect("ran").1);
+}
+
+/// What waited behind a touched turn starts a turn of the user's only when it
+/// is the user's.
+#[tokio::test]
+async fn the_queue_ends_a_touch_only_with_the_users_words() {
+    for (external, touched) in [(true, true), (false, false)] {
+        let (bench, seen) = noting(ok, move |engine, input| {
+            if input.message == "first" {
+                engine.mark_turn_touched(PROJECT, "tab", &input.turn_id, TouchBy::Message);
+                let queue = &engine.pending;
+                queue
+                    .enqueue_from(PROJECT, "tab", "next", 1, false, external)
+                    .expect("queued");
+            }
+        });
+        bench.run("t1", "tab", "first").await;
+        until(|| seen.lock().expect("lock").len() == 2).await;
+        let ran = seen.lock().expect("lock")[1].clone();
+        assert_eq!((ran.1, ran.2), (touched, external));
+    }
+}
+
+/// A tab's own wakeup is not the user's word.
+#[tokio::test]
+async fn a_wakeup_is_recorded_as_the_runtimes() {
+    let (bench, _) = noting(ok, |_, _| {});
+    for (extra, author) in [
+        (json!({}), "runtime"),
+        (json!({"external": true}), "runtime"),
+        (json!({"author": "supervisor"}), "supervisor"),
+    ] {
+        let done = bench
+            .engine
+            .start_scheduled(bench.wakeup("tab", extra))
+            .await;
+        done.expect("started").await.expect("turn");
+        let lines = bench.transcript("tab");
+        let said = lines.iter().rfind(|l| l["type"] == "turn.user");
+        assert_eq!(said.expect("a message")["author"], author);
+    }
+}
+
+/// "Retry" sends the user's last message again, which is not what a turn that
+/// MARVIN started had failed at. The error says whose message it was.
+#[tokio::test]
+async fn an_error_says_whose_turn_failed() {
+    let (bench, _) = noting(|| RunResult::failed("no luck"), |_, _| {});
+    let told = |lines: Vec<Value>| {
+        let last = lines.iter().rfind(|l| l["type"] == "turn.error").cloned();
+        last.expect("an error")["author"].clone()
+    };
+    bench.run("t1", "tab", "the user's").await;
+    assert_eq!(told(bench.transcript("tab")), Value::Null);
+    for (extra, author) in [
+        (json!({}), "runtime"),
+        (json!({"author": "supervisor"}), "supervisor"),
+    ] {
+        let done = bench.engine.start_scheduled(bench.wakeup("tab", extra));
+        done.await.expect("started").await.expect("turn");
+        assert_eq!(told(bench.transcript("tab")), author);
+    }
+    for (kind, by_supervisor, author) in [
+        (Kind::Human, false, None),
+        (Kind::Machine, false, Some("runtime")),
+        (Kind::Machine, true, Some("supervisor")),
+    ] {
+        let turn = bench.register("t2", "tab", kind, by_supervisor);
+        let mut events = turn.subscribe();
+        bench.engine.run_detached(turn, bench.params("m")).await;
+        let sent = std::iter::from_fn(|| events.try_recv()).find(|e| e.name == "turn.error");
+        let sent = sent.expect("told");
+        assert_eq!(sent.data["author"].as_str(), author, "{}", sent.data);
+    }
 }
 
 #[tokio::test]
@@ -324,6 +509,50 @@ async fn a_message_left_by_a_restart_runs_once() {
     assert_eq!(ran(&seen, "do this"), 1);
 }
 
+/// Whose words a message is does not get lost in the queue: one that is not
+/// the user's makes the turn of the whole batch not theirs.
+#[tokio::test]
+async fn a_queued_message_keeps_whose_words_it_is() {
+    for (marked, author) in [(true, json!("external")), (false, Value::Null)] {
+        let slot: Arc<Mutex<Option<Arc<marvin_turns::engine::Engine>>>> = Arc::default();
+        let engine = slot.clone();
+        let external = Arc::new(Mutex::new(Vec::new()));
+        let of_turn = external.clone();
+        let bench = Bench::new(Box::new(move |input, _| {
+            of_turn.lock().expect("lock").push(input.turn.external);
+            if input.message == "first" {
+                let engine = engine.lock().expect("lock").clone().expect("engine");
+                engine
+                    .pending
+                    .enqueue_from(PROJECT, "tab", "the user's", 1, false, false)
+                    .expect("queued");
+                if marked {
+                    input.turn.note_external("theirs");
+                }
+                assert!(input.turn.inject("theirs"));
+            }
+            Box::pin(async { ok() })
+        }));
+        *slot.lock().expect("lock") = Some(bench.engine.clone());
+        bench.tab("tab", &[]);
+        bench.run("t1", "tab", "first").await;
+        until(|| {
+            types(&bench.transcript("tab"))
+                .iter()
+                .filter(|t| **t == "turn.completed")
+                .count()
+                == 2
+        })
+        .await;
+        let lines = bench.transcript("tab");
+        let said = lines.iter().rfind(|r| r["type"] == "turn.user");
+        let said = said.expect("the queued message");
+        assert!(said["message"].to_string().contains("theirs"), "{said}");
+        assert_eq!(said["author"], author, "{said}");
+        assert_eq!(*external.lock().expect("lock"), [false, marked]);
+    }
+}
+
 #[tokio::test]
 async fn an_injected_message_the_turn_never_took_runs_next() {
     let (seen, gate) = (Seen::default(), Arc::new(Semaphore::new(0)));
@@ -509,7 +738,7 @@ async fn the_trees_are_told_when_a_turn_is_over_however_it_ended() {
 /// wakeup's too, and the transcript says why.
 #[tokio::test]
 async fn a_refused_checkout_starts_no_turn() {
-    use marvin_turns::engine::{Engine, Parts};
+    use marvin_turns::engine::Parts;
     use marvin_turns::host::{BoxFuture, RunInput, Runner, TurnHost};
 
     struct Closed;

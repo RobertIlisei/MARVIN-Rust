@@ -1,7 +1,7 @@
 //! `marvin-followups` as the runner holds it: what a turn arms its follow-ups
 //! through, and the counts that outlive it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use marvin_claude::McpServer;
@@ -32,9 +32,16 @@ impl After for Arms {
         if input.project_id.is_empty() || input.marvin_session_id.is_empty() {
             return None;
         }
+        let (followups, live) = (self.0.clone(), input.turn.clone());
+        let marks = move || {
+            followups
+                .engine()
+                .map(|e| e.follow_up_marks(&live.project, &live.session, &live.turn))
+                .unwrap_or_default()
+        };
         Some(Arc::new(Armed {
             followups: self.0.clone(),
-            ctx: ControlCtx::of(input, Some(capped)),
+            ctx: ControlCtx::of(input, Some(capped), Some(Arc::new(marks))),
             turn: input.turn_id.clone(),
             tree: input.session_tree.clone(),
         }))
@@ -73,8 +80,12 @@ fn counts(c: GraphCounts) -> Counts {
 }
 
 impl FollowUp for Armed {
-    fn server(&self) -> Option<McpServer> {
-        Some(self.followups.control().server(self.ctx.clone()))
+    fn server(&self, skills: Option<&Path>) -> Option<McpServer> {
+        let ctx = ControlCtx {
+            skills: skills.map(|dir| dir.display().to_string()),
+            ..self.ctx.clone()
+        };
+        Some(self.followups.control().server(ctx))
     }
 
     fn check_back(&self, closing: &Closing) {

@@ -24,6 +24,7 @@ use marvin_trees::Trees;
 use marvin_trees::setup::{expand_port_refs, port_env, read_setup_config};
 use marvin_turns::effort;
 use marvin_turns::host::WakeupRecord;
+use marvin_turns::reaper::Tab;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getuid};
 use serde_json::{Map, Value, json};
@@ -32,8 +33,9 @@ use tokio::process::{Child, Command};
 use tokio::task::AbortHandle;
 
 use crate::clock::Clock;
+use crate::machine::Machine;
 use crate::output::Output;
-use crate::wakeups::{MAX_CHAIN_DEPTH, Wakeups};
+use crate::wakeups::{MAX_CHAIN_DEPTH, WHOSE, Wakeups};
 use crate::{lock, sandbox, telemetry, warn};
 
 pub const MAX_JOBS_PER_SESSION: usize = 3;
@@ -103,6 +105,7 @@ struct Inner {
     clock: Arc<dyn Clock>,
     wakeups: Wakeups,
     trees: Trees,
+    machine: Arc<Machine>,
     /// The jobs and their ledger file: one lock.
     state: Mutex<State>,
     shutting_down: AtomicBool,
@@ -123,6 +126,21 @@ fn refuse(error: impl Into<String>) -> Refusal {
         error: error.into(),
         chain_depth: false,
     }
+}
+
+/// The command and the result of the job a tab was told about, from the message
+/// the turn began with ([`Jobs::done_record`] and its neighbours write it). A
+/// person's message is none: nobody else writes this first line.
+pub fn report_in(message: &str) -> Option<String> {
+    message.strip_prefix("[scheduled wakeup — background job ")?;
+    let report = message.split_once("\n\n")?.1;
+    Some(
+        report
+            .split("\n\nLast output:")
+            .next()
+            .unwrap_or(report)
+            .to_string(),
+    )
 }
 
 /// Signals the group. False when nothing of it is left.
@@ -180,6 +198,7 @@ impl Jobs {
         clock: Arc<dyn Clock>,
         wakeups: Wakeups,
         trees: Trees,
+        machine: Arc<Machine>,
     ) -> Self {
         let marker = marvin_turns::reaper::marker(&data);
         Self {
@@ -189,6 +208,7 @@ impl Jobs {
                 clock,
                 wakeups,
                 trees,
+                machine,
                 state: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
                 stopped_grace: OnceLock::new(),
@@ -211,28 +231,33 @@ impl Jobs {
             .ok()
             .and_then(|t| json::parse(&t))
             .and_then(|v| v.get("jobs")?.as_array().cloned())
-            // The original throws on a null row and does nothing with the file.
+            // Nothing is done with a file that holds an empty row.
             .filter(|jobs| !jobs.iter().any(Value::is_null))
             .unwrap_or_default()
     }
 
-    /// The ledger is a recovery aid: a job never fails on it.
-    fn write_ledger(&self, jobs: Vec<Value>) {
+    /// One read, change and write, with the state's lock held. The ledger is a
+    /// recovery aid: a job never fails on it. One that cannot be read stays.
+    fn change_ledger(&self, change: impl FnOnce(&mut Vec<Value>)) {
         let path = self.ledger_file();
-        let held = fsx::read_text(&path).ok().and_then(|t| json::parse(&t));
-        if held.is_some_and(|v| {
-            v["jobs"]
-                .as_array()
-                .is_some_and(|r| r.iter().any(Value::is_null))
-        }) {
-            return;
-        }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let text = json::stringify_pretty(&json!({ "jobs": jobs }));
-        fsx::keep_unreadable(&path, |v| v["jobs"].is_array());
-        if let Err(why) = fsx::write_atomic(&path, text) {
+        let changed = fsx::read_to_change(&path, |v| v["jobs"].is_array()).and_then(|held| {
+            let mut jobs = held
+                .and_then(|mut v| v["jobs"].as_array_mut().map(std::mem::take))
+                .unwrap_or_default();
+            if jobs.iter().any(Value::is_null) {
+                return Ok(());
+            }
+            let before = jobs.clone();
+            change(&mut jobs);
+            if jobs == before {
+                return Ok(());
+            }
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            fsx::write_atomic(&path, json::stringify_pretty(&json!({ "jobs": jobs })))
+        });
+        if let Err(why) = changed {
             warn(&format!(
                 "[background-jobs] the ledger was not saved: {why}"
             ));
@@ -241,12 +266,9 @@ impl Jobs {
 
     /// With the state's lock held.
     fn ledger_remove_held(&self, id: &str) {
-        let mut jobs = self.read_ledger();
-        let before = jobs.len();
-        jobs.retain(|j| j.get("id").and_then(Value::as_str) != Some(id));
-        if jobs.len() != before {
-            self.write_ledger(jobs);
-        }
+        self.change_ledger(|jobs| {
+            jobs.retain(|j| j.get("id").and_then(Value::as_str) != Some(id));
+        });
     }
 
     fn job_marker(&self, id: &str) -> String {
@@ -310,6 +332,11 @@ impl Jobs {
                 chain_depth: true,
             });
         }
+        if let Some(why) = self.inner.machine.hold() {
+            return Err(refuse(format!(
+                "{why}. Nothing was started. Do not run it in the foreground instead: end the turn with `schedule_wakeup` and try again then."
+            )));
+        }
         // Built before the lock: it takes the worktree registry's own.
         let env = self.job_env(&ctx);
 
@@ -336,6 +363,7 @@ impl Jobs {
             work_dir: work_dir.unwrap_or(&cwd),
             project: ctx.text("projectId").unwrap_or_default(),
             session,
+            skills: ctx.text("skillsDir"),
         };
         let (program, mut args) =
             sandbox::job_argv(&self.inner.data, &self.inner.home, command, &scope)
@@ -393,10 +421,10 @@ impl Jobs {
             cancelled: false,
             kill_timer: None,
         });
-        let mut ledger = self.read_ledger();
-        ledger.retain(|j| j.get("id").and_then(Value::as_str) != Some(&id));
-        ledger.push(record);
-        self.write_ledger(ledger);
+        self.change_ledger(|jobs| {
+            jobs.retain(|j| j.get("id").and_then(Value::as_str) != Some(&id));
+            jobs.push(record);
+        });
         drop(state);
 
         let jobs = self.clone();
@@ -584,6 +612,11 @@ impl Jobs {
                 r.insert(key.into(), value.clone());
             }
         }
+        for key in WHOSE {
+            if let Some(value) = ctx.0.get(key) {
+                r.insert(key.into(), value.clone());
+            }
+        }
         if let Some(effort) = effort {
             r.insert("effort".into(), effort.into());
         }
@@ -657,13 +690,22 @@ impl Jobs {
             mark_restart_rearmed(&self.inner.data, project, session, since, now);
         }
         let state = lock(&self.inner.state);
-        let kept = self
-            .read_ledger()
-            .into_iter()
-            .filter(|j| is_running(&state, j))
-            .collect();
-        self.write_ledger(kept);
+        self.change_ledger(|jobs| jobs.retain(|j| is_running(&state, j)));
         (reported, dropped)
+    }
+
+    /// The leading process of each running job, and its tab.
+    pub fn leaders(&self) -> Vec<(i32, Tab)> {
+        let state = lock(&self.inner.state);
+        let tab = |j: &Running| Tab {
+            project: j.ctx.text("projectId").unwrap_or_default().into(),
+            session: j.ctx.session().into(),
+        };
+        state
+            .running
+            .iter()
+            .map(|j| (j.summary.pid, tab(j)))
+            .collect()
     }
 
     pub fn list(&self, session: Option<&str>) -> Vec<Summary> {
@@ -771,39 +813,45 @@ impl Jobs {
         let pid = i32::try_from(job.get("pid")?.as_i64()?).ok()?;
         let id = job.get("id")?.as_str()?;
         let started = js::date_parse(job.get("startedAt")?.as_str()?)?;
-        if pid <= 1 {
-            return None;
-        }
-        let number = pid.to_string();
-        let row = run(
-            "/bin/ps",
-            &[
-                "-ww",
-                "-o",
-                "uid=,ppid=,pgid=,lstart=,command=",
-                "-p",
-                &number,
-            ],
-        )
-        .await?;
-        let mut words = row.split_ascii_whitespace();
-        let uid: u32 = words.next()?.parse().ok()?;
-        let ppid = words.next()?;
-        let pgid: i32 = words.next()?.parse().ok()?;
-        let lstart: Vec<&str> = words.by_ref().take(5).collect();
-        if lstart.len() != 5 || uid != getuid().as_raw() || ppid != "1" || pgid != pid {
-            return None;
-        }
-        // `lstart` is local time; the system's own `date` reads it back.
-        let seconds = run(
-            "/bin/date",
-            &["-j", "-f", "%a %b %d %T %Y", &lstart.join(" "), "+%s"],
-        )
-        .await?;
-        let at = js::trim(&seconds).parse::<i64>().ok()?.checked_mul(1000)?;
-        let ours = js::trim(&row).ends_with(&self.job_marker(id));
-        ((at - started).abs() <= 2000 && ours).then_some(pid)
+        orphan(pid, started, &self.job_marker(id)).await
     }
+}
+
+/// `pid`, while it is still the group leader without a parent that was started
+/// at `started` with `marker` as its last argument.
+pub async fn orphan(pid: i32, started: i64, marker: &str) -> Option<i32> {
+    if pid <= 1 {
+        return None;
+    }
+    let number = pid.to_string();
+    let row = run(
+        "/bin/ps",
+        &[
+            "-ww",
+            "-o",
+            "uid=,ppid=,pgid=,lstart=,command=",
+            "-p",
+            &number,
+        ],
+    )
+    .await?;
+    let mut words = row.split_ascii_whitespace();
+    let uid: u32 = words.next()?.parse().ok()?;
+    let ppid = words.next()?;
+    let pgid: i32 = words.next()?.parse().ok()?;
+    let lstart: Vec<&str> = words.by_ref().take(5).collect();
+    if lstart.len() != 5 || uid != getuid().as_raw() || ppid != "1" || pgid != pid {
+        return None;
+    }
+    // `lstart` is local time; the system's own `date` reads it back.
+    let seconds = run(
+        "/bin/date",
+        &["-j", "-f", "%a %b %d %T %Y", &lstart.join(" "), "+%s"],
+    )
+    .await?;
+    let at = js::trim(&seconds).parse::<i64>().ok()?.checked_mul(1000)?;
+    let ours = js::trim(&row).ends_with(marker);
+    ((at - started).abs() <= 2000 && ours).then_some(pid)
 }
 
 fn is_running(state: &State, job: &Value) -> bool {

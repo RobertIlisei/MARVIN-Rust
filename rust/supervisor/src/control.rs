@@ -5,11 +5,14 @@ use marvin_base::{js, json};
 use marvin_followups::supervisor::state::{
     AUTONOMY_CATEGORIES, DELEGATION_LEVELS, MAX_CHARTER_CHARS, MAX_DAILY_BUDGET_USD,
 };
+use marvin_turns::answer::Hand;
 use serde_json::{Value, json};
 
 use crate::Supervisor;
 use crate::inbox::Draft;
-use crate::util::{lock, number, show, str_of, warn};
+use crate::policy::rank;
+use crate::rights;
+use crate::util::{lock, number, show, since_today, str_of, too_long, warn};
 
 const PERSONALITIES: [&str; 3] = ["marvin", "neutral", "ultron"];
 const MAX_START_DELEGATIONS: usize = 50;
@@ -38,6 +41,21 @@ pub fn category_mode(state: &Value, category: &str) -> &'static str {
     }
 }
 
+/// The second state lets the supervisor do something the first did not.
+fn allows_more(before: &Value, after: &Value) -> bool {
+    let cap = |s: &Value| s["caps"]["dailyBudgetUsd"].as_f64().unwrap_or(0.0);
+    let on = |s: &Value| s["mode"] != "off";
+    let level = |s: &Value, tab: &str| rank(s["delegation"][tab].as_str());
+    cap(after) > cap(before)
+        || on(after) && !on(before)
+        || AUTONOMY_CATEGORIES
+            .iter()
+            .any(|c| after["autonomy"][c] == "autonomous" && before["autonomy"][c] != "autonomous")
+        || after["delegation"]
+            .as_object()
+            .is_some_and(|map| map.keys().any(|tab| level(after, tab) > level(before, tab)))
+}
+
 fn valid_cap(value: Option<&Value>) -> Option<f64> {
     value
         .and_then(Value::as_f64)
@@ -54,8 +72,7 @@ fn cap_refusal() -> String {
 impl Supervisor {
     /// The daily cap is reached.
     pub fn over_budget(&self, state: &Value) -> bool {
-        let today = self.now_iso();
-        state["spend"]["day"].as_str() == Some(&today[..10])
+        since_today(str_of(&state["spend"], "day"), &self.now_iso())
             && state["spend"]["usd"].as_f64().unwrap_or(0.0)
                 >= state["caps"]["dailyBudgetUsd"].as_f64().unwrap_or(0.0)
     }
@@ -93,7 +110,7 @@ impl Supervisor {
         None
     }
 
-    fn set_delegation(state: &mut Value, id: &str, level: &str) {
+    pub(crate) fn set_delegation(state: &mut Value, id: &str, level: &str) {
         let Some(map) = state["delegation"].as_object_mut() else {
             return;
         };
@@ -104,8 +121,31 @@ impl Supervisor {
         }
     }
 
-    /// `applySupervisorAction`. The answer is the new state.
+    /// A tab that is gone has no delegation.
+    pub(crate) fn undelegate(&self, project: &str, session: &str) -> Result<(), String> {
+        let _held = lock(&self.states);
+        let mut s = self.state(project);
+        if s["delegation"].get(session).is_none() {
+            return Ok(());
+        }
+        Self::set_delegation(&mut s, session, "off");
+        self.commit(project, s).map(|_| ())
+    }
+
+    /// For the engine's own calls, which carry out what the user allowed
+    /// before. The answer is the new state.
     pub fn apply_action(&self, input: &Value, token: Option<&str>) -> Result<Value, Refusal> {
+        self.apply_action_by(input, token, Hand::User)
+    }
+
+    /// The same for a request, which only the user may make when it widens what
+    /// the supervisor may do ([`rights`]).
+    pub fn apply_action_by(
+        &self,
+        input: &Value,
+        token: Option<&str>,
+        hand: Hand,
+    ) -> Result<Value, Refusal> {
         if !self.followups.supervisor.verify_token(token) {
             return refuse(403, TOKEN_REFUSAL);
         }
@@ -118,10 +158,28 @@ impl Supervisor {
         }
         let action = input.get("action");
         let name = action.and_then(Value::as_str).unwrap_or_default();
+        let Some(right) = rights::of("", name) else {
+            return refuse(400, "unknown action");
+        };
+        // The emergency stop is not a mode: it changes nothing the user set.
+        if ["stop-all", "release"].contains(&right.action) {
+            right.check(hand, false).or_else(|why| refuse(403, why))?;
+            if right.action == "release" {
+                self.release_stop(&project, hand)?;
+            } else {
+                self.stop_all(&project, input, hand)?;
+            }
+            return Ok(self.state(&project));
+        }
+        if right.action == "new-tabs" {
+            self.set_new_tabs(&project, input, hand, right)?;
+            return Ok(self.state(&project));
+        }
         let held = lock(&self.states);
         let mut s = self.state(&project);
+        let before = s.clone();
         let mut detail = String::new();
-        match name {
+        match right.action {
             "start" => self.start(&mut s, input)?,
             "stop" | "disable" => {
                 s["mode"] = "off".into();
@@ -198,6 +256,10 @@ impl Supervisor {
                     return refuse(400, why);
                 }
                 let level = str_of(input, "level");
+                if level == "off" {
+                    self.note_left_out(&project, &id)
+                        .or_else(|why| refuse(500, why))?;
+                }
                 Self::set_delegation(&mut s, &id, level);
                 detail = format!("{id}={level}");
             }
@@ -205,7 +267,10 @@ impl Supervisor {
                 let Some(text) = input["text"].as_str() else {
                     return refuse(400, "text required");
                 };
-                s["charter"] = js::slice_to(text, MAX_CHARTER_CHARS).into();
+                if let Some(why) = too_long("the charter", text, MAX_CHARTER_CHARS) {
+                    return refuse(400, why);
+                }
+                s["charter"] = text.into();
                 s["charterUpdatedAt"] = self.now_iso().into();
             }
             "personality" => {
@@ -226,26 +291,31 @@ impl Supervisor {
             }
             _ => return refuse(400, "unknown action"),
         }
+        right
+            .check(hand, allows_more(&before, &s))
+            .or_else(|why| refuse(403, why))?;
         let state = self.commit(&project, s).or_else(|why| refuse(500, why))?;
         drop(held);
         if state["paused"] != true || state["mode"] == "off" {
-            self.supersede_inbox(&project, |i| i["kind"] == "guardrail", "user");
+            self.supersede_inbox(&project, |i| i["kind"] == "guardrail", hand.name());
         }
         let tab = (name == "delegate").then(|| {
             input
                 .get("marvinSessionId")
                 .map_or_else(|| "undefined".into(), show)
         });
+        let by = hand.name();
         let reason = if detail.is_empty() {
-            format!("user: {name}")
+            format!("{by}: {name}")
         } else {
-            format!("user: {name} {detail}")
+            format!("{by}: {name} {detail}")
         };
         self.followups.ledger.append(
             &project,
             &json!({
                 "kind": "control",
                 "verb": name,
+                "by": by,
                 "tab": tab,
                 "wakeId": null,
                 "mode": state["mode"],
@@ -287,6 +357,12 @@ impl Supervisor {
         if charter.is_some_and(|c| !c.is_string()) {
             return refuse(400, "charter must be a string");
         }
+        if let Some(why) = charter
+            .and_then(Value::as_str)
+            .and_then(|c| too_long("the charter", c, MAX_CHARTER_CHARS))
+        {
+            return refuse(400, why);
+        }
         // "Start in shadow", always.
         s["mode"] = "shadow".into();
         s["autonomy"] = shadow_all();
@@ -299,15 +375,15 @@ impl Supervisor {
             s["caps"]["dailyBudgetUsd"] = number(cap);
         }
         if let Some(text) = charter.and_then(Value::as_str) {
-            s["charter"] = js::slice_to(text, MAX_CHARTER_CHARS).into();
+            s["charter"] = text.into();
             s["charterUpdatedAt"] = self.now_iso().into();
         }
         Ok(())
     }
 
-    /// The user changed the supervisor's model or effort: said in the ledger of
+    /// Somebody changed the supervisor's model or effort: said in the ledger of
     /// every project whose supervisor is on.
-    pub fn note_role_change(&self, what: &str, value: Option<&str>) {
+    pub fn note_role_change(&self, what: &str, value: Option<&str>, hand: Hand) {
         for project in self.enabled_projects() {
             let held = lock(&self.states);
             let state = self.commit(&project, self.state(&project));
@@ -316,10 +392,11 @@ impl Supervisor {
             let mut line = json!({
                 "kind": "control",
                 "verb": what,
+                "by": hand.name(),
                 "tab": null,
                 "wakeId": null,
                 "mode": state["mode"],
-                "reason": format!("user: {what} {}, from the next wake", value.unwrap_or("default")),
+                "reason": format!("{}: {what} {}, from the next wake", hand.name(), value.unwrap_or("default")),
             });
             if let Some(value) = value.filter(|v| !v.is_empty()) {
                 line[what] = value.into();
@@ -378,6 +455,7 @@ impl Supervisor {
             "id": ledger_id,
             "kind": "control",
             "verb": "auto-pause",
+            "by": "marvin",
             "tab": null,
             "wakeId": null,
             "mode": state["mode"],
@@ -416,7 +494,7 @@ impl Supervisor {
 
     fn add_spend(&self, s: &mut Value, add: f64, bucket: &str, conversation: bool) {
         let today = self.now_iso()[..10].to_string();
-        if s["spend"]["day"].as_str() != Some(&today) {
+        if !since_today(str_of(&s["spend"], "day"), &today) {
             s["spend"] =
                 json!({"day": today, "usd": 0, "ownUsd": 0, "tabsUsd": 0, "conversationUsd": 0});
         }

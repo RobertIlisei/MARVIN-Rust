@@ -1,6 +1,6 @@
 // FileTypes — Codable models for the file-tree + source-control wire
 // between the SwiftUI shell and the Node sidecar at sidecar. Phase
-// 3a foundation per docs/decisions/0018-phase-3-files-source-control-native.md.
+// 3a foundation per docs/decisions/0018-native-files-and-source-control.md.
 //
 // We deliberately keep the type set narrow at the foundation layer:
 // just the shapes Phase 3b (read-only tree) and 3c (selection wiring)
@@ -391,6 +391,8 @@ struct WorktreeEntry: Codable, Equatable, Identifiable {
     let dirty: Bool
     let checkoutPresent: Bool
     let mergedInto: String?
+    /// Why the engine cannot say whether it is merged already, in its words.
+    let mergeNote: String?
     /// ISO date of the branch tip — the section sorts on it, newest first.
     let lastCommitAt: String?
     /// Lines added / removed against the base; only sent for unmerged work.
@@ -416,6 +418,22 @@ struct WorktreeEntry: Codable, Equatable, Identifiable {
         case "merged": return "merged into \(mergedInto ?? "another branch")"
         default: return "\(commits) commit\(commits == 1 ? "" : "s"), \(filesChanged) file\(filesChanged == 1 ? "" : "s")"
         }
+    }
+}
+
+extension WorktreeEntry {
+    /// Its folder and branch are what is there on disk. What was noted about them may be damaged,
+    /// and work that waits must not vanish with a note.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let path = try c.decode(String.self, forKey: .path)
+        let slug = (try? c.decode(String.self, forKey: .slug)) ?? (path as NSString).lastPathComponent
+        self.init(slug: slug, path: path, branch: try c.decode(String.self, forKey: .branch), base: (try? c.decode(String.self, forKey: .base)) ?? "",
+                  task: (try? c.decode(String.self, forKey: .task)) ?? slug, state: try c.decode(String.self, forKey: .state),
+                  commits: try c.decode(Int.self, forKey: .commits), filesChanged: try c.decode(Int.self, forKey: .filesChanged),
+                  dirty: try c.decode(Bool.self, forKey: .dirty), checkoutPresent: try c.decode(Bool.self, forKey: .checkoutPresent),
+                  mergedInto: try c.decodeIfPresent(String.self, forKey: .mergedInto), mergeNote: try? c.decode(String.self, forKey: .mergeNote), lastCommitAt: try c.decodeIfPresent(String.self, forKey: .lastCommitAt),
+                  added: try c.decodeIfPresent(Int.self, forKey: .added), removed: try c.decodeIfPresent(Int.self, forKey: .removed))
     }
 }
 
@@ -541,6 +559,8 @@ struct IntegrationPreviewRow: Codable, Equatable, Identifiable {
     /// "clean" | "conflict" | "unknown"
     let verdict: String
     let conflicts: [String]
+    /// What the look ahead cannot know, in the engine's words.
+    let mergeNote: String?
     let skipReason: String?
 
     var isConflict: Bool { verdict == "conflict" }

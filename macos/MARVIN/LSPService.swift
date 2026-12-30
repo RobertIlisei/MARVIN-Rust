@@ -45,6 +45,11 @@ final class LSPService {
 
     func activate(root newRoot: String) {
         guard newRoot != root else { return }
+        restart(root: newRoot)
+    }
+
+    /// Also when the user changes what this project may run.
+    func restart(root newRoot: String) {
         shutdown()
         root = newRoot
     }
@@ -122,8 +127,8 @@ final class LSPService {
         guard let root, let spec = LSPServerSpec.forFile(path) else { return nil }
         if let existing = clients[spec.id] { return existing }
         guard (strikes[spec.id] ?? 0) < Self.maxStrikes else { return nil }
-        guard LSPClient.resolve(spec, root: root) != nil else {
-            noteUnavailable(spec, root: root, reason: "not installed")
+        if let reason = LSPClient.obstacle(spec, root: root) {
+            noteUnavailable(spec, root: root, reason: reason)
             return nil
         }
 

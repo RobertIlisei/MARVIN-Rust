@@ -242,3 +242,51 @@ fn the_card_of_a_forced_removal_names_the_tree_as_the_original_does() {
         );
     }
 }
+
+#[test]
+fn a_server_name_that_reads_as_one_of_marvins_is_known() {
+    use marvin_policy::policy::is_own_server_name;
+    for name in [
+        "playwright",
+        "Playwright",
+        "marvin-graph",
+        "MARVIN-control",
+        "marvin-supervise",
+        "marvin-anything",
+        // The program writes `__` after the server's name.
+        "playwright__browser",
+        "marvin-graph__x",
+    ] {
+        assert!(is_own_server_name(name), "{name}");
+    }
+    for name in [
+        "",
+        "github",
+        "playwright-extra",
+        "my-playwright",
+        "marvinous",
+    ] {
+        assert!(!is_own_server_name(name), "{name}");
+    }
+}
+
+#[test]
+fn a_browser_server_of_the_users_settings_is_not_marvins() {
+    use marvin_policy::policy::{McpProvenance, ToolPolicyClass, mcp_tool_policy};
+    let from = |source: &str| McpProvenance {
+        name: "playwright".into(),
+        source: source.into(),
+    };
+    let tool = "mcp__playwright__browser_snapshot";
+    assert_eq!(
+        mcp_tool_policy(tool, Some(&from("dynamic"))),
+        Some(ToolPolicyClass::Auto)
+    );
+    for source in ["user", "project", "plugin", "claudeai", "new"] {
+        assert_eq!(
+            mcp_tool_policy(tool, Some(&from(source))),
+            Some(ToolPolicyClass::Confirm),
+            "{source}"
+        );
+    }
+}

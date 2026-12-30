@@ -289,6 +289,11 @@ impl Supervisor {
                     .flatten()
                     .map(|g| self.project_ground(g, view, e["tab"].as_str()))
                     .collect();
+                // A line about the permission itself names it otherwise.
+                let grant = match or_null("grantId") {
+                    Value::Null => or_null("permissionId"),
+                    id => id,
+                };
                 let mut reason = Map::new();
                 reason.insert(
                     "code".into(),
@@ -302,7 +307,12 @@ impl Supervisor {
                     "id": or_null("id"),
                     "at": e["at"],
                     "wakeId": or_null("wakeId"),
+                    "triggers": or_null("triggers"),
                     "actor": actor_of(e),
+                    "kind": or_null("kind"),
+                    "mandateId": or_null("mandateId"),
+                    "grantId": grant,
+                    "category": or_null("category"),
                     "sessionId": or_null("tab"),
                     "tabTitle": or_null("tabTitle"),
                     "verb": e["verb"],
@@ -330,8 +340,17 @@ pub struct LedgerQuery<'a> {
     pub decision: Option<&'a str>,
 }
 
-/// Who a ledger line is of.
+/// Who a ledger line is of: whom the line names, or for one that names nobody
+/// what its kind says.
 pub fn actor_of(e: &Value) -> &'static str {
+    match str_of(e, "by") {
+        "" => {}
+        "user" => return "user",
+        "supervisor" => return "supervisor",
+        "marvin" => return "runtime",
+        // Another program, under whatever name it gave.
+        _ => return "external",
+    }
     match str_of(e, "kind") {
         "verb" => "supervisor",
         "control"

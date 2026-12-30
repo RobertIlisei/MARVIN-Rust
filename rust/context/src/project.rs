@@ -14,7 +14,7 @@ use marvin_graph::read::{self, Memo, Scope};
 use crate::instructions::{Role, resolve_instructions_with, resolve_rules};
 use crate::texts;
 use crate::util::{fill, join, re};
-use crate::{fingerprint, health};
+use crate::{fingerprint, health, rules_off};
 
 const DEFAULT_FILES: [&str; 4] = [
     "CLAUDE.md",
@@ -32,12 +32,10 @@ const INSTRUCTION_FILES: [&str; 5] = [
 const ADR_DIRS: [&str; 3] = ["docs/adr", "docs/adrs", "docs/decisions"];
 const MEMORY_FILE: &str = ".marvin/memory.md";
 const BACKLOG_FILE: &str = ".marvin/backlog.md";
-const LESSONS_FILE: &str = "graphify-out/reflections/LESSONS.md";
 const MEMORY_WHOLE_TOKENS: usize = 400;
 const MEMORY_NEWEST: usize = 5;
 const MEMORY_HOOK_UNITS: usize = 110;
 const BACKLOG_TAIL_TOKENS: usize = 1000;
-const LESSONS_TAIL_TOKENS: usize = 1200;
 const ADR_RECENT: usize = 20;
 const CONTEXT_TOKEN_BUDGET: usize = 90_000;
 const RULE: &str = "\n\n---\n\n";
@@ -48,6 +46,8 @@ pub struct ContextOptions {
     pub first_message: bool,
     /// The environment the graph is read with.
     pub env: Vec<(String, String)>,
+    /// The working rules that are off in this project.
+    pub off: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,16 +339,6 @@ fn tail(s: &str, tokens: usize) -> (String, bool) {
     (out, true)
 }
 
-fn lessons_block(project: &Project) -> String {
-    let content = project.read(&join(project.root, LESSONS_FILE));
-    let Some(content) = content.as_deref().map(js::trim).filter(|c| !c.is_empty()) else {
-        return String::new();
-    };
-    let (text, clipped) = tail(content, LESSONS_TAIL_TOKENS);
-    let mark = if clipped { texts::TAIL_MARK } else { "" };
-    fill(texts::LESSONS, &[LESSONS_FILE, mark, &text])
-}
-
 fn backlog_block(project: &Project) -> String {
     let content = project.read(&join(project.root, BACKLOG_FILE));
     let Some(content) = content
@@ -424,8 +414,12 @@ fn section(out: &mut Vec<ContextSection>, label: &'static str, tokens: usize) {
 fn build(root: &str, options: &ContextOptions) -> ContextBlocks {
     // One guard per build: what it refuses is named once, at the end.
     let guard = LinkGuard::new(root);
-    let health = health::block(root, &guard);
-    let (made_of, audit) = fingerprint::blocks(root, &guard);
+    let mut health = health::block(root, &guard);
+    let (made_of, mut audit) = fingerprint::blocks(root, &guard);
+    if rules_off::is_off(&options.off, rules_off::PROJECT) {
+        health.clear();
+        audit.clear();
+    }
     let mut breakdown = Vec::new();
     if !options.first_message {
         if health.is_empty() && audit.is_empty() {
@@ -458,9 +452,8 @@ fn build(root: &str, options: &ContextOptions) -> ContextBlocks {
     };
     let adr = add(adr_block(&project));
     let memory = add(memory_block(&project));
-    add(lessons_block(&project));
     let backlog = add(backlog_block(&project));
-    let graph = graph_block(&project, &options.env);
+    let graph = rules_off::graph(&graph_block(&project, &options.env), &options.off);
     let refused = project.guard.notices().join("\n");
     if !refused.is_empty() {
         docs += approx_tokens(&refused);

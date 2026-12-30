@@ -555,6 +555,8 @@ pub async fn cross_layer_references(
         "diff",
         "-U3",
         "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
         base,
         "--",
     ];

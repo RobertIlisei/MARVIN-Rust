@@ -4,14 +4,14 @@ What MARVIN is trying to be.
 
 ## The problem
 
-A developer working with an AI coding assistant in 2026 has two choices:
+A developer working with an AI coding assistant mostly has two choices:
 
-1. **Claude Code / Cursor** — a chat interface next to the editor. The assistant sees one file at a time. You prompt, it answers, you copy-paste or accept a diff.
-2. **Multi-agent frameworks** — supervisor-agents dispatching role-agents through a structured task layer. Promising architecture; degrades up to 70% on sequential code work per 2026 research.
+1. **A chat beside the editor.** You prompt, it answers, you accept a diff.
+2. **A team of agents.** Lead agents hand tasks to role agents through a task layer.
 
-Option 1 is fine for small changes but breaks down as projects grow — the assistant doesn't see the blast radius of a change, doesn't know about decisions made six months ago, doesn't have enough context to catch ramifications.
+The first is fine for small changes and gets weaker as a project grows: nothing shows the assistant what a change will touch, or which decision it breaks.
 
-Option 2 addresses those problems in theory but solves them in a way that reliably makes things worse.
+The second adds hand-offs, and each hand-off loses context. In sequential code work that makes errors harder to see, not easier.
 
 ## The bet
 
@@ -30,11 +30,11 @@ If the bet is right, a sufficiently-disciplined single assistant closes more of 
 
 MARVIN is not trying to be:
 
-- **A replacement for Claude Code.** Claude Code is Anthropic's coding tool; MARVIN is a native macOS IDE over the same Agent SDK.
+- **A replacement for Claude Code.** Claude Code is Anthropic's coding tool; MARVIN is a native macOS IDE that runs it.
 - **A hosted product.** No MARVIN server, no analytics, no cloud dashboard. The app runs on your Mac; model calls go to the provider you choose.
 - **Multi-tenant.** One user, one machine. If a team wants MARVIN, each member runs their own.
 - **A general-purpose agent framework.** MARVIN is specifically for pair-programming. Other workloads (bulk research, data processing) are not in scope.
-- **Framework-prescriptive.** Per [ADR-0005](../decisions/0005-per-project-isolation.md), MARVIN works the same way on a rocket-guidance solver as on a Next.js app. Specific-framework assumptions stay in the user's project.
+- **Framework-prescriptive.** Per [ADR-0005](../decisions/0005-per-project-isolation.md), MARVIN works the same way on a rocket-guidance solver as on a web shop. Specific-framework assumptions stay in the user's project.
 
 ## What success looks like
 
@@ -49,7 +49,7 @@ MARVIN is not trying to be:
 ## What MARVIN deliberately leaves on the table
 
 - **The hosted-product business model.** MARVIN doesn't aspire to be a SaaS.
-- **Maximum adoption.** macOS only, and you bring your own API key. This is a power-user tool.
+- **Maximum adoption.** macOS only, and you bring your own access to Claude. This is a tool for experienced developers.
 - **Broad framework compatibility.** MARVIN works with any codebase, but the onboarding assumes the user has opinions about their stack. Zero-config beginners are better served by Claude Code.
 - **Multi-agent features "just in case."** Every time the design gets tempted toward multi-agent, [ADR-0001](../decisions/0001-single-assistant.md) is the answer.
 

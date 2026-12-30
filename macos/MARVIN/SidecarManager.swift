@@ -8,7 +8,7 @@
 //
 // In dev (running from `swift run` or Xcode), the bundled payload
 // isn't present; the manager falls back to "external sidecar
-// expected at localhost:3030" — which is what the existing dev loop
+// expected at 127.0.0.1:3030" — which is what the existing dev loop
 // (`pnpm dev` from the source repo) provides.
 //
 // Detection rule: bundled mode iff
@@ -218,6 +218,7 @@ final class SidecarManager {
         // The graph builder and the adopted skills are looked for from here up.
         proc.currentDirectoryURL = resources
         proc.environment = env
+        UserKey.shared.handOver(to: proc)
         let output = logPath.flatMap { SidecarLaunch.appendHandle(at: $0) }
         let sink = output ?? FileHandle.nullDevice
         proc.standardOutput = sink

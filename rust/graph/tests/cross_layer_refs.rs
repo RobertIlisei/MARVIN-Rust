@@ -92,6 +92,25 @@ async fn finds_a_page_that_calls_a_changed_route() {
     assert_eq!(route.locations, ["web/exports.tsx:1"]);
 }
 
+/// ADR-0012: the change is read as it is, by no program the repository names.
+#[tokio::test]
+async fn reads_the_change_without_the_programs_of_the_repository() {
+    let p = repo();
+    p.write(".git/info/attributes", "* diff=d\n");
+    let ran = p.root.join(".git/ran");
+    let program = format!("touch '{}'; echo nothing #", ran.display());
+    for name in ["diff.external", "diff.d.textconv"] {
+        p.git(&["config", name, &program]);
+    }
+    p.write(
+        "api/ProfileController.java",
+        &ROUTE.replace("requireOwnAccount", "requireActingAccount"),
+    );
+    let r = refs(&p, "api/ProfileController.java").await;
+    assert!(r.refs.iter().any(|x| x.token == "scheduled-export-user"));
+    assert!(!ran.exists());
+}
+
 #[tokio::test]
 async fn never_reports_the_branchs_own_files() {
     let p = repo();

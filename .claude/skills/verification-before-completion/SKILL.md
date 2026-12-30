@@ -75,7 +75,7 @@ bullet you never checked is a claim without evidence.
 
 Adapted from the `verification-before-completion` skill in
 [github.com/obra/superpowers](https://github.com/obra/superpowers) (MIT,
-Copyright (c) 2025 Jesse Vincent), v7.0.2, ported 2026-11-25. MARVIN's changes:
+Copyright (c) 2025 Jesse Vincent), v7.0.2. MARVIN's changes:
 about half the length; the gate reframed as a check on the sentence that must
 not stop a plan in progress (ADR-0067); evidence table extended with counts,
 merged, and subagent or advisor reports; the partial-run and Definition-of-Done

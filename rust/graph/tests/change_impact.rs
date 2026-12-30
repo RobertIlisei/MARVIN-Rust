@@ -66,6 +66,9 @@ fn impact(p: &Project, files: &[&str]) -> Impact {
         index: &index,
         files: &files,
         god_ids: &god_ids,
+        text_root: &p.dir(),
+        text_files: &[],
+        defined: None,
     })
 }
 

@@ -10,6 +10,7 @@ use marvin_base::async_lock::Locks;
 use marvin_base::paths::DataDir;
 use marvin_policy::PolicyEnv;
 use marvin_sessions::activity::Activities;
+use marvin_sessions::context_load::Contexts;
 use marvin_sessions::cost::CostFile;
 use marvin_sessions::keep_awake::KeepAwake;
 use marvin_sessions::posture::LiveNarrowings;
@@ -20,7 +21,7 @@ use crate::host::{Followups, Oversight, Prompts, Runner, StandIn, Surroundings, 
 use crate::pending::Pending;
 use crate::registry::Turns;
 use crate::subagents::{Callers, Subagents};
-use crate::supervisor::Touches;
+use crate::supervisor::{Marks, Touches};
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -63,10 +64,14 @@ pub struct Engine {
     pub callers: Callers,
     pub pending: Pending,
     pub activities: Mutex<Activities>,
+    /// How full the running turns' contexts are.
+    pub contexts: Mutex<Contexts>,
     pub sdk_ids: Mutex<SdkSessionIds>,
     pub cost: Arc<CostFile>,
     pub narrowings: Mutex<LiveNarrowings>,
     pub(crate) touches: Mutex<Touches>,
+    /// Of ended turns that were not only the user's, by turn id.
+    pub(crate) marked: Mutex<HashMap<String, Marks>>,
     pub parts: Parts,
     /// `MARVIN_CONFIRM_TIMEOUT_MS`; nothing: no card times out.
     pub confirm_timeout: Option<Duration>,
@@ -90,10 +95,12 @@ impl Engine {
             subagents: Subagents::default(),
             callers: Callers::default(),
             activities: Mutex::default(),
+            contexts: Mutex::default(),
             sdk_ids: Mutex::default(),
             cost: Arc::default(),
             narrowings: Mutex::default(),
             touches: Mutex::new(HashMap::new()),
+            marked: Mutex::default(),
             parts,
             confirm_timeout: Some(DEFAULT_TIMEOUT),
             stopping: AtomicBool::new(false),

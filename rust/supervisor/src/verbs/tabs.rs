@@ -7,13 +7,17 @@ use marvin_followups::supervisor::ledger::{cap_answer, digest_args};
 use marvin_sessions::posture::{self, Direction};
 use marvin_sessions::secrets::contains_secret_shape;
 use marvin_turns::confirms::Rule;
+use marvin_turns::pending::EXTERNAL;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::mandated::Wanted;
 use super::{Answered, UNWRITTEN, Verbs, head, new_id, put, text_arg, told, trimmed_arg};
 use crate::inbox::{Draft, build_raw_act};
+use crate::mandate::{MAX_PLAN_CHARS, Raw};
+use crate::perform::Act;
 use crate::policy::{self, GroundRef, Outcome, evaluate_answer, evaluate_set_posture};
-use crate::util::str_of;
+use crate::util::{str_of, to_you};
 
 static CLOSE_TAG: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i-u:</?untrusted-[a-z]+)[^>]*>").ok());
@@ -47,7 +51,7 @@ fn label_of(v: Option<&Value>) -> String {
 }
 
 /// The questions of an `AskUserQuestion` input, as the verbs read them.
-fn parse_questions(input: &Value) -> Vec<Value> {
+pub(crate) fn parse_questions(input: &Value) -> Vec<Value> {
     let objects = |v: &Value| -> Vec<Value> {
         v.as_array()
             .into_iter()
@@ -167,7 +171,10 @@ fn object(args: &Value, key: &str) -> Map<String, Value> {
 }
 
 /// The words the heuristic reads.
-fn question_texts<'a>(questions: &'a [Value], other: &'a Map<String, Value>) -> Vec<&'a str> {
+pub(crate) fn question_texts<'a>(
+    questions: &'a [Value],
+    other: &'a Map<String, Value>,
+) -> Vec<&'a str> {
     let mut out = Vec::new();
     for q in questions {
         out.push(str_of(q, "question"));
@@ -278,7 +285,11 @@ impl Verbs {
                             "{} step(s), {} done, {}",
                             crate::util::show(&p["total"]),
                             crate::util::show(&p["done"]),
-                            if p["seeded"] == true {
+                            if p["seededBy"] == "supervisor" {
+                                "seeded from the supervisor's message"
+                            } else if p["seededBy"] == EXTERNAL {
+                                "seeded from another program's message"
+                            } else if p["seeded"] == true {
                                 "seeded from the user's brief"
                             } else {
                                 "presented by the tab"
@@ -288,7 +299,11 @@ impl Verbs {
                 );
                 format!(
                     "{summary}\n{}",
-                    wrap_untrusted("plan", &tab, &self.cx.deps.plan_text(&tab))
+                    wrap_untrusted(
+                        "plan",
+                        &tab,
+                        &crate::util::ellipsis(&self.cx.deps.plan_text(&tab), MAX_PLAN_CHARS)
+                    )
                 )
             }
             "ledger" => {
@@ -415,6 +430,9 @@ impl Verbs {
                 return log(&target, &outcome, None, None);
             }
             target["answer"] = cap_answer(&answer_values(&questions, &answers, &other)).into();
+            if !other.is_empty() {
+                target["other"] = other.clone().into();
+            }
         }
         if let Err(why) = self.limit(&tab, &format!("answer:{tool_use}")) {
             return log(&target, &plain("drop", why, None), None, None);
@@ -460,6 +478,33 @@ impl Verbs {
         let Some(turn) = turn else {
             return log(&target, &with_note(&outcome), None, None);
         };
+        if escalate.is_none() && matches!(outcome.decision, "propose" | "escalate") {
+            let mut extra = target.clone();
+            extra["argsDigest"] = digest.clone().into();
+            let shown = build_raw_act(
+                "answer",
+                &json!({"questions": pending.input["questions"], "answers": answers, "other": other}),
+            );
+            let done = self
+                .under_mandate(Wanted {
+                    verb: "answer",
+                    tab: Some(&tab),
+                    raw: Raw::Question(&texts),
+                    grounds: &outcome.grounds,
+                    shown,
+                    act: Act::Answer {
+                        turn: turn.clone(),
+                        tool_use: tool_use.clone(),
+                        answers: answers.clone(),
+                        other: other.clone(),
+                    },
+                    extra,
+                })
+                .await;
+            if let Some(reply) = done {
+                return reply;
+            }
+        }
         if outcome.decision == "act" {
             let refused = |reason: String, code: &str| Outcome {
                 decision: "refuse",
@@ -533,10 +578,13 @@ impl Verbs {
                         .iter()
                         .find_map(|k| e.get(k).filter(|v| !v.is_null()))
                 })
-                .map_or_else(|| outcome.reason.clone(), crate::util::show);
+                .map_or_else(|| to_you(&outcome.reason), crate::util::show);
             let mut recommended = json!({"actionId": "answer"});
             if escalate.is_none() && !answers.is_empty() {
                 recommended["answer"] = answers.clone().into();
+            }
+            if escalate.is_none() && !other.is_empty() {
+                recommended["other"] = other.clone().into();
             }
             recommended["text"] = text.into();
             draft.recommendation = recommended;
@@ -657,8 +705,35 @@ impl Verbs {
                 None,
             );
         }
+        let changes = posture::classify_posture_change(&from, &patch, &lookup);
+        let shown = build_raw_act(
+            "set_posture",
+            &json!({"marvinSessionId": tab, "posture": wanted}),
+        );
+        let previous: Map<_, _> = changes
+            .iter()
+            .map(|c| (c.field.to_string(), c.from.clone().into()))
+            .collect();
+        if matches!(outcome.decision, "propose" | "escalate") {
+            let done = self
+                .under_mandate(Wanted {
+                    verb: "set_posture",
+                    tab: Some(&tab),
+                    raw: Raw::Posture(&changes),
+                    grounds: &grounds,
+                    shown: shown.clone(),
+                    act: Act::Posture {
+                        session: tab.clone(),
+                        patch: wanted.clone(),
+                    },
+                    extra: json!({"argsDigest": digest, "previous": previous}),
+                })
+                .await;
+            if let Some(reply) = done {
+                return reply;
+            }
+        }
         if outcome.decision == "escalate" {
-            let changes = posture::classify_posture_change(&from, &patch, &lookup);
             let widened: Vec<&str> = changes
                 .iter()
                 .filter(|c| c.direction == Direction::Widen)
@@ -699,13 +774,10 @@ impl Verbs {
             };
             let mut draft = Draft::new(Some(&tab), kind, because, "shadow");
             draft.tab_title = row["title"].clone();
-            draft.raw_act = build_raw_act(
-                "set_posture",
-                &json!({"marvinSessionId": tab, "posture": wanted}),
-            );
+            draft.raw_act = shown;
             draft.posture_change =
                 json!({"from": side(false), "to": side(true), "widenedDimensions": widened});
-            draft.recommendation = json!({"actionId": "perform", "text": outcome.reason});
+            draft.recommendation = json!({"actionId": "perform", "text": to_you(&outcome.reason)});
             draft.grounds = grounds.clone();
             draft.act = json!({"type": "posture", "sessionId": tab, "patch": wanted});
             let item = self.raise(draft, mode.as_str().unwrap_or("shadow"), &id, "set_posture");

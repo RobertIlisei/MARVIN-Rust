@@ -1,93 +1,46 @@
-# ADR-0057 — Workflow-completion guard: force plan/ADR reconciliation on scope-met
+# ADR-0057 — "Scope met" is checked against the plan and the records
 
-**Status:** Accepted — 2026-07-24
-**Touches:** new `workflow-guard.ts` (pure detectors + prompt synth),
-`sdk-runner.ts` (turn-end guard: capture last TodoWrite + edited ADR paths;
-fire a corrective turn on a premature scope-met), `personality.ts` (Phase-7
-firm-surface note). Same mechanism as the check-back guard
-([ADR-0055](./0055-checkback-promise-auto-arm-guard.md)); reuses the wakeup
-dispatch of [ADR-0031](./0031-self-scheduled-wakeups.md); complements the plan
-spine ([ADR-0052](./0052-durable-plan-spine-and-plan-file-ownership.md)) and the DoD contract
-(Golden Rule 8).
+**Status:** Accepted · **Date:** 2026-07-24
 
 ## Context
 
-Phase 7 requires that when a real-work turn closes (the `<!-- marvin:scope-met -->`
-sentinel), the plan's TodoWrite items are reconciled and any ADR's
-`## Scope of Done` is marked. Observed failure: MARVIN completes a plan that
-created an ADR, declares it finished, but leaves TodoWrite items `pending` /
-`in_progress` and the ADR's `- [ ]` boxes untouched. It's a **prose MUST**, and
-prose MUSTs fire unreliably — the recurring lesson behind every firm surface in
-this repo. The user reported it directly: *"the scope of done is not followed or
-updated after the work … the plan items are not fully updated, and the scope of
-done also is not marked as done."*
+MARVIN closes finished work with "Scope met" and a marker. The same turn can leave open steps in the plan, a decision record without a tick in its `## Scope of Done`, or an open condition of the advisor. Then the plan says "not done" and the message says "done", and the next session believes one of them.
+
+The engine can compare the two. It cannot know which one is true, so it asks MARVIN to look again and never ticks anything itself.
 
 ## Decision
 
-A **mechanical backstop at turn end**, mirroring ADR-0055. When a successful
-turn emits the scope-met sentinel but the work isn't reconciled, the runtime
-fires a corrective follow-up turn that forces an HONEST reconciliation.
+1. **When the check runs.** After a turn that ended well and whose last message contains the marker `<!-- marvin:scope-met -->`. A message that also says that the scope is not met does not count as a close.
+2. **What is a gap:**
+   - an open step in the stored plan, or an open row in the turn's last `TodoWrite`. Either one is enough ([ADR-0116](./0116-the-spine-has-two-writers.md)). The stored plan means the active plan, or every plan of the session when none is active;
+   - a decision record that this turn edited (a Markdown file under `docs/adr/` or `docs/decisions/`) whose `## Scope of Done` has checkboxes and not one is ticked. Some ticked and some not is an honest state and no gap;
+   - a condition of the advisor from this turn ([ADR-0100](./0100-advisor-caveats-are-conditions-not-backlog.md));
+   - a backlog item about a consequence of the session's own change ([ADR-0121](./0121-own-change-consequences-are-not-parked.md));
+   - a tab whose brief had a checklist while the plan made from it is gone ([ADR-0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md)).
+3. **What happens.** A wakeup starts a new turn after 60 seconds. Its message lists the gaps and says: mark only what is really done; tick only what really happened; leave the rest open, say so, and do not claim that the scope is met; tick nothing just to pass this check.
+4. **The first close does not count.** The session is not recorded as "scope met", so the session list and the supervisor do not take it for finished. The same holds when the check itself fails: a claim that could not be checked is not a finished scope.
+5. **A list without tags is named.** When the turn's last task list had no `[N]` tag at all while the plan had open steps, the message also asks for the full list with tags. By itself this is not a gap.
+6. **It ends.** The next turn is checked in the same way. Without a gap the close counts. If the gap stays, the limits of [ADR-0031](./0031-self-scheduled-wakeups.md) end the chain, and the close stays unrecorded.
+7. **At most 20 open items are listed**, each with at most 120 characters. Every check with a gap is written to the log as `workflow.reconcile`.
 
-### Detection (`workflow-guard.ts`, pure)
-
-- **Scope-met**: the `<!-- marvin:scope-met -->` sentinel (kept in lockstep with
-  personality.ts and Swift `ScopeMetDetector`) in the final assistant text.
-- **Open plan items**: the turn's LAST `TodoWrite` payload (authoritative under
-  ADR-0046's full-list-rewrite rule) has ≥1 item whose `status !== "completed"`.
-  When the completing turn emitted **no** `TodoWrite`, fall back to the persisted
-  plan spine (`<sessionId>.plans.json`, ADR-0052) — the ACTIVE plan's open
-  top-level steps. This closes the multi-turn "terminal turn declares done
-  without re-emitting TodoWrite" gap. The spine is client-owned and server-
-  opaque, so `openPlanSteps` parses it fully defensively (any deviation → `[]`,
-  no gap, never throws), and the persistence module stays shape-agnostic. The
-  fallback is used ONLY when no `TodoWrite` ran this turn — so the plan didn't
-  advance and the 500 ms-debounced client PUT can't be racily stale (open steps
-  in the spine are then genuinely open). A mismatched session key reads null →
-  no gap → safe degradation.
-- **Unmarked ADR**: an ADR file edited this turn (`Edit`/`Write`/`NotebookEdit`
-  on `docs/decisions/*.md`) whose `## Scope of Done` section is **entirely**
-  unticked — ≥1 `- [ ]` and ZERO `- [x]`. **A MIX is not flagged**: a partially
-  ticked DoD is usually correct — bullets get legitimately deferred (an ADR may
-  leave its "durable follow-up" box unchecked on purpose, e.g. ADR-0056). We
-  catch the wholesale miss, never second-guess a considered partial.
-
-### Action — corrective turn (chosen over flag-only / auto-fix)
-
-Auto-ticking is rejected outright: marking a box MARVIN didn't earn is
-fabrication, strictly worse than an unmarked box. Flag-only leaves adherence
-manual — the user asked to *ensure* the workflow is followed, not to catch it
-themselves. So the guard fires a corrective turn (via `scheduleWakeup`, 60 s,
-reusing the ADR-0055 path). Its prompt lists the open items + unmarked ADRs and
-demands honest reconciliation, **explicitly forbidding ticking-to-satisfy**:
-*"mark `completed` ONLY what is genuinely done … for anything NOT actually done,
-leave it open, say so plainly, and do NOT claim scope met … a false 'done' is a
-worse failure than an unmarked box."*
-
-### Termination
-
-The corrective turn reconciles and closes; on ITS turn-end the todos are
-`completed` and the ADR is ticked, so the guard doesn't re-fire. If work is
-genuinely incomplete, MARVIN says so and doesn't re-emit scope-met, so no
-sentinel → no re-fire. The wakeup chain-depth cap (≤8) backstops any loop.
+Two other checks run earlier, while the turn is still open, and can refuse the close itself: the one for seeded plans (ADR-0124) and the one for named skills ([ADR-0138](./0138-skills-a-brief-names-are-recorded-and-checked-at-the-close.md)). [ADR-0067](./0067-gate-on-scope-not-turn-boundaries.md) has the check for a turn that stops in the middle of a plan.
 
 ## Consequences
 
-- **Positive.** "Plan finished" becomes true — bookkeeping is reconciled or the
-  claim is retracted, mechanically, not on trust.
-- **Negative.** One extra turn per catch. False-positive surface is small and
-  deliberately conservative (open todos is exact; the ADR check ignores partials
-  to spare legitimate deferrals). A false positive costs one honest re-check.
-- **Scope.** The multi-turn terminal case (scope-met with no in-turn TodoWrite)
-  is covered by the persisted-plan-state fallback. The only residual miss is a
-  plan whose spine was never persisted at all (client PUT never fired) — rare,
-  and it degrades to today's behaviour (no false positives).
+- "Scope met" in the session list means that the plan and the records agree with it.
+- A gap costs one more turn, a minute later.
+- MARVIN decides whether an item is done. The check finds a contradiction, not a wrong tick.
+- The check looks for checkboxes. A decision record without a `## Scope of Done` is not checked.
 
-## Scope of Done
+## Where it is enforced
 
-- [x] `openTodos` returns non-completed items; empty on all-done / malformed.
-- [x] `scopeOfDoneEntirelyUnticked` flags an all-unticked DoD, NOT a mix or a
-      fully-ticked one; stops at the next heading — unit tested.
-- [x] `sdk-runner` fires ONE corrective wakeup on scope-met + a real gap, and is
-      a no-op otherwise (all-done, no sentinel, no wakeup ctx).
-- [x] Prompt forbids ticking-to-satisfy; Phase-7 note added to personality.ts.
-- [x] Full suite + typecheck green; app rebuilt.
+- `rust/hooks/src/guard.rs`: `open_todos`, `open_plan_steps`, `scope_of_done_entirely_unticked`, `merge_open_items`, `has_workflow_gap`, `build_reconcile_prompt`. Tests: `rust/hooks/tests/close.rs`.
+- `rust/runner/src/design.rs`: `closed`. `rust/runner/src/run.rs`: `scope_met` of the result.
+- `rust/app/src/turn/after.rs`: `reconcile`, `RECONCILE_SECONDS`.
+- `rust/sessions/src/ending.rs`: `has_scope_met`, `states_scope_not_met`.
+- `rust/context/src/texts.rs`: "Before handing off, reconcile", the prompt text.
+
+## Alternatives not taken
+
+- **Let the engine tick the open items:** it does not know whether they are done.
+- **Only show a warning:** the plan would stay wrong until somebody corrects it by hand.

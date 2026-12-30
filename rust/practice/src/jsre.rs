@@ -1,5 +1,11 @@
 //! A regular expression a rule carries, read the way `new RegExp` reads it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+const COMPILED_MAX: usize = 256;
+const LINEAR_BYTES: usize = 1 << 20;
+
 const WORD: &str = "0-9A-Za-z_";
 const SPACES: &str =
     r"\t-\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}";
@@ -29,6 +35,31 @@ impl Pattern {
             Pattern::Fancy(re) => re.is_match(text).unwrap_or(true),
         }
     }
+}
+
+/// Compiled patterns are few and asked for at every tool call.
+pub fn cached(source: &str, dot_all: bool) -> Option<Arc<Pattern>> {
+    type Compiled = HashMap<(String, bool), Option<Arc<Pattern>>>;
+    static COMPILED: LazyLock<Mutex<Compiled>> = LazyLock::new(Mutex::default);
+    let key = (source.to_string(), dot_all);
+    let mut cache = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = cache.get(&key) {
+        return found.clone();
+    }
+    if cache.len() >= COMPILED_MAX {
+        cache.clear();
+    }
+    let made = Pattern::new(source, dot_all).map(Arc::new);
+    cache.insert(key, made.clone());
+    made
+}
+
+/// Whether the engine without backtracking takes it, at a modest size.
+pub fn is_linear(source: &str) -> bool {
+    regex::RegexBuilder::new(&translate(source, true, false))
+        .size_limit(LINEAR_BYTES)
+        .build()
+        .is_ok()
 }
 
 /// `{n}`, `{n,}` or `{n,m}` starting at `rest`.

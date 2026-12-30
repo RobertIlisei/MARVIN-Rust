@@ -48,7 +48,7 @@ import SwiftUI
                 Button("Clear Filters", action: onClearAll)
                     .buttonStyle(.plain)
                     .font(PaneFont.secondary)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(MarvinTheme.accentText)
                     .padding(.vertical, PaneSpace.hairline + 1)
                     .help("Remove every filter. The scope and the search text stay.")
                     .accessibilityLabel("Clear Filters")

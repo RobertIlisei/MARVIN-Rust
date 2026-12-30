@@ -76,7 +76,7 @@ enum PlanCardBlock {
                 Text(marker)
                     .font(MarvinFont.code.weight(.semibold))
                     .foregroundStyle(MarvinTheme.plan)
-                Text(inline(textOpen ? PlanStepDisplay.full(text) : PlanStepDisplay.lead(text)))
+                LinkedText(textOpen ? PlanStepDisplay.full(text) : PlanStepDisplay.lead(text))
                     .font(MarvinFont.label)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: textOpen)
@@ -100,7 +100,7 @@ enum PlanCardBlock {
                 ForEach(Array(subs.enumerated()), id: \.offset) { _, sub in
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("•").font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
-                        Text(inline(sub.text))
+                        LinkedText(sub.text)
                             .font(MarvinFont.label)
                             .foregroundStyle(MarvinTheme.textMuted)
                             .textSelection(.enabled)
@@ -112,8 +112,4 @@ enum PlanCardBlock {
         }
     }
 
-    private func inline(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s)
-    }
 }

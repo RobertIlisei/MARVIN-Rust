@@ -7,6 +7,7 @@
 import Foundation
 import MARVINLogic
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// One project entry from the registered list. Phase 1d.33 — drives
 /// the File → Open Recent submenu. Identifiable so SwiftUI's ForEach
@@ -295,7 +296,6 @@ final class MarvinBridge {
         reportedContextWindow = nil
         sessionGraphCalls = 0
         sessionFileReadCalls = 0
-        sessionGraphSummaryCalls = 0
         subagents = SubagentLedger()
     }
 
@@ -313,19 +313,18 @@ final class MarvinBridge {
     /// orthogonal axes. Nil when no assistant turn has emitted usage.
     var billableThisTurn: Int? = nil
 
-    /// Per-session tool-use counts (2026-05-27 graphify-drift audit).
+    /// Per-session tool-use counts.
     /// Incremented in the chat preview's cli.event handler via
     /// `ToolUseCounter.deltaForCliEvent`. Reset to zero when the
     /// sidecar reports a fresh SDK session (same trigger as
     /// `residentContextTokens`). The AppStatusBar's "graph N · reads M"
-    /// chip reads these to surface live drift between the graphify
-    /// protocol and observed behaviour.
+    /// chip reads these to show how often files are read without
+    /// asking the code graph.
     /// The context window the SDK reported on the last result event — the
     /// authoritative figure, preferred over inferring one from the model id.
     var reportedContextWindow: Int? = nil
     var sessionGraphCalls: Int = 0
     var sessionFileReadCalls: Int = 0
-    var sessionGraphSummaryCalls: Int = 0
     /// Subagent dispatches / running / settled this session (ADR-0080/0081
     /// observability) — fed from the same cli.event stream, shown in the
     /// status bar "agents" chip. Reset with the other session counters.
@@ -817,15 +816,15 @@ final class MarvinBridge {
     }
 
     /// `.webm` (what Playwright records) has no player in AVKit or QuickTime,
-    /// so it goes to the default browser; the rest to their default app.
+    /// so it goes to the default browser; the rest to the default player. The
+    /// player is named: behind a video's name could be a link to a program.
     private func playVideo(at url: URL) {
-        if url.pathExtension.lowercased() == "webm",
-           let web = URL(string: "https://localhost"),
-           let browser = NSWorkspace.shared.urlForApplication(toOpen: web) {
-            NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: NSWorkspace.OpenConfiguration())
-        } else {
-            NSWorkspace.shared.open(url)
-        }
+        let workspace = NSWorkspace.shared
+        let player = url.pathExtension.lowercased() == "webm"
+            ? URL(string: "https://example.com").flatMap(workspace.urlForApplication(toOpen:))
+            : workspace.urlForApplication(toOpen: .movie)
+        guard let player else { return appendNotification("This Mac has no program that plays “\(url.lastPathComponent)”.", kind: .failure) }
+        workspace.open([url], withApplicationAt: player, configuration: NSWorkspace.OpenConfiguration())
     }
 
     /// Select a left-pane tab without re-opening a collapsed sidebar

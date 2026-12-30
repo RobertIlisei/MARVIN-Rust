@@ -169,9 +169,9 @@ fn prompt_rules_and_counters() {
     let block = rules.prompt_block("proj");
     assert!(block.contains("## Practice rules") && block.contains("Finish the plan"));
     assert!(!block.contains("Other"));
-    rules.note("p1", Note::Fired);
-    rules.note("p1", Note::Bypass);
-    rules.note("missing", Note::Fired);
+    rules.note("proj", "p1", Note::Fired);
+    rules.note("proj", "p1", Note::Bypass);
+    rules.note("proj", "missing", Note::Fired);
     let p1 = &rules.read()[0]["metrics"];
     assert_eq!((&p1["fired"], &p1["bypasses"]), (&json!(1), &json!(1)));
     assert!(p1["lastFiredAt"].is_string());
@@ -212,6 +212,100 @@ fn built_in_rows() {
     );
     let (_dir, rules) = table(vec![row("active", "my own words")]);
     assert_eq!(rules.builtin(id).message.as_deref(), Some("my own words"));
+}
+
+/// A rule of the user's from before may name a graph tool that is gone. The
+/// file keeps the words; what is said tells what to call now.
+#[test]
+fn a_stored_text_that_names_a_former_tool_says_the_new_one() {
+    let old = "Ask graph_neighbors, then graph_save_result.";
+    let said = "`graph_neighbors` is now `graph_lookup` with `kind: \"neighbors\"`. \
+                `graph_save_result` is gone: leave that step out.";
+    let (dir, rules) = table(vec![
+        rule(
+            "builtin:graphify-first",
+            "deny",
+            Value::Null,
+            json!({"builtin": true, "message": old}),
+        ),
+        rule(
+            "own",
+            "nudge",
+            json!({"tool": "^Read$"}),
+            json!({"message": old}),
+        ),
+        rule(
+            "said",
+            "prompt",
+            json!({"tool": "^Read$"}),
+            json!({"message": old}),
+        ),
+        rule(
+            "new",
+            "prompt",
+            json!({"tool": "^Read$"}),
+            json!({"message": "Ask graph_lookup or graph_neighbors_x."}),
+        ),
+    ]);
+    let gate = rules.builtin("builtin:graphify-first").message.unwrap();
+    assert!(gate.starts_with(old) && gate.contains(said), "{gate}");
+    let nudged = judge(&rules, &call("Read", json!({})), &mut Spoken::default());
+    assert!(
+        format!("{nudged:?}").contains("leave that step out"),
+        "{nudged:?}"
+    );
+    let prompt = rules.prompt_block("proj");
+    assert_eq!(prompt.matches(said).count(), 1, "{prompt}");
+    let stored = std::fs::read_to_string(dir.path().join("practice/rules.json")).unwrap();
+    assert!(!stored.contains("graph_lookup` with"), "{stored}");
+}
+
+/// A trigger written for a former tool still means its call.
+#[test]
+fn a_trigger_on_a_former_tool_matches_the_call_that_took_its_place() {
+    let own = |tool: &str| {
+        table(vec![rule(
+            "own",
+            "nudge",
+            json!({"tool": format!("^mcp__marvin-graph__{tool}$")}),
+            json!({}),
+        )])
+    };
+    let hit = |old: &str, tool: &'static str, input: Value| {
+        let (_dir, rules) = own(old);
+        let result = judge(&rules, &call(tool, input), &mut Spoken::default());
+        format!("{result:?}").contains("do the thing")
+    };
+    let (lookup, summary) = (
+        "mcp__marvin-graph__graph_lookup",
+        "mcp__marvin-graph__graph_summary",
+    );
+    assert!(hit("graph_neighbors", lookup, json!({"kind": "neighbors"})));
+    assert!(!hit("graph_neighbors", lookup, json!({"kind": "def"})));
+    assert!(hit("graph_community", summary, json!({"community": 3})));
+    assert!(!hit("graph_community", summary, json!({})));
+    assert!(hit("graph_cycles", summary, json!({"show": "cycles"})));
+    assert!(!hit(
+        "graph_save_result",
+        summary,
+        json!({"show": "cycles"})
+    ));
+}
+
+/// When a rule gives way is its brake, which the user can change. The text of
+/// its row does not say it, and the text as shown is no edit when it comes back.
+#[test]
+fn the_text_of_a_row_says_nothing_of_its_brake() {
+    for id in BUILTIN_RULE_IDS {
+        let shown = builtin_shown_message(id).unwrap();
+        assert!(!shown.contains("efusals"), "{id}: {shown}");
+        assert!(shown.ends_with('.'), "{id}: {shown}");
+        for text in [builtin_seed_message(id).unwrap(), shown] {
+            let more = json!({"builtin": true, "message": text});
+            let (_dir, rules) = table(vec![rule(id, "deny", Value::Null, more)]);
+            assert_eq!(rules.builtin(id).message, None, "{id}");
+        }
+    }
 }
 
 fn areas() -> Areas {
@@ -424,4 +518,48 @@ fn a_horizontal_plan_is_nudged_once() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn a_rule_that_works_in_the_projects_file_stops_and_says_nothing() {
+    let trigger = json!({"tool": "^Bash$"});
+    let r = rule("r", "file", trigger, json!({}));
+    assert_eq!(effective_tier(&r), "file");
+    let (_d, rules) = table(vec![r]);
+    let out = judge(&rules, &commit(), &mut Spoken::default());
+    assert_eq!(out, RuleResult::default());
+    assert_eq!(rules.prompt_block("proj"), "");
+}
+
+#[test]
+fn the_brake_is_the_rules_own_choice() {
+    let refusals = |extra: Value, skills: bool| {
+        let mut trigger = json!({"tool": "^Bash$"});
+        if skills {
+            trigger["requireSkillThisSession"] = json!(["check"]);
+        }
+        let (_d, rules) = table(vec![rule("r", "deny", trigger, extra)]);
+        let mut spoken = Spoken::default();
+        (0..5)
+            .filter(|_| judge(&rules, &commit(), &mut spoken).deny.is_some())
+            .count()
+    };
+    // As a row without the field behaves.
+    assert_eq!(refusals(json!({}), true), 2);
+    assert_eq!(refusals(json!({}), false), 0);
+    assert_eq!(refusals(json!({"brake": "always"}), true), 5);
+    assert_eq!(refusals(json!({"brake": "twice"}), false), 2);
+    // Nothing the engine can see would ever lift it.
+    assert_eq!(refusals(json!({"brake": "always"}), false), 0);
+}
+
+#[test]
+fn a_pattern_of_the_form_is_short_and_linear() {
+    for good in [r"\bgit\s+push\b", r"^npm (install|add)", "a+"] {
+        assert!(linear_pattern(good).is_ok(), "{good}");
+    }
+    for bad in [r"(a+)+\1$", "(?=x)y", "(", r"((a{500}){500}){500}"] {
+        assert!(linear_pattern(bad).is_err(), "{bad}");
+    }
+    assert!(linear_pattern(&"a".repeat(PATTERN_MAX + 1)).is_err());
 }

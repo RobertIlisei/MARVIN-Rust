@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 252" role="img" aria-labelledby="t d">
+<title id="t">Three tool calls at the gate</title>
+<desc id="d">Reading a file runs. Editing a file waits until you allow it. A force push is refused.</desc>
+<style>
+  text { font: 14px -apple-system, "SF Pro Text", "Segoe UI", Helvetica, Arial, sans-serif; fill: #1F1F1F }
+  .code { font: 14px ui-monospace, "SF Mono", Menlo, Consolas, monospace }
+  .quiet { fill: #5C5C5C } .ok { fill: #1E6E38 } .ask { fill: #865000 } .no { fill: #B0301E }
+  .end { text-anchor: end } .mid { text-anchor: middle }
+
+  @keyframes a1 { 0% { opacity: 0 } 2.5% { opacity: 1 } 96% { opacity: 1 } 99% { opacity: 0 } 100% { opacity: 0 } }
+  .a1 { animation: a1 13s linear infinite }
+  @keyframes a2 { 0% { opacity: 1 } 11% { opacity: 1 } 12% { opacity: 0 } 100% { opacity: 0 } }
+  .a2 { animation: a2 13s linear infinite }
+  @keyframes a3 { 0% { transform: translateX(0px) } 5% { transform: translateX(0px) } 17% { transform: translateX(456px) } 100% { transform: translateX(456px) } }
+  .a3 { animation: a3 13s cubic-bezier(.3,0,.2,1) infinite }
+  @keyframes a4 { 0% { opacity: 1 } 10% { opacity: 1 } 11% { opacity: 0 } 100% { opacity: 0 } }
+  .a4 { animation: a4 13s linear infinite }
+  @keyframes a5 { 0% { opacity: 0 } 11% { opacity: 0 } 12% { opacity: 1 } 100% { opacity: 1 } }
+  .a5 { animation: a5 13s linear infinite }
+  @keyframes a6 { 0% { opacity: 1 } 48% { opacity: 1 } 49% { opacity: 0 } 100% { opacity: 0 } }
+  .a6 { animation: a6 13s linear infinite }
+  @keyframes a7 { 0% { transform: translateX(0px) } 20% { transform: translateX(0px) } 28% { transform: translateX(66px) } 47% { transform: translateX(66px) } 56% { transform: translateX(456px) } 100% { transform: translateX(456px) } }
+  .a7 { animation: a7 13s cubic-bezier(.3,0,.2,1) infinite }
+  @keyframes a8 { 0% { opacity: 1 } 28% { opacity: 1 } 29% { opacity: 0 } 100% { opacity: 0 } }
+  .a8 { animation: a8 13s linear infinite }
+  @keyframes a9 { 0% { opacity: 0 } 29% { opacity: 0 } 30% { opacity: 1 } 45% { opacity: 1 } 46% { opacity: 0 } 100% { opacity: 0 } }
+  .a9 { animation: a9 13s linear infinite }
+  @keyframes a10 { 0% { opacity: 0 } 46% { opacity: 0 } 47% { opacity: 1 } 100% { opacity: 1 } }
+  .a10 { animation: a10 13s linear infinite }
+  @keyframes a11 { 0% { opacity: 0 } 30% { opacity: 0 } 31% { opacity: 1 } 47% { opacity: 1 } 48% { opacity: 0 } 100% { opacity: 0 } }
+  .a11 { animation: a11 13s linear infinite }
+  @keyframes a12 { 0% { opacity: 0 } 43% { opacity: 0 } 44% { opacity: .3 } 100% { opacity: .3 } }
+  .a12 { animation: a12 13s linear infinite }
+  @keyframes a13 { 0% { stroke: #8A8A8A; stroke-width: 2 } 68% { stroke: #8A8A8A; stroke-width: 2 } 69% { stroke: #B0301E; stroke-width: 4 } 100% { stroke: #B0301E; stroke-width: 4 } }
+  .a13 { animation: a13 13s linear infinite }
+  @keyframes a14 { 0% { transform: translateX(0px) } 60% { transform: translateX(0px) } 68% { transform: translateX(66px) } 100% { transform: translateX(66px) } }
+  .a14 { animation: a14 13s cubic-bezier(.3,0,.2,1) infinite }
+  @keyframes a15 { 0% { opacity: 1 } 67% { opacity: 1 } 68% { opacity: 0 } 100% { opacity: 0 } }
+  .a15 { animation: a15 13s linear infinite }
+  @keyframes a16 { 0% { opacity: 0 } 68% { opacity: 0 } 69% { opacity: 1 } 100% { opacity: 1 } }
+  .a16 { animation: a16 13s linear infinite }
+</style>
+<g class="a1">
+  <text class="quiet" x="2" y="28">Permissions: asks first</text>
+  <text class="mid" x="380" y="28">Gate</text>
+  <text class="quiet end" x="758" y="28">Your project</text>
+  <path d="M380 38v10" stroke="#8A8A8A" stroke-width="2"/>
+  <path d="M380 98v18" stroke="#8A8A8A" stroke-width="2"/>
+  <path d="M380 166v18" stroke="#8A8A8A" stroke-width="2"/>
+  <path d="M380 234v10" stroke="#8A8A8A" stroke-width="2"/>
+  <rect x="2" y="48" width="300" height="50" rx="5" fill="none" stroke="#E5E5E5"/>
+  <rect x="2" y="116" width="300" height="50" rx="5" fill="none" stroke="#E5E5E5"/>
+  <rect x="2" y="184" width="300" height="50" rx="5" fill="none" stroke="#E5E5E5"/>
+  <path class="a2" opacity="0" d="M380 48v50" stroke="#8A8A8A" stroke-width="2"/>
+  <g class="a3" transform="translate(456 0)">
+  <rect x="2" y="48" width="300" height="50" rx="5" fill="#F7F7F7" stroke="#8A8A8A"/>
+  <text class="code" x="16" y="69">Read UsageLedger.swift</text>
+  <text class="quiet a4" opacity="0" x="16" y="88">only reads</text>
+  <text class="ok a5" x="16" y="88">runs</text>
+  </g>
+  <path class="a6" opacity="0" d="M380 116v50" stroke="#8A8A8A" stroke-width="2"/>
+  <g class="a7" transform="translate(456 0)">
+  <rect x="2" y="116" width="300" height="50" rx="5" fill="#F7F7F7" stroke="#8A8A8A"/>
+  <text class="code" x="16" y="137">Edit UsageLedger.swift</text>
+  <text class="quiet a8" opacity="0" x="16" y="156">changes a file</text>
+  <text class="ask a9" opacity="0" x="16" y="156">asks you</text>
+  <text class="ok a10" x="16" y="156">you allowed it, so it runs</text>
+  </g>
+  <g class="a11" opacity="0">
+  <text x="458" y="146">Allow this edit?</text>
+  <rect x="608" y="126" width="64" height="30" rx="5" fill="none" stroke="#8A8A8A"/>
+  <text class="mid" x="640" y="146">Deny</text>
+  <rect x="682" y="126" width="64" height="30" rx="5" fill="none" stroke="#1E6E38"/>
+  <rect class="a12" x="682" y="126" width="64" height="30" rx="5" fill="#1E6E38"/>
+  <text class="mid ok" x="714" y="146">Allow</text>
+  </g>
+  <path class="a13" d="M380 184v50" stroke="#B0301E" stroke-width="4"/>
+  <g class="a14" transform="translate(66 0)">
+  <rect x="2" y="184" width="300" height="50" rx="5" fill="#F7F7F7" stroke="#8A8A8A"/>
+  <text class="code" x="16" y="205">git push --force</text>
+  <text class="quiet a15" opacity="0" x="16" y="224">rewrites shared history</text>
+  <text class="no a16" x="16" y="224">refused, with the reason</text>
+  </g>
+</g>
+</svg>

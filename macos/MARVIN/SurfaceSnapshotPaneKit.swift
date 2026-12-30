@@ -23,6 +23,13 @@ enum PaneKitFixtures {
     nonisolated(unsafe) static var skills: Scenario = .dozens
     nonisolated(unsafe) static var plugins: Scenario = .dozens
     nonisolated(unsafe) static var practice: Scenario = .dozens
+    /// The rule set the project works with, and whether its files are damaged.
+    nonisolated(unsafe) static var practiceSet = "own"
+    nonisolated(unsafe) static var practiceDamaged = false
+    /// An engine that does not send the rule's text with a finding.
+    nonisolated(unsafe) static var practiceUntold = false
+    /// The switch of the rule set in the sheet ends the review before a commit.
+    nonisolated(unsafe) static var practiceEndsReview = false
 
     /// The sidecar's answer for a path this file owns, or nil to let the stock
     /// fixtures answer. `SurfaceRoutesMore.handle` asks first.
@@ -31,6 +38,7 @@ enum PaneKitFixtures {
         case "/api/skills": return answer(skills, dozens: skillsJSON(names: names(skills, skillNames)), empty: emptySkills)
         case "/api/plugins": return answer(plugins, dozens: pluginsJSON(names: names(plugins, pluginNames)), empty: #"{"plugins":[],"catalog":[]}"#)
         case "/api/practice": return answer(practice, dozens: practiceJSON(), empty: emptyPractice)
+        case "/api/practice/set": return .json(practiceSwitch())
         default: return nil
         }
     }
@@ -88,11 +96,12 @@ enum PaneKitFixtures {
             let blurb = name == "api-design-review"
                 ? "Review an HTTP or RPC interface before it ships: names, status codes, paging, errors and versioning. Use it when a route is added or changed, and before a public endpoint is released. It reports what would break a client and suggests the smallest fix."
                 : skillBlurbs[(i * 7 + i / 3) % skillBlurbs.count]
+            let hard = #"{"blocked":false,"reason":"The file has no description, so MARVIN reads its first lines instead."}"#
             let updatable = i % 3 != 0
             let source = updatable
                 ? #"{"url":"https://github.com/example-org/skills/tree/main/skills/\#(name)","marketplace":null,"plugin":null,"installedAt":"2026-08-12T09:14:03Z","lastUpdated":"2026-10-0\#(1 + i % 9)T17:40:55Z","updatable":true}"#
                 : "null"
-            user.append(#"{"name":"\#(name)","description":"\#(blurb)","path":"/tmp/demo/.claude/skills/\#(name)/SKILL.md","source":\#(source)}"#)
+            user.append(#"{"name":"\#(name)","description":"\#(blurb)","path":"/tmp/demo/.claude/skills/\#(name)/SKILL.md","source":\#(source),"loadIssue":\#(name == "csv-cleaner" ? hard : "null")}"#)
             if i % 3 == 1 { active.append("\"\(name)\"") }
         }
         let local = skillNames.count == 1 ? [] : [
@@ -138,6 +147,8 @@ enum PaneKitFixtures {
     ]
 
     static func pluginsJSON(names pluginNames: [String]) -> String {
+        let parts = #"["bin","hooks","language servers","monitors"]"#
+        let refused = #"["the whole plugin: its manifest is not a JSON object that MARVIN can read, so its hooks cannot be removed"]"#
         var plugins: [String] = []
         for (i, name) in pluginNames.enumerated() {
             let enabled = i % 2 == 0
@@ -146,7 +157,7 @@ enum PaneKitFixtures {
                 ? #"{"url":"https://github.com/example-org/example-marketplace","marketplace":"example-marketplace","plugin":"\#(name)","installedAt":"2026-08-20T10:30:00Z","lastUpdated":"2026-10-05T09:12:41Z","updatable":true}"#
                 : "null"
             let desc = i % 5 == 4 ? "" : "Commands, skills and a read-only agent for \(name.replacingOccurrences(of: "-", with: " ")) work."
-            plugins.append(#"{"key":"\#(name)@example-marketplace","name":"\#(name)","marketplace":"example-marketplace","author":"\#(i % 4 == 0 ? "Anthropic" : "Northwind Labs")","version":"1.\#(i).0","description":"\#(desc)","skills":["\#(name)-basics","\#(name)-checklist"],"commands":["\#(name)"],"agents":\#(i % 3 == 0 ? #"["reviewer"]"# : "[]"),"hasMcp":\#(i % 4 == 1),"hasHooks":\#(i % 5 == 1),"enabled":\#(enabled),"source":\#(source)}"#)
+            plugins.append(#"{"key":"\#(name)@example-marketplace","name":"\#(name)","marketplace":"example-marketplace","author":"\#(i % 4 == 0 ? "Anthropic" : "Northwind Labs")","version":"1.\#(i).0","description":"\#(desc)","skills":["\#(name)-basics","\#(name)-checklist"],"commands":["\#(name)"],"agents":\#(i % 3 == 0 ? #"["reviewer"]"# : "[]"),"hasMcp":\#(i % 4 == 1),"hasHooks":\#(i % 5 == 1),"enabled":\#(enabled),"leftOut":\#(i == 2 ? parts : i == 3 ? refused : "null"),"source":\#(source)}"#)
         }
         var catalog: [String] = []
         for (i, name) in catalogNames.enumerated() {
@@ -175,6 +186,28 @@ enum PaneKitFixtures {
             "4 edits under a plan whose checklist was never updated",
             "same failing command re-run unchanged 3 times",
         ]
+        // What the engine says about each kind; one it has no sentence for keeps its id.
+        let say = [
+            "ship.unreviewed": "Changes to sensitive files, such as CI, credentials or migrations, were committed without a review.",
+            "graph.first.skipped": "Many source files were read before the code graph was asked.",
+            "turn.stalled": "The assistant stopped without a question, and you had to tell it to go on.",
+            "plan.stale": "Files were changed while the plan's checklist stood still.",
+            "command.retried": "A failing command was run again without a change.",
+            "skill.bypassed:review": "The skill “review” was read by hand instead of being run.",
+            "scope.met.missing": "Work ended without saying whether it was finished.",
+            "cache.recreated": "One turn had to load a very large context again.",
+            "plan.horizontal": "Plans were built layer by layer, so nothing runs before the last step.",
+            "ship.reviewed": "Changes to sensitive files were reviewed before the commit.",
+            "graph.first.followed": "The code graph was asked before many files were read.",
+            "scope.met.present": "Work ended by saying what was finished.",
+            "plan.ticked": "The plan's checklist moved along with the work.",
+        ]
+        let texts = [
+            "Run the review skill on the staged changes before you commit a file of CI, credentials or migrations. If the review finds something, repair it first and run it again. Never pass a finding on as “known”; say in the last message which finding stayed open and why.",
+            "Ask the code graph before you read more than three source files. Read then only what it points to.",
+            "Do not end a turn in the middle of approved steps. Go on, or ask one question.",
+        ]
+        func words(_ kind: String) -> String { say[kind].map { #","say":"\#($0)""# } ?? "" }
         let states = ["proposed", "proposed", "proposed", "active", "regressed", "proposed", "fixed", "observed", "observed", "proposed", "confirmed", "dismissed", "proposed", "observed", "proposed", "confirmed", "proposed", "regressed"]
         // Times are counted back from the render, so the pane reads "2 hr. ago".
         let ago = { (hours: Double) in SurfaceRoutesMore.iso(hours * 60) }
@@ -185,10 +218,14 @@ enum PaneKitFixtures {
             let rule = (st == "active" || st == "regressed") ? #","ruleId":"rule-\#(i)","sessionsAfter":4,"recurrenceAfter":\#(st == "regressed" ? 3 : 0)"# : ""
             let fix = st == "fixed" ? #","fixNote":"plan checklist now ticks itself on commit","sessionsAfter":3,"recurrenceAfter":0"# : ""
             let dis = st == "dismissed" ? #","dismissReason":"flaky network in this sandbox, not a behaviour""# : ""
-            findings.append(#"{"id":"\#(k)","kind":"\#(k)","polarity":"failure","state":"\#(st)","firstSeen":"\#(ago(600))","lastSeen":"\#(ago(Double(3 + i * 2)))","sessions":{"s-\#(i)":{"count":2,"cost":2,"lastAt":"\#(ago(Double(3 + i * 2)))","detail":"\#(details[i % details.count])"}},"distinctSessions":\#(3 + i % 6),"costTotal":\#(7 + i * 3),"rate":0.\#(10 + i),"value":\#(String(format: "%.2f", value)),"unit":"commits","template":\#(i % 7 != 0)\#(rule)\#(fix)\#(dis)}"#)
+            let more = k == "cache.recreated"
+                ? #","aboutMarvin":true,"places":[],"advice":"A long break in a long session causes this. Start a new tab for a new task.""#
+                : #","places":["prompt","nudge","deny","file"],"recommended":"\#(["deny", "nudge", "prompt"][i % 3])""#
+            let told = practiceUntold ? "" : #","ruleText":"\#(texts[i % texts.count])","tier":"\#(["deny", "nudge", "prompt"][i % 3])""#
+            findings.append(#"{"id":"\#(k)"\#(told),"kind":"\#(k)","polarity":"failure","state":"\#(st)","firstSeen":"\#(ago(600))","lastSeen":"\#(ago(Double(3 + i * 2)))","sessions":{"s-\#(i)":{"count":2,"cost":2,"lastAt":"\#(ago(Double(3 + i * 2)))","detail":"\#(details[i % details.count])"}},"distinctSessions":\#(3 + i % 6),"costTotal":\#(7 + i * 3),"rate":0.\#(10 + i),"value":\#(String(format: "%.2f", value)),"unit":"commits","template":\#(k != "cache.recreated")\#(rule)\#(fix)\#(dis)\#(words(k))\#(more)}"#)
         }
         for (i, k) in ["ship.reviewed", "graph.first.followed", "scope.met.present", "tests.first", "plan.ticked"].enumerated() {
-            findings.append(#"{"id":"\#(k)","kind":"\#(k)","polarity":"success","state":"practice","firstSeen":"\#(ago(1400))","lastSeen":"\#(ago(Double(2 + i * 5)))","sessions":{"s-a\#(i)":{"count":3,"cost":3,"lastAt":"\#(ago(Double(2 + i * 5)))","detail":"done right"}},"distinctSessions":\#(19 + i * 4),"costTotal":27,"value":0.88,"unit":"commits","template":false}"#)
+            findings.append(#"{"id":"\#(k)","kind":"\#(k)","polarity":"success","state":"practice","firstSeen":"\#(ago(1400))","lastSeen":"\#(ago(Double(2 + i * 5)))","sessions":{"s-a\#(i)":{"count":3,"cost":3,"lastAt":"\#(ago(Double(2 + i * 5)))","detail":"done right"}},"distinctSessions":\#(19 + i * 4),"costTotal":27,"value":0.88,"unit":"commits","template":false\#(words(k))}"#)
         }
         // One rule for each of the first five findings, in their order.
         let mine = [
@@ -198,9 +235,15 @@ enum PaneKitFixtures {
             ("Keep the plan checklist current", "Tick each plan step as it lands, before the next commit."),
             ("Change something before a retry", "Do not re-run a failing command unchanged; read the error first."),
         ]
+        let own = [
+            #","brake":"twice","whenText":"When a commit is made and review has not run in this session.""#,
+            #","whenText":"In every turn.""#,
+            #","brake":"always","whenText":"When a commit takes a file matching deploy/** and review has not run in this session.""#,
+            #","inFile":"AGENTS.md","whenText":"In every turn.""#, "",
+        ]
         var rules: [String] = []
         for (i, rule) in mine.enumerated() {
-            rules.append(#"{"id":"rule-\#(i)","builtin":false,"fingerprint":"\#(kinds[i])","title":"\#(rule.0)","tier":"\#(["nudge", "prompt", "deny"][i % 3])","message":"\#(rule.1)","status":"\#(i == 4 ? "retired" : "active")","scope":{"projectId":\#(i == 2 ? "null" : #""tmp-demo-atlas""#)},"metrics":{"fired":\#(3 + i * 5),"bypasses":\#(i % 2)},"acceptedAt":"\#(ago(150))","updatedAt":"\#(ago(20))"\#(i == 1 ? #","suggestGlobal":true,"confirmedIn":3"# : "")}"#)
+            rules.append(#"{"id":"rule-\#(i)","builtin":false,"fingerprint":"\#(kinds[i])","title":"\#(rule.0)","tier":"\#(["deny", "prompt", "deny", "file", "nudge"][i])","message":"\#(rule.1)"\#(own[i]),"status":"\#(i == 4 ? "retired" : "active")","scope":{"projectId":\#(i == 2 ? "null" : #""tmp-demo-atlas""#)},"metrics":{"fired":\#(3 + i * 5),"bypasses":\#(i % 2)},"acceptedAt":"\#(ago(150))","updatedAt":"\#(ago(20))"\#(i == 1 ? #","suggestGlobal":true,"confirmedIn":3"# : "")}"#)
         }
         let gates = [
             ("Graph before the first structural read", "The first file search of a turn waits until the graph has been asked."),
@@ -221,10 +264,55 @@ enum PaneKitFixtures {
         {"projectId":"tmp-demo-atlas","config":{"enabled":true,"hour":3,"thresholds":{"minSessions":3,"minValue":0.6},"verifyWindow":5,"windowDays":45,
           "fit":{"at":"\#(SurfaceRoutesMore.iso(2880))","samples":14,"labelled":9,"method":"rank-correlation","rho":0.62}},
          "sessionsSeen":38,
+         "choice":{"set":"\#(practiceSet)","from":"template","chosen":true},"ask":false,"working":[\#(working().joined(separator: ","))],"offFindings":2,
+         "setsDamaged":\#(practiceDamaged),"rulesUnreadable":\#(practiceDamaged ? "\"Permission denied (os error 13)\"" : "null"),
          "starters":[{"ruleId":"rule-thin-slice","fingerprint":"plan.horizontal","title":"Thin slice before widening the plan","tier":"nudge","message":"Re-present the plan with milestone 1 as a thin slice.","confirmedIn":["alpha-service","beta-web"]}],
          "findings":[\#(findings.joined(separator: ","))],"rules":[\#(rules.joined(separator: ","))],"runs":[\#(runs.joined(separator: ","))],
          "lastRun":\#(runs[0])}
         """#
+    }
+
+    /// MARVIN's rules as the engine lists them: id, sentence, tier, and when it
+    /// gives way ("+": it can also always stop).
+    private static func working() -> [String] {
+        let all = [
+            ("graphify-first", "The assistant asks the code graph before it reads files.", "deny", "twice+"),
+            ("graph-drift-deny", "After many new files it has to ask the code graph again.", "deny", "once+"),
+            ("graph-pointer", "Once the code graph has named places, it reads those places and not whole files.", "nudge", ""),
+            ("ship-impact", "Before a commit that needs a review, it asks what else the change reaches.", "deny", "twice+"),
+            ("ship-review", "Large changes, and changes to sensitive files, are reviewed before a commit.", "deny", "twice+"),
+            ("advisor-on-adr", "It asks a second model before it edits sensitive files.", "deny", "twice+"),
+            ("advisor-verdict", "The second model is asked once, and its “no” is answered before the work goes on.", "deny", "once"),
+            ("plan-spine", "The plan's checklist is brought up to date before the next commit.", "deny", "twice+"),
+            ("plan-upkeep", "The checklist of a plan is kept true, and approved steps are worked off without a stop.", "deny", "once"),
+            ("scope-met", "Work that changed files ends with a line that says what is finished.", "deny", "once"),
+            ("skills-named", "Work is not closed before the skills you named have run.", "deny", "session+"),
+            ("skills-first", "Skills you marked as first run before the first change.", "deny", "session+"),
+            ("backlog-care", "Work it finds on the way is parked, and items it claims to have done are checked.", "deny", "twice"),
+            ("go-ahead", "When your message already holds the plan, it starts without asking.", "nudge", ""),
+            ("prose-question", "A closing question comes as a card, so that you do not miss it.", "nudge", ""),
+            ("command-retry", "A command that failed is not run again without a change.", "nudge", ""),
+            ("plan-first", "Larger work starts with a plan and a definition of done, and is checked against it.", "prompt", ""),
+            ("decisions", "Decisions that are hard to undo are written down as decision records.", "prompt", ""),
+            ("skill-moments", "It uses its skills at fixed moments, such as a failing test or a new feature.", "prompt", ""),
+            ("simple-code", "It writes the smallest change that does the job and leaves other code alone.", "prompt", ""),
+            ("wording", "It answers briefly and starts with the result.", "prompt", ""),
+            ("project-upkeep", "It points out what a project still lacks, such as decision records or a skill check.", "prompt", ""),
+        ]
+        return all.enumerated().map { i, w in
+            let always = w.3.hasSuffix("+")
+            let on = practiceSet != "blank" && !(practiceSet == "own" && (i == 5 || i == 20))
+            let brake = w.2 == "deny" ? (always && i != 3 ? #""always""# : #""twice""#) : "null"
+            return #"{"id":"builtin:\#(w.0)","say":"\#(w.1)","on":\#(on),"tier":"\#(w.2)","builtTier":"\#(w.2)","passes":"\#(w.3.replacingOccurrences(of: "+", with: ""))","canAlways":\#(always),"brake":\#(brake),"message":null,"fired":\#(w.2 == "prompt" ? 0 : i * 7 % 40),"bypasses":\#(i % 5 == 3 ? 2 : 0)}"#
+        }
+    }
+
+    private static func practiceSwitch() -> String {
+        let off = (0..<(practiceEndsReview ? 22 : 0)).map { #""builtin:r\#($0)""# }.joined(separator: ",")
+        let warning = practiceEndsReview
+            ? #","warning":"Without this rule nothing reviews a commit that changes sign-in, credentials, CI or migrations. MARVIN's own protection stays on: it still asks before it pushes or merges, and it still guards your secrets.""#
+            : ""
+        return #"{"ok":true,"preview":{"on":\#(practiceEndsReview ? "[]" : #"["builtin:advisor-on-adr","builtin:wording"]"#),"off":[\#(off)],"changed":\#(practiceEndsReview ? "[]" : #"["builtin:ship-impact"]"#),"ownRules":false,"endsReview":\#(practiceEndsReview)\#(warning)}}"#
     }
 
     // MARK: Surfaces
@@ -244,6 +332,7 @@ enum PaneKitFixtures {
 
     @MainActor private static func clear(_ pane: String) {
         UserDefaults.standard.removeObject(forKey: PaneCollapseState.defaultsKey(pane: pane))
+        practiceUntold = false
     }
 
     /// Type into the first editable field, the way a person would.
@@ -286,7 +375,7 @@ enum PaneKitFixtures {
                      checked: Bool = true, waiting: Bool = true, failures: Bool = false,
                      interact: (@MainActor (NSView) -> Void)? = nil) -> SurfaceSnapshot.Surface {
             let isSkills = id.hasPrefix("panekit-skills")
-            let updates = checked && waiting ? seededUpdates(skills: isSkills, failures: failures) : [:]
+            let known = seededState(skills: isSkills, checked: checked, waiting: waiting, silent: failures)
             return SurfaceSnapshot.Surface(
                 id, title, .populated, widths: wideWidths, height: height, settleMs: 1800, prepareEachAppearance: true,
                 prepare: {
@@ -294,10 +383,10 @@ enum PaneKitFixtures {
                     clear(isSkills ? "skills" : "plugins")
                 },
                 interact: interact) {
-                    let at = checked ? checkTime : nil
+                    let library = LibraryUpdatesModel(seed: known, project: nil)
                     return isSkills
-                        ? AnyView(SkillsPane(seedUpdates: updates, seedCheckedAt: at, seedPlace: place))
-                        : AnyView(PluginsPane(seedUpdates: updates, seedCheckedAt: at, seedPlace: place))
+                        ? AnyView(SkillsPane(library: library, seedPlace: place))
+                        : AnyView(PluginsPane(library: library, seedPlace: place))
                 }
         }
         return [
@@ -307,18 +396,26 @@ enum PaneKitFixtures {
                     LibraryPlace(selection: skillPath("api-design-review"), detailOpen: true)),
             library("panekit-skills-problem", "Skills — a skill the loader skips, its detail open", .dozens,
                     LibraryPlace(selection: "/tmp/demo/Atlas/.marvin/skills/migration-checklist/SKILL.md", detailOpen: true)),
-            library("panekit-skills-failed", "Skills — an update that failed, its detail open", .dozens,
+            library("panekit-skills-own-problem", "Skills — the user's own skill that is hard to choose, its detail open", .dozens,
+                    LibraryPlace(selection: skillPath("csv-cleaner"), detailOpen: true)),
+            library("panekit-skills-failed", "Skills — a source that is gone, its detail open", .dozens,
                     LibraryPlace(selection: skillPath("docker-compose-help"), detailOpen: true), failures: true),
-            library("panekit-skills-updates", "Skills — Updates, eight waiting", .dozens, LibraryPlace(tab: .updates)),
-            library("panekit-skills-updates-failed", "Skills — Updates after some failed and one worked", .dozens, LibraryPlace(tab: .updates), failures: true),
+            library("panekit-skills-updates", "Skills — Updates, seven waiting", .dozens, LibraryPlace(tab: .updates)),
+            library("panekit-skills-updates-failed", "Skills — Updates with a source that is gone", .dozens, LibraryPlace(tab: .updates), failures: true),
             library("panekit-skills-updates-idle", "Skills — Updates, not checked yet", .dozens, LibraryPlace(tab: .updates), checked: false),
+            SurfaceSnapshot.Surface("library-whats-new", "What's New — a skill's update with things to look at", .populated, widths: [760], height: 620) {
+                guard let shown = previewFixture() else { return nil }
+                let row = LibraryRow(id: shown.id, name: shown.name, state: .update, source: .init(label: shown.source), from: shown.from, to: shown.to)
+                let desk = LibraryUpdateDesk(one: "skill", model: LibraryUpdatesModel(seed: LibraryState(items: [row]), project: nil))
+                return AnyView(LibraryWhatsNewSheet(row: row, project: nil, desk: desk, refresh: {}, seed: shown))
+            },
             library("panekit-skills-suggested", "Skills — Suggested", .dozens, LibraryPlace(tab: .browse)),
             library("panekit-skills-suggested-selected", "Skills — a proposed skill, its detail open", .dozens,
                     LibraryPlace(tab: .browse, selection: "discovered:route-handler-scaffold", detailOpen: true)),
             SurfaceSnapshot.Surface("panekit-skills-back", "Skills — Esc in an opened detail: the list, at the same row", .populated,
                                     widths: [260, 420], height: height, settleMs: 1800, prepareEachAppearance: true,
                                     prepare: { skills = .dozens; clear("skills") }, interact: pressEscape) {
-                AnyView(SkillsPane(seedUpdates: seededUpdates(skills: true, failures: false), seedCheckedAt: checkTime,
+                AnyView(SkillsPane(library: LibraryUpdatesModel(seed: seededState(skills: true, checked: true, waiting: true, silent: false), project: nil),
                                    seedPlace: LibraryPlace(selection: skillPath("web-vitals-check"), detailOpen: true)))
             },
             library("panekit-skills-filtered", "Skills — filter “git”", .dozens, interact: typeFilter("git")),
@@ -338,6 +435,10 @@ enum PaneKitFixtures {
                     LibraryPlace(selection: "review-suite@example-marketplace", detailOpen: true)),
             library("panekit-plugins-hooks", "Plugins — a plugin with MCP servers and hooks, its detail open", .dozens,
                     LibraryPlace(selection: "release-helper@example-marketplace", detailOpen: true)),
+            library("panekit-plugins-left-out", "Plugins — parts that MARVIN does not load, its detail open", .dozens,
+                    LibraryPlace(selection: "\(pluginNames[2])@example-marketplace", detailOpen: true)),
+            library("panekit-plugins-refused", "Plugins — one that MARVIN does not load at all, marked in the list, its detail open", .dozens,
+                    LibraryPlace(selection: "\(pluginNames[3])@example-marketplace", detailOpen: true)),
             library("panekit-plugins-updates", "Plugins — Updates, two waiting", .dozens, LibraryPlace(tab: .updates)),
             library("panekit-plugins-updates-idle", "Plugins — Updates, everything up to date", .dozens, LibraryPlace(tab: .updates), waiting: false),
             library("panekit-plugins-browse", "Plugins — Browse, 58 offered", .dozens, LibraryPlace(tab: .browse)),
@@ -350,16 +451,37 @@ enum PaneKitFixtures {
             library("panekit-plugins-error", "Plugins — the sidecar answered with an error", .error),
 
             surface("panekit-practice", "Practice — Findings, 18 failures", scenario: {
-                practice = .dozens; expandAll("practice", ["findings.below", "findings.done"])
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; expandAll("practice", ["findings.below", "findings.done", "findings.marvin"])
             }) { AnyView(PracticePane()) },
             surface("panekit-practice-default", "Practice — Findings, default disclosure", tall: 1200, scenario: {
-                practice = .dozens; clear("practice")
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice")
             }) { AnyView(PracticePane()) },
             surface("panekit-practice-selected", "Practice — a finding selected, its detail open", scenario: {
-                practice = .dozens; clear("practice")
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice")
             }) { AnyView(PracticePane(seedSelection: "ship.unreviewed")) },
-            surface("panekit-practice-rules", "Practice — Rules", scenario: {
-                practice = .dozens; expandAll("practice", ["rules.builtin"])
+            surface("panekit-practice-untold", "Practice — a finding whose rule text was not sent: it cannot be accepted", scenario: {
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice"); practiceUntold = true
+            }) { AnyView(PracticePane(seedSelection: "ship.unreviewed")) },
+            surface("panekit-practice-firmer", "Practice — a rule that does not hold: its text, and the button that makes it firmer", scenario: {
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice")
+            }) { AnyView(PracticePane(seedSelection: "command.retried")) },
+            surface("panekit-practice-rules", "Practice — Rules, the user's own list", tall: 1900, scenario: {
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice")
+            }, interact: segment(2)) { AnyView(PracticePane()) },
+            surface("panekit-practice-rules-selected", "Practice — one of MARVIN's rules, its detail open", tall: 1900, scenario: {
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice")
+            }, interact: segment(2)) { AnyView(PracticePane(seedSelection: "builtin:ship-review")) },
+            surface("panekit-practice-rules-mine", "Practice — a rule of the user's, its detail open", scenario: {
+                practice = .dozens; practiceSet = "own"; practiceDamaged = false; clear("practice")
+            }, interact: segment(2)) { AnyView(PracticePane(seedSelection: "rule-0")) },
+            surface("panekit-practice-rules-template", "Practice — Rules, MARVIN's rules as they are built", scenario: {
+                practice = .dozens; practiceSet = "template"; practiceDamaged = false; clear("practice")
+            }, interact: segment(2)) { AnyView(PracticePane(seedSelection: "rules.set")) },
+            surface("panekit-practice-rules-blank", "Practice — Rules, a project without rules", scenario: {
+                practice = .dozens; practiceSet = "blank"; practiceDamaged = false; clear("practice")
+            }, interact: segment(2)) { AnyView(PracticePane()) },
+            surface("panekit-practice-damaged", "Practice — the rules files cannot be read", scenario: {
+                practice = .dozens; practiceSet = "own"; practiceDamaged = true; clear("practice")
             }, interact: segment(2)) { AnyView(PracticePane()) },
             surface("panekit-practice-runs", "Practice — Runs", scenario: { practice = .dozens; clear("practice") },
                     interact: segment(3)) { AnyView(PracticePane()) },
@@ -398,21 +520,43 @@ enum PaneKitFixtures {
         return AnyView(PaneLibrary(words: words, model: model, place: .constant(LibraryPlace()), groups: PaneCollapseStore(pane: "skills")))
     }
 
-    /// A check has run: some skills and plugins have a newer version upstream.
-    @MainActor private static func seededUpdates(skills isSkills: Bool, failures: Bool) -> [String: LibraryUpdate] {
-        var out: [String: LibraryUpdate] = [:]
-        if isSkills {
-            for (i, n) in skillNames.enumerated() where i % 3 != 0 && i % 4 == 1 { out["user-global:\(n)"] = .waiting(from: nil, to: nil) }
-            if failures {
-                out["user-global:docker-compose-help"] = .failed("'docker-compose-help' is no longer in that repository (found: compose-help, container-help).")
-                out["user-global:log-triage"] = .done
+    /// What the engine knows: most have a source, some have a newer version, one
+    /// has a source to confirm.
+    @MainActor private static func seededState(skills isSkills: Bool, checked: Bool, waiting: Bool, silent: Bool) -> LibraryState {
+        let url = "https://github.com/example-org/example-skills"
+        let rows = (isSkills ? skillNames : pluginNames).enumerated().map { i, n -> LibraryRow in
+            let id = isSkills ? LibraryRow.skillID(folder: n, inProject: false) : LibraryRow.pluginID(key: "\(n)@example-marketplace")
+            let kind = isSkills ? "skill" : "plugin"
+            if i % 3 == 2 {
+                return LibraryRow(id: id, kind: kind, name: n, state: .yours,
+                                  proposal: checked && i % 9 == 2 ? .init(from: "lock-file", label: url, same: true) : nil, local: .unknown)
             }
-        } else {
-            for (i, n) in pluginNames.enumerated() where i % 3 != 2 && i % 4 == 0 {
-                out["\(n)@example-marketplace"] = .waiting(from: "1.\(i).0", to: "1.\(i + 1).0")
+            let from = LibraryVersion(version: "1.\(i).0", commit: "3f2a91c0", date: "2026-10-05T09:12:41Z")
+            if silent, n == "docker-compose-help" {
+                return LibraryRow(id: id, kind: kind, name: n, state: .gone, reason: "It is no longer in that repository.",
+                                  source: .init(label: url, url: url), from: from)
             }
+            let hasNew = checked && waiting && i % 4 == (isSkills ? 1 : 0)
+            return LibraryRow(
+                id: id, kind: kind, name: n, state: !checked ? .unchecked : hasNew ? .update : .current, source: .init(label: url, url: url), from: from,
+                to: hasNew ? LibraryVersion(version: "1.\(i + 1).0", commit: "9b8d7c6e", date: "2026-11-20T08:00:00Z") : nil,
+                tree: hasNew ? "tree:\(i)" : nil, attention: hasNew && i % 8 == 1 ? ["script", "address"] : [],
+                kept: i == 0 ? [.init(id: "k1", at: "2026-11-02T08:00:00Z", version: LibraryVersion(version: "0.9.0"))] : [])
         }
-        return out
+        return LibraryState(look: true, checkedAt: checked ? checkTime.map { ISO8601DateFormatter().string(from: $0) } : nil, items: rows)
+    }
+
+    private static func previewFixture() -> LibraryPreview? {
+        let json = #"""
+        {"id":"skill:api-design-review","name":"api-design-review","source":"https://github.com/example-org/example-skills",
+         "from":{"version":"1.4.0","commit":"3f2a91c0","date":"2026-10-05T09:12:41Z"},"to":{"version":"1.5.0","commit":"9b8d7c6e","date":"2026-11-20T08:00:00Z"},
+         "tree":"tree:2","base":"tree:1","local":"changed",
+         "files":[{"path":"SKILL.md","change":"changed"},{"path":"scripts/lint.sh","change":"added"}],
+         "texts":[{"path":"SKILL.md","text":"@@ -1,4 +1,5 @@\n # Review an API\n \n-Read the routes.\n+Read the routes and the errors.\n+See https://example.com/style for the rules.\n Then report.","added":2,"removed":1,"cut":false},
+                  {"path":"scripts/lint.sh","text":"@@ -0,0 +1,2 @@\n+#!/bin/sh\n+echo checked","added":2,"removed":0,"cut":false}],
+         "attention":[{"kind":"script","path":"scripts/lint.sh","detail":"added"},{"kind":"address","path":"SKILL.md","detail":"example.com/style"}]}
+        """#
+        return try? JSONDecoder().decode(LibraryPreview.self, from: Data(json.utf8))
     }
 }
 

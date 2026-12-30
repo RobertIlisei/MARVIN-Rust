@@ -1,128 +1,60 @@
 # ADR-0144 — Rewind to a message
 
-Date: 2026-12-27. Status: accepted, shipped in 1.4.0.
+**Status:** Accepted · **Date:** 2026-12-27
 
 ## Context
 
-MARVIN could only accept or reject a session's file changes (ADR-0034). A turn
-that went wrong left the user with a conversation the model kept reasoning from
-and files to sort out by hand.
+A turn goes wrong and leaves two problems: files that were changed, and a conversation from which the model keeps drawing conclusions. Undoing single files ([ADR-0034](./0034-agent-change-review-checkpoints.md)) solves the first one in part. The user wants to go back to a message and continue from there.
+
+Files are the dangerous half. Someone else may have changed them in the meantime, and a tool that puts back "everything" destroys that work.
 
 ## Decision
 
-From any earlier message of the user's: **conversation and files**,
-**conversation only**, or **files only**, with one undo.
+1. **From one of their earlier messages the user can rewind** the conversation and the files, only the conversation, or only the files. A preview shows each file first, and one undo follows.
+2. **Only the user can.** The route is `POST /api/sessions/rewind` with `preview`, `apply`, `undo` and `drop`. No tool, skill or supervisor verb reaches it. A request needs the secret token that the engine makes at each start and the app sends; without it the answer is 403.
 
-### Files: hidden git snapshots, not SDK file checkpointing
+### Files
 
-| | SDK `enableFileCheckpointing` + `rewindFiles` | Hidden git trees per turn |
-|---|---|---|
-| Edits by Bash, formatters, code generators | not tracked | captured |
-| When it can run | needs a live query of that session | any time |
-| Someone else's later edit to the same file | not detected | detected between turns, left alone |
-| Undo | none | a snapshot taken before restoring |
-| Cost | in the SDK | two snapshots per turn; needs git |
+3. **Each turn has a snapshot before and after it,** as a git tree under `refs/marvin/rewind/<session>/`. It is made with an index of its own and without hooks. HEAD, branches and the user's index are not touched, and an ordinary push does not send it.
+4. **Never in a snapshot:** ignored files; files with secrets by their name (`.env*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`, `*.tfvars`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.npmrc`, `.pypirc`, `*credentials*.json`, `secret(s).json`, `.yaml`, `.yml` or `.toml`, `service-account*.json`); files over 5 MB; nested repositories; files under a filter that only the repository's own configuration names, since a snapshot runs no such program ([ADR-0012](./0012-source-control-mutation-channel.md)); `.marvin/` and `graphify-out/`. They are left as they are, and up to 30 of them are named.
+5. **Limits:** 15 seconds, 5,000 changed files, 100 MB for one snapshot; the last 50 turns of a tab. Closing the tab deletes them.
+6. **A turn does not wait to start.** The first snapshot is taken beside it, and only the calls that can change the checkout wait for it. An implementer, which works in its own tree, does not wait, and neither does `worktree_create`. When the user has hooks in their Claude settings, the turn waits up to 3 seconds at the start, because a hook can write without asking. A snapshot that did not finish in time is not recorded, and the message says why its files cannot be rewound.
+7. **A file goes back only when every change to it since the message was made in this tab's own turns.** Left alone and listed are:
+   - a file changed between two turns;
+   - a file the user saved in MARVIN's editor while a turn ran;
+   - everything from a turn during which another session or a background job worked in the same checkout;
+   - a file that differs from the snapshot just taken, a submodule, and a path whose folder became a link or a file.
+8. **When it is refused:** `turn-live`, `job-running`, `shared-busy` (another session works in the shared checkout), `head-moved` (a commit, checkout or reset since the message: only the conversation can go back), `no-checkout`, `not-git`, `no-checkpoint`, `capture-failed`, `no-message`, `supervisor-session`, `fork-failed`, and `changed-since-preview` when the list of files is not the one the user saw.
 
-The SDK's way would restore an incomplete set without saying so, and write over
-later edits. Both are unsafe for "put my files back".
+### Conversation
 
-`rewind-git.ts` writes each checkout state as a **tree object** through a
-private copy of the index, pinned under `refs/marvin/rewind/<session>/`. A ref
-to a tree is in no log and no branch listing, is not pushed by a normal push,
-and leaves HEAD, branches and the user's index alone. Git hooks are disabled
-for these calls. Never captured: ignored files, secret-named files (`.env*`,
-keys, credential files), files over 5 MB, nested repositories, `.marvin/`,
-`graphify-out/`. A capture stops at 15 s, 5,000 changed files or 100 MB. The
-last 50 turns of a session are kept; closing the tab deletes them.
+9. **The conversation is forked, not cut.** The next turn continues from a copy of the Claude session that ends before the message; from the first message a new session starts. The transcript keeps every line and gets a `turn.rewound` record; the chat hides the lines that were rewound.
+10. **What is forgotten with it:** the scope-met and attention marks, the record of skills that ran after the message, and wakeups armed after it, except those of the supervisor. The model is told once what was rewound and which files stay changed.
+11. **What stays:** the plan, memory, the backlog, costs, finished jobs, and everything outside the checkout, such as databases, containers and pushed commits.
 
-**How long a turn waits** (amended 2026-12-27: with 3 s awaited before the SDK
-query, about one turn in five on a busy Mac had no file rewind). The turn starts
-at once and the first snapshot is taken beside it, with 15 s. Only a call that
-can change the checkout waits for it, after the gate allowed it: what the
-read-only rule would refuse, except an implementer and the creation of its tree.
-Every such call waits on the same snapshot. Past the limit it goes ahead and the
-snapshot is never recorded; a stopped turn ends the wait. The user's own hooks
-can write without any call the gate holds, so with one configured the turn waits
-at start, 3 s at most. The closing snapshot is not awaited by the turn's
-end: the next turn's first snapshot waits for it (or gives it up), and a rewind
-waits for it. A message with no snapshot says why.
+### Undo
 
-A checkout whose index stat data is stale made every snapshot re-read those
-files, because the private index was thrown away. The refreshed copy is now
-kept in the checkout's git dir (`marvin-rewind-index.<identity of the real
-index>`), used only while the real index is that same file. It holds the real
-index's entries (a refresh changes stat data only); the user's index is never
-written. On a synthetic repository (30,000 text files, 900 MB of binaries,
-all touched): 2.9 to 3.8 s once, then 0.2 to 0.3 s. A capture that runs out of
-time refreshes the kept index in the background.
+12. **One undo,** until the next message is sent. It brings back the files and the conversation. It is refused with `nothing-to-undo`, `head-moved` or `undo-failed`. Wakeups that were cancelled are not armed again.
 
-**Attribution.** A file is restored only if every change to it since the
-message happened inside this session's own turns (or an earlier rewind of its
-own). Anything that moved between turns, a file saved in MARVIN's editor while
-a turn ran, and everything from a turn that overlapped another session's turn
-or background job in the same checkout is listed as left alone. A file is also
-left alone when the disk no longer matches the snapshot just taken, or when a
-folder above it has become a link.
+## Consequences
 
-**Refused** while the tab has a turn or a background job; when HEAD moved since
-the message (restoring would half-undo commits); in a shared checkout while
-another session there is working; and when the file list changed after it was
-shown.
+- **A change made with another program while a turn runs looks like the turn's own** and is put back with it. Only MARVIN's own editor tells MARVIN about a save.
+- A message that was sent into a running turn cannot be rewound to.
+- The conversation cannot be rewound when Claude Code's saved session is gone from the disk.
+- `git push --mirror` sends the snapshot refs too.
+- In a very large or slow checkout the snapshot does not finish, and only the conversation can go back.
+- Whatever reads the raw transcript still sees the rewound turns: summaries, the practice loop, the session auditor and the supervisor.
 
-### Conversation: fork, never cut
+## Where it is enforced
 
-The SDK session is forked (`forkSession`, `upToMessageId`) at the last entry
-before the message and the next turn resumes the fork; the first message gets a
-fresh session. The original SDK session and the JSONL transcript keep every
-line. A `turn.rewound` record names the session to resume (so it survives a
-restart) and `applyRewinds` hides the rewound lines from
-`GET /api/sessions/[sessionId]`; the chat shows "Rewound here".
+- `rust/trees/src/rewind.rs`: preview, apply, undo and the refusals; `rust/trees/src/rewind_git.rs`: `Limits`, `is_secret_path`, `is_marvin_state_path`; tests in `rust/trees/tests/rewind.rs`.
+- `rust/trees/src/routes.rs`: the route.
+- `rust/runner/src/gate.rs`: the wait before a call that changes files.
+- `rust/app/src/turn/trees.rs`: `fork_session`; `rust/turns/src/orch.rs`: the snapshots of a turn.
+- `macos/MARVIN/RewindSheet.swift`, `macos/MARVINLogic/RewindPlan.swift`.
 
-Checked live on SDK 0.3.354 (2026-12-27, Haiku, scratch directory): a stream
-entry's `uuid` is in `getSessionMessages`; forking at the first reply left the
-original with 4 messages and the fork with 2; the resumed fork knew only the
-first turn.
+## Alternatives not taken
 
-### What follows the conversation, and what stays
-
-- Forgotten: scope-met and attention marks, skills recorded as run after the
-  message, the person's or a tab's wakeups armed after it. Said once to the
-  model on its next turn: what was rewound and which files stay changed.
-- Files restored: `lastEditAt` moves, so reviews must run again.
-- Stays: the plan spine, project memory, backlog, costs, background work
-  already finished, and anything outside the checkout (databases, containers,
-  pushed commits).
-
-### Only the user
-
-`POST /api/sessions/rewind` needs the client header and the per-boot capability
-token (ADR-0127), and `/api/sessions` is a path the gate refuses every tab. No
-tool, skill or supervisor verb reaches it.
-
-## Limits
-
-- An edit made outside MARVIN's editor (another editor, a terminal, MARVIN's
-  own file tree operations) **while a turn is running** looks like the turn's
-  own. The file list is shown before anything is changed, and undo restores it.
-- A message steered into a running turn opens no turn and cannot be rewound to.
-- `git push --mirror` would push the hidden refs.
-- A checkout too large to snapshot in 15 s holds the first change of every turn
-  that long and has no file rewind.
-- Change detection is git's own: a file rewritten at the same size with its old
-  modification time, within the same second, looks unchanged, as to `git status`.
-- Forking at a message from before an SDK compaction is untested.
-- Session summaries, the practice loop, the auditor and the supervisor read the
-  raw transcript and still see rewound turns.
-- Undo ends at the next message. It does not re-arm cancelled wakeups.
-
-## Scope of Done
-
-- [ ] A user message offers "Rewind to here" on hover and in its context menu,
-      and a sheet lists the exact files before anything changes.
-- [ ] Each of the three choices does what it says; shell-made changes are
-      restored; outside changes are listed and left.
-- [ ] HEAD, branches and the index are unchanged; the refs show in no log or
-      branch listing and are deleted on close.
-- [ ] After a reload and a restart the chat and the model agree, with a marker.
-- [ ] One undo brings both back.
-- [ ] A tab cannot call the route.
+- The file checkpoints of Claude Code: they miss what shell commands change, and they write over later edits.
+- `git stash` or a commit for each turn: it touches the user's index and history.
+- Cut the transcript: what was cut could not come back.

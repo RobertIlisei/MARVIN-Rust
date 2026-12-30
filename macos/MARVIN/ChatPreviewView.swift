@@ -61,7 +61,10 @@ final class ChatPreviewModel {
     /// 2f will lift this when it adds proper stop / retry).
     var isSending: Bool = false {
         // A history page asked for during the turn waited for it (below).
-        didSet { if oldValue && !isSending { runDeferredHistoryLoad() } }
+        didSet {
+            if !isSending { isCompacting = false }
+            if oldValue && !isSending { runDeferredHistoryLoad() }
+        }
     }
 
     /// The full message list rendered by the native chat view.
@@ -72,7 +75,14 @@ final class ChatPreviewModel {
 
     /// Last terminal failure for the most-recent turn, surfaced as
     /// a banner in the view. Cleared on next submit.
-    var lastError: String? = nil
+    var lastError: String? = nil { didSet { lastFailure = nil } }
+    /// The turn behind `lastError`, when a turn it was.
+    private(set) var lastFailure: TurnFailure?
+
+    func show(_ failure: TurnFailure?) {
+        lastError = failure?.error
+        lastFailure = failure
+    }
 
     /// Human-readable label for whatever MARVIN is doing right now.
     /// Driven from cli.event peeks: "Thinking…" while we wait for the
@@ -82,6 +92,9 @@ final class ChatPreviewModel {
     /// user can see whether the agent is making progress instead of
     /// staring at an opaque spinner. Nil when idle.
     var currentActivity: String? = nil
+
+    /// The program summarises the conversation: nothing else happens until it is done.
+    var isCompacting = false
 
     /// Messages the user typed while a turn was already in flight.
     /// Dispatched in order on `turn.completed` so the user can keep
@@ -915,7 +928,7 @@ final class ChatPreviewModel {
     /// can resubmit on stream errors without the user retyping.
     /// Cleared on successful completion (turn.completed) and on
     /// reset.
-    private(set) var lastSentMessage: String? = nil
+    var lastSentMessage: String? = nil
 
     /// The active stream's task, retained so we can cancel on
     /// teardown / second submit. Phase 2f wires the explicit
@@ -988,13 +1001,19 @@ final class ChatPreviewModel {
             // Echo now; the sidecar persists it and tells us whether the
             // live turn took it (`injected`) or had to queue it behind
             // (`queued`) — both are server-owned, so nothing stays here.
-            // Only a transport failure falls back to the local queue.
+            // One the engine did not take falls back to the local queue
+            // while a turn runs, and to the input field when none does.
             let echo = ChatMessage.userText(composed)
             messages.append(echo)
             let request = injectRequest(message: composed, cwd: cwd)
+            let session = loadedSessionId
             Task { @MainActor in
                 do {
-                    _ = try await ChatService.shared.injectMessage(request: request)
+                    let answer = try await ChatService.shared.injectMessage(request: request)
+                    // A turn of its own: no stream of ours carries it.
+                    if answer == .started, loadedSessionId == session, let id = marvinSessionId {
+                        attachLive(marvinSessionId: id)
+                    }
                     onOutcome?(true)
                 } catch {
                     if let onOutcome {
@@ -1002,8 +1021,20 @@ final class ChatPreviewModel {
                         lastError = "Not sent. \(ErrorText.plain(error))"
                         onOutcome(false)
                     } else {
-                        NSLog("[ChatPreview] inject failed, queuing locally: \(error)")
-                        queuedMessages.append(QueuedMessage(text: composed, cwd: cwd))
+                        let turnRuns = isSending && loadedSessionId == session
+                        var status: Int?
+                        if case ChatServiceError.httpStatus(let code, _) = error { status = code }
+                        switch SteeredMessage.place(composed, draft: draft, turnRuns: turnRuns, status: status) {
+                        case .queue:
+                            NSLog("[ChatPreview] inject failed, queuing locally: \(error)")
+                            queuedMessages.append(QueuedMessage(text: composed, cwd: cwd))
+                        case .composer(let text):
+                            messages.removeAll { $0.id == echo.id }
+                            // Retry would send the message before this one.
+                            lastSentMessage = nil
+                            draft = text
+                            lastError = "Not sent. \(ErrorText.plain(error))"
+                        }
                     }
                 }
             }
@@ -1034,20 +1065,21 @@ final class ChatPreviewModel {
         // ADR-0108 — the posture of THIS tab, not the app-wide defaults.
         let posture = NativePrefs.shared.posture(for: sessionPostureKey)
         let fields = treeFields(for: message)
+        // Empty says "none chosen". A field left out means "as the tab has it".
         return ChatRequest(
             message: message,
             cwd: cwd,
             projectId: loadedProjectId,
             marvinSessionId: marvinSessionId,
             personality: posture.personality,
-            model: posture.executorModel,
-            advisorModel: posture.advisorModel,
+            model: posture.executorModel ?? "",
+            advisorModel: posture.advisorModel ?? "",
             permissionStrategy: posture.permissionStrategy,
             playwrightEnabled: UserDefaults.standard.bool(forKey: "marvin.playwrightEnabled"),
             planContext: nil,
             mode: posture.mode,
             thinkingMode: posture.thinkingMode,
-            advisorThinkingMode: posture.advisorThinkingMode,
+            advisorThinkingMode: posture.advisorThinkingMode ?? "",
             resetSdkSession: nil,
             lane: fields.lane,
             postureRevision: NativePrefs.shared.postureRevisionEcho(for: sessionPostureKey)
@@ -1070,9 +1102,10 @@ final class ChatPreviewModel {
     /// No-op if there's no last message, or if a turn is already
     /// in flight (defensive — the retry button is hidden when
     /// isSending, but state can race).
-    func retry(cwd: String?) {
-        guard let lastSentMessage, !isSending else { return }
-        sendInternal(message: lastSentMessage, cwd: cwd)
+    /// `allowAccountSwitch`: the user agreed to go on with the account in use now.
+    func retry(cwd: String?, allowAccountSwitch: Bool = false) {
+        guard let lastSentMessage, !isSending, lastFailure?.author == nil else { return }
+        sendInternal(message: lastSentMessage, cwd: cwd, allowAccountSwitch: allowAccountSwitch)
     }
 
     /// Send an instruction to the agent WITHOUT it appearing as a user-typed
@@ -1087,7 +1120,8 @@ final class ChatPreviewModel {
     }
 
     private func sendInternal(
-        message: String, cwd: String?, display: ChatMessage? = nil, onOutcome: ((Bool) -> Void)? = nil
+        message: String, cwd: String?, display: ChatMessage? = nil, allowAccountSwitch: Bool = false,
+        onOutcome: ((Bool) -> Void)? = nil
     ) {
         isSending = true
         currentActivity = "Thinking…"
@@ -1131,14 +1165,15 @@ final class ChatPreviewModel {
         let resetThisTurn = resetSdkOnNextSend
         if resetThisTurn { resetSdkOnNextSend = false }
         let fields = treeFields(for: message)
+        // Empty says "none chosen". A field left out means "as the tab has it".
         let request = ChatRequest(
             message: message,
             cwd: cwd,
             projectId: loadedProjectId,
             marvinSessionId: marvinSessionId,
             personality: posture.personality,
-            model: posture.executorModel,
-            advisorModel: posture.advisorModel,
+            model: posture.executorModel ?? "",
+            advisorModel: posture.advisorModel ?? "",
             permissionStrategy: posture.permissionStrategy,
             playwrightEnabled: playwrightOn,
             // ADR-0051 — inject the active plan's live status into the model's
@@ -1147,12 +1182,13 @@ final class ChatPreviewModel {
             planContext: activePlanContextBlock(),
             mode: posture.mode,
             thinkingMode: posture.thinkingMode,
-            advisorThinkingMode: posture.advisorThinkingMode,
+            advisorThinkingMode: posture.advisorThinkingMode ?? "",
             resetSdkSession: resetThisTurn ? true : nil,
             tree: fields.tree,
             lane: fields.lane,
             sessionTitle: fields.title,
-            postureRevision: NativePrefs.shared.postureRevisionEcho(for: sessionPostureKey)
+            postureRevision: NativePrefs.shared.postureRevisionEcho(for: sessionPostureKey),
+            allowAccountSwitch: allowAccountSwitch ? true : nil
         )
         lastSendAt = Date()
         activeTask = Task { @MainActor in
@@ -1484,6 +1520,7 @@ final class ChatPreviewModel {
                     historyWindow = record.turns.count
                     historyTotalTurns = record.totalTurns
                     historyTruncated = record.truncated ?? false
+                    historyNote = TranscriptWords.unreadable(record.unreadable)
                     // Session switching is a thing the user feels, so the two
                     // costs that make it slow are logged rather than guessed at
                     // (2026-09-09: three wrong theories died to one measurement).
@@ -1611,6 +1648,7 @@ final class ChatPreviewModel {
             historyWindow = rec.turns.count
             historyTotalTurns = rec.totalTurns
             historyTruncated = rec.truncated ?? false
+            historyNote = TranscriptWords.unreadable(rec.unreadable)
         }
     }
 
@@ -1678,7 +1716,7 @@ final class ChatPreviewModel {
 
         for turn in record.turns {
             switch turn {
-            case let .turnUser(_, message, supervisor):
+            case let .turnUser(_, message, supervisor, author):
                 // The optimistic-echo we mint locally on send isn't
                 // in the wire, so the JSONL is the only place a
                 // user-side row exists for replay. Reuse the same
@@ -1690,6 +1728,7 @@ final class ChatPreviewModel {
                     rebuilt.append(.supervisorText(message, mark: supervisor))
                 } else {
                     rebuilt.append(.userText(message))
+                    rebuilt[rebuilt.count - 1].author = author
                     openingRow = rebuilt.count - 1
                 }
             case .supervisorTouched:
@@ -1713,21 +1752,20 @@ final class ChatPreviewModel {
                     let d = ToolUseCounter.deltaForCliEvent(data)
                     replayCounts.graphCalls += d.graphCalls
                     replayCounts.fileReadCalls += d.fileReadCalls
-                    replayCounts.graphSummaryCalls += d.graphSummaryCalls
                     replayAgents.apply(cliEventData: data)
                     let usage = ContextUsageReader.read(cliEventData: data)
                     if let r = usage.resident { replayResident = r }
                     if let b = usage.billable { replayBillable = b }
                     if let w = ContextUsageReader.reportedContextWindow(cliEventData: data) { replayWindow = w }
                 }
-            case let .turnError(_, err, cut):
+            case let .turnError(_, failure, cut):
                 // ADR-0107 addendum 4 — the banner belongs to the LAST
                 // terminal event only (`ReplayBanner`). Assigning it from
                 // every error in the window meant a failure from hours ago
                 // re-appeared on every switch into the session, over the
                 // top of a newer turn. An interrupted turn is left to the
                 // Resume chip, which says the same thing and can act.
-                lastError = cut ? nil : err
+                show(cut ? nil : failure)
             case let .turnStarted(_, _, turnId):
                 if let row = openingRow { rebuilt[row].turnId = turnId }
                 openingRow = nil
@@ -1764,11 +1802,9 @@ final class ChatPreviewModel {
         if let whole = record.toolCounts {
             liveBridge.sessionGraphCalls = whole.graphCalls
             liveBridge.sessionFileReadCalls = whole.fileReadCalls
-            liveBridge.sessionGraphSummaryCalls = whole.graphSummaryCalls
         } else {
             liveBridge.sessionGraphCalls = replayCounts.graphCalls
             liveBridge.sessionFileReadCalls = replayCounts.fileReadCalls
-            liveBridge.sessionGraphSummaryCalls = replayCounts.graphSummaryCalls
         }
         liveBridge.subagents = replayAgents
         if let r = replayResident { liveBridge.residentContextTokens = r }
@@ -2083,7 +2119,7 @@ final class ChatPreviewModel {
               let blocks = env.message?.content
         else { return CLIEventPeek(state: nil, activity: nil) }
         if let toolBlock = blocks.first(where: { $0.type == "tool_use" }) {
-            let label = toolBlock.name.map { "Using \($0)" } ?? "Using a tool"
+            let label = toolBlock.name.map { "Using \(ToolSummary.badge($0))" } ?? "Using a tool"
             return CLIEventPeek(state: "tool", activity: label)
         }
         if blocks.contains(where: { $0.type == "text" }) {
@@ -2179,9 +2215,11 @@ final class ChatPreviewModel {
             // commits, so the constraint engine never re-enters
             // itself. See crash report MARVIN-2026-05-07-014721.ips.
             let peek = peekCLIEvent(data)
+            let compacting = Compaction.running(cliEventData: data)
             Task { @MainActor in
                 if let s = peek.state { b.setMarvinState(s, forSession: marvinSessionId) }
                 if let label = peek.activity { currentActivity = label }
+                if let compacting, isSending { isCompacting = compacting }
                 ContextUsageReader.applyTo(bridge: b, cliEventData: data, forSession: marvinSessionId)
                 ToolUseCounter.applyTo(bridge: b, cliEventData: data, forSession: marvinSessionId)
                 SubagentLedger.applyTo(bridge: b, cliEventData: data, forSession: marvinSessionId)
@@ -2343,7 +2381,7 @@ final class ChatPreviewModel {
             // ADR-0107 addendum 4 — an interrupted turn is the Resume chip's
             // to report; a second banner in different words only confused.
             // A stopped one has nothing to report at all.
-            lastError = e.endedWithoutFailing ? nil : e.error
+            show(e.endedWithoutFailing ? nil : e.failure)
             currentActivity = nil
             // ADR-0043 — a server-initiated turn errored; settle the affordance
             // so the chip doesn't linger as a phantom "running" forever.
@@ -2541,10 +2579,12 @@ final class ChatPreviewModel {
                 errorBanner(err)
                     // ADR-0112 — an error with nothing to retry is a toast: it
                     // says its piece and leaves. One with a Retry stays until
-                    // the user acts or the next turn starts.
+                    // the user acts or the next turn starts, and so does the
+                    // failure of a turn: they may be away, or open the tab later.
                     .task(id: err) {
-                        guard model.lastSentMessage == nil else { return }
-                        try? await Task.sleep(nanoseconds: 8_000_000_000)
+                        guard model.lastSentMessage == nil, model.lastFailure == nil else { return }
+                        // Cancelled is not "8 s are over".
+                        guard (try? await Task.sleep(nanoseconds: 8_000_000_000)) != nil else { return }
                         if model.lastError == err { model.lastError = nil }
                     }
             }
@@ -2569,6 +2609,11 @@ final class ChatPreviewModel {
             } else if let notice = model.transientNotice {
                 noticeBanner(notice)
             }
+            if model.isCompacting {
+                PaneNoticeStrip(notice: PaneNotice(kind: .info, headline: Compaction.headline, detail: Compaction.detail),
+                                detailLines: nil, onDismiss: nil)
+                    .announced(Compaction.headline, when: true)
+            }
             // One clean, OPAQUE tray for every contextual strip, docked above
             // the input with a hard top border. Each strip is separated, so
             // session controls (Save to memory / Start fresh), the plan
@@ -2581,7 +2626,7 @@ final class ChatPreviewModel {
                 onStop: { model.cancel(source: "stop-button") },
                 onStopAll: { Task { await beginStopAll() } },
                 isSending: model.isSending,
-                activityLabel: model.currentActivity,
+                activityLabel: model.isCompacting ? Compaction.activity : model.currentActivity,
                 queuedCount: model.queuedMessages.count,
                 attachments: Bindable(model).attachments
             )
@@ -2741,6 +2786,8 @@ final class ChatPreviewModel {
                             )
                         }
                     )
+                    // The next question is another form: nothing picked for this one counts there.
+                    .id(request.toolUseId)
                 } else {
                     ConfirmSheet(
                         request: request,
@@ -2752,6 +2799,7 @@ final class ChatPreviewModel {
                             model.respond(to: request, decision: .deny, denyMessage: reason)
                         }
                     )
+                    .id(request.toolUseId)
                 }
             }
         }
@@ -3446,6 +3494,8 @@ final class ChatPreviewModel {
               let e = SessionRegistry.shared.entry(sid) else { return title }
         var lines = [title]
         if let b = e.tree?.branch { lines.append(b) }
+        // A tab has no room for it beside its title.
+        if let load = e.context, let text = load.text { lines.append("\(text) \u{B7} \(load.band.hint)") }
         if let s = model.sessions.first(where: { $0.sessionId == sid }) { lines.append("last active \(FriendlyDate.lastActive(s.updatedAt, now: SessionRegistry.shared.now))") }
         return lines.joined(separator: "\n")
     }
@@ -3865,14 +3915,17 @@ final class ChatPreviewModel {
                     model.draft = ReviseDraft.compose(existing: model.draft)
                 }
                 .controlSize(.small)
-                Button {
-                    approvePlan()
+                // The plan this button was drawn with, not the one there at the click.
+                let plan = model.currentPlanText ?? "", path = model.currentPlanPath
+                ConsentButton(for: plan) {
+                    approvePlan(plan, path: path)
                 } label: {
                     Label("Approve & Execute", systemImage: "play.fill")
                         .font(MarvinFont.detail)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(plan.isEmpty)
             }
         }
         .padding(.horizontal, MarvinSpace.l)
@@ -3904,7 +3957,7 @@ final class ChatPreviewModel {
         }
     }
 
-    private func approvePlan() {
+    private func approvePlan(_ plan: String, path: String?) {
         guard !model.isSending else { return }
         // ADR-0046 — the active plan already owns its steps (seeded at ingest);
         // execution reconciles the executor's TodoWrite into them. No tier-1
@@ -3913,7 +3966,7 @@ final class ChatPreviewModel {
         // Cursor-style: approval is a control action. The agent gets the
         // execute instruction (hidden); the chat shows a compact control row.
         model.sendControl(
-            instruction: "The plan you just presented is approved — execute it now. "
+            instruction: PlanApproval.names(plan, path: path)
                 + "Work through it in order, and maintain a TodoWrite checklist. ADR-0049 "
                 + "TAGGING CONTRACT: prefix every TodoWrite item with its plan-step tag — "
                 + "`[N]` for plan step N (1-based, in the order you presented them), and "
@@ -4175,8 +4228,12 @@ final class ChatPreviewModel {
             // ADR-0127 M6 — the card (or sheet) is gone; this says who answered it.
             rows.append(TrayEntry(.confirm, ExternalAnswerNoteRow(note: note) { model.externalAnswerNote = nil }))
         }
+        let closed = model.loadedSessionId.flatMap { SessionRegistry.shared.entry($0) }?.isClosed == true
+        if let sid = model.loadedSessionId, !model.isSending, closed {
+            rows.append(TrayEntry(.closed, ClosedSessionStrip { Task { await SessionRegistry.shared.reopen(sid) } }))
+        }
         // ADR-0107 — a turn a restart cut off, with the way back.
-        if let sid = model.loadedSessionId, !model.isSending,
+        if let sid = model.loadedSessionId, !model.isSending, !closed,
            SessionRegistry.shared.entry(sid)?.interrupted == true {
             rows.append(TrayEntry(.interrupted, interruptedChip(sid)))
         }
@@ -4346,13 +4403,15 @@ final class ChatPreviewModel {
                     .font(MarvinFont.detail)
                     .foregroundStyle(MarvinTheme.textMuted)
             } else {
-                Button("Show \(ChatPreviewModel.historyPage) Earlier Lines") {
-                    model.showEarlierLines()
-                }
-                .controlSize(.small)
-                Button("Show Full Log") { model.loadFullHistory() }
+                if model.historyTruncated || model.renderClipped {
+                    Button("Show \(ChatPreviewModel.historyPage) Earlier Lines") {
+                        model.showEarlierLines()
+                    }
                     .controlSize(.small)
-                if let total = model.historyTotalTurns {
+                    Button("Show Full Log") { model.loadFullHistory() }
+                        .controlSize(.small)
+                }
+                if model.historyTruncated || model.renderClipped, let total = model.historyTotalTurns {
                     Text("\(model.historyWindow) of \(total) lines")
                         .font(MarvinFont.detail.monospacedDigit())
                         .foregroundStyle(MarvinTheme.textMuted)
@@ -4404,6 +4463,12 @@ final class ChatPreviewModel {
             }
             .padding(.vertical, 8)
             .layoutOscillationProbe("transcript-stack")
+            // Where the system keeps bars visible the bar takes 17 points of the
+            // width, the lines break again, their height decides about the bar,
+            // and so on without an end: up to 1700 sizes a second, and new rows
+            // waited (`LiveCheckPace`). `.scrollIndicators(.visible)` does not
+            // stop it.
+            .background(alignment: .top) { FloatingScrollBar().frame(width: 0, height: 0) }
         }
         // Bottom-anchored scroll. macOS 14+ semantics:
         //   - First render lands at the bottom (latest message visible).
@@ -4472,10 +4537,10 @@ final class ChatPreviewModel {
         return HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 11))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(MarvinTheme.accentText)
             Text(ScopeMetBar.title(reviewed: reviewed))
                 .font(MarvinFont.detail.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(MarvinTheme.accentText)
                 .lineLimit(1)
             Spacer(minLength: 8)
             ForEach(layout.primary, id: \.self) { action in
@@ -4606,7 +4671,7 @@ final class ChatPreviewModel {
             let error: String?
         }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await UserKey.send(req)
             let decoded = try? JSONDecoder().decode(AuditResponse.self, from: data)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 await MainActor.run {
@@ -4825,7 +4890,7 @@ final class ChatPreviewModel {
         // Only a stored finding is a handled one; a failed request used to be
         // greyed out as if it had worked (audit C13).
         let stored: Bool
-        if let (_, response) = try? await URLSession.shared.data(for: req),
+        if let (_, response) = try? await UserKey.send(req),
            let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
             stored = true
         } else {
@@ -5027,15 +5092,22 @@ final class ChatPreviewModel {
         // Phase 2f — Retry resubmits the last user message through the same
         // path send() uses; not offered when there is nothing to resubmit or
         // while a turn is somehow still in flight.
-        let canRetry = model.lastSentMessage != nil && !model.isSending
+        let failure = model.lastFailure ?? TurnFailure(error: message)
+        let canRetry = model.lastSentMessage != nil && !model.isSending && failure.button != nil
+        // Sent the same way again it would only be refused again.
+        let otherAccount = failure.isAccount
+        let said = failure.notice
         return PaneNoticeStrip(
-            notice: PaneNotice(kind: message.hasPrefix("Stopped:") ? .info : .error, text: message),
-            onAction: canRetry ? { model.retry(cwd: bridge.projectWorkDir) } : nil,
+            notice: said.detail.map { PaneNotice(kind: otherAccount ? .warning : .error, headline: said.headline, detail: $0) }
+                ?? PaneNotice(kind: message.hasPrefix("Stopped:") ? .info : .error, text: message),
+            detailLines: otherAccount ? nil : 3,
+            actionTitle: failure.button ?? "Retry",
+            onAction: canRetry ? { model.retry(cwd: bridge.projectWorkDir, allowAccountSwitch: otherAccount) } : nil,
             onDismiss: { model.lastError = nil })
         .padding(.bottom, MarvinSpace.xs)
         .contextMenu { Button("Copy") { copyToPasteboard(message) } }
         // An error replaces the status line silently for a VoiceOver user (C3).
-        .announced("Error: \(message)", when: message)
+        .announced("Error: \(said.detail == nil ? message : said.headline)", when: message)
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -5049,6 +5121,34 @@ final class ChatPreviewModel {
 /// with Reduce Motion on nothing moves at all. Colours follow the tab strip's
 /// glyphs (amber for something that needs a look or a long wait, the accent for
 /// an unreviewed result), so the two never disagree.
+/// The session on screen was closed, here or by another client.
+@MainActor struct ClosedSessionStrip: View {
+    let reopen: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "archivebox")
+                .font(.system(size: 11))
+                .foregroundStyle(MarvinTheme.textMuted)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("This session is closed")
+                    .font(MarvinFont.detail.weight(.semibold))
+                Text("You can read it here. Its tab goes when you open another one. Then you find it in Sessions, under History.")
+                    .font(MarvinFont.detail)
+                    .foregroundStyle(MarvinTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("Reopen", action: reopen)
+                .controlSize(.small)
+                .help("Open the session again as a tab. A message opens it again too.")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+}
+
 @MainActor private struct ChatStateIndicator: View {
     let indicator: ChatHeaderState.Indicator
     let long: Bool

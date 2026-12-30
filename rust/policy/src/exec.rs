@@ -179,8 +179,10 @@ pub async fn run_git<S: AsRef<str>>(
         .kill_on_drop(true);
 
     let mut child = command.start().map_err(|e| {
-        let detail = if e.kind() == std::io::ErrorKind::InvalidInput {
+        let detail = if argv.iter().any(|a| a.contains('\0')) {
             "spawn failed: an argument contains a NUL byte".to_string()
+        } else if e.kind() == std::io::ErrorKind::InvalidInput {
+            format!("spawn failed: {e}")
         } else {
             format!("spawn error: Error: spawn git {}", errno_name(&e))
         };
