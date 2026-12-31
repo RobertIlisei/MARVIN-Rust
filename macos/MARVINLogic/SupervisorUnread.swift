@@ -23,7 +23,8 @@ enum SupervisorShape {
             "rawAct": .object(keys("toolName", "input", "digest", "summary", "outward", "destructive", "paths", "shortened").merging([
                 "notShown": .object(keys("lines", "characters")),
             ]) { a, _ in a }),
-            "preview": .object(keys("kind", "verdict", "behind", "added", "removed", "conflictFiles", "mergeNote")),
+            "preview": .object(keys("kind", "verdict", "behind", "added", "removed", "conflictFiles", "mergeNote")
+                .merging(["branches": .list(keys("branch", "commits", "filesChanged"))]) { a, _ in a }),
             "question": .object(["questions": .list(keys("question", "header", "multiSelect").merging(["options": .list(keys("label", "description", "preview"))]) { a, _ in a })]),
             "recommendation": .object(keys("actionId", "text", "answer", "other")),
             "newTab": .object(keys("firstMessage", "title", "wider", "notCompared", "delegation").merging([

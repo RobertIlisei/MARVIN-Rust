@@ -93,6 +93,17 @@ import SwiftUI
                     }
                 }
             }
+            if !forProgram, draft.category == "open" {
+                VStack(alignment: .leading, spacing: MarvinSpace.s) {
+                    field("Tasks") {
+                        Toggle("Opens tasks in its own words", isOn: $draft.ownWords).toggleStyle(.checkbox)
+                    }
+                    SupervisorNote(draft.ownWords
+                        ? "A brief needs no click because of its words or its language. Tabs in auto and full run most things without asking. It can be misled by what a tab or a file says; the card says how far it is checked."
+                        : "A brief that names a push, a payment, a deletion or a skipped check comes to you as a card. So does one in another language, unless its tab asks before it acts.")
+                        .padding(.leading, Self.labelWidth + MarvinSpace.m)
+                }
+            }
             field("At most") {
                 TextField("A day", text: $perDay)
                     .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.trailing).frame(width: 56)

@@ -139,9 +139,14 @@ pub fn signal_name(signal: i32) -> &'static str {
     }
 }
 
+/// The app starts the engine with it, for the engine's own memory (ADR-0140).
+/// It is not a setting for the programs the engine starts.
+const MALLOC_LARGE_CACHE: &str = "MallocLargeCache";
+
 /// What every start goes through, after the caller has set the environment.
 fn ready(command: &mut Command) -> io::Result<()> {
     full_path(command.get_program(), command.get_current_dir())?;
+    command.env_remove(MALLOC_LARGE_CACHE);
     crate::repo_programs::keep_out(command)
 }
 
@@ -242,6 +247,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_memory_setting_of_the_engine_stays_with_it() {
+        let mut env = Command::new("/usr/bin/env");
+        env.env("MallocLargeCache", "0").env("KEPT", "1");
+        let said = env.start_output().expect("env").stdout;
+        let said = String::from_utf8_lossy(&said);
+        assert!(
+            said.contains("KEPT=1") && !said.contains("MallocLargeCache"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn a_start_that_panicked_does_not_stop_the_next_one() {

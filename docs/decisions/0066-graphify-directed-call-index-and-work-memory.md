@@ -21,7 +21,7 @@ A second loss is quieter. A wrong answer of the graph is noticed, worked around 
 
 ### Large graphs
 
-7. A graph above `MARVIN_GRAPH_INPROC_MAX_MB` (8 to 1024, default 240) is not read into the engine. The `graphify` program answers instead, at most 3 at once and 30 seconds each. For `graph_change_impact` a separate process cuts out the needed part: at most 2 at once, and it refuses when the machine is short of memory. The answer says when it is incomplete.
+7. A graph above `MARVIN_GRAPH_INPROC_MAX_MB` (8 to 1024, default 400) is not read into the engine. The `graphify` program answers instead, at most 3 at once and 30 seconds each. For `graph_change_impact` a separate process cuts out the needed part: at most 2 at once, and it refuses when the machine is short of memory. The answer says when it is incomplete.
 
 ### Learning from answers
 

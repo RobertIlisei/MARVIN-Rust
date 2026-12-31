@@ -9,7 +9,7 @@
 // are the observable state that SwiftUI views read; ProjectsService
 // writes them after every mutation so views get one consistent update.
 
-import Foundation
+import AppKit
 import MARVINLogic
 
 @MainActor
@@ -48,9 +48,9 @@ final class ProjectsService {
         let (answer, resp) = try await UserKey.send(req)
         if ForeignProject.refused(resp, answer) { return await ForeignProject.offerCopy(of: workDir) }
 #else
-        let (_, resp) = try await UserKey.send(req)
+        let (answer, resp) = try await UserKey.send(req)
 #endif
-        try checkHTTP(resp)
+        try checkHTTP(resp, answer)
         FileViewerModel.shared.forget(unsaved)
         await load()
     }
@@ -63,8 +63,8 @@ final class ProjectsService {
             "\(ServerConfig.baseURLString)/api/projects?id=\(id)",
             method: "DELETE"
         )
-        let (_, resp) = try await UserKey.send(req)
-        try checkHTTP(resp)
+        let (answer, resp) = try await UserKey.send(req)
+        try checkHTTP(resp, answer)
         FileViewerModel.shared.forget(unsaved)
         await load()
     }
@@ -85,8 +85,12 @@ final class ProjectsService {
         let body = try JSONSerialization.data(withJSONObject: ["id": id])
         var req = request("\(ServerConfig.baseURLString)/api/projects/active", method: "PUT")
         req.httpBody = body
-        let (_, resp) = try await UserKey.send(req)
-        try checkHTTP(resp)
+        let (answer, resp) = try await UserKey.send(req)
+        do { try checkHTTP(resp, answer) } catch {
+            // The engine did not take it: the screen goes back to the project it has.
+            await load()
+            throw error
+        }
     }
 
     /// Reads the list again, once its file can be read.
@@ -98,7 +102,7 @@ final class ProjectsService {
     /// which project was open last, is no reason to lose the others.
     func list() async throws -> (projects: [BridgeProject], active: String?, problem: String?) {
         let (data, resp) = try await UserKey.send(request("\(ServerConfig.baseURLString)/api/projects"))
-        try checkHTTP(resp)
+        try checkHTTP(resp, data)
         struct Project: Decodable { let id: String; let name: String?; let workDir: String }
         struct Wire: Decodable { let projects: ReadableList<Project> }
         let all = try JSONDecoder().decode(Wire.self, from: data).projects.items
@@ -161,12 +165,47 @@ final class ProjectsService {
         return req
     }
 
-    private func checkHTTP(_ response: URLResponse) throws {
-        guard let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw URLError(.badServerResponse,
-                           userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+    private func checkHTTP(_ response: URLResponse, _ answer: Data) throws {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            throw ProjectsError.refused(http.statusCode, body: String(data: answer, encoding: .utf8))
         }
+    }
+}
+
+enum ProjectsError: Error {
+    /// The engine said no; its words are in the body (`ErrorText.plain`).
+    case refused(Int, body: String?)
+}
+
+/// Opening a project where nothing else on the screen can say why it failed:
+/// the folder panel, a drop, and the lists of known projects.
+@MainActor
+enum ProjectOpening {
+    static func folder(_ url: URL) async {
+        if let reason = ProjectOpenRefusal.reason(isFolder: isFolder(url)) { return tell(url.lastPathComponent, reason) }
+        await open(url.lastPathComponent) {
+            try await ProjectsService.shared.addProject(workDir: url.path, name: url.lastPathComponent)
+        }
+    }
+
+    static func known(_ project: BridgeProject) async {
+        await open(project.name) { try await ProjectsService.shared.setActive(id: project.id) }
+    }
+
+    private static func open(_ name: String, _ work: () async throws -> Void) async {
+        do { try await work() } catch { tell(name, ErrorText.plain(error)) }
+    }
+
+    private static func isFolder(_ url: URL) -> Bool? {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) ? isDir.boolValue : nil
+    }
+
+    private static func tell(_ name: String, _ reason: String) {
+        let alert = NSAlert()
+        alert.messageText = ProjectOpenRefusal.title(name)
+        alert.informativeText = reason
+        alert.runModal()
     }
 }

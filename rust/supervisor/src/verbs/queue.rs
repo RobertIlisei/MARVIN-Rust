@@ -13,7 +13,7 @@ use crate::inbox::{Draft, build_raw_act};
 use crate::mandate::Raw;
 use crate::merge::MAX_BRANCH_HOLD_REASON_CHARS;
 use crate::perform::Act;
-use crate::queue::{MAX_GUARD_CHARS, MAX_HOLD_REASON_CHARS, effective_cap};
+use crate::queue::{MAX_GUARD_CHARS, MAX_HOLD_REASON_CHARS, effective_cap, is_gated};
 use crate::util::str_of;
 
 fn said(decision: &str, reason: &str) -> String {
@@ -144,6 +144,10 @@ impl Verbs {
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let grounds = self.grounds(args, None);
         let ids: Vec<&Value> = built.entries.iter().map(|e| &e["id"]).collect();
+        let gated = built.entries.iter().all(|e| is_gated(&e["posture"]));
+        let own = self
+            .supervisor
+            .own_words(&self.cx.project, &texts, gated, &grounds);
         let done = self
             .under_mandate(Wanted {
                 verb,
@@ -151,6 +155,8 @@ impl Verbs {
                 raw: Raw::Open {
                     texts: &texts,
                     wider: &wider,
+                    gated,
+                    own: &own,
                 },
                 grounds: &grounds,
                 shown: raw_act.clone(),

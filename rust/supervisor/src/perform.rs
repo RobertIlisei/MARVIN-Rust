@@ -8,7 +8,7 @@ use marvin_base::js;
 use marvin_claude::PermissionResult;
 use marvin_files::notices::Refusal;
 use marvin_followups::supervisor::acts::classify_human_only_act;
-use marvin_sessions::posture::{self, Actor, ModelCost, Patch};
+use marvin_sessions::posture::{self, Actor, ModelCost, ModelLookup, Patch};
 use marvin_trees::merge_request::MergeRequestInput;
 use marvin_trees::seen::Seen;
 use marvin_trees::stop::{cleaning_until, until_stopped};
@@ -23,12 +23,14 @@ use serde_json::{Map, Value, json};
 use crate::Supervisor;
 use crate::follows::Opened;
 use crate::inbox::raw_act;
-use crate::mandate::{Mandate, Raw};
+use crate::mandate::{Category, Mandate, Raw, closing_question};
 use crate::ordinary::{Tree, why};
+use crate::queue::is_gated;
 use crate::send::Message;
-use crate::starts::{First, Stage};
+use crate::starts::{First, Stage, tab_of, under_of};
 use crate::stop::STOP_CODE;
-use crate::util::str_of;
+use crate::util::{str_of, to_you, warn};
+use crate::verbs::plan_card;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
@@ -244,6 +246,36 @@ impl Supervisor {
         (cwd, mode)
     }
 
+    /// The category of mandate a card that waits is the supervisor's under. None:
+    /// no mandate ever covers it, and it is not given to the supervisor.
+    pub(crate) fn card_category(&self, turn: &str, tool_use: &str) -> Option<Category> {
+        let engine = self.engine()?;
+        let (tool, rule) = engine.confirms.raised(turn, tool_use)?;
+        if rule? == Rule::AskUserQuestion {
+            return Some(Category::Questions);
+        }
+        let input = engine.confirms.original_input(turn, tool_use)?;
+        let (cwd, mode) = self.tree_of_turn(&engine, turn);
+        let raw = Raw::Card {
+            rule,
+            tool: &tool,
+            input: &input,
+            tree: Tree {
+                cwd: &cwd,
+                mode: mode.as_deref(),
+            },
+        };
+        match rule? {
+            // One no mandate covers is given to it too: it says why it leaves
+            // it to the user.
+            Rule::Gated => Some(raw.classify().unwrap_or_else(|_| raw.about())),
+            // Of the user's own cards only an additive database change can have
+            // a mandate.
+            Rule::SupervisorTouched => raw.classify().ok(),
+            _ => None,
+        }
+    }
+
     /// A card the supervisor is not woken for, when a mandate stands for its
     /// kind: the user sees how many there are, and why.
     pub(crate) fn note_left_card(&self, project: &str, session: &str, turn: &str, tool_use: &str) {
@@ -407,7 +439,10 @@ impl Supervisor {
             (Some(_), None) => return Err(gone()),
         };
         if !done {
-            return Err(failed(409, "the confirm was answered a moment ago"));
+            return Err(failed(
+                409,
+                "the confirm was already answered, a moment ago",
+            ));
         }
         Ok(())
     }
@@ -421,7 +456,12 @@ impl Supervisor {
         other: &Map<String, Value>,
         under: &Under,
     ) -> Result<(), Failed> {
-        let gone = || failed(409, "no pending question with that id");
+        let gone = || {
+            failed(
+                409,
+                "no pending question with that id — already answered, or never asked",
+            )
+        };
         let engine = self.engine().ok_or_else(gone)?;
         let input = engine.confirms.original_input(turn, tool_use);
         let (Some(owner), Some(input)) = (engine.turns.by_turn_id(turn), input) else {
@@ -498,17 +538,30 @@ impl Supervisor {
         out.join("\n")
     }
 
-    /// The posture of the tab the user used last: what the supervisor opened
-    /// or changed itself is no measure of what the user allows, and neither is
+    /// What the user lets a new tab have: the posture of the open tab they used
+    /// last. While none is open, what they approved with the mandate for
+    /// opening tabs, else what the tab had that they closed last. What the
+    /// supervisor opened or changed itself is no measure of it, and neither is
     /// a tab that is not known to be the user's.
-    fn users_posture(&self, project: &str) -> Option<Value> {
+    pub(crate) fn users_posture(&self, project: &str) -> Option<Value> {
+        self.open_posture(project)
+            .or_else(|| self.mandated_posture(project))
+            .or_else(|| self.posture_of_newest(project, false))
+    }
+
+    /// The posture of the open tab the user used last.
+    pub(crate) fn open_posture(&self, project: &str) -> Option<Value> {
+        self.posture_of_newest(project, true)
+    }
+
+    fn posture_of_newest(&self, project: &str, open: bool) -> Option<Value> {
         let mut all: Vec<_> = marvin_sessions::meta::list_session_metas(&self.data, project)
             .ok()?
             .into_iter()
             .filter(|m| {
                 let text = |key: &str| m.get(key).and_then(Value::as_str).unwrap_or_default();
                 let id = text("marvinSessionId");
-                !marvin_base::json::truthy(m.get("closedAt"))
+                marvin_base::json::truthy(m.get("closedAt")) != open
                     && text("postureSource") != "supervisor"
                     && !self.is_supervisor_session(id)
                     && !self.opened_by_supervisor(project, id)
@@ -550,6 +603,26 @@ impl Supervisor {
         Ok(posture::classify_posture_change(&base, &patch, &lookup))
     }
 
+    /// A message under a mandate answers the question the tab stopped at, and
+    /// is nothing else. When the tab stopped there.
+    pub(crate) fn covers_reply(
+        &self,
+        project: &str,
+        session: &str,
+        text: &str,
+        mandate: &str,
+    ) -> Result<String, String> {
+        let meta = self.meta(project, session);
+        let attention = meta.as_ref().and_then(|m| m.get("attention"));
+        let (stop, asked) = attention
+            .and_then(|a| Some((a, closing_question(a)?)))
+            .ok_or("the tab does not wait with a question")?;
+        let since = str_of(stop, "since").to_string();
+        let texts = [text, asked];
+        let raw = Raw::Reply(&texts);
+        self.under(project, Some(session), &raw, mandate, || since)
+    }
+
     /// The new tab's posture has nothing wider than the user's own.
     async fn covers_opening(
         &self,
@@ -567,9 +640,14 @@ impl Supervisor {
             tab.title.as_deref().unwrap_or_default(),
             tab.first_message.as_str(),
         ];
+        let gated = is_gated(&tab.posture);
+        let grounds = tab.grounds.as_array().map_or(&[][..], Vec::as_slice);
+        let own = self.own_words(project, &texts, gated, grounds);
         let raw = Raw::Open {
             texts: &texts,
             wider: &wider,
+            gated,
+            own: &own,
         };
         self.under(project, None, &raw, mandate, || ())
             .map_err(uncovered)
@@ -694,6 +772,7 @@ impl Hands {
                 | Act::ApprovePlan { .. }
                 | Act::Close { .. }
                 | Act::OpenTab(_)
+                | Act::Send { .. }
         );
         if under.is_some() && !read_again {
             return Err(uncovered("no mandate covers this act"));
@@ -804,14 +883,25 @@ impl Hands {
                         "the tab closed its scope since this card was raised — reopening it is a scope review's card, or a message you type in the tab",
                     ));
                 }
+                let bound = match under {
+                    Some(under) => {
+                        let since = s
+                            .covers_reply(project, &session, &text, &under.mandate)
+                            .map_err(uncovered)?;
+                        let stop = json!({"mandate": under.mandate, "since": since});
+                        Some(("answers", stop))
+                    }
+                    None => None,
+                };
                 let message = Message {
                     project,
                     session: &session,
                     text: &text,
                     kind: &kind,
-                    grounds,
-                    ledger_id: ledger_id.as_deref(),
+                    grounds: under.map_or(grounds, |u| u.grounds.clone().into()),
+                    ledger_id: under.map(|u| u.ledger_id.as_str()).or(ledger_id.as_deref()),
                     edited_by_user,
+                    bound,
                 };
                 match s.send_to_tab(message).await {
                     Ok(true) => Ok(said("queued until the tab's turn ends")),
@@ -856,14 +946,19 @@ impl Hands {
                 let added = match mandate {
                     None => s.approve_entries(project, &entries),
                     Some(id) => {
+                        let grounds = under.map(|u| u.grounds.clone()).unwrap_or_default();
                         let (texts, wider) = crate::queue::texts_and_wider(&entries);
                         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                        let gated = entries.iter().all(|e| is_gated(&e["posture"]));
+                        let own = s.own_words(project, &texts, gated, &grounds);
                         let raw = Raw::Open {
                             texts: &texts,
                             wider: &wider,
+                            gated,
+                            own: &own,
                         };
                         s.under(project, None, &raw, id, || {
-                            s.approve_entries_as(project, &entries, Some(id))
+                            s.approve_entries_as(project, &entries, Some((id, &grounds)))
                         })
                         .map_err(uncovered)?
                     }
@@ -997,14 +1092,14 @@ impl Hands {
             && s.first_message(project, &session) == First::Missing
             && let Err(why) = s.covers_opening(project, &tab, &under.mandate).await
         {
-            if s.take_back_start(project, work_dir, &start).await {
+            let Err(kept) = s.take_back_start(project, work_dir, &start).await else {
                 return Err(why);
-            }
+            };
             return Err(failed_as(
                 409,
                 "first-message-refused",
                 format!(
-                    "the tab {session} is in use, so it stays without its first message: {}",
+                    "the tab {session} stays without its first message ({kept}): {}",
                     why.error
                 ),
             ));
@@ -1202,6 +1297,19 @@ impl Supervisor {
             Some(engine) => Some(engine.hold_session(session).await),
             None => None,
         };
+        self.change_posture_held(project, session, patch, actor, mandate, &lookup)
+    }
+
+    /// The caller holds the session.
+    fn change_posture_held(
+        &self,
+        project: &str,
+        session: &str,
+        patch: &Patch,
+        actor: Actor,
+        mandate: Option<(&str, Option<&str>)>,
+        lookup: &ModelLookup,
+    ) -> Result<(), Failed> {
         let change = || {
             posture::apply_posture_change(
                 &self.data,
@@ -1209,7 +1317,7 @@ impl Supervisor {
                 session,
                 patch,
                 actor,
-                &lookup,
+                lookup,
                 self.now_ms(),
             )
         };
@@ -1220,7 +1328,7 @@ impl Supervisor {
                     .meta(project, session)
                     .ok_or_else(|| failed(404, "no such session"))?;
                 let from = meta.get("posture").cloned().unwrap_or_default();
-                let changes = posture::classify_posture_change(&from, patch, &lookup);
+                let changes = posture::classify_posture_change(&from, patch, lookup);
                 let said = self.last_message(project, session);
                 let raw = match plan {
                     Some(text) => Raw::Plan {
@@ -1243,7 +1351,7 @@ impl Supervisor {
                     json!({"projectId": project, "marvinSessionId": session,
                            "postureRevision": revision, "postureSource": actor.as_str()}),
                 );
-                if let Some(engine) = engine
+                if let Some(engine) = self.engine()
                     && let Some(turn) = engine.turns.get(session).filter(|t| !t.ended())
                     && (live.permission_strategy.is_some() || live.mode.is_some())
                 {
@@ -1300,6 +1408,8 @@ impl Supervisor {
                     .await?;
             }
         }
+        let bound = json!({"digest": digest, "after": self.last_turn_id(project, session),
+            "mandate": under.map(|u| u.mandate.as_str())});
         let sent = self
             .send_to_tab(Message {
                 project,
@@ -1313,6 +1423,7 @@ impl Supervisor {
                 grounds: under.map_or(Value::Null, |u| u.grounds.clone().into()),
                 ledger_id: under.map(|u| u.ledger_id.as_str()),
                 edited_by_user: false,
+                bound: Some(("plan", bound)),
             })
             .await;
         if let Err(why) = sent {
@@ -1322,6 +1433,108 @@ impl Supervisor {
             return Err(failed_as(409, why.code, why.reason));
         }
         Ok(said("the plan is approved and the tab was told to start"))
+    }
+
+    pub(crate) fn last_turn_id(&self, project: &str, session: &str) -> String {
+        self.meta(project, session)
+            .and_then(|m| Some(m.get("lastTurn")?["turnId"].as_str()?.to_string()))
+            .unwrap_or_default()
+    }
+
+    /// Why the tab does not wait for the approval of its plan any more.
+    fn moved_on(&self, project: &str, session: &str, plan: &Value) -> Option<&'static str> {
+        let engine = self.engine();
+        if engine.is_some_and(|e| e.turns.get(session).is_some_and(|t| !t.ended())) {
+            return Some("a turn runs in the tab");
+        }
+        if plan["after"] != self.last_turn_id(project, session).as_str() {
+            return Some("the tab has worked on since the plan was approved");
+        }
+        let meta = self.meta(project, session);
+        let posture = meta.as_ref().and_then(|m| m.get("posture"));
+        posture
+            .is_none_or(|p| p["mode"] != "agent")
+            .then_some("the tab was set to another mode since the plan was approved")
+    }
+
+    /// The approval of a plan waited: read again, and under a mandate that one
+    /// must still cover it.
+    pub(crate) fn plan_stands(
+        &self,
+        project: &str,
+        session: &str,
+        plan: &Value,
+    ) -> Result<(), String> {
+        if let Some(why) = self.moved_on(project, session, plan) {
+            return Err(why.into());
+        }
+        let text = self.whole_plan(project, session);
+        if plan["digest"] != crate::mandate::plan_digest(&text).as_str() {
+            return Err("the plan changed since it was approved".into());
+        }
+        let Some(mandate) = plan["mandate"].as_str() else {
+            return Ok(());
+        };
+        let raw = Raw::Plan {
+            mode: "plan",
+            text: &text,
+            said: &self.last_message(project, session),
+        };
+        self.under(project, Some(session), &raw, mandate, || ())
+    }
+
+    /// The tab was not told that its plan is approved: it goes back to
+    /// planning, unless a turn ran or somebody chose its mode since. The user
+    /// is asked about the plan while it is the same.
+    pub(crate) async fn ask_for_plan(&self, project: &str, session: &str, plan: &Value, why: &str) {
+        let lookup = posture::lookup_in(self.model_costs().await);
+        // A message of the user's that waited for the session has begun its
+        // turn by now, and that turn keeps its mode.
+        let engine = self.engine();
+        let _held = match &engine {
+            Some(engine) => Some(engine.hold_session(session).await),
+            None => None,
+        };
+        if self.moved_on(project, session, plan).is_some() {
+            return;
+        }
+        let back = Patch {
+            mode: Some("plan".into()),
+            ..Patch::default()
+        };
+        if let Err(why) =
+            self.change_posture_held(project, session, &back, Actor::Supervisor, None, &lookup)
+        {
+            warn(&format!(
+                "[supervisor] a tab was not set back to planning: {}",
+                why.error
+            ));
+            return;
+        }
+        let shown = self.whole_plan(project, session);
+        if plan["digest"] != crate::mandate::plan_digest(&shown).as_str() {
+            return;
+        }
+        let text = format!(
+            "Approve this plan; the tab starts on it. It was approved before, but the tab was not told: {}",
+            to_you(why)
+        );
+        let title = self.tab_title(project, session);
+        let card = plan_card(session, title, &shown, &text);
+        if let Err(why) = self.ask_anew(project, card) {
+            warn(&format!("[supervisor] no card for the plan: {why}"));
+        }
+    }
+
+    /// The first message of a tab under a mandate waited: the mandate must
+    /// still cover the tab as it was asked for.
+    pub(crate) async fn first_stands(&self, project: &str, session: &str) -> Result<(), String> {
+        let start = self.sent_start(project, session);
+        let asked = start.and_then(|s| Some((tab_of(&s.tab)?, under_of(&s.tab)?)));
+        let (tab, under) = asked.ok_or("it is not known any more what this tab was opened for")?;
+        self.covers_opening(project, &tab, &under.mandate)
+            .await
+            .map_err(|why| why.error)
     }
 
     /// The user's integration act, as the worktrees routes run it.

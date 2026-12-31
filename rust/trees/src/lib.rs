@@ -81,8 +81,9 @@ pub trait World: Send + Sync {
     fn cancel_wakeup(&self, _project: &str, _id: &str) -> bool {
         false
     }
-    /// The skills gate forgets the runs since `since` (ADR-0138).
-    fn forget_skill_runs(&self, _project: &str, _session: &str, _since: &str) {}
+    /// The skills gate forgets what ran in the session's checkout `cwd`
+    /// (ADR-0138).
+    fn forget_skill_runs(&self, _project: &str, _session: &str, _cwd: &str) {}
     /// Starts a turn in a tab, for "Sync with target". `external`: another
     /// program asked for it, not the user.
     fn resume_session<'a>(

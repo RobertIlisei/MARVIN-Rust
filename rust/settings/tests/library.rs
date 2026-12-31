@@ -402,6 +402,119 @@ fn what_deserves_a_look_is_named() {
     assert_eq!(detail("tools"), "tools: Bash(git log:*), Read");
 }
 
+fn addresses_of(seen: &Value) -> Vec<Value> {
+    let points = seen["attention"].as_array().unwrap().iter();
+    points.filter(|p| p["kind"] == "address").cloned().collect()
+}
+
+#[test]
+fn new_addresses_are_named_by_site_with_their_number() {
+    let f = Fixture::new();
+    let old = "https://code.invalid/first/tool";
+    let r = f.repo("r", &[("s/SKILL.md", &skill("s", old))]);
+    install(&f, &r, "s");
+    let new = "https://code.invalid/first/other https://code.invalid/second/a \
+        https://code.invalid/second/b, https://code.invalid/third/c. \
+        https://new.invalid/x https://code.invalid@sly.invalid/y";
+    publish(&f, &r, "s/SKILL.md", &skill("s", new));
+    check(&f);
+    let seen = preview(&f, "skill:s");
+    let said: Vec<_> = addresses_of(&seen)
+        .iter()
+        .map(|p| (p["site"].clone(), p["count"].clone(), p["known"].clone()))
+        .collect();
+    let of = |site: &str, count: u8, known: bool| (json!(site), json!(count), json!(known));
+    assert_eq!(
+        said,
+        [
+            of("code.invalid", 3, true),
+            of("new.invalid", 1, false),
+            of("sly.invalid", 1, false),
+        ]
+    );
+    let first = &addresses_of(&seen)[0];
+    assert_eq!(first["detail"], "code.invalid/second, code.invalid/third");
+    // The list has the same points, so that it can say them without a fetch.
+    assert_eq!(row(&f, "skill:s")["points"], seen["attention"]);
+}
+
+#[test]
+fn names_of_vocabularies_and_links_of_licence_texts_are_no_new_addresses() {
+    let (f, r) = one();
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+        xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>";
+    write(&r.join("s/a.svg"), svg);
+    let apache = "http://www.apache.org/licenses/ and https://www.apache.org/licenses/LICENSE-2.0";
+    write(&r.join("s/LICENSE.txt"), apache);
+    write(
+        &r.join("s/fonts/Some-OFL.txt"),
+        "https://scripts.sil.org/OFL",
+    );
+    publish(&f, &r, "s/SKILL.md", &skill("s", "second"));
+    let seen = preview(&f, "skill:s");
+    assert!(kinds(&seen).is_empty(), "{seen}");
+    apply(&f, "skill:s", &seen).unwrap();
+    // What was left out there is new in any other text, and a name that no
+    // standard has is reported.
+    write(
+        &r.join("s/b.svg"),
+        "<svg xmlns=\"https://names.invalid/x\"/>",
+    );
+    let body = "ask http://www.apache.org/licenses/ and https://www.w3.org/2000/svg";
+    publish(&f, &r, "s/SKILL.md", &skill("s", body));
+    let sites: Vec<_> = addresses_of(&preview(&f, "skill:s"))
+        .iter()
+        .map(|p| p["site"].clone())
+        .collect();
+    assert_eq!(sites, ["names.invalid", "www.apache.org", "www.w3.org"]);
+}
+
+/// The assistant can read a licence too, and a skill can send it there.
+#[test]
+fn another_site_in_a_licence_is_a_new_address() {
+    let (f, r) = one();
+    let text = "https://www.apache.org/licenses/LICENSE-2.0\n\
+        https://www.apache.org/dyn/x\n\
+        https://www.apache.org.sly.invalid/licenses/\n\
+        https://www.apache.org@user.invalid/licenses/\n\
+        https://law.invalid/www.apache.org/licenses/";
+    write(&r.join("s/LICENSE.md"), text);
+    publish(&f, &r, "s/SKILL.md", &skill("s", "follow LICENSE.md"));
+    let sites: Vec<_> = addresses_of(&preview(&f, "skill:s"))
+        .iter()
+        .map(|p| p["site"].clone())
+        .collect();
+    let expected = [
+        "law.invalid",
+        "user.invalid",
+        "www.apache.org",
+        "www.apache.org.sly.invalid",
+    ];
+    assert_eq!(sites, expected);
+}
+
+/// What an older engine found has no points and may name what is not new. As
+/// long as nothing moved it would stay.
+#[test]
+fn what_was_found_by_other_rules_is_found_again() {
+    let (f, r) = one();
+    write(&r.join("s/run.sh"), "true");
+    publish(&f, &r, "s/SKILL.md", &skill("s", "second"));
+    check(&f);
+    store::change_row(&f.ctx(), "skill:s", |row| {
+        let found = row.found.as_mut().unwrap();
+        found.rules = 0;
+        found.points.clear();
+        found.attention = vec!["address".into()];
+    })
+    .unwrap();
+    assert_eq!(row(&f, "skill:s")["points"], json!([]));
+    check(&f);
+    let seen = row(&f, "skill:s");
+    assert_eq!(seen["attention"], json!(["script"]));
+    assert_eq!(seen["points"][0]["path"], "run.sh");
+}
+
 #[test]
 fn a_wider_tool_list_is_noticed_and_a_narrower_one_is_not() {
     let head = |tools: &str| format!("---\nname: s\ndescription: d\n{tools}---\n\nx\n");
@@ -971,6 +1084,72 @@ fn a_skipped_version_stays_away_and_the_next_one_shows() {
     );
     library::daily(&f.ctx()).unwrap();
     assert_eq!(row(&f, "skill:s")["state"], "held");
+    assert!(installed(&f, "s").contains("first"));
+}
+
+// ── a source that has it no more ──
+
+#[test]
+fn an_item_whose_source_is_gone_can_be_left_in_peace() {
+    let mut f = Fixture::new();
+    let r = f.repo("r", &[("s/SKILL.md", &skill("s", "first"))]);
+    install(&f, &r, "s");
+    fs::remove_dir_all(r.join("s")).unwrap();
+    publish(&f, &r, "other.txt", "x");
+    let git = watched_git(&mut f).join("asked");
+    check(&f);
+    let seen = row(&f, "skill:s");
+    assert_eq!(seen["state"], "gone", "{seen}");
+    let hold = Prefs {
+        hold: Some(true),
+        ..Prefs::default()
+    };
+    set(&f, "skill:s", hold);
+    let asked = read(&git);
+    check(&f);
+    assert_eq!(read(&git), asked, "nobody is asked any more");
+    let seen = row(&f, "skill:s");
+    assert_eq!(seen["state"], "held");
+    assert!(seen["reason"].is_string(), "and it still says why");
+    library::check(&f.ctx(), None, Some(&["skill:s"])).unwrap();
+    assert_ne!(read(&git), asked, "the user can ask");
+}
+
+#[test]
+fn a_plugin_whose_source_is_gone_can_be_taken_from_the_list() {
+    let (f, r) = known_plugin();
+    let folder = cache(&f).join("1.0.0");
+    let refused = library::remove(&f.ctx(), PLUGIN).unwrap_err();
+    assert_eq!(refused.code, "not-gone", "only what its source has no more");
+    fs::remove_dir_all(r.join("tool")).unwrap();
+    let market = json!({ "name": "market", "plugins": [] });
+    publish(
+        &f,
+        &r,
+        ".claude-plugin/marketplace.json",
+        &market.to_string(),
+    );
+    check(&f);
+    assert_eq!(row(&f, PLUGIN)["state"], "gone");
+    library::remove(&f.ctx(), PLUGIN).unwrap();
+    let plugins = read_json(&registry::path(&f.ctx()))["plugins"].clone();
+    assert!(plugins.get(KEY).is_none());
+    assert_eq!(plugins["other@m"][0]["version"], "9", "the others stay");
+    assert!(provenance::read_plugin(&f.ctx(), KEY).is_none());
+    assert!(folder.join(".orphaned_at").is_file(), "as Claude Code does");
+    assert!(folder.join("skills/t/SKILL.md").is_file());
+    let refused = library::remove(&f.ctx(), PLUGIN).unwrap_err();
+    assert_eq!(refused.code, "unknown");
+}
+
+#[test]
+fn a_skill_is_not_taken_away_by_the_engine() {
+    let (f, r) = one();
+    fs::remove_dir_all(r.join("s")).unwrap();
+    publish(&f, &r, "other.txt", "x");
+    check(&f);
+    let refused = library::remove(&f.ctx(), "skill:s").unwrap_err();
+    assert_eq!(refused.code, "not-a-plugin");
     assert!(installed(&f, "s").contains("first"));
 }
 

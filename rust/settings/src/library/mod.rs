@@ -133,6 +133,10 @@ fn found_for<'a>(item: &Item, row: &'a Row) -> Option<&'a Found> {
     (found.stamp == item.stamp() && Some(&found.source) == source_of(item)).then_some(found)
 }
 
+fn is_gone(found: &Found) -> bool {
+    found.state == "gone"
+}
+
 fn state_of(item: &Item, row: &Row) -> &'static str {
     if item.left_alone.is_some() {
         return "linked";
@@ -177,7 +181,8 @@ fn row_json(item: &Item, row: &Row) -> Value {
         "folder": item.dir.file_name().map(|n| n.to_string_lossy()),
         "state": state_of(item, row),
         "reason": item.left_alone.map(str::to_string)
-            .or_else(|| found.map(|f| f.reason.clone())).filter(|r| !r.is_empty()),
+            .or_else(|| found.filter(|f| !row.hold || is_gone(f)).map(|f| f.reason.clone()))
+            .filter(|r| !r.is_empty()),
         "quiet": found.is_some_and(|f| f.quiet),
         "source": source.map(|s| json!({ "label": source::label(s), "url": s.get("url") })),
         "proposal": proposal.filter(|_| item.left_alone.is_none()).map(|p| json!({
@@ -187,6 +192,7 @@ fn row_json(item: &Item, row: &Row) -> Value {
         "to": found.filter(|f| f.state == "update").map(|f| &f.to),
         "tree": found.filter(|f| f.state == "update").map(|f| &f.tree),
         "attention": found.filter(|f| f.state == "update").map_or(&[][..], |f| &f.attention),
+        "points": found.filter(|f| f.state == "update").map_or(&[][..], |f| &f.points),
         "files": found.map_or(0, |f| f.files),
         "local": if row.local.is_empty() { "unknown" } else { &row.local },
         "auto": row.auto,
@@ -237,12 +243,17 @@ fn find(ctx: &Ctx, work_dir: Option<&Path>, id: &str) -> Result<Item, No> {
     }
 }
 
+fn values(points: &[review::Point]) -> Vec<Value> {
+    points.iter().map(|p| json!(p)).collect()
+}
+
 /// What a check asks for one item, and what it then knows.
 fn look_at(run: &mut Run, item: &Item, source: &Source, row: &Row) -> (Found, Option<Baseline>) {
     let blank = Found {
         at: js::now_iso(),
         stamp: item.stamp(),
         source: source.clone(),
+        rules: review::RULES,
         ..Found::default()
     };
     let failed = |t: &Trouble, base: String| Found {
@@ -260,8 +271,8 @@ fn look_at(run: &mut Run, item: &Item, source: &Source, row: &Row) -> (Found, Op
         .filter(|f| f.base == base && matches!(f.state.as_str(), "update" | "current"))
         .cloned();
     let asked = match &known {
-        Some(known) => run.unmoved(&known.trail),
-        None => Ok(false),
+        Some(known) if known.rules == review::RULES => run.unmoved(&known.trail),
+        _ => Ok(false),
     };
     let newest = match asked {
         Ok(true) => Err(None),
@@ -331,6 +342,7 @@ fn look_at(run: &mut Run, item: &Item, source: &Source, row: &Row) -> (Found, Op
         state: "update".into(),
         files: review::changed(&installed, &new).len(),
         attention: review::kinds(&points),
+        points: values(&points),
         ..found
     };
     (found, None)
@@ -373,6 +385,10 @@ pub fn check(ctx: &Ctx, work_dir: Option<&Path>, ids: Option<&[&str]>) -> Result
             .map_err(No::failed)?;
             continue;
         };
+        // The user said to stop asking a source that has it no more.
+        if ids.is_none() && before.hold && found_for(item, &before).is_some_and(is_gone) {
+            continue;
+        }
         asked = true;
         let (found, baseline) = look_at(&mut run, item, source, &before);
         let mut with = before.clone();
@@ -495,6 +511,8 @@ pub fn preview(ctx: &Ctx, work_dir: Option<&Path>, id: &str) -> Result<Value, No
         tree: sum.clone(),
         to: newest.to.clone(),
         attention: about.kinds.clone(),
+        points: values(&points),
+        rules: review::RULES,
         files: review::changed(&installed, &new).len(),
         trail: newest.trail,
         stamp: item.stamp(),
@@ -724,6 +742,22 @@ pub fn back_in_steps(
         what: What::Before(Box::new(one.clone())),
     };
     swap::put(ctx, &item, &tree::digest(&installed), new, step)
+}
+
+/// Take a plugin whose source has it no more from the list that Claude Code
+/// reads too. Its folder is marked the way Claude Code marks one, and stays
+/// until that clears it away. A skill is a folder that the app moves to the
+/// Trash.
+pub fn remove(ctx: &Ctx, id: &str) -> Result<(), No> {
+    let _one = settled(ctx, None)?;
+    let item = find(ctx, None, id)?;
+    if item.kind != Kind::Plugin {
+        return Err(No::refused("not-a-plugin", "Only a plugin is in the list."));
+    }
+    if !found_for(&item, &store::read(ctx).row(&item.key)).is_some_and(is_gone) {
+        return Err(No::refused("not-gone", "Its source still has it."));
+    }
+    swap::unregister(ctx, &item)
 }
 
 /// Record a source. The original content stays known where it was; a source

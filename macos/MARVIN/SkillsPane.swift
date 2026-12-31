@@ -593,6 +593,7 @@ struct SkillsIndexResponse: Decodable {
         m.isStale = loadError != nil
         m.onCheck = { desk.check(project: shownProject) }
         m.onUpdateAll = { ids in updateAll(ids) }
+        m.onReview = { ids in review(ids) }
         if desk.model.state.rows(of: "skill").contains(where: { $0.state == .yours }) {
             m.onCompare = { desk.sheet = .compare(project: shownProject) }
         }
@@ -670,7 +671,8 @@ struct SkillsIndexResponse: Decodable {
         }
         item.facts.append(PaneLibraryFact(label: "Folder", value: ((path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath, mono: true))
         item.facts.append(PaneLibraryFact(label: "To remove it", value: "Delete the folder, then choose Refresh."))
-        desk.dress(&item, row: row, fetched: source?.lastUpdated, project: shownProject) { await refresh() }
+        desk.dress(&item, row: row, fetched: source?.lastUpdated, project: shownProject,
+                   folder: URL(fileURLWithPath: (path as NSString).deletingLastPathComponent, isDirectory: true)) { await refresh() }
         return item
     }
 
@@ -785,16 +787,24 @@ struct SkillsIndexResponse: Decodable {
         show(PaneNotice(kind: .info, text: "Another project was opened. Nothing was changed; try again when its skills are listed."))
     }
 
-    /// Update the rows of these entries. The run stays with the project it began
-    /// in, also when another one is opened meanwhile.
-    private func updateAll(_ ids: [String]) {
-        guard let project = shownProject else { return sayListIsOld() }
-        let rows = ids.compactMap { path -> LibraryRow? in
+    private func rows(_ ids: [String]) -> [LibraryRow] {
+        ids.compactMap { path in
             let folder = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
             let inProject = index?.projectLocal.contains { $0.path == path } == true
             return desk.model.row(LibraryRow.skillID(folder: folder, inProject: inProject))
         }
-        desk.updateAll(rows, project: project) { await refresh() }
+    }
+
+    /// Update the rows of these entries. The run stays with the project it began
+    /// in, also when another one is opened meanwhile.
+    private func updateAll(_ ids: [String]) {
+        guard let project = shownProject else { return sayListIsOld() }
+        desk.updateAll(rows(ids), project: project) { await refresh() }
+    }
+
+    private func review(_ ids: [String]) {
+        guard let project = shownProject else { return sayListIsOld() }
+        desk.sheet = .review(rows(ids).map(\.id), project: project)
     }
 
     /// Switch a user-global skill on or off in the project (ADR-0037). The first

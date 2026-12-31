@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::mandated::Wanted;
 use super::{Answered, UNWRITTEN, Verbs, head, new_id, put, text_arg, told, trimmed_arg};
 use crate::inbox::{Draft, build_raw_act};
-use crate::mandate::{MAX_PLAN_CHARS, Raw};
+use crate::mandate::{Category, MAX_PLAN_CHARS, Raw};
 use crate::perform::Act;
 use crate::policy::{self, GroundRef, Outcome, evaluate_answer, evaluate_set_posture};
 use crate::util::{str_of, to_you};
@@ -402,10 +402,13 @@ impl Verbs {
             .as_ref()
             .filter(|p| p.rule == Some(Rule::AskUserQuestion))
         else {
-            let why = pending.as_ref().map_or_else(String::new, |p| {
-                let rule = p.rule.map_or("unknown", Rule::as_str);
-                format!(" — that confirm was raised by the {rule} rule, not a question")
-            });
+            let why = pending.as_ref().map_or_else(
+                || " — already answered, or never asked".to_string(),
+                |p| {
+                    let rule = p.rule.map_or("unknown", Rule::as_str);
+                    format!(" — that confirm was raised by the {rule} rule, not a question")
+                },
+            );
             return refuse(
                 &target,
                 format!("no pending question {tool_use} on tab {tab}{why}"),
@@ -504,6 +507,7 @@ impl Verbs {
             if let Some(reply) = done {
                 return reply;
             }
+            outcome = self.or_a_card(outcome, &tab, Some(Category::Questions));
         }
         if outcome.decision == "act" {
             let refused = |reason: String, code: &str| Outcome {

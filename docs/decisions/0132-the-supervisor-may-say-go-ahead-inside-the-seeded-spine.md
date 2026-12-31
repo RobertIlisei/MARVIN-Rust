@@ -11,8 +11,8 @@ A user opens a tab with a brief that lists its steps. The tab restates the steps
 Continuing a plan the user wrote is not an approval. Approving a new or wider plan is scope, and stays the user's ([ADR-0127](./0127-a-supervisor-session-oversees-the-tabs.md) §4 item 6). What tells them apart is the seeded spine: the steps the engine took from the user's own message ([ADR-0124](./0124-shell-reads-worktree-graphs-and-a-seeded-plan-spine.md)).
 
 1. **The rule `builtin:go-ahead`** looks at the end of a turn. It applies when all of these hold: the tab is in Agent mode; its plan was seeded from the user's message and has open steps; the turn did not use the question tool; the last paragraph is one go-ahead question and offers no alternative; and the turn's task list, if there was one, holds only steps that join the seeded plan by their number.
-2. **What it does.** At the tier `deny` it holds the close once per turn, names the open step and says that the brief is the plan. The model goes on in the same turn.
-3. **It ships at `nudge`:** it is counted and holds nothing. The user raises it to `deny` per project in the Practice pane.
+2. **What it does.** It holds the close once per turn, names the open step and says that the brief is the plan. The model goes on in the same turn.
+3. **It is built as a stop.** It acts only when the brief already holds the plan, so there is nothing to ask. It has no reminder, because the turn is over when one could be given. The user can switch it off per project in the Practice pane.
 4. **It works without a supervisor** and gives nobody new authority.
 5. **Everything else stays a question:** a plan the tab wrote itself, a step that does not join, Plan mode, a question with a choice in it.
 
@@ -25,7 +25,7 @@ Continuing a plan the user wrote is not an approval. Approving a new or wider pl
 
 ## Where it is enforced
 
-- `rust/hooks/src/turn_close.rs`: `decide_go_ahead_close`, `ends_on_go_ahead_question`, `todos_fail_join`; `rust/hooks/tests/close.rs` (`a_go_ahead_question_over_a_seeded_plan`, `the_go_ahead_rule_ships_at_nudge`).
+- `rust/hooks/src/turn_close.rs`: `decide_go_ahead_close`, `ends_on_go_ahead_question`, `todos_fail_join`; `rust/hooks/tests/close.rs` (`a_go_ahead_question_over_a_seeded_plan`, `the_go_ahead_rule_stops_once_a_turn`).
 - `rust/hooks/src/texts.rs` (`GO_AHEAD`), `rust/practice/src/texts.rs` (`SEED_GO_AHEAD`).
 
 ## Alternatives not taken

@@ -240,6 +240,7 @@ fn which_names_carry_a_number() {
             Some("V202610021010"),
         ),
         ("db/migrate/0042_add_users.py", Some("0042")),
+        ("db/migration/V12__add_users.sql", Some("V12")),
         ("migrations/v2.1.3__x.sql", None),
         ("docs/handoff/2026-10-02-h10a.md", None),
         ("README.md", None),
@@ -296,6 +297,15 @@ fn siblings(first: &[(&str, &str)]) -> (Project, String, String) {
     );
     p.git(&["worktree", "add", "-q", "-b", "a", &a]);
     p.git(&["worktree", "add", "-q", "-b", "b", &b]);
+    // Only the numbers are looked at here.
+    let off = marvin_practice::sets::Change {
+        on: Some(false),
+        ..Default::default()
+    };
+    let project = marvin_base::projects::slugify_work_dir(&p.cwd());
+    for id in ["builtin:ship-review", "builtin:ship-impact"] {
+        p.rules.change(&project, id, &off).unwrap().unwrap();
+    }
     (p, a, b)
 }
 
@@ -379,4 +389,197 @@ async fn the_collision_refuses_twice() {
     assert_eq!(p.bash(&mut ctx, "git status").await.deny, None);
     let mut free = p.ctx();
     assert_eq!(p.bash(&mut free, "git commit -m x").await.deny, None);
+}
+
+/// Commits files on a branch.
+fn commit_all(tree: &str, files: &[&str]) {
+    let tree = std::path::Path::new(tree);
+    for f in files {
+        write(&tree.join(f), f);
+    }
+    git(tree, &[&["add", "--"], files].concat());
+    git(tree, &["commit", "-qm", "files"]);
+}
+
+/// What the tab `a` is told when it commits `mine` beside what is `there`.
+async fn beside(there: &[&str], mine: &[&str]) -> Option<String> {
+    let there: Vec<(&str, &str)> = there.iter().map(|f| (*f, *f)).collect();
+    let (p, a, _) = siblings(&there);
+    for f in mine {
+        write(&std::path::Path::new(&a).join(f), f);
+    }
+    commit_staged(&p, &a).await
+}
+
+/// Stages all there is and asks for the commit.
+async fn commit_staged(p: &Project, tab: &str) -> Option<String> {
+    git(std::path::Path::new(tab), &["add", "-A"]);
+    let mut ctx = DesignCtx::new(TurnSetup {
+        session_cwd: tab.into(),
+        ..p.setup()
+    });
+    p.bash(&mut ctx, "git commit -m x").await.deny
+}
+
+#[tokio::test]
+async fn a_picture_a_video_and_a_pdf_carry_no_number() {
+    for name in [
+        "shots/x112-390-before.png",
+        "shots/0491-before.JPG",
+        "shots/0491-tour.mp4",
+        "shots/0491-report.pdf",
+    ] {
+        assert_eq!(sequence_token(name), None, "{name}");
+    }
+    let there = [
+        "shots/x112-390-before.png",
+        "shots/x113-menu.png",
+        "shots/x114-list.png",
+        "shots/x115-form.png",
+        "shots/x116-page.png",
+    ];
+    let mine = ["shots/x112-390-after.png", "shots/x112-wide-after.png"];
+    assert_eq!(beside(&there, &mine).await, None);
+}
+
+/// The number is a topic there: one number, or most of them under more names.
+#[tokio::test]
+async fn a_number_that_is_a_topic_is_no_series() {
+    let mine = ["notes/X112-390-AFTER.txt", "notes/X112-WIDE-AFTER.txt"];
+    assert_eq!(beside(&["notes/X112-390-BEFORE.txt"], &mine).await, None);
+    let there = [
+        "notes/X112-390-BEFORE.txt",
+        "notes/X113-390-BEFORE.txt",
+        "notes/X113-390-AFTER.txt",
+        "notes/X114-390-BEFORE.txt",
+        "notes/X114-390-AFTER.txt",
+        "notes/X115-MENU.txt",
+    ];
+    assert_eq!(beside(&there, &mine).await, None);
+}
+
+#[tokio::test]
+async fn a_padded_number_or_a_migration_is_a_series_in_any_folder() {
+    for (there, mine, next) in [
+        ("adr/0491-cache.md", "adr/0491-queue.md", "0492"),
+        ("adr/D007-cache.md", "adr/D007-queue.md", "D008"),
+        ("db/V12__users.sql", "db/V12__orders.sql", "V13"),
+        (
+            "db/V20260102__users.sql",
+            "db/V20260102__orders.sql",
+            "V20260103",
+        ),
+    ] {
+        let deny = beside(&[there], &[mine]).await.unwrap();
+        let line = format!("`{mine}` uses the same number as `{there}`");
+        assert!(deny.contains(&line) && deny.contains(next), "{deny}");
+    }
+}
+
+#[tokio::test]
+async fn other_numbers_count_where_the_folder_shows_a_series() {
+    let there = ["log/101-a.md", "log/102-b.md"];
+    let deny = beside(&there, &["log/102-c.md"]).await;
+    assert_eq!(deny, None, "two numbers are no series");
+    let there = ["log/101-a.md", "log/102-b.md", "log/103-c.md"];
+    let deny = beside(&there, &["log/103-d.md"]).await.unwrap();
+    assert!(deny.contains("next free: `104`"), "{deny}");
+    // Another letter is another series.
+    assert_eq!(beside(&there, &["log/R103-d.md"]).await, None);
+}
+
+#[tokio::test]
+async fn one_old_duplicate_does_not_end_a_series() {
+    let there = [
+        "log/101-a.md",
+        "log/102-b.md",
+        "log/102-old.md",
+        "log/103-c.md",
+        "log/104-d.md",
+        "log/105-e.md",
+    ];
+    let deny = beside(&there, &["log/105-mine.md"]).await.unwrap();
+    assert!(
+        deny.contains("105-e.md") && deny.contains("next free: `106`"),
+        "{deny}"
+    );
+    assert_eq!(beside(&there, &["log/106-mine.md"]).await, None);
+    let padded = ["adr/0001-a.md", "adr/0001-old.md", "adr/0002-b.md"];
+    assert!(beside(&padded, &["adr/0002-mine.md"]).await.is_some());
+}
+
+/// The two halves of one migration share their number.
+#[tokio::test]
+async fn up_and_down_are_one_name() {
+    let there = [
+        "db/201_users.up.sql",
+        "db/201_users.down.sql",
+        "db/202_orders.up.sql",
+        "db/202_orders.down.sql",
+        "db/203_items.up.sql",
+    ];
+    assert_eq!(beside(&there, &["db/203_items.down.sql"]).await, None);
+    let deny = beside(&there, &["db/203_other.up.sql"]).await.unwrap();
+    assert!(deny.contains("next free: `204`"), "{deny}");
+    let there = ["db/0042_users.up.sql"];
+    assert_eq!(beside(&there, &["db/0042_users.down.sql"]).await, None);
+}
+
+/// A file that gets another name frees the one it had.
+#[tokio::test]
+async fn a_renamed_file_does_not_clash_with_itself() {
+    let (p, a, _) = siblings(&[("adr/0001-cache.md", "the cache decision\n")]);
+    let tree = std::path::Path::new(&a);
+    git(
+        tree,
+        &["mv", "adr/0001-cache.md", "adr/0001-cache-of-pages.md"],
+    );
+    assert_eq!(commit_staged(&p, &a).await, None);
+}
+
+/// Merging the main branch into the tab brings its file: the tab's own is the
+/// one to renumber, and once it is, the merge goes through.
+#[tokio::test]
+async fn a_merge_that_brings_the_number_names_the_tabs_own_file() {
+    let (p, a, b) = siblings(&[("adr/0001-first.md", "x")]);
+    commit_all(&a, &["adr/0002-mine.md"]);
+    commit_all(&p.path(""), &["adr/0002-theirs.md", "adr/0003-more.md"]);
+    // Not this tab's to renumber: another tab's file has a number of the main
+    // branch too.
+    write(&std::path::Path::new(&b).join("adr/0003-pending.md"), "y");
+    let tree = std::path::Path::new(&a);
+    git(tree, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+    let deny = commit_staged(&p, &a).await.unwrap();
+    let line = "`adr/0002-mine.md` uses the same number as `adr/0002-theirs.md` \
+                (in the branch being merged) — next free: `0004`";
+    assert!(deny.contains(line), "{deny}");
+    assert_eq!(deny.matches("uses the same number").count(), 1, "{deny}");
+    git(tree, &["mv", "adr/0002-mine.md", "adr/0004-mine.md"]);
+    assert_eq!(commit_staged(&p, &a).await, None);
+}
+
+/// What the main branch has twice already is not for the tab to put right.
+#[tokio::test]
+async fn a_merge_that_brings_an_old_duplicate_passes() {
+    let (p, a, _) = siblings(&[("adr/0001-first.md", "x")]);
+    commit_all(&a, &["adr/0005-mine.md"]);
+    commit_all(&p.path(""), &["adr/0001-again.md"]);
+    let tree = std::path::Path::new(&a);
+    git(tree, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+    assert_eq!(commit_staged(&p, &a).await, None);
+}
+
+/// A file the tab writes while it merges is its own.
+#[tokio::test]
+async fn a_file_added_in_the_merge_itself_is_the_tabs() {
+    let (p, a, _) = siblings(&[("adr/0001-first.md", "x")]);
+    commit_all(&a, &["other.txt"]);
+    commit_all(&p.path(""), &["adr/0002-theirs.md"]);
+    let tree = std::path::Path::new(&a);
+    git(tree, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+    let deny = commit_in(&p, &a, "adr/0002-mine.md").await.unwrap();
+    assert!(
+        deny.contains("`adr/0002-mine.md` uses the same number as `adr/0002-theirs.md`"),
+        "{deny}"
+    );
 }

@@ -749,18 +749,7 @@ import SwiftUI
         guard let provider = providers.first else { return false }
         provider.loadObject(ofClass: URL.self) { url, _ in
             guard let url else { return }
-            var isDir: ObjCBool = false
-            let exists = FileManager.default.fileExists(
-                atPath: url.path,
-                isDirectory: &isDir
-            )
-            guard exists, isDir.boolValue else { return }
-            Task { @MainActor in
-                try? await ProjectsService.shared.addProject(
-                    workDir: url.path,
-                    name: url.lastPathComponent
-                )
-            }
+            Task { await ProjectOpening.folder(url) }
         }
         return true
     }

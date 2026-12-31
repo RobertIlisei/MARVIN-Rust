@@ -14,7 +14,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::evidence::{not_committed, not_evidence};
-use crate::util::{inside, show};
+use crate::util::inside;
 
 /// The rank of a delegation level; none is `off`.
 pub fn rank(level: Option<&str>) -> usize {
@@ -1046,17 +1046,47 @@ pub fn evaluate_confirm(input: &Confirm) -> Outcome {
 }
 
 const WINDOW_MS: i64 = 10 * 60_000;
+/// Tries that did nothing: how many end a wake's acts, and how many hold the
+/// project for ten minutes. They are a brake, not a limit on work.
+const REFUSED_PER_WAKE: usize = 8;
+const REFUSED_PER_WINDOW: usize = 24;
 
 /// The breaker of one wake and the rates of ten minutes (ADR-0127 §6).
 #[derive(Default)]
 pub struct Limiter {
     acts: std::collections::HashMap<String, Vec<Act>>,
+    /// When a try did nothing.
+    refused: std::collections::HashMap<String, Vec<i64>>,
     /// Until when nothing may be done, because what was done is not known.
     unknown: std::collections::HashMap<String, i64>,
 }
 
-/// When, in which tab, and what.
+/// When, in which tab, and what: a kind and a digest or an id.
 pub(crate) type Act = (i64, String, String);
+
+/// Why an act is one too many.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Over {
+    pub why: String,
+    /// When waiting is enough.
+    pub until: Option<i64>,
+}
+
+/// What the wake that asks did so far.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Asking<'a> {
+    pub acts: u64,
+    pub refused: usize,
+    /// The tab and the key of each act of this wake.
+    pub own: &'a [(String, String)],
+    /// The user's own message started it. The rates of ten minutes do not hold
+    /// back what they ask for now; the limits of one wake do.
+    pub by_user: bool,
+}
+
+fn kind_of(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(kind, _)| kind)
+}
 
 impl Limiter {
     pub(crate) fn knows(&self, project: &str) -> bool {
@@ -1064,15 +1094,21 @@ impl Limiter {
     }
 
     /// What the last engine wrote down; nothing when that cannot be read.
-    pub(crate) fn load(&mut self, project: &str, acts: Option<Vec<Act>>, now: i64) {
-        if acts.is_none() {
+    pub(crate) fn load(&mut self, project: &str, kept: Option<(Vec<Act>, Vec<i64>)>, now: i64) {
+        if kept.is_none() {
             self.unknown.insert(project.into(), now + WINDOW_MS);
         }
-        self.acts.insert(project.into(), acts.unwrap_or_default());
+        let (acts, refused) = kept.unwrap_or_default();
+        self.acts.insert(project.into(), acts);
+        self.refused.insert(project.into(), refused);
     }
 
     pub(crate) fn acts(&self, project: &str) -> &[Act] {
         self.acts.get(project).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn refused(&self, project: &str) -> &[i64] {
+        self.refused.get(project).map_or(&[], Vec::as_slice)
     }
 
     fn recent(&mut self, project: &str, now: i64) -> &mut Vec<Act> {
@@ -1081,41 +1117,84 @@ impl Limiter {
         list
     }
 
-    /// Why this act is over a limit. `caps` is the state's `caps`.
+    /// Whether this act is over a limit. `caps` is the state's `caps`.
     pub fn check(
         &mut self,
         project: &str,
         tab: &str,
         key: &str,
-        wake_acts: u64,
+        asking: Asking,
         caps: &Value,
         now: i64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Over> {
         let cap = |name: &str| caps[name].as_u64().unwrap_or(0);
+        let over = |why: String| Err(Over { why, until: None });
         let per_wake = cap("maxActionsPerWake");
-        if wake_acts >= per_wake {
-            return Err(format!(
+        if asking.acts >= per_wake {
+            return over(format!(
                 "per-wake breaker: {per_wake} acts already this wake"
             ));
         }
-        if self.unknown.get(project).is_some_and(|until| now < *until) {
-            return Err("rate limit: what was done in the last ten minutes cannot be read, so nothing is done until they have passed".into());
-        }
-        let list = self.recent(project, now);
-        if list.iter().any(|a| a.1 == tab && a.2 == key) {
-            return Err("duplicate: the same act on the same tab inside ten minutes".into());
-        }
-        let per_tab = cap("perTabActsPer10Min");
-        if list.iter().filter(|a| a.1 == tab).count() as u64 >= per_tab {
-            return Err(format!(
-                "rate limit: {} acts on this tab in ten minutes",
-                show(&caps["perTabActsPer10Min"])
+        if asking.refused >= REFUSED_PER_WAKE {
+            return over(format!(
+                "{REFUSED_PER_WAKE} tries of this wake were refused, so it tries nothing more"
             ));
         }
+        if let Some(until) = self.unknown.get(project).filter(|until| now < **until) {
+            return Err(Over {
+                why: "rate limit: what was done in the last ten minutes cannot be read, so nothing is done until they have passed".into(),
+                until: Some(*until),
+            });
+        }
+        let same = |t: &str, k: &str| t == tab && k == key;
+        let list = self.recent(project, now);
+        let again = if asking.by_user {
+            asking.own.iter().any(|(t, k)| same(t, k))
+        } else {
+            list.iter().any(|a| same(&a.1, &a.2))
+        };
+        if again {
+            return over("duplicate: the same act on the same tab inside ten minutes".into());
+        }
+        if asking.by_user {
+            return Ok(());
+        }
+        // Full: when enough of them are ten minutes old.
+        let full = |times: Vec<i64>, cap: u64| {
+            let left = times.len().checked_sub(usize::try_from(cap).ok()?)?;
+            times.get(left).map(|at| at + WINDOW_MS)
+        };
+        let kind = kind_of(key);
+        let mut all: Vec<(i64, bool)> = list
+            .iter()
+            .map(|a| (a.0, a.1 == tab && kind_of(&a.2) == kind))
+            .collect();
+        all.sort_unstable();
+        let per_kind = cap("perTabActsPer10Min");
+        let alike = all.iter().filter(|(_, same)| *same).map(|(at, _)| *at);
+        if let Some(until) = full(alike.collect(), per_kind) {
+            let place = if tab.is_empty() {
+                "in the project"
+            } else {
+                "on this tab"
+            };
+            return Err(Over {
+                why: format!("rate limit: {per_kind} of `{kind}` {place} in ten minutes"),
+                until: Some(until),
+            });
+        }
         let global = cap("globalActsPer10Min");
-        if list.len() as u64 >= global {
-            return Err(format!(
-                "rate limit: {global} acts across the project in ten minutes"
+        if let Some(until) = full(all.iter().map(|(at, _)| *at).collect(), global) {
+            return Err(Over {
+                why: format!("rate limit: {global} acts across the project in ten minutes"),
+                until: Some(until),
+            });
+        }
+        let refused = self.refused.entry(project.into()).or_default();
+        refused.retain(|at| *at > now - WINDOW_MS);
+        if refused.len() >= REFUSED_PER_WINDOW {
+            return over(format!(
+                "{REFUSED_PER_WINDOW} tries were refused in ten minutes, so nothing more is tried until they have passed"
             ));
         }
         Ok(())
@@ -1124,5 +1203,20 @@ impl Limiter {
     pub fn record(&mut self, project: &str, tab: &str, key: &str, now: i64) {
         self.recent(project, now)
             .push((now, tab.to_string(), key.to_string()));
+    }
+
+    pub(crate) fn forget(&mut self, project: &str, tab: &str, key: &str) {
+        if let Some(list) = self.acts.get_mut(project) {
+            list.retain(|a| a.1 != tab || a.2 != key);
+        }
+    }
+
+    /// The try did nothing: it is no act, and the same may be tried again.
+    pub fn take_back(&mut self, project: &str, tab: &str, key: &str, now: i64) {
+        let list = self.recent(project, now);
+        if let Some(at) = list.iter().rposition(|a| a.1 == tab && a.2 == key) {
+            list.remove(at);
+        }
+        self.refused.entry(project.into()).or_default().push(now);
     }
 }

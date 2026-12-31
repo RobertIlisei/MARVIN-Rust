@@ -13,12 +13,14 @@ use serde_json::{Value, json};
 use crate::Supervisor;
 use crate::control::Refusal;
 use crate::dispatch::Abort;
+use crate::send::is_first;
 use crate::util::{lock, replace_private, str_of, warn, write_private};
 
 const STOPPED: &str = "the emergency stop is on; nothing starts until the user releases it";
 const UNREADABLE: &str = "the emergency stop's file cannot be read, which counts as stopped; nothing starts until the user releases it";
 /// What a refusal of the stop is called in the ledger, a card and the queue.
 pub const STOP_CODE: &str = "emergency-stop";
+const ENDED: &str = "the emergency stop ended it";
 const MAX_WHO: usize = 40;
 /// Newest kept: a tab older than these has long been closed.
 const MAX_OPENED_TABS: usize = 500;
@@ -369,6 +371,11 @@ impl Supervisor {
             if let Some(turn) = engine.turns.get(&id) {
                 turn.hurry();
             }
+            let mut waited = wakeups.list(Some(project), Some(&id));
+            waited.retain(|w| {
+                let mark = w.0.get("supervisor").unwrap_or(&Value::Null);
+                w.text("author") == Some("supervisor") && !is_first(mark)
+            });
             let result = stop_all::stop_all(&turns, jobs, wakeups, &id, Some(project));
             self.followups.ledger.append(
                 project,
@@ -378,7 +385,14 @@ impl Supervisor {
                     "reasonCode": STOP_CODE}),
             );
             // A first message that still waited was ended with the rest.
-            self.end_start_of(project, &id);
+            self.drop_start(project, &id, STOP_CODE, ENDED);
+            for record in waited {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    let oversight = &engine.parts.oversight;
+                    oversight.dropped(&record, STOP_CODE, ENDED).await;
+                });
+            }
             out.push(json!({"sessionId": id, "result": result}));
         }
         out.into()

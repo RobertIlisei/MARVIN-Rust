@@ -258,6 +258,12 @@ pub const ROUTES: &[Route] = &[
         settings::library_back,
     ),
     route(
+        "LIBRARY_REMOVE",
+        Method::POST,
+        "/api/library/remove",
+        settings::library_remove,
+    ),
+    route(
         "LIBRARY_SOURCE",
         Method::POST,
         "/api/library/source",
@@ -665,12 +671,7 @@ impl App {
         let child = match &self.behind {
             Behind::Original(child) => child,
             Behind::Rust(_) => {
-                return error(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "This part of MARVIN is not in the Rust engine yet. \
-                     Start it with MARVIN_RUST_TURNS=original.",
-                    "not-in-rust-yet",
-                );
+                return no_such_address(parts.uri.path());
             }
         };
         if let Some(status) = child.ended() {
@@ -736,6 +737,21 @@ pub fn json_response(status: StatusCode, value: &Value) -> Response<Body> {
 
 pub(crate) fn error(status: StatusCode, message: &str, code: &str) -> Response<Body> {
     json_response(status, &json!({ "error": message, "code": code }))
+}
+
+fn no_such_address(path: &str) -> Response<Body> {
+    let instead = match path.trim_end_matches('/') {
+        "/api/skills/update" | "/api/plugins/update" => {
+            " POST /api/library/check looks for new versions of skills and plugins, and \
+             POST /api/library/apply installs one. Both need the user's own hand in the app."
+        }
+        _ => "",
+    };
+    error(
+        StatusCode::NOT_FOUND,
+        &format!("MARVIN has nothing at {path}.{instead}"),
+        "no-such-address",
+    )
 }
 
 /// Loopback peer and a loopback name. A page whose own name was made to lead to

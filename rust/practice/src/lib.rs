@@ -89,13 +89,16 @@ pub fn builtin_seed_message(id: &str) -> Option<&'static str> {
     })
 }
 
-/// That text as the user reads it. Two of them end with when the rule gives
-/// way, which is its brake and the user's to change.
+/// That text as the user reads it. Some of them end with when the rule gives
+/// way or how firm it is, which is the user's to change.
 pub fn builtin_shown_message(id: &str) -> Option<&'static str> {
     let seed = builtin_seed_message(id)?;
     Some(
-        seed.split_once(" Two refusals")
-            .map_or(seed, |(text, _)| text),
+        [" Two refusals", " Ships at nudge"]
+            .iter()
+            .fold(seed, |text, end| {
+                text.split_once(end).map_or(text, |(t, _)| t)
+            }),
     )
 }
 
@@ -379,7 +382,16 @@ fn trigger_matches(t: &Value, ctx: &RuleCtx) -> bool {
         return false;
     }
     if json::truthy(t.get("field")) && json::truthy(t.get("pattern")) {
-        let value = match ctx.input.get(text(t, "field")) {
+        // One field, or the first of several that the call has.
+        let field = match t.get("field").and_then(Value::as_array) {
+            Some(all) => all
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|f| ctx.input.get(f).is_some())
+                .unwrap_or_default(),
+            None => text(t, "field"),
+        };
+        let value = match ctx.input.get(field) {
             Some(Value::String(s)) => s.clone(),
             Some(v) => json::stringify(v),
             None => String::new(),
@@ -539,9 +551,7 @@ impl Rules {
                             .all(|built| js::trim(message) != js::trim(built));
                         let gate = BuiltinGate {
                             // Only what means "off" switches a rule off.
-                            tier: Some(text(r, "tier"))
-                                .filter(|t| sets::TIERS.contains(t))
-                                .map_or_else(|| native_gate(&id).tier, str::to_string),
+                            tier: sets::level(&id, text(r, "tier")),
                             message: edited.then(|| to_say(message)),
                             off: text(r, "status") == "retired",
                             brake: native_brake(&id),
@@ -566,6 +576,7 @@ impl Rules {
             .read()
             .iter()
             .filter(|r| applies(r, project_id) && effective_tier(r) == "prompt")
+            .filter(|r| !is_builtin(r) || sets::has_level(text(r, "id"), "prompt"))
             .map(|r| format!("- **{}.** {}", text(r, "title"), to_say(text(r, "message"))))
             .collect();
         if lines.is_empty() {

@@ -182,12 +182,7 @@ fn built_in_rows() {
     let (_dir, rules) = table(Vec::new());
     for id in BUILTIN_RULE_IDS {
         let gate = rules.builtin(id);
-        let nudge = [
-            "builtin:graph-pointer",
-            "builtin:go-ahead",
-            "builtin:prose-question",
-        ]
-        .contains(&id);
+        let nudge = ["builtin:graph-pointer", "builtin:prose-question"].contains(&id);
         assert_eq!(
             (gate.tier.as_str(), gate.off),
             (if nudge { "nudge" } else { "deny" }, false),
@@ -562,4 +557,29 @@ fn a_pattern_of_the_form_is_short_and_linear() {
         assert!(linear_pattern(bad).is_err(), "{bad}");
     }
     assert!(linear_pattern(&"a".repeat(PATTERN_MAX + 1)).is_err());
+}
+
+/// One trigger for two tools: each is looked at in the field it has.
+#[test]
+fn a_trigger_reads_the_first_field_the_call_has() {
+    let trigger = json!({
+        "tool": "^(Read|Bash)$",
+        "field": ["file_path", "command"],
+        "pattern": "skills/deploy/",
+        "requireSkillThisSession": ["deploy"],
+    });
+    let (_dir, rules) = table(vec![rule("r", "deny", trigger, json!({}))]);
+    let stops = |c: Call| judge(&rules, &c, &mut Spoken::default()).deny.is_some();
+    let path = "/h/skills/deploy/SKILL.md";
+    assert!(stops(call("Read", json!({"file_path": path}))));
+    assert!(stops(call(
+        "Bash",
+        json!({"command": format!("cat {path}")})
+    )));
+    assert!(!stops(call("Read", json!({"file_path": "/p/a.ts"}))));
+    assert!(!stops(call("Bash", json!({"description": path}))));
+    assert!(!stops(Call {
+        skill: Some("deploy"),
+        ..call("Read", json!({"file_path": path}))
+    }));
 }

@@ -494,6 +494,65 @@ paused!(pause_holds_and_resume_picks_up, async {
     assert_eq!(lab.wakes().len(), 1);
 });
 
+paused!(
+    a_start_and_a_tab_switched_on_take_what_already_waits,
+    async {
+        let lab = Lab::unstarted();
+        lab.quick();
+        lab.w.runtime.ensure();
+        lab.live("tab-1");
+        lab.live("tab-2");
+        let _q = lab.asks("tab-1", "q1");
+        let _r = lab.asks("tab-2", "q2");
+        lab.settle(DEBOUNCE * 2).await;
+        assert!(lab.wakes().is_empty());
+
+        let on = |tab: &str| json!({"action": "delegate", "marvinSessionId": tab, "level": "answer-questions"});
+        lab.apply(on("tab-1"));
+        lab.apply(json!({"action": "start"}));
+        lab.settle(DEBOUNCE + 100).await;
+        assert_eq!(lab.wakes(), [["question:q1"]]);
+        lab.apply(on("tab-2"));
+        lab.settle(DEBOUNCE + 100).await;
+        assert_eq!(lab.wakes()[1..], [["question:q2"]]);
+        // What it was asked once is not asked again by the same switch.
+        lab.apply(on("tab-2"));
+        lab.settle(DEBOUNCE * 2).await;
+        assert_eq!(lab.wakes().len(), 2);
+    }
+);
+
+paused!(what_a_wake_left_undecided_is_the_users, async {
+    let lab = Lab::new();
+    lab.live("tab-1");
+    let _q = lab.asks("tab-1", "q1");
+    lab.settle(DEBOUNCE + 100).await;
+    let cards = lab.w.supervisor.list_inbox(PROJECT);
+    assert_eq!(cards.len(), 1, "{}", lab.w.dump());
+    assert_eq!(
+        (&cards[0]["linkedConfirm"]["toolUseId"], &cards[0]["state"]),
+        (&json!("q1"), &json!("open"))
+    );
+    assert_eq!(cards[0]["question"]["questions"][0]["question"], DB);
+});
+
+paused!(a_corrected_second_try_is_heard, async {
+    let lab = Lab::new();
+    lab.live("tab-1");
+    let mut told = json!({"marvinSessionId": "tab-1", "toolUseId": "q1", "answers": {DB: "Postgres"},
+        "grounds": [{"kind": "charter", "ref": "Something the charter never said."}]});
+    let mut calls = vec![("answer", told.clone())];
+    told["grounds"][0]["ref"] = "Postgres, not SQLite.".into();
+    calls.push(("answer", told));
+    *lab.model.calls.lock().unwrap() = calls;
+    let _q = lab.asks("tab-1", "q1");
+    lab.settle(DEBOUNCE + 100).await;
+    let said = lab.ledger(|l| l["kind"] == "verb" && l["verb"] == "answer");
+    let how: Vec<&Value> = said.iter().map(|l| &l["decision"]).collect();
+    assert_eq!(how.last(), Some(&&json!("propose")), "{said:?}");
+    assert!(lab.w.supervisor.list_inbox(PROJECT).is_empty());
+});
+
 paused!(kill_stops_the_wake_in_flight_and_no_other_starts, async {
     let lab = Lab::new();
     *lab.model.hold.lock().unwrap() = true;
@@ -1129,6 +1188,123 @@ paused!(
         assert!(lab.w.runtime.snapshot(PROJECT)["messageRetry"].is_null());
     }
 );
+
+paused!(a_limit_that_is_over_wakes_once_for_what_waits, async {
+    let lab = Lab::new();
+    lab.w
+        .state_edit(|s| s["caps"]["perTabActsPer10Min"] = 1.into());
+    let close = |tree: &str| {
+        let args = json!({"marvinSessionId": "tab-1", "worktree": tree});
+        lab.model
+            .calls
+            .lock()
+            .unwrap()
+            .push(("close_session", args));
+    };
+    let said = |code: &str| {
+        let all = lab.w.ledger();
+        all.iter()
+            .filter(|l| l["verb"] == "close_session" && l["reasonCode"] == code)
+            .count()
+    };
+    close("keep");
+    close("merge");
+    lab.ended("tab-1", "human");
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(said("rate-limit"), 1, "{}", lab.w.dump());
+    assert_eq!(lab.wakes(), [["turn-ended"]]);
+    // The user's own message is not held back by it.
+    let message = lab
+        .w
+        .supervisor
+        .add_user_message(PROJECT, "close it and merge", &[])
+        .unwrap();
+    close("discard");
+    let answer = json!({"text": "There is a card for it."});
+    lab.model.calls.lock().unwrap().push(("reply", answer));
+    let id = message["id"].as_str().unwrap();
+    lab.w.runtime.note_user_message(PROJECT, id);
+    lab.settle(100).await;
+    assert_eq!(said("rate-limit"), 1, "{}", lab.w.dump());
+    lab.settle(10 * 60_000 + DEBOUNCE + 1_100).await;
+    let over = || {
+        let all = lab.wakes();
+        all.iter().filter(|w| **w == ["limit-over"]).count()
+    };
+    assert_eq!(over(), 1, "{:?}", lab.wakes());
+    let detail = {
+        let wakes = lab.model.wakes.lock().unwrap();
+        let mut items = wakes.iter().flat_map(|(items, _)| items);
+        items.find(|i| i["trigger"] == "limit-over").unwrap()["detail"].clone()
+    };
+    assert_eq!(
+        detail["acts"],
+        json!([{"verb": "close_session", "tab": "tab-1"}])
+    );
+    lab.settle(60 * 60_000).await;
+    assert_eq!(over(), 1);
+});
+
+/// The replies the user reads: of which wake, and the cards under them.
+fn replies(lab: &Lab) -> Vec<Value> {
+    let all = lab.w.supervisor.list_messages(PROJECT, None);
+    all.into_iter()
+        .filter(|m| m["from"] == "supervisor")
+        .collect()
+}
+
+paused!(a_wake_about_what_ended_tells_the_user, async {
+    let lab = Lab::new();
+    let says = |text: &str| {
+        let args = json!({"text": text, "items": ["another"]});
+        lab.model.calls.lock().unwrap().push(("reply", args));
+    };
+    // A tab that is only idle is not the user's concern.
+    says("still idle");
+    lab.plan("tab-1", 1, 4, "2026-10-30T10:00:00Z");
+    lab.ended("tab-1", "human");
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(lab.wakes(), [["turn-ended"]]);
+    assert_eq!(replies(&lab).len(), 0, "{}", lab.w.dump());
+    // The chain of a tab stands still.
+    says("The build does not go on.");
+    lab.attention("tab-1", Some("2026-11-11T10:00:00Z"));
+    lab.ended("tab-1", "machine");
+    lab.settle(DEBOUNCE + 100).await;
+    assert_eq!(replies(&lab).len(), 1, "{}", lab.w.dump());
+    // A merge failed; the card this wake raises stands under the words.
+    let raise = json!({"action": "merge", "branch": "side", "recommendation": "look at it"});
+    lab.model.calls.lock().unwrap().push(("worktrees", raise));
+    says("One branch was not merged.");
+    lab.merge_record(
+        json!({"branch": "side", "status": "failed", "code": "gate-failed",
+        "reason": "the gate said no", "at": lab.now()}),
+    );
+    lab.settle(DEBOUNCE + 100).await;
+    let told = replies(&lab);
+    assert_eq!(told.len(), 2, "{}", lab.w.dump());
+    assert_eq!(
+        told[0]["origin"],
+        json!({"kind": "event", "trigger": "chain-cap"})
+    );
+    assert_eq!(
+        told[1]["origin"],
+        json!({"kind": "event", "trigger": "merge-failed"})
+    );
+    assert_eq!(told[1]["kind"], "report");
+    let cards: Vec<Value> = lab
+        .w
+        .supervisor
+        .open_inbox(PROJECT)
+        .iter()
+        .filter(|i| i["wakeId"] == told[1]["wakeId"])
+        .map(|i| i["id"].clone())
+        .collect();
+    assert_eq!(
+        told[1]["items"].as_array().cloned().unwrap_or_default(),
+        cards
+    );
+});
 
 // ── supervisor-m7-follow 147: only the triggers carry a follow ──────────────
 

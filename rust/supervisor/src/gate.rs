@@ -77,8 +77,17 @@ fn resolve(base: &Path, path: &str) -> PathBuf {
     out
 }
 
+/// The path without its links. Of a file that does not exist, the folder that
+/// does is followed.
 fn real(path: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&path).unwrap_or(path)
+    if let Ok(found) = std::fs::canonicalize(&path) {
+        return found;
+    }
+    let found = path.ancestors().skip(1).find_map(|up| {
+        let rest = path.strip_prefix(up).ok()?;
+        Some(std::fs::canonicalize(up).ok()?.join(rest))
+    });
+    found.unwrap_or(path)
 }
 
 /// The fixed folder in front of a glob.
@@ -97,14 +106,8 @@ fn glob_base(pattern: &str) -> String {
     }
 }
 
-fn read_refusal(
-    tool: &str,
-    input: &Value,
-    work_dir: &str,
-    supervisor_dir: &Path,
-) -> Option<&'static str> {
-    const SECRET: &str = "the supervisor does not read secret files (.env, keys, certificates)";
-    let root = real(resolve(Path::new("/"), work_dir));
+/// The files and folders a call names, and its name patterns.
+fn named<'a>(tool: &str, input: &'a Value) -> (Vec<String>, Vec<&'a str>) {
     let text = |key: &str| input[key].as_str().filter(|s| !s.is_empty());
     let mut targets = Vec::new();
     let mut patterns = Vec::new();
@@ -130,6 +133,44 @@ fn read_refusal(
             }
         }
     }
+    (targets, patterns)
+}
+
+/// Whether a call reads in one of `trees`, the worktrees of tabs the user set
+/// to "off", or searches a folder of MARVIN's that holds one. A search of the
+/// whole project leaves them out by the program's own rules (`hidden_deny`).
+pub fn reads_hidden(tool: &str, input: &Value, work_dir: &str, trees: &[String]) -> bool {
+    if trees.is_empty() || !matches!(tool, "Read" | "Grep" | "Glob") {
+        return false;
+    }
+    let root = real(resolve(Path::new("/"), work_dir));
+    let trees: Vec<PathBuf> = trees.iter().map(|t| real(PathBuf::from(t))).collect();
+    let (targets, _) = named(tool, input);
+    targets.iter().any(|target| {
+        let abs = resolve(&root, target);
+        let found = real(abs.clone());
+        // A folder above the project is refused as outside of it.
+        [abs, found].iter().any(|p| {
+            let above = |t: &PathBuf| *p != root && t.starts_with(p);
+            trees.iter().any(|t| p.starts_with(t) || above(t))
+        })
+    })
+}
+
+/// The program's rules that keep these worktrees out of what a search returns.
+pub fn hidden_deny(trees: &[String]) -> Vec<String> {
+    trees.iter().map(|t| format!("Read(/{t}/**)")).collect()
+}
+
+fn read_refusal(
+    tool: &str,
+    input: &Value,
+    work_dir: &str,
+    supervisor_dir: &Path,
+) -> Option<&'static str> {
+    const SECRET: &str = "the supervisor does not read secret files (.env, keys, certificates)";
+    let root = real(resolve(Path::new("/"), work_dir));
+    let (targets, patterns) = named(tool, input);
     if patterns.iter().any(|p| names_secret(p)) {
         return Some(SECRET);
     }

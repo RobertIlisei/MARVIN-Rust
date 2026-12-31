@@ -98,6 +98,21 @@ fn a_rare_failure_is_not_a_regression() {
     assert_eq!(verdict("ship.unreviewed", 22, 2194, 2216), "confirmed");
 }
 
+/// A review that found nothing is counted nowhere, so there is no share to say.
+#[test]
+fn a_review_whose_findings_were_left_has_no_rate() {
+    let w = World::new();
+    let seen = [
+        ("review.ignored", "observed", vec![0, 1, 2]),
+        ("review.acted", "observed", vec![3, 4]),
+        ("command.retried", "observed", vec![0, 1, 2]),
+        ("command.adapted", "observed", vec![3, 4]),
+    ];
+    ledger(&w, 6, &seen);
+    assert!(w.finding("review.ignored")["rate"].is_null());
+    assert!(w.finding("command.retried")["rate"].is_number());
+}
+
 #[test]
 fn a_failure_among_few_chances_still_is_one() {
     // 3 of the 11 commits it could happen in, whatever else the project did.
@@ -199,7 +214,7 @@ fn a_commit_the_gate_sent_back_and_a_review_followed_is_reviewed() {
 // ---- the shape of a plan --------------------------------------------------
 
 #[test]
-fn the_shape_of_a_plan_is_only_reported_and_compared() {
+fn the_shape_of_a_plan_is_only_reported() {
     let w = World::new();
     ledger(
         &w,
@@ -215,13 +230,166 @@ fn the_shape_of_a_plan_is_only_reported_and_compared() {
         why(w.store.approve(P, "plan.horizontal", &Approve::default())),
         "plan.horizontal is report-only — no rule template"
     );
-    let row = row(&w.store.view(P).unwrap(), "plan.horizontal");
-    assert_eq!(row["template"], false);
-    // Session 3 had both, so it says nothing about either.
+}
+
+#[test]
+fn the_shape_of_a_plan_is_shown_only_when_such_plans_end_worse() {
+    let shown = |bad_with: usize, bad_without: usize, each: usize| {
+        let w = World::new();
+        // The last session had both, so it says nothing about either.
+        let both = each * 2;
+        let trouble = (0..bad_with)
+            .chain(each..each + bad_without)
+            .chain([both])
+            .collect();
+        ledger(
+            &w,
+            both + 1,
+            &[
+                (
+                    "plan.horizontal",
+                    "observed",
+                    (0..each).chain([both]).collect(),
+                ),
+                ("plan.vertical", "observed", (each..=both).collect()),
+                ("plan.stale", "observed", trouble),
+            ],
+        );
+        row(&w.store.view(P).unwrap(), "plan.horizontal")
+    };
+    // Too few to say, no difference, better, and a difference of chance.
+    assert_eq!(shown(5, 0, 6), Value::Null);
+    assert_eq!(shown(10, 10, 40), Value::Null);
+    assert_eq!(shown(5, 20, 40), Value::Null);
+    assert_eq!(shown(11, 10, 40), Value::Null);
+    let worse = shown(30, 10, 40);
     assert_eq!(
-        row["compared"],
-        json!({ "with": { "sessions": 3, "trouble": 1 }, "without": { "sessions": 1, "trouble": 1 } })
+        (&worse["state"], &worse["template"]),
+        (&json!("report"), &json!(false))
     );
+    assert_eq!(
+        worse["compared"],
+        json!({ "with": { "sessions": 40, "trouble": 30 }, "without": { "sessions": 40, "trouble": 10 } })
+    );
+    let advice = worse["advice"].as_str().unwrap();
+    assert!(advice.contains("30 of 40"), "{advice}");
+    assert!(advice.contains("10 of 40"), "{advice}");
+}
+
+// ---- what leaves the list -------------------------------------------------
+
+/// `n` sessions in which nothing of note happened, after the third day.
+fn quiet(w: &World, from: i64, n: i64) {
+    let at = js::iso(w.day(4));
+    let raw = jsonl(&[
+        json!({ "type": "turn.user", "at": at, "message": "hello" }),
+        json!({ "type": "turn.started", "at": at, "turnId": "q" }),
+        json!({ "type": "turn.completed", "at": at }),
+    ]);
+    for i in from..from + n {
+        w.put(&format!("q{i}"), &raw, w.day(4) + i * 1000);
+    }
+    w.run(w.day(5));
+}
+
+#[test]
+fn a_finding_not_seen_in_fifty_sessions_leaves_the_list_and_can_return() {
+    let w = World::new();
+    w.three_bad();
+    let reported = "error.repeated";
+    assert_eq!(w.state(reported), "report");
+    quiet(&w, 0, 49);
+    assert_eq!(w.state("ship.unreviewed"), "proposed");
+    quiet(&w, 49, 1);
+    assert_eq!(w.state("ship.unreviewed"), "observed");
+    assert!(w.finding("ship.unreviewed").get("proposedAt").is_none());
+    assert_eq!(w.state(reported), "observed");
+    // Seen again, it crosses the bar as any other.
+    w.put("again", &bad("2026-01-06"), w.day(6));
+    assert!(w.run(w.day(6) + 1)["proposed"].as_u64().unwrap() >= 1);
+    assert_eq!(w.state("ship.unreviewed"), "proposed");
+    // One that stays on the list is not proposed a second time.
+    w.put("more", &bad("2026-01-07"), w.day(7));
+    assert_eq!(w.run(w.day(7) + 1)["proposed"], 0);
+}
+
+#[test]
+fn a_finding_below_the_bar_leaves_the_list() {
+    let w = World::new();
+    let id = "graph.first.skipped";
+    ledger(
+        &w,
+        2000,
+        &[
+            (id, "proposed", vec![0, 1, 2]),
+            ("graph.first.followed", "practice", (3..2000).collect()),
+        ],
+    );
+    assert!(w.finding(id)["evidence"].as_f64().unwrap() < 0.5);
+    assert_eq!(w.state(id), "observed");
+}
+
+#[test]
+fn a_named_skill_is_judged_beside_the_times_the_same_skill_ran() {
+    let w = World::new();
+    ledger(
+        &w,
+        12,
+        &[
+            ("skill.named.unused:deploy", "observed", vec![0, 1, 2]),
+            ("skill.named.unused:release", "observed", vec![0, 1, 2]),
+            ("skill.invoked:deploy", "practice", (3..12).collect()),
+        ],
+    );
+    assert_eq!(w.finding("skill.named.unused:deploy")["rate"], 0.25);
+    assert_eq!(w.finding("skill.named.unused:release")["rate"], 1);
+}
+
+#[test]
+fn a_finding_says_which_working_rule_covers_it() {
+    let w = World::new();
+    let seen = || vec![0, 1, 2];
+    ledger(
+        &w,
+        6,
+        &[
+            ("ship.unreviewed", "proposed", seen()),
+            ("skill.named.unused:deploy", "observed", seen()),
+            (GATE, "proposed", seen()),
+            ("hook.deny.repeated:subagent-read-only", "proposed", seen()),
+            ("review.ignored", "proposed", seen()),
+            ("skill.bypassed:deploy", "proposed", seen()),
+            ("command.retried", "proposed", seen()),
+        ],
+    );
+    let covered = |id: &str| row(&w.store.view(P).unwrap(), id)["coveredBy"].clone();
+    let say = |rule: &str| texts::get().say[rule].clone();
+    assert_eq!(covered("ship.unreviewed"), say("builtin:ship-review"));
+    assert_eq!(
+        covered("skill.named.unused:deploy"),
+        say("builtin:skills-named")
+    );
+    assert_eq!(covered(GATE), say("builtin:graphify-first"));
+    assert_eq!(covered("command.retried"), say("builtin:command-retry"));
+    // The review rule does not see what became of a review's findings, and
+    // advice covers nothing.
+    for id in [
+        "review.ignored",
+        "skill.bypassed:deploy",
+        "hook.deny.repeated:subagent-read-only",
+    ] {
+        assert_eq!(covered(id), Value::Null, "{id}");
+    }
+    // A rule of the user's that a reminder does not make superfluous stays a
+    // decision; one beside a stop does not.
+    w.store
+        .approve(P, "command.retried", &Approve::default())
+        .unwrap();
+    assert_eq!(covered("command.retried"), Value::Null);
+    w.store
+        .approve(P, "ship.unreviewed", &Approve::default())
+        .unwrap();
+    assert_eq!(covered("ship.unreviewed"), say("builtin:ship-review"));
 }
 
 // ---- the user's own corrections -------------------------------------------

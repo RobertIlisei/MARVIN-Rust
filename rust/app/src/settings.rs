@@ -330,6 +330,10 @@ pub fn library_back(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer
     Box::pin(library(app, parts, body, settings::library_back))
 }
 
+pub fn library_remove(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
+    Box::pin(library(app, parts, body, settings::library_remove))
+}
+
 pub fn library_source(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
     Box::pin(library(app, parts, body, settings::library_source))
 }

@@ -277,7 +277,7 @@ enum SidebarSnapshot {
     // MARK: - The window
 
     /// Takes keys and focus as the key window does, without being on a screen.
-    private final class KeyWindow: NSWindow {
+    private final class KeyWindow: CheckWindow {
         override var isKeyWindow: Bool { true }
         override var isMainWindow: Bool { true }
         override var canBecomeKey: Bool { true }
@@ -365,7 +365,7 @@ enum SidebarSnapshot {
 
     // MARK: - Reading
 
-    private struct Element {
+    struct Element {
         let node: AnyObject
         let label: String
         let frame: NSRect
@@ -376,16 +376,18 @@ enum SidebarSnapshot {
 
     /// The window's accessibility tree, the one VoiceOver reads.
     @MainActor
-    private static func elements(in window: NSWindow) -> [Element] {
+    static func elements(in window: NSWindow, withTexts: Bool = false) -> [Element] {
         var found: [Element] = []
         func walk(_ any: Any, _ depth: Int) {
             guard depth < 60 else { return }
             // SwiftUI's nodes answer the accessibility selectors without
             // conforming to `NSAccessibilityProtocol`.
             let e = any as AnyObject
-            let label = [text(e, "accessibilityLabel"), text(e, "accessibilityTitle")].first { !$0.isEmpty } ?? ""
+            let role = e.accessibilityRole?() ?? nil
+            var label = [text(e, "accessibilityLabel"), text(e, "accessibilityTitle")].first { !$0.isEmpty } ?? ""
+            // A plain text says what it shows in its value.
+            if withTexts, label.isEmpty, role == .staticText { label = text(e, "accessibilityValue") }
             if !label.isEmpty {
-                let role = e.accessibilityRole?() ?? nil
                 found.append(Element(node: e, label: label, frame: e.accessibilityFrame?() ?? .zero, selected: e.isAccessibilitySelected?() ?? false,
                                      isSwitch: role == .checkBox, on: "\((e.accessibilityValue?() ?? nil) ?? 0)" == "1"))
             }

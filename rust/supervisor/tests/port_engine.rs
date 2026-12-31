@@ -29,6 +29,9 @@ async fn the_users_click_answers_as_the_user() {
         {"name": "wake", "match": "# Wake —", "steps": [{"say": "Nothing."}, {"result": {}}]},
     ])));
     delegated(&w);
+    // The verb below is called by hand: a wake of its own beside it would leave
+    // the question to the user too.
+    w.state_edit(|s| s["caps"]["debounceMs"] = 600_000.into());
     w.turn("tab", "choose the database");
     w.until("the question is asked", || {
         w.engine

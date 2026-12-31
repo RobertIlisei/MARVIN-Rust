@@ -63,7 +63,7 @@ public struct SupervisorStop: SupervisorReadable, Decodable, Equatable, Sendable
     }
 
     /// What Stop Everything does; the button's help and the command's subtitle.
-    public static let promise = "Ends its work, a merge, opening tabs and commands at once. Nothing starts again until you release it. Your tabs stay open."
+    public static let promise = "Ends its work, a merge, opening tabs and commands at once. Nothing starts again until you release it. Tabs go on with their work, also those it opened; Also Stop Its Tabs ends that."
     /// What the question before a release says.
     public static let releaseQuestion = "What waited goes on: its wakes, the queue, merges and commands that are due. Rights and limits stay as they are."
 }
@@ -109,6 +109,8 @@ public struct SupervisorMandate: SupervisorReadable, Equatable, Sendable, Identi
     public let expiresAt: String?
     /// The other program this is for; nil is the supervisor.
     public let program: String?
+    /// For `open`: it writes the briefs of new tabs itself.
+    public let ownWords: Bool
     /// `active` | `expired` | `withdrawn` | `refused`.
     public let state: String
     /// Why it counts for nothing.
@@ -120,17 +122,17 @@ public struct SupervisorMandate: SupervisorReadable, Equatable, Sendable, Identi
         guard let id = j["id"].words, let category = j["category"].words else { return nil }
         self.init(id: id, category: category, label: j["label"].words, on: j["mode"].text == "on",
                   tabs: j["tabs"].words ?? "watched", perDay: j["perDay"].whole ?? 0, rules: j["rules"].texts,
-                  expiresAt: j["expiresAt"].words, program: j["program"].words,
+                  expiresAt: j["expiresAt"].words, program: j["program"].words, ownWords: j["ownWords"].flag == true,
                   state: j["state"].words ?? (j["withdrawn"].flag == true ? "withdrawn" : "active"),
                   why: j["why"].words, text: j["text"].texts)
     }
 
     public init(id: String, category: String, label: String? = nil, on: Bool, tabs: String = "watched", perDay: Int,
-                rules: [String] = [], expiresAt: String?, program: String? = nil, state: String = "active",
+                rules: [String] = [], expiresAt: String?, program: String? = nil, ownWords: Bool = false, state: String = "active",
                 why: String? = nil, text: [String] = []) {
         self.id = id; self.category = category; self.label = label ?? SupervisorLabels.category(category)
         self.on = on; self.tabs = tabs; self.perDay = perDay; self.rules = rules; self.expiresAt = expiresAt
-        self.program = program; self.state = state; self.why = why; self.text = text
+        self.program = program; self.ownWords = ownWords; self.state = state; self.why = why; self.text = text
     }
 
     public var isActive: Bool { state == "active" }
@@ -145,6 +147,7 @@ public struct SupervisorMandate: SupervisorReadable, Equatable, Sendable, Identi
         }
         var parts = [on ? "On" : "In shadow", "\(perDay) a day"]
         if program == nil, category != "open" { parts.append(SupervisorLabels.tabs(tabs)) }
+        if ownWords { parts.append("in its own words") }
         parts.append(SupervisorDates.until(expiresAt, now: now, timeZone: timeZone))
         return parts.joined(separator: " · ")
     }
@@ -258,6 +261,8 @@ public struct SupervisorMandateDraft: Equatable, Sendable {
     public var expiresAt: Date
     /// "" is the supervisor itself.
     public var program: String
+    /// "Opens tasks in its own words": off unless the user ticks it, and only for `open`.
+    public var ownWords = false
 
     /// Safe values for a first try: in shadow, the tabs it watches, 20 a day, 30 days.
     public init(category: String, view: SupervisorMandates, program: String = "", now: Date = Date()) {
@@ -271,6 +276,7 @@ public struct SupervisorMandateDraft: Equatable, Sendable {
     public init(_ m: SupervisorMandate, now: Date = Date()) {
         category = m.category; on = m.on; tabs = m.tabs; perDay = m.perDay; program = m.program ?? ""
         expiresAt = m.expiresAt.flatMap(SessionLedger.parseISO) ?? now
+        ownWords = m.ownWords
     }
 
     /// Fewer tabs, fewer a day, an earlier end or back to shadow is narrower.
@@ -280,7 +286,7 @@ public struct SupervisorMandateDraft: Equatable, Sendable {
         let end = m.expiresAt.flatMap(SessionLedger.parseISO) ?? .distantPast
         let reach = ["opened": 0, "watched": 1, "all": 2]
         let steps = [(on ? 1 : 0) - (m.on ? 1 : 0), (reach[tabs] ?? 3) - (reach[m.tabs] ?? 3), perDay - m.perDay,
-                     Int(expiresAt.timeIntervalSince(end).rounded())]
+                     Int(expiresAt.timeIntervalSince(end).rounded()), (ownWords ? 1 : 0) - (m.ownWords ? 1 : 0)]
         if steps.contains(where: { $0 > 0 }) { return .wider }
         return steps.allSatisfy { $0 == 0 } ? .none : .narrower
     }
@@ -309,6 +315,7 @@ public struct SupervisorMandateDraft: Equatable, Sendable {
         // The confirms category names which cards it covers; there is one such rule.
         if category == "confirms" { body["rules"] = ["gated"] }
         if !program.isEmpty { body["program"] = program }
+        if category == "open", ownWords { body["ownWords"] = true }
         return body
     }
 
@@ -318,6 +325,7 @@ public struct SupervisorMandateDraft: Equatable, Sendable {
         if on != m.on { body["mode"] = on ? "on" : "shadow" }
         if tabs != m.tabs { body["tabs"] = tabs }
         if perDay != m.perDay { body["perDay"] = perDay }
+        if ownWords != m.ownWords { body["ownWords"] = ownWords }
         let end = m.expiresAt.flatMap(SessionLedger.parseISO) ?? .distantPast
         if Int(expiresAt.timeIntervalSince(end).rounded()) != 0 { body["expiresAt"] = SupervisorDates.iso(expiresAt) }
         return body

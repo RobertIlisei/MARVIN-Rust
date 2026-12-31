@@ -255,7 +255,7 @@ private let statusBarPopoverEdge: Edge = .top
                     ForEach(bridge.projects) { project in
                         Button {
                             // ADR-0021 M2: ProjectsService owns project switching.
-                            Task { try? await ProjectsService.shared.setActive(id: project.id) }
+                            Task { await ProjectOpening.known(project) }
                         } label: {
                             HStack {
                                 if project.workDir == bridge.projectWorkDir {
@@ -502,8 +502,9 @@ private let statusBarPopoverEdge: Edge = .top
     @ViewBuilder
     private func contextSegment(_ detail: Detail) -> some View {
         if let resident = bridge.residentContextTokens {
-            // The same figure as in the panel (ADR-0087).
+            // One figure here, in the panel and in the tab's row in Sessions (ADR-0087).
             let window = ContextUsageReader.resolveWindow(
+                engine: bridge.activeMarvinSessionId.flatMap(SessionRegistry.shared.entry)?.context?.window,
                 reported: bridge.reportedContextWindow, server: contextEstimate?.contextWindow, modelId: currentModelId)
             let band = ContextUsageReader.band(forTokens: resident, window: window)
             let billable = bridge.billableThisTurn
@@ -522,14 +523,14 @@ private let statusBarPopoverEdge: Edge = .top
                 .statusSegmentHitArea()
             }
             .buttonStyle(.plain)
-            .help(hoverText(resident: resident, billable: billable, band: band))
+            .help(hoverText(resident: resident, window: window, billable: billable, band: band))
             .popover(isPresented: $contextPopoverOpen, arrowEdge: statusBarPopoverEdge) {
                 ContextDetailPopover(
                     resident: resident,
                     billable: billable,
                     workDir: bridge.projectWorkDir,
                     model: currentModelId,
-                    reportedWindow: bridge.reportedContextWindow,
+                    window: window,
                     personality: bridge.personality,
                     graphCalls: bridge.sessionGraphCalls,
                     fileReadCalls: bridge.sessionFileReadCalls,
@@ -623,9 +624,8 @@ private let statusBarPopoverEdge: Edge = .top
         StatusBarText.graphReadsHelp(graph: counts.graphCalls, reads: counts.fileReadCalls, hint: band.hint)
     }
 
-    private func hoverText(resident: Int, billable: Int?, band: ContextBand) -> String {
-        let kCtx = Int((Double(resident) / 1000.0).rounded())
-        var text = "\(band.hint)\nctx \(kCtx)K (driving latency)"
+    private func hoverText(resident: Int, window: Int, billable: Int?, band: ContextBand) -> String {
+        var text = "\(band.hint)\n\(StatusBarText.context(residentTokens: resident, window: window, full: true)) (driving latency)"
         if let b = billable {
             let kB = Int((Double(b) / 1000.0).rounded())
             text += " · \(kB)K new this turn (billable)"

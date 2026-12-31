@@ -563,8 +563,8 @@ async fn the_key_is_nowhere_a_tab_can_look() {
         .post("/api/chat", &message(&world, "s", "ask me"))
         .await;
     next_card(&mut stream, &mut String::new(), 0).await;
-    let (status, _) = ask(&door, "/api/not/ported", &json!({}), &[(HEADER, KEY)]).await;
-    assert_eq!(status, 501);
+    let (status, _) = ask(&door, "/api/not/here", &json!({}), &[(HEADER, KEY)]).await;
+    assert_eq!(status, 404);
 
     let output = |program: &str, args: &[&str]| {
         let out = Command::new(program).args(args).output().unwrap();
@@ -1003,6 +1003,7 @@ async fn only_the_user_installs_updates_and_sets_a_source() {
             "/api/library/source",
             json!({"id": id, "url": "https://example.invalid/x"}),
         ),
+        ("/api/library/remove", json!({"id": id})),
         ("/api/library/prefs", json!({"look": false})),
         (
             "/api/skills/add",

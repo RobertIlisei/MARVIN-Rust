@@ -677,7 +677,7 @@ impl Followups {
                 .open(&turn.turn)
                 .iter()
                 .map(|card| {
-                    let mut out = card.to_json();
+                    let mut out = engine.card_row(card);
                     out["userOnly"] = engine
                         .is_user_only_confirm(&card.turn, &card.tool_use)
                         .into();

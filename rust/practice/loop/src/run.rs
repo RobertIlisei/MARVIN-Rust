@@ -17,6 +17,10 @@ use serde_json::{Map, Value, json};
 use crate::extract::{self, Occurrence};
 use crate::{Store, broken, num, number, round, text, texts};
 
+/// A finding not seen in this many sessions read since leaves the list. It
+/// comes back when it is seen again.
+const SEEN_WITHIN: f64 = 50.0;
+
 /// A larger transcript is skipped and named.
 pub const MAX_TRANSCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RUNS_KEPT: usize = 60;
@@ -641,24 +645,27 @@ impl Store {
                 remove(f, &["proposedAt"]);
             }
 
-            let crossed =
-                distinct >= min_sessions && value >= min_value && evidence >= min_evidence;
+            // What nobody has seen for long is no longer worth a decision.
+            let crossed = distinct >= min_sessions
+                && value >= min_value
+                && evidence >= min_evidence
+                && since < SEEN_WITHIN;
             let template = has_template(&kind);
             // A finding back in the pool is judged in the same run.
             let promote = |f: &mut Value, counts: &mut Counts| {
                 if !crossed {
-                    return;
-                }
-                if template {
+                    f["state"] = "observed".into();
+                    remove(f, &["proposedAt"]);
+                } else if !template {
+                    f["state"] = "report".into();
+                } else if text(f, "state") != "proposed" {
                     f["state"] = "proposed".into();
                     f["proposedAt"] = now.clone().into();
                     counts.proposed += 1;
-                } else {
-                    f["state"] = "report".into();
                 }
             };
             match text(f, "state") {
-                "observed" | "report" => promote(f, &mut counts),
+                "observed" | "proposed" | "report" => promote(f, &mut counts),
                 "dismissed" => {
                     let floor = f["dismissedAtSessions"].as_f64().unwrap_or(0.0) * 2.0;
                     if floor > 0.0 && distinct >= floor {
@@ -685,9 +692,11 @@ impl Store {
                         promote(f, &mut counts);
                         continue;
                     }
-                    let accepted = crate::date_ms(match rule {
-                        Some(rule) => rule.get("acceptedAt"),
-                        None => f.get("fixedAt"),
+                    // What was changed last is what is judged; a missing date
+                    // is no number, and the other one counts.
+                    let fixed = crate::date_ms(f.get("fixedAt"));
+                    let accepted = rule.map_or(fixed, |rule| {
+                        crate::date_ms(rule.get("acceptedAt")).max(fixed)
                     });
                     let sessions_after = after(accepted);
                     // An occurrence after acceptance, not a file touched after it.
@@ -730,7 +739,7 @@ impl Store {
                     } else if sessions_after >= verify_window {
                         counts.confirmed += u64::from(text(f, "state") != "confirmed");
                         "confirmed"
-                    } else if rule.is_some() {
+                    } else if rule.is_some() && accepted != fixed {
                         "active"
                     } else {
                         "fixed"

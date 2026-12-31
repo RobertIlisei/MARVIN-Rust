@@ -37,6 +37,12 @@ public enum RustEngine {
         return path.joined(separator: ":")
     }
 
+    /// Read by the system's `malloc` when the engine starts. Without it, a large
+    /// block that grew and was freed stays counted to the process, up to some GB
+    /// (ADR-0140). Apple's manual page of `malloc` does not name this setting;
+    /// a system that ignores it leaves the engine working the same.
+    public static let memorySettings = ["MallocLargeCache": "0"]
+
 #if MARVIN_RUST_REPLACES
     public static let claudeMissing = "The claude program inside MARVIN is missing or is not the one "
         + "it was built with, so no turn can run. Build the app again with "
@@ -72,7 +78,7 @@ public enum RustEngine {
         // The node of the bundle, as the Node engine ran on: code navigation,
         // plugins and `node` in a turn. A variable the owner set wins.
         if let node, env["MARVIN_NODE"] == nil { env["MARVIN_NODE"] = node }
-        return env
+        return env.merging(memorySettings) { $1 }
     }
 
     /// Does anything accept connections on this port? A wildcard or IPv6

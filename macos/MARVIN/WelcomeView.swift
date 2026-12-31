@@ -37,10 +37,8 @@ import SwiftUI
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, url.hasDirectoryPath else { return }
-                    Task { @MainActor in
-                        try? await ProjectsService.shared.addProject(workDir: url.path)
-                    }
+                    guard let url else { return }
+                    Task { await ProjectOpening.folder(url) }
                 }
             }
             return true
@@ -115,9 +113,7 @@ import SwiftUI
             LazyVStack(spacing: 4) {
                 ForEach(projects) { project in
                     Button {
-                        Task {
-                            try? await ProjectsService.shared.setActive(id: project.id)
-                        }
+                        Task { await ProjectOpening.known(project) }
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "folder.fill")

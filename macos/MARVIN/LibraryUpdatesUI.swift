@@ -1,7 +1,8 @@
 // LibraryUpdatesUI — the part of the Skills and Plugins screens that is about
-// newer versions (ADR-0154): a row's verbs and facts, and the three sheets
-// ("What's New", "Set Source", "Compare with a Repository"). Both panes use it,
-// so that an update looks and works the same in both.
+// newer versions (ADR-0154): a row's verbs and facts, and the sheets ("What's
+// New", "Set Source", "Compare with a Repository"; the review of all that waits
+// is in LibraryReviewSheet). Both panes use it, so that an update looks and
+// works the same in both.
 
 import MARVINLogic
 import SwiftUI
@@ -15,12 +16,15 @@ final class LibraryUpdateDesk {
         case whatsNew(LibraryRow, project: String?)
         case source(LibraryRow, project: String?)
         case compare(project: String?)
+        /// Everything that waits, by row id.
+        case review([String], project: String?)
 
         var id: String {
             switch self {
             case .whatsNew(let row, _): return "new:\(row.id)"
             case .source(let row, _): return "source:\(row.id)"
             case .compare: return "compare"
+            case .review: return "review"
             }
         }
     }
@@ -32,6 +36,9 @@ final class LibraryUpdateDesk {
     var notice: PaneNotice?
     /// A kept version waits for "yes, replace my changes".
     var askBack: (row: LibraryRow, kept: LibraryRow.Kept, project: String?)?
+
+    /// What its source has no more waits for "yes, remove it".
+    var askRemove: (row: LibraryRow, folder: URL?, project: String?)?
 
     init(one: String, model: LibraryUpdatesModel) {
         self.one = one
@@ -100,6 +107,17 @@ final class LibraryUpdateDesk {
         }
     }
 
+    /// Said yes to in the question before it (`askRemove`).
+    func remove(_ row: LibraryRow, folder: URL?, project: String?, refresh: @escaping () async -> Void) {
+        Task {
+            do {
+                try await model.remove(row, folder: folder, project: project)
+                say(.success, "Removed \(row.name).", row.kind == "plugin" ? nil : "It is in the Trash.")
+                await refresh()
+            } catch { failed("Could not remove \(row.name)", error) }
+        }
+    }
+
     func set(_ row: LibraryRow, auto: Bool? = nil, hold: Bool? = nil, skip: String? = nil, project: String?) {
         Task {
             do { try await model.set(row.id, auto: auto, hold: hold, skip: skip, project: project) }
@@ -109,13 +127,14 @@ final class LibraryUpdateDesk {
 
     // MARK: A row
 
-    /// The verbs and facts about versions for one installed entry.
-    func dress(_ item: inout PaneLibraryItem, row: LibraryRow?, fetched: String?, project: String?, refresh: @escaping () async -> Void) {
+    /// The verbs and facts about versions for one installed entry. `folder` is a
+    /// skill's own, for the Trash.
+    func dress(_ item: inout PaneLibraryItem, row: LibraryRow?, fetched: String?, project: String?, folder: URL? = nil, refresh: @escaping () async -> Void) {
         guard let row else { return }
         item.busy = item.busy || model.busy.contains(row.id)
         item.updateLine = row.line(fetched: fetched)
         item.updateSentence = row.update.sentence(fetched: fetched)
-        item.wantsALook = row.wantsALook
+        item.row = row
         item.proposalLine = row.proposalSentence
         if item.entry.failure != nil { item.remedy = "Choose What's New to try again." }
         let idle = model.isIdle
@@ -151,7 +170,18 @@ final class LibraryUpdateDesk {
                 self?.goBack(row, to: kept, project: project, refresh: refresh)
             })
         }
-        if row.hasSource {
+        if let note = row.goneNote {
+            item.notes.append(note)
+            item.facts.removeAll { $0.label == "To remove it" }
+            item.actions.insert(contentsOf: [
+                verb("hold", "Stop Asking", "bell.slash", menu: false, "MARVIN keeps your copy and does not ask its source again.") { [weak self] in
+                    self?.set(row, hold: true, project: project)
+                },
+                verb("remove", "Remove\u{2026}", "trash", menu: false, "It asks you first.") { [weak self] in
+                    self?.askRemove = (row, folder, project)
+                },
+            ], at: 0)
+        } else if row.hasSource {
             if row.state == .update, let tree = row.tree {
                 item.actions.append(verb("skip", "Skip This Version", "forward.end", "Say nothing until there is a newer one.") { [weak self] in
                     self?.set(row, skip: tree, project: project)
@@ -161,7 +191,7 @@ final class LibraryUpdateDesk {
                     self?.set(row, skip: "", project: project)
                 })
             }
-            item.actions.append(verb("hold", row.hold ? "Show New Versions Again" : "Stay on This Version", row.hold ? "pin.slash" : "pin") { [weak self] in
+            item.actions.append(verb("hold", row.hold ? (row.reason == nil ? "Show New Versions Again" : "Ask Its Source Again") : "Stay on This Version", row.hold ? "pin.slash" : "pin") { [weak self] in
                 self?.set(row, hold: !row.hold, project: project)
             })
             // A project's own skill is a file of that project: only the user updates it.
@@ -220,6 +250,7 @@ extension View {
 @MainActor private struct LibraryUpdateSheets: ViewModifier {
     @Bindable var desk: LibraryUpdateDesk
     let refresh: () async -> Void
+    private var removal: LibraryRemoval? { desk.askRemove.map { LibraryRemoval.of($0.row) } }
 
     func body(content: Content) -> some View {
         content
@@ -231,6 +262,8 @@ extension View {
                     LibraryAddressSheet(desk: desk, row: row, project: project)
                 case .compare(let project):
                     LibraryAddressSheet(desk: desk, row: nil, project: project)
+                case .review(let ids, let project):
+                    LibraryReviewSheet(ids: ids, project: project, desk: desk, refresh: refresh)
                 }
             }
             .alert("Replace the copy you changed?", isPresented: Binding(get: { desk.askBack != nil }, set: { if !$0 { desk.askBack = nil } })) {
@@ -242,6 +275,16 @@ extension View {
                 }
             } message: {
                 Text("The copy on this Mac may hold your own changes. MARVIN keeps it, so you can return to it.")
+            }
+            .alert(removal?.title ?? "", isPresented: Binding(get: { desk.askRemove != nil }, set: { if !$0 { desk.askRemove = nil } })) {
+                Button("Cancel", role: .cancel) { desk.askRemove = nil }
+                Button(removal?.button ?? "Remove", role: .destructive) {
+                    guard let ask = desk.askRemove else { return }
+                    desk.askRemove = nil
+                    desk.remove(ask.row, folder: ask.folder, project: ask.project, refresh: refresh)
+                }
+            } message: {
+                Text(removal?.text ?? "")
             }
     }
 }
@@ -259,13 +302,11 @@ extension View {
     /// Something changed after it was shown; the new content is on screen now.
     @State private var movedNote = false
     @State private var working = false
-    @State private var openText: String?
 
     /// The snapshot harness shows a fixed answer.
     init(row: LibraryRow, project: String?, desk: LibraryUpdateDesk, refresh: @escaping () async -> Void, seed: LibraryPreview? = nil) {
         self.row = row; self.project = project; self.desk = desk; self.refresh = refresh
         _shown = State(initialValue: seed)
-        _openText = State(initialValue: seed?.texts.first?.path)
     }
 
     var body: some View {
@@ -275,7 +316,7 @@ extension View {
                 PaneNoticeStrip(notice: PaneNotice(kind: .warning, headline: "It changed after you opened it.", detail: "Nothing was installed. This is the newest version now."))
             }
             if let shown {
-                ScrollView { content(shown).frame(maxWidth: .infinity, alignment: .leading) }
+                ScrollView { LibraryChanges(shown: shown).padding(MarvinSpace.l) }
                     .background(MarvinTheme.elevated, in: RoundedRectangle(cornerRadius: MarvinTheme.Radius.card))
             } else if let problem {
                 PaneEmptyView(state: PaneEmptyState(headline: "Could not fetch the new version", hint: problem, symbol: "exclamationmark.triangle"),
@@ -307,15 +348,83 @@ extension View {
         return "From \(from) to \(to). \(LibraryRow.address(shown.source))"
     }
 
-    // MARK: What would change
+    // MARK: Buttons
 
-    private func content(_ p: LibraryPreview) -> some View {
-        VStack(alignment: .leading, spacing: MarvinSpace.xl) {
-            if !p.attention.isEmpty { attention(p) }
-            files(p)
-            ForEach(p.texts) { text($0) }
+    private var footer: some View {
+        MarvinSheetFooter(leading: {
+            if working { ProgressView().controlSize(.small).accessibilityLabel("Working") }
+        }, actions: {
+            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            if let shown {
+                if shown.question != nil {
+                    // Keeping mine means: do not offer this version again.
+                    Button("Keep Mine") { keepMine(shown) }.disabled(working)
+                    ConsentButton("Take the New Version", for: shown.tree) { Task { await install(shown, replaceMine: true) } }
+                        .disabled(working)
+                } else {
+                    ConsentButton("Install This Version", for: shown.tree) { Task { await install(shown, replaceMine: false) } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(working || shown.tree == shown.base)
+                }
+            }
+        })
+    }
+
+    private func load() async {
+        problem = nil
+        do {
+            let p = try await desk.model.preview(row.id, project: project)
+            shown = p
+        } catch {
+            guard !BenignCancellation.matches(error) else { return }
+            problem = ErrorText.plain(error)
         }
-        .padding(MarvinSpace.l)
+    }
+
+    private func install(_ p: LibraryPreview, replaceMine: Bool) async {
+        working = true
+        defer { working = false }
+        problem = nil
+        do {
+            try await desk.model.install(p, replaceMine: replaceMine, project: project)
+            dismiss()
+            desk.say(.success, "Updated \(row.name).", "It counts at the latest from a tab's next message.")
+            await refresh()
+        } catch let refusal as LibraryUpdatesModel.Refusal where refusal.asksForAnotherLook {
+            shown = nil
+            await load()
+            movedNote = shown != nil
+        } catch {
+            problem = ErrorText.plain(error)
+        }
+    }
+
+    private func keepMine(_ p: LibraryPreview) {
+        desk.set(row, skip: p.tree, project: project)
+        dismiss()
+    }
+}
+
+/// All of what a new version would change: what deserves a look first, then the
+/// files, then their text.
+@MainActor struct LibraryChanges: View {
+    let shown: LibraryPreview
+    @State private var openText: String?
+
+    init(shown: LibraryPreview) {
+        self.shown = shown
+        _openText = State(initialValue: shown.texts.first?.path)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MarvinSpace.xl) {
+            if !shown.attention.isEmpty { attention }
+            files
+            ForEach(shown.texts) { text($0) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Another version starts with its first text open.
+        .onChange(of: shown.tree) { openText = shown.texts.first?.path }
     }
 
     private func heading(_ title: String) -> some View {
@@ -323,20 +432,20 @@ extension View {
     }
 
     /// Apart from the text, and before it: what runs, reaches out or allows more.
-    private func attention(_ p: LibraryPreview) -> some View {
+    private var attention: some View {
         VStack(alignment: .leading, spacing: MarvinSpace.m) {
             HStack(alignment: .firstTextBaseline, spacing: MarvinSpace.s) {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(MarvinTheme.warning).accessibilityHidden(true)
                 heading("Look at this first")
             }
-            ForEach(p.groups, id: \.kind) { group in
+            ForEach(shown.groups, id: \.kind) { group in
                 VStack(alignment: .leading, spacing: MarvinSpace.xxs) {
                     Text(LibraryAttention.word(group.kind).capitalizedFirst).font(MarvinFont.label.weight(.semibold)).foregroundStyle(MarvinTheme.textPrimary)
                     Text(LibraryAttention.meaning(group.kind)).font(MarvinFont.label).foregroundStyle(MarvinTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                     ForEach(Array(group.points.enumerated()), id: \.offset) { _, point in
                         // The names come from the repository: shown as plain text.
-                        Text(verbatim: point.path.isEmpty ? point.detail : "\(point.path): \(point.detail)")
+                        Text(verbatim: point.line)
                             .font(MarvinFont.codeSmall).foregroundStyle(MarvinTheme.textPrimary)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
@@ -348,10 +457,10 @@ extension View {
         .background(RoundedRectangle(cornerRadius: MarvinTheme.Radius.card, style: .continuous).fill(MarvinTheme.warning.opacity(0.08)))
     }
 
-    private func files(_ p: LibraryPreview) -> some View {
+    private var files: some View {
         VStack(alignment: .leading, spacing: MarvinSpace.s) {
-            heading(p.filesLine)
-            ForEach(Array(p.files.prefix(100).enumerated()), id: \.offset) { _, file in
+            heading(shown.filesLine)
+            ForEach(Array(shown.files.prefix(100).enumerated()), id: \.offset) { _, file in
                 HStack(alignment: .firstTextBaseline, spacing: MarvinSpace.m) {
                     Text(file.change == "added" ? "New" : file.change == "removed" ? "Removed" : "Changed")
                         .font(MarvinFont.label).foregroundStyle(MarvinTheme.textMuted).frame(width: 64, alignment: .leading)
@@ -360,8 +469,8 @@ extension View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            if p.files.count > 100 {
-                Text("and \(p.files.count - 100) more").font(MarvinFont.label).foregroundStyle(MarvinTheme.textMuted)
+            if shown.files.count > 100 {
+                Text("and \(shown.files.count - 100) more").font(MarvinFont.label).foregroundStyle(MarvinTheme.textMuted)
             }
         }
     }
@@ -394,63 +503,6 @@ extension View {
                 }
             }
         }
-    }
-
-    // MARK: Buttons
-
-    private var footer: some View {
-        MarvinSheetFooter(leading: {
-            if working { ProgressView().controlSize(.small).accessibilityLabel("Working") }
-        }, actions: {
-            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-            if let shown {
-                if shown.question != nil {
-                    // Keeping mine means: do not offer this version again.
-                    Button("Keep Mine") { keepMine(shown) }.disabled(working)
-                    ConsentButton("Take the New Version", for: shown.tree) { Task { await install(shown, replaceMine: true) } }
-                        .disabled(working)
-                } else {
-                    ConsentButton("Install This Version", for: shown.tree) { Task { await install(shown, replaceMine: false) } }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(working || shown.tree == shown.base)
-                }
-            }
-        })
-    }
-
-    private func load() async {
-        problem = nil
-        do {
-            let p = try await desk.model.preview(row.id, project: project)
-            shown = p
-            openText = p.texts.first?.path
-        } catch {
-            guard !BenignCancellation.matches(error) else { return }
-            problem = ErrorText.plain(error)
-        }
-    }
-
-    private func install(_ p: LibraryPreview, replaceMine: Bool) async {
-        working = true
-        defer { working = false }
-        problem = nil
-        do {
-            try await desk.model.install(p, replaceMine: replaceMine, project: project)
-            dismiss()
-            desk.say(.success, "Updated \(row.name).", "It counts at the latest from a tab's next message.")
-            await refresh()
-        } catch let refusal as LibraryUpdatesModel.Refusal where refusal.asksForAnotherLook {
-            shown = nil
-            await load()
-            movedNote = shown != nil
-        } catch {
-            problem = ErrorText.plain(error)
-        }
-    }
-
-    private func keepMine(_ p: LibraryPreview) {
-        desk.set(row, skip: p.tree, project: project)
-        dismiss()
     }
 }
 

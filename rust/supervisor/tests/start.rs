@@ -5,8 +5,10 @@
 
 mod engine_world;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use engine_world::*;
 use marvin_supervisor::Loop;
@@ -624,7 +626,8 @@ async fn the_same_request_twice_is_one_tab() {
     let w = w.restarted();
     let three = card(&w, "r1");
     let (status, said) = click(&w, &three).await;
-    assert!(status == 200 || said["code"] == "request-used", "{said}");
+    // The opener may have settled the card already: its tab is there.
+    assert!(status == 200 || status == 409, "{said}");
     assert_eq!(left(&w), [1, 1, 1, 1, 0, 1]);
 }
 
@@ -801,24 +804,36 @@ async fn a_mandated_start_without_its_mandate_becomes_a_card() {
     }
 }
 
-/// Work in a tab is never thrown away with its start.
+/// Work in a tab is never thrown away with its start, and the user is asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tab_somebody_used_stays_when_its_mandate_ends() {
-    let first = World::new(quick());
-    died_at(&first, "mandate-queue", "start.made");
-    let w = first.restarted();
-    withdraw_all(&w);
-    let folder = w.repo().join(".marvin/worktrees");
-    let tree = std::fs::read_dir(folder)
-        .unwrap()
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().starts_with("tab-"))
-        .unwrap();
-    std::fs::write(tree.path().join("mine.txt"), "work\n").unwrap();
-    w.supervisor.open_queued(PROJECT).await;
-    assert!(tree.path().join("mine.txt").exists());
-    assert_eq!((w.metas().len(), first_messages(&w)), (2, 0));
-    assert_eq!(entry(&w, "A")["status"], "failed", "{}", w.dump());
+    for how in ["mandate-queue", "mandate-tab"] {
+        let first = World::new(quick());
+        died_at(&first, how, "start.made");
+        let w = first.restarted();
+        withdraw_all(&w);
+        let folder = w.repo().join(".marvin/worktrees");
+        let tree = std::fs::read_dir(folder)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("tab-"))
+            .unwrap();
+        std::fs::write(tree.path().join("mine.txt"), "work\n").unwrap();
+        w.supervisor.open_queued(PROJECT).await;
+        let what = format!("{how}\n{}", w.dump());
+        assert!(tree.path().join("mine.txt").exists());
+        assert_eq!((w.metas().len(), first_messages(&w)), (2, 0));
+        if how == "mandate-queue" {
+            assert_eq!(entry(&w, "A")["status"], "failed", "{what}");
+            continue;
+        }
+        let open = w.supervisor.open_inbox(PROJECT);
+        assert_eq!(open.len(), 1, "{what}");
+        assert_eq!(click(&w, &open[0]).await.0, 200, "{what}");
+        w.until("the user's yes opens it", || first_messages(&w) == 1)
+            .await;
+        assert!(tree.path().join("mine.txt").exists());
+    }
 }
 
 /// A turn that failed and whose program stays: once as it waits for more
@@ -956,4 +971,319 @@ async fn a_mandate_opens_nothing_the_policy_excludes() {
     std::fs::write(file, "{").unwrap();
     let said = propose(&w, "E", "Do A").await;
     assert_eq!(asked(&w), 3, "{said}");
+}
+
+/// A tab works, and it has the only place when the first message of a new tab
+/// goes: that one waits.
+async fn crowded() -> World {
+    let mut all = quick();
+    let busy = json!({"name": "busy", "match": "Go on", "steps": [{"hang": true}]});
+    all["scripts"].as_array_mut().unwrap().push(busy);
+    let w = World::new(all);
+    w.start_supervisor(json!({}));
+    w.tab("busy", "gated");
+    w.turn("busy", "Go on");
+    w.until("a tab works", || working(&w) == 1).await;
+    let cap = w
+        .supervisor
+        .set_user_cap(PROJECT, Some(&json!(9)), Hand::User);
+    cap.unwrap();
+    let (s, token) = (w.supervisor.clone(), w.token.clone());
+    w.supervisor.set_start_step(Box::new(move |step| {
+        if step == "start.sending" {
+            let limit = json!({"projectId": PROJECT, "action": "working", "limit": 1});
+            s.queue_post(Some(&token), Hand::User, limit.to_string().as_bytes());
+        }
+    }));
+    w
+}
+
+/// The tab of the user's click, whose first message still waits.
+struct Unheard {
+    session: String,
+    branch: String,
+    tree: PathBuf,
+}
+
+async fn unheard(w: &World) -> Unheard {
+    assert_eq!(click(w, &card(w, "r1")).await.0, 200);
+    w.until("the message waits", || {
+        !w.followups.wakeups.list(Some(PROJECT), None).is_empty()
+    })
+    .await;
+    let metas = w.metas();
+    let meta = metas.iter().find(|m| m["tree"]["mode"] == "worktree");
+    let meta = meta.unwrap();
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    Unheard {
+        session: text(&meta["marvinSessionId"]),
+        branch: text(&meta["tree"]["branch"]),
+        tree: text(&meta["tree"]["path"]).into(),
+    }
+}
+
+/// Either way the opener ends with a card.
+async fn looked_at(w: &World) {
+    w.until("the user is asked", || {
+        !w.supervisor.open_inbox(PROJECT).is_empty()
+    })
+    .await;
+}
+
+/// The message is dropped, and the opener has looked at its tab.
+async fn dropped(w: &World) {
+    act(w, "pause");
+    w.engine.turns.cancel("busy", "user");
+    looked_at(w).await;
+}
+
+/// The tab is whole and the user is asked, or nothing is left of it.
+fn stays(w: &World, tab: &Unheard, whole: bool, what: &str) {
+    let what = format!("{what}\n{}", w.dump());
+    let n = usize::from(whole);
+    assert_eq!(left(w)[..4], [1 + n, n, n, n], "{what}");
+    assert_eq!(tab.tree.join("readme.txt").exists(), whole, "{what}");
+    let open = w.supervisor.open_inbox(PROJECT);
+    assert_eq!(open.len(), 1, "{what}");
+    let said = open[0]["recommendation"]["text"].as_str().unwrap();
+    assert_eq!(said.contains("was taken back"), !whole, "{said}");
+}
+
+/// What git ignores is work as well, unless the setup put it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ignored_file_keeps_the_tab() {
+    for (what, whole) in [
+        ("what the setup made", false),
+        ("a database", true),
+        ("another .env", true),
+        ("a link to somewhere else", true),
+    ] {
+        let w = crowded().await;
+        let repo = w.repo();
+        std::fs::write(
+            repo.join(".gitignore"),
+            ".marvin/\n.env\ndata/\nnode_modules/\n",
+        )
+        .unwrap();
+        git(&repo, &["commit", "-qam", "ignore"]);
+        std::fs::write(repo.join(".env"), "COLOUR=blue\n").unwrap();
+        std::fs::create_dir(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules/part.js"), "1\n").unwrap();
+        let tab = unheard(&w).await;
+        assert!(tab.tree.join(".env").is_file(), "copied");
+        assert!(tab.tree.join("node_modules").is_symlink(), "linked");
+        match what {
+            "a database" => {
+                std::fs::create_dir(tab.tree.join("data")).unwrap();
+                std::fs::write(tab.tree.join("data/local.db"), "rows\n").unwrap();
+            }
+            "another .env" => std::fs::write(tab.tree.join(".env"), "COLOUR=pink\n").unwrap(),
+            "a link to somewhere else" => {
+                std::fs::remove_file(tab.tree.join("node_modules")).unwrap();
+                std::os::unix::fs::symlink(
+                    w.ground.root.join("home"),
+                    tab.tree.join("node_modules"),
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        dropped(&w).await;
+        stays(&w, &tab, whole, what);
+        assert!(repo.join("node_modules/part.js").exists() && repo.join(".env").exists());
+    }
+}
+
+/// Git that cannot say whether there is work has not said that there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_git_that_fails_keeps_the_tab() {
+    let w = crowded().await;
+    let tab = unheard(&w).await;
+    std::fs::write(tab.tree.join("mine.txt"), "work\n").unwrap();
+    let index = git(&tab.tree, &["rev-parse", "--git-path", "index"]);
+    std::fs::write(tab.tree.join(index), "no index\n").unwrap();
+    dropped(&w).await;
+    stays(&w, &tab, true, "a damaged index");
+    assert!(tab.tree.join("mine.txt").exists());
+}
+
+/// The user writes to the tab in the moment its message is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_of_the_user_that_is_being_started_keeps_the_tab() {
+    let w = crowded().await;
+    let tab = unheard(&w).await;
+    let held = w.engine.hold_session(&tab.session).await;
+    act(&w, "pause");
+    w.engine.turns.cancel("busy", "user");
+    w.until("the message is being started", || {
+        let starting = w.followups.wakeups.places(PROJECT).0;
+        starting.contains(&tab.session)
+    })
+    .await;
+    // It is at the lock by then, and the user's message comes right after it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let user = async {
+        let _one = w.engine.hold_session(&tab.session).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let there = tab.tree.join("readme.txt").exists();
+        w.begun(&tab.session);
+        there
+    };
+    let let_go = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+    };
+    let (there, ()) = tokio::join!(user, let_go);
+    assert!(there, "its folder went while it was being started");
+    looked_at(&w).await;
+    stays(&w, &tab, true, "the user's message");
+}
+
+/// The branch and the checkout stand where they were cut, or somebody was here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_of_any_kind_keeps_the_tab() {
+    for what in ["a merge", "an empty commit", "one on the branch left"] {
+        let w = crowded().await;
+        let tab = unheard(&w).await;
+        match what {
+            "a merge" => {
+                let repo = w.repo();
+                std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+                git(&repo, &["add", "."]);
+                git(&repo, &["commit", "-qm", "more"]);
+                git(
+                    &tab.tree,
+                    &["merge", "-q", "--no-ff", "-m", "take it in", "main"],
+                );
+            }
+            "an empty commit" => {
+                git(&tab.tree, &["commit", "-q", "--allow-empty", "-m", "note"]);
+            }
+            _ => {
+                std::fs::write(tab.tree.join("mine.txt"), "work\n").unwrap();
+                git(&tab.tree, &["add", "."]);
+                git(&tab.tree, &["commit", "-qm", "mine"]);
+                git(&tab.tree, &["checkout", "-q", "--detach", "main"]);
+            }
+        }
+        let tip = git(&w.repo(), &["rev-parse", &tab.branch]);
+        dropped(&w).await;
+        stays(&w, &tab, true, what);
+        assert_eq!(git(&w.repo(), &["rev-parse", &tab.branch]), tip);
+    }
+}
+
+/// A first message that waited and is not sent leaves no empty tab. Who asked
+/// for the tab is told, and can have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tab_whose_first_message_is_dropped_is_taken_back() {
+    for (how, why) in [
+        ("mandate-tab", "withdrawn"),
+        ("mandate-queue", "withdrawn"),
+        ("mandate-queue", "used"),
+        ("click", "pause"),
+        ("click", "stop-all"),
+        ("click", "used"),
+        ("queue", "pause"),
+        ("pull", "pause"),
+    ] {
+        let w = crowded().await;
+        match how {
+            "click" => assert_eq!(click(&w, &card(&w, "r1")).await.0, 200),
+            "queue" => {
+                let entry = [brief("A", json!({}))];
+                w.supervisor.approve_entries(PROJECT, &entry).unwrap();
+                w.supervisor.open_queued(PROJECT).await;
+            }
+            "pull" => {
+                ready_item(&w);
+                w.supervisor.open_queued(PROJECT).await;
+            }
+            _ => mandated(&w, how).await,
+        }
+        let what = format!("{how}, {why}");
+        let waits = || w.followups.wakeups.list(Some(PROJECT), None).len();
+        w.until(&what, || waits() == 1 && left(&w)[1] == 1).await;
+        w.until(&what, || !how.contains("queue") || opened(&w) == 1)
+            .await;
+        let tabs = w.metas().len() - 1;
+        let tree = w.metas().iter().find_map(|m| {
+            let path = m["tree"]["path"].as_str()?;
+            Some(std::path::PathBuf::from(path))
+        });
+        let work = tree.unwrap().join("mine.txt");
+        match why {
+            "withdrawn" => withdraw_all(&w),
+            "used" => {
+                std::fs::write(&work, "work\n").unwrap();
+                withdraw_all(&w);
+                act(&w, "pause");
+            }
+            _ => act(&w, why),
+        }
+        w.engine.turns.cancel("busy", "user");
+        w.until(&what, || waits() == 0 && working(&w) == 0).await;
+        if why == "stop-all" {
+            act(&w, "release");
+        }
+        // The engine's own pass, to its last act.
+        w.until(&what, || {
+            let asked = !w.supervisor.open_inbox(PROJECT).is_empty();
+            w.says("start.abandoned", "") == 1
+                && match how {
+                    "pull" => {
+                        let item = marvin_notes::backlog::get_backlog_item(&w.repo(), "do-it");
+                        item.unwrap().status == marvin_notes::backlog::Status::Open
+                    }
+                    "queue" => entry(&w, "A")["status"] != "opened",
+                    "mandate-queue" => {
+                        entry(&w, "A")["status"] != "opened" && (asked || why == "used")
+                    }
+                    _ => asked,
+                }
+        })
+        .await;
+        let open = w.supervisor.open_inbox(PROJECT);
+        let what = format!("{what}\n{}", w.dump());
+        if why == "used" {
+            assert!(work.exists());
+            assert_eq!(w.metas().len(), tabs + 1);
+            if how == "mandate-queue" {
+                assert_eq!(entry(&w, "A")["status"], "failed", "{what}");
+                assert_eq!(entry(&w, "A")["blocked"]["code"], "first-message-dropped");
+                continue;
+            }
+            // The user's yes opens another one, and this one stays theirs.
+            assert_eq!(open.len(), 1, "{what}");
+            act(&w, "resume");
+            assert_eq!(click(&w, &open[0]).await.0, 200, "{what}");
+            w.until("the user's yes opens it", || first_messages(&w) == 1)
+                .await;
+            assert_eq!(w.metas().len(), tabs + 2);
+            assert!(work.exists());
+            continue;
+        }
+        assert_eq!(left(&w), [tabs, 0, 0, 0, 0, 0], "{what}");
+        match how {
+            "queue" | "mandate-queue" => {
+                assert_eq!(entry(&w, "A")["status"], "queued", "{what}");
+                assert_eq!(open.len(), usize::from(why == "withdrawn"), "{what}");
+            }
+            "pull" => {
+                let item = marvin_notes::backlog::get_backlog_item(&w.repo(), "do-it").unwrap();
+                assert_eq!(item.status, marvin_notes::backlog::Status::Open, "{what}");
+            }
+            _ => {
+                assert_eq!(open.len(), 1, "{what}");
+                let said = open[0]["recommendation"]["text"].as_str().unwrap();
+                assert!(said.contains("the empty tab was taken back"), "{said}");
+                if why == "pause" {
+                    act(&w, "resume");
+                }
+                assert_eq!(click(&w, &open[0]).await.0, 200, "{what}");
+                w.until("the user's yes opens it", || first_messages(&w) == 1)
+                    .await;
+            }
+        }
+    }
 }

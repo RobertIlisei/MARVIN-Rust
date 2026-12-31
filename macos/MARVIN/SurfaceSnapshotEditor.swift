@@ -65,7 +65,7 @@ enum EditorSnapshot {
                 let root = ContentView().environment(health).environment(bridge)
                 let host = NSHostingView(rootView: root)
                 host.sizingOptions = []
-                let window = NSWindow(
+                let window = CheckWindow(
                     contentRect: NSRect(x: 0, y: 0, width: w, height: h),
                     styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                     backing: .buffered, defer: false)
@@ -128,7 +128,7 @@ enum EditorSnapshot {
                 if fromStart { prefs.revealPane(.graph) }
                 let host = NSHostingView(rootView: ContentView().environment(health).environment(bridge))
                 host.sizingOptions = []
-                let window = NSWindow(
+                let window = CheckWindow(
                     contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
                     styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                     backing: .buffered, defer: false)

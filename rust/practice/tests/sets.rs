@@ -4,7 +4,7 @@
 
 use marvin_practice::sets::{Change, Set, Start, WORKING_RULES};
 use marvin_practice::{BUILTIN_RULE_IDS, Note, Rules};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const P: &str = "proj";
 
@@ -88,7 +88,7 @@ fn a_switch_there_and_back_loses_nothing() {
     })
     .unwrap();
     let change = Change {
-        tier: Some("nudge"),
+        message: Some("End with the hand-off."),
         ..Change::default()
     };
     r.change(P, "builtin:scope-met", &change).unwrap().unwrap();
@@ -155,6 +155,24 @@ fn a_change_fits_the_rule_or_is_refused() {
     assert!(refuse("builtin:scope-met", brake("always")).contains("for ever"));
     refuse("builtin:none", tier("deny"));
     refuse("builtin:ship-review", tier("file"));
+    for id in [
+        "go-ahead",
+        "skills-named",
+        "scope-met",
+        "plan-upkeep",
+        "backlog-care",
+    ] {
+        let id = format!("builtin:{id}");
+        assert!(refuse(&id, tier("nudge")).contains("reach nobody"), "{id}");
+    }
+    for id in ["builtin:command-retry", "builtin:prose-question"] {
+        assert!(refuse(id, tier("deny")).contains("only remind"), "{id}");
+        assert!(refuse(id, tier("prompt")).contains("only remind"), "{id}");
+    }
+    for id in ["plan-spine", "skills-first", "skills-named"] {
+        let id = format!("builtin:{id}");
+        assert!(refuse(&id, tier("prompt")).contains("do nothing"), "{id}");
+    }
 
     let set = |b| {
         r.change(P, "builtin:graphify-first", &brake(b))
@@ -334,20 +352,92 @@ fn a_choice_that_means_nothing_is_marvins_rules() {
 
 #[test]
 fn a_rule_without_a_row_is_counted_too() {
-    let (_d, r) = rules();
+    let (d, r) = rules();
     r.note("proj", "builtin:scope-met", Note::Fired);
     r.note("proj", "builtin:scope-met", Note::Fired);
     r.note("proj", "builtin:scope-met", Note::Bypass);
     r.note("proj", "no-such-rule", Note::Fired);
     let counts = r.counts("proj");
-    assert_eq!(
-        counts["builtin:scope-met"],
-        json!({"fired": 2, "bypasses": 1})
-    );
+    let row = &counts["builtin:scope-met"];
+    assert_eq!((&row["fired"], &row["bypasses"]), (&json!(2), &json!(1)));
+    // The day of the first count, which later ones leave alone.
+    assert!(row["since"].is_string());
     assert_eq!(counts.len(), 1);
     // Another project has its own.
     r.note("other", "builtin:ship-review", Note::Fired);
     assert_eq!(r.counts("proj"), counts);
     assert_eq!(r.counts("other")["builtin:ship-review"]["fired"], 1);
     assert!(r.counts("new").is_empty());
+    // A count that began without its day does not get a later one.
+    let old = json!({"projects": {"old": {"builtin:scope-met": {"fired": 7}}}});
+    std::fs::write(d.path().join("practice/counts.json"), old.to_string()).unwrap();
+    r.note("old", "builtin:scope-met", Note::Fired);
+    assert_eq!(r.counts("old")["builtin:scope-met"], json!({"fired": 8}));
+}
+
+/// A stored level that a rule does not have works as built. Only the user's own
+/// choice is worth a word.
+#[test]
+fn a_level_a_rule_does_not_have() {
+    let go = "builtin:go-ahead";
+    let at = |id: &str, tier: &str, accepted: &str| {
+        let mut r = row(id, tier, "active");
+        r["createdAt"] = "2026-09-01T10:00:00.000Z".into();
+        r["acceptedAt"] = accepted.into();
+        r
+    };
+    let table = |rows: Vec<Value>| {
+        let (d, r) = rules();
+        r.update(|all| {
+            all.extend(rows);
+            ((), true)
+        })
+        .unwrap();
+        (d, r)
+    };
+    // MARVIN wrote this row, and the user never touched its level.
+    let (_d, r) = table(vec![at(go, "nudge", "2026-09-01T10:00:00.000Z")]);
+    assert!(r.gate(P, go).stops());
+    assert_eq!(r.missing_level(P, go), None);
+    assert!(!r.sets_damaged(P));
+    // This one the user set.
+    let later = "2026-09-02T10:00:00.000Z";
+    let (_d, r) = table(vec![
+        at(go, "nudge", later),
+        at("builtin:prose-question", "deny", later),
+        at("builtin:ship-review", "nudge", later),
+    ]);
+    assert!(r.gate(P, go).stops());
+    assert_eq!(r.missing_level(P, go).as_deref(), Some("nudge"));
+    assert_eq!(r.gate(P, "builtin:prose-question").tier, "nudge");
+    assert_eq!(
+        r.missing_level(P, "builtin:prose-question").as_deref(),
+        Some("deny")
+    );
+    // A level the rule has is the user's, and nothing is said about it.
+    assert_eq!(r.gate(P, "builtin:ship-review").tier, "nudge");
+    assert_eq!(r.missing_level(P, "builtin:ship-review"), None);
+    // Advice where the start text has no words of the rule: the rule is as it
+    // is built, and its row adds nothing to that text.
+    let (_d, advice) = table(vec![
+        at("builtin:plan-spine", "prompt", later),
+        at("builtin:graphify-first", "prompt", later),
+    ]);
+    assert!(advice.gate(P, "builtin:plan-spine").stops());
+    assert_eq!(
+        advice.missing_level(P, "builtin:plan-spine").as_deref(),
+        Some("prompt")
+    );
+    assert!(!advice.gate(P, "builtin:graphify-first").stops());
+    assert!(!advice.prompt_block(P).contains("plan-spine"));
+    // A new choice ends it.
+    let stop = Change {
+        tier: Some("deny"),
+        ..Change::default()
+    };
+    r.change(P, go, &stop).unwrap().unwrap();
+    assert_eq!(r.missing_level(P, go), None);
+    // Under MARVIN's own list there is nothing of the user's.
+    switch(&r, Set::Template, None);
+    assert_eq!(r.missing_level(P, "builtin:prose-question"), None);
 }

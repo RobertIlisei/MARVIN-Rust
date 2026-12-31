@@ -24,8 +24,10 @@ public enum LibraryUpdate: Equatable, Sendable {
     case done
     /// The update did not work, with the server's reason.
     case failed(String)
-    /// Its source did not answer or has it no more. Nothing to do now.
+    /// Its source did not answer. Nothing to do now.
     case silent(String)
+    /// Its source has it no more, with the engine's reason.
+    case gone(String)
 }
 
 /// Something wrong with an installed entry.
@@ -90,6 +92,7 @@ public struct LibraryEntry: Equatable, Sendable {
     public var isInstalled: Bool { if case .installed = place { return true } else { return false } }
     public var isWaiting: Bool { if case .waiting = update { return true } else { return false } }
     public var silence: String? { if case .silent(let why) = update { return why } else { return nil } }
+    public var isGone: Bool { if case .gone = update { return true } else { return false } }
     public var failure: String? { if case .failed(let why) = update { return why } else { return nil } }
 }
 
@@ -181,6 +184,7 @@ public enum LibraryPlan {
                 section("waiting", "Ready to update", ids { $0.isInstalled && $0.isWaiting }),
                 section("failed", "Could not be updated", ids { $0.isInstalled && $0.failure != nil }),
                 section("proposed", "Sources to confirm", ids { $0.isInstalled && $0.proposed }),
+                section("gone", "Gone from its source", ids { $0.isInstalled && $0.isGone }),
                 section("done", "Updated", ids { $0.isInstalled && $0.update == .done }),
                 section("silent", "No answer", ids { $0.isInstalled && $0.silence != nil }, collapsed: true),
             ].compactMap { $0 }

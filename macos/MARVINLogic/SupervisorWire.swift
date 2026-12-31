@@ -274,6 +274,9 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
     public let stop: SupervisorStop?
     /// What it may do in tabs opened from now on; nil from an engine without it.
     public let newTabs: SupervisorNewTabs?
+    /// Tab → `questions` | `confirms` | `migrations` | `plans`: what a mandate that is on lets the supervisor
+    /// answer for the user there; `closing`, with `questions`: also the question a turn ends with. Empty while it is off, paused or stopped.
+    public let answersFor: [String: [String]]?
 
     public init(projectId: String? = nil, revision: Int, mode: String, autonomy: [String: String] = [:],
                 run: String, pause: Pause? = nil, currentWake: Wake? = nil, queuedEvents: Int = 0,
@@ -281,7 +284,7 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
                 watchedTabs: Int = 0, openEscalations: Int = 0, budget: Budget, charter: Charter? = nil,
                 model: Model? = nil, stats: [String: CategoryStats]? = nil, suggestedBar: Bar? = nil,
                 confirmsEligible: Bool? = nil, messageRetry: MessageRetry? = nil, personality: String? = nil,
-                stop: SupervisorStop? = nil, newTabs: SupervisorNewTabs? = nil) {
+                stop: SupervisorStop? = nil, newTabs: SupervisorNewTabs? = nil, answersFor: [String: [String]]? = nil) {
         self.projectId = projectId; self.revision = revision; self.mode = mode; self.autonomy = autonomy
         self.run = run; self.pause = pause; self.currentWake = currentWake; self.queuedEvents = queuedEvents
         self.lastWake = lastWake; self.health = health; self.healthSince = healthSince
@@ -290,6 +293,15 @@ public struct SupervisorStatus: Decodable, Equatable, Sendable {
         self.confirmsEligible = confirmsEligible; self.messageRetry = messageRetry
         self.personality = personality
         self.stop = stop; self.newTabs = newTabs
+        self.answersFor = answersFor
+    }
+
+    /// The supervisor answers everything the tab waits with: the cards the engine says it is given, and the question
+    /// its turn ended with. A tab that restarted itself too often is the user's.
+    public func answers(_ e: SessionEntry) -> Bool {
+        guard let of = answersFor?[e.id], e.needsYou > 0 else { return false }
+        if let a = e.attention, a.kind != "prose-question" || !of.contains("closing") { return false }
+        return e.pendingConfirms.values.allSatisfy { $0.handedAs.map(of.contains) == true }
     }
 
     /// The four categories in the order the expanded block lists them.
@@ -360,9 +372,18 @@ public struct SupervisorInboxItem: Decodable, Equatable, Sendable, Identifiable 
         public let conflictFiles: [String]
         /// What the look ahead cannot know, in the engine's words.
         public let mergeNote: String?
-        public init(verdict: String, behind: Int? = nil, added: Int = 0, removed: Int = 0, conflictFiles: [String] = [], mergeNote: String? = nil) {
+        /// What each branch brings.
+        public let branches: [Branch]?
+        public struct Branch: Decodable, Equatable, Sendable {
+            public let branch: String
+            public let commits: Int
+            public let filesChanged: Int
+            public init(branch: String, commits: Int, filesChanged: Int) { self.branch = branch; self.commits = commits; self.filesChanged = filesChanged }
+        }
+        public init(verdict: String, behind: Int? = nil, added: Int = 0, removed: Int = 0, conflictFiles: [String] = [], mergeNote: String? = nil,
+                    branches: [Branch]? = nil) {
             self.verdict = verdict; self.behind = behind; self.added = added; self.removed = removed
-            self.conflictFiles = conflictFiles; self.mergeNote = mergeNote
+            self.conflictFiles = conflictFiles; self.mergeNote = mergeNote; self.branches = branches
         }
     }
     public struct Question: Decodable, Equatable, Sendable {

@@ -53,7 +53,7 @@ public enum SupervisorLabels {
         "turn-ended": "A turn ended", "message": "You wrote to it",
         "silent": "A tab went quiet with unsaved work", "unqueued": "Finished work is in no merge",
         "merge-failed": "A merge failed", "job-ended": "A background job ended",
-        "command-ended": "A command ended", "question-lost": "A restart ended a tab's question",
+        "command-ended": "A command ended", "question-lost": "A restart ended a tab's question", "limit-over": "A limit on its acts is over",
         "idle": "A tab stopped before its plan was finished",
     ]
     public static func wake(_ code: String) -> String { wakes[code] ?? readable(code) }
@@ -89,10 +89,10 @@ public enum SupervisorLabels {
         "autonomy": "What it does on its own changed", "mode": "Mode changed", "delegate": "Level of a tab changed",
         "new-tabs": "Level of new tabs changed", "charter": "Charter changed", "personality": "Personality changed",
         "boot": "MARVIN started", "reveal": "Proposal shown to you", "rotate": "Started a fresh conversation",
-        "message": "You wrote to it", "look": "Looked for work", "unanswered": "Did not answer you",
+        "message": "You wrote to it", "left-to-you": "Told you what is left to you", "look": "Looked for work", "unanswered": "Did not answer you",
         "propose-close": "Suggested closing a tab", "follow.stop": "You ended following a tab",
         "notes.write": "You changed a note", "notes.delete": "You deleted a note",
-        "place-limit": "Limit of working tabs changed", "templates": "First-message texts changed",
+        "place-limit": "Limit of working tabs changed", "queue.cap": "Limit of open tabs changed", "templates": "First-message texts changed",
         "web": "Web sites changed", "machine.program": "A program takes too much memory",
         "start.continued": "Interrupted start continued", "start.abandoned": "Interrupted start given up",
         "mandate.given": "Mandate given", "mandate.narrowed": "Mandate narrowed", "mandate.withdrawn": "Mandate withdrawn",
@@ -176,7 +176,7 @@ public enum SupervisorLabels {
         "closed": "Tab is closed", "in-flight": "Being done now",
         "emergency-stop": "Stopped", "off": "Supervisor off", "paused": "Paused", "supervisor": "Supervisor off or paused",
         "expired": "Ended", "withdrawn": "Withdrawn", "authorisation-ended": "Permission ended", "interrupted": "Interrupted",
-        "cut-off": "Cut off", "engine": "MARVIN was not running", "message-hold": "Waits for your message",
+        "cut-off": "Cut off", "engine": "MARVIN was not running", "message-hold": "Waits for your message", "copied-passage": "Told what it copied",
         // Limits.
         "refusals": "Refused too often", "chain": "Too many in a row", "ttl": "Time not valid",
         "cap": "Limit of open tabs", "working": "Limit of working tabs", "limit": "Limit reached", "per-day": "Daily limit",
@@ -235,7 +235,7 @@ public enum SupervisorLabels {
         "ended": "Ended", "perform-failed": "Did not work", "failed": "Did not work", "unavailable": "Not possible now", "sources": "The web sites could not be read",
         // Who or what it was under.
         "grant": "Allowed once by you", "mandate": "Under a mandate", "program": "Another program", "command": "A command",
-        "shadow": "In shadow", "note": "Its own note", "user": "You", "user-message": "You wrote", "follow-stop": "You ended it",
+        "shadow": "In shadow", "note": "Its own note", "user": "You", "user-message": "You wrote", "follow-stop": "You ended it", "left-to-you": "Left to you",
         "unfollow": "It ended it", "unspecified": "No reason given",
     ]
     /// The short name beside the engine's reason; nil for a code this app does not know, whose reason stands alone.
@@ -285,7 +285,9 @@ public enum SupervisorLabels {
         "tree": "Not in a folder of its own", "length": "Too long to read", "program": "Another program had a part in it",
         "rule": "Not this kind of card", "wider": "Would widen something", "act": "Not this kind of act",
         "field": "Something in it was not expected", "tool": "Not one of the plain tools", "language": "Not a language it can read",
-        "word": "Names something of yours", "excluded": "You excluded it", "tab": "Not one of these tabs", "grounds": "No strong ground",
+        "word": "Names something of yours", "excluded": "You excluded it", "tab": "Not one of these tabs", "grounds": "No strong ground", "own-ground": "No reason of yours",
+        "own-words": "Its own words are not handed over", "copied": "Passes on a tab's words",
+        "read-full": "It has read more than is kept", "old-card": "Not on the card you clicked then",
         "shadow": "In shadow: it does nothing",
     ]
     public static func miss(_ code: String) -> String { misses[code] ?? readable(code) }

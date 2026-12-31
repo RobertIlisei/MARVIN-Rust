@@ -94,8 +94,8 @@ extension SupervisorModel {
         case SupervisorServiceError.token(let path):
             tokenError = path
             return .refused("MARVIN couldn't read the supervisor token at \(path)")
-        case SupervisorServiceError.refused(let status, let message, _):
-            return .of(status: status, message: message)
+        case SupervisorServiceError.refused(let status, let message, let code):
+            return .of(status: status, message: message, code: code)
         default:
             return .silent
         }

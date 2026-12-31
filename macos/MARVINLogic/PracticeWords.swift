@@ -130,6 +130,82 @@ public enum PracticeConsent {
     public static let notSent = "The text of this rule was not sent with the finding, so it cannot be accepted yet. Update MARVIN, or let the model draft a text with “Draft the Message…”."
 }
 
+/// Which group of the Findings tab a finding stands in.
+public enum PracticeGroup: Equatable, Sendable {
+    /// It waits for a yes, a no, or a firmer rule.
+    case decide
+    /// A fact, or something a rule already takes care of.
+    case know
+    case below, decided
+
+    public static func of(state: String, covered: Bool) -> PracticeGroup {
+        switch state {
+        case "observed": return .below
+        case "active", "fixed", "confirmed", "dismissed": return .decided
+        case "report": return .know
+        default: return covered ? .know : .decide
+        }
+    }
+}
+
+/// How often something happened out of the times it was looked at. A percentage
+/// needs enough of them to mean anything.
+public enum PracticeShare {
+    static let enough = 20
+
+    public static func text(_ hits: Int, of all: Int, _ what: String) -> String {
+        let counts = "\(hits) of \(all) \(what)"
+        guard all >= enough else { return counts }
+        let p = Double(hits) / Double(all) * 100
+        return counts + String(format: p > 0 && p < 10 ? " (%.1f%%)" : " (%.0f%%)", p)
+    }
+
+    /// `rate` is the failures out of the failures and the times it went right.
+    public static func judged(_ failures: Int, rate: Double) -> String? {
+        guard failures > 0, rate > 0 else { return nil }
+        return text(failures, of: max(failures, Int((Double(failures) / rate).rounded())), "times it could be judged")
+    }
+
+    /// The verdict on a rule or a fix.
+    public static func since(_ what: String, hits: Int, of all: Int, before: (hits: Int, sessions: Int)?) -> String {
+        let now = "Since the \(what): " + text(hits, of: all, all == 1 ? "session" : "sessions")
+        guard let before, before.sessions > 0 else { return now }
+        return now + ". Before: " + text(before.hits, of: before.sessions, before.sessions == 1 ? "session" : "sessions")
+    }
+}
+
+/// A run of the look back, in plain words.
+public enum PracticeRunWords {
+    public static func title(_ trigger: String) -> String {
+        switch trigger {
+        case "schedule": return "Nightly run"
+        case "backtest": return "Full recount"
+        default: return "Started by you"
+        }
+    }
+
+    public static func summary(read: Int, new: Int, proposed: Int) -> String {
+        "\(count(read, "session")) read · \(new) new · \(proposed) for you to decide"
+    }
+
+    public static func detail(again: Int, counted: Int, open: Int, ms: Int) -> String {
+        var parts = ["\(count(again, "earlier finding")) came up again. \(count(counted, "event")) counted in all."]
+        if open > 0 { parts.append("\(count(open, "session")) \(open == 1 ? "was" : "were") still going and \(open == 1 ? "waits" : "wait") for the next run.") }
+        parts.append("It took \(took(ms)).")
+        return parts.joined(separator: " ")
+    }
+
+    static func took(_ ms: Int) -> String {
+        if ms < 1000 { return "less than a second" }
+        return ms < 120_000 ? count(ms / 1000, "second") : count(ms / 60_000, "minute")
+    }
+
+    private static func count(_ n: Int, _ what: String) -> String { "\(n) \(what)\(n == 1 ? "" : "s")" }
+
+    /// The question before a reset.
+    public static let reset = "This deletes every finding with its counts, what you dismissed and why, what you marked as solved, and the list of runs. It cannot be undone. Your rules stay. The next run reads the sessions of the last weeks again, and what you had dismissed can come back."
+}
+
 /// The three starts of a rule set.
 public enum PracticeChoiceWords {
     public static func title(_ set: String) -> String {
@@ -211,10 +287,16 @@ public enum PracticeBrakeWords {
     /// Why “always stop” is not offered.
     public static let noAlways = "“Always stop” is not offered here: MARVIN could not see when the rule is met, and the turn would hang."
 
-    public static func tally(fired: Double, passed: Double) -> String {
+    /// `since`: the day the count began, when that is known.
+    public static func tally(fired: Double, passed: Double, since: String? = nil) -> String {
         if fired < 1 { return "Has not acted yet" }
-        let times = fired == 1 ? "once" : "\(Int(fired)) times"
+        let times = (fired == 1 ? "once" : "\(Int(fired)) times") + (since.map { " since \($0)" } ?? "")
         return passed < 1 ? "Acted \(times)" : "Acted \(times), let through \(Int(passed))"
+    }
+
+    /// In place of a count for a rule that MARVIN does not count.
+    public static func notCounted(tier: String) -> String {
+        tier == "prompt" ? "Advice, not counted" : "Reminder, not counted"
     }
 }
 

@@ -84,7 +84,7 @@ fn a_project_id_cannot_choose_a_place_to_write() {
 }
 
 #[test]
-fn a_run_accepts_nothing_and_a_deny_without_a_way_out_is_a_nudge() {
+fn a_run_accepts_nothing_and_a_deny_without_a_way_out_is_refused() {
     let w = World::new();
     w.three_bad();
     for n in 4..9 {
@@ -104,9 +104,12 @@ fn a_run_accepts_nothing_and_a_deny_without_a_way_out_is_a_nudge() {
         tier: Some("deny"),
         ..Approve::default()
     };
-    let rule = w.store.approve(P, "graph.first.skipped", &options).unwrap();
-    assert!(rule["trigger"]["requireSkillThisSession"].is_null());
-    assert_eq!(marvin_practice::effective_tier(&rule), "nudge");
+    let refused = w.store.approve(P, "graph.first.skipped", &options);
+    assert!(
+        format!("{refused:?}").contains("only remind"),
+        "{refused:?}"
+    );
+    assert!(w.store.rules().is_empty());
 }
 
 #[test]

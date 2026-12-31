@@ -28,9 +28,23 @@ Limits are enforced when writing: the title, the description and the dated notes
 each have a length cap, and the number of open items is capped. A write over a
 limit is refused, not truncated.
 
+## The window
+
+**View ▸ Project Backlog** (⇧⌘K) opens the backlog in a window of its own. It
+stays open beside the main window, remembers its size and place, and follows the
+project that is open.
+
+- In a wide window the list and the selected item are side by side. Drag the
+  line between them; a double-click sets the usual width.
+- In a narrow window there is one column. Click an item, or press → on it, to
+  read it; **Back** or `⌘[` returns to the list.
+- Sort, group and review are in the **More** menu when there is no room for them.
+- `⌘F` searches. `Esc` or `⌘W` closes the window.
+
 ## Working on an item
 
-- **Plan** on an item starts a plan for it and claims it for that tab. Other
+- **Plan** on an item starts a plan for it in the open chat, brings the main
+  window forward and claims the item for that tab. Other
   tabs see who holds it.
 - MARVIN's tools are `backlog_list`, `backlog_add`, `backlog_claim`,
   `backlog_update`, `backlog_resolve` and `backlog_groom`.

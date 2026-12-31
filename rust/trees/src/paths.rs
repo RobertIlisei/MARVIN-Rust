@@ -7,6 +7,8 @@ use marvin_base::js;
 use marvin_files::nodefs;
 
 pub const TRASH_PREFIX: &str = ".trash-";
+/// A checkout that is looked at once more before it goes: work may be in it.
+pub const LOOK_PREFIX: &str = ".look-";
 /// A checkout that was not removed and whose own name was taken meanwhile.
 pub const KEPT_PREFIX: &str = ".kept-";
 
@@ -127,6 +129,53 @@ pub fn set_aside(path: &str) -> Option<String> {
     );
     fs::rename(path, &aside).ok()?;
     Some(aside)
+}
+
+/// Renames a checkout for its last look: `.look-<process>-<its name>`, which
+/// [`put_back`] can read after a crash.
+pub fn set_aside_to_look(path: &str) -> Option<String> {
+    let name = format!("{LOOK_PREFIX}{}-{}", std::process::id(), basename(path));
+    let aside = join(dirname(path), &name);
+    (!exists(&aside)).then_some(())?;
+    fs::rename(path, &aside).ok()?;
+    Some(aside)
+}
+
+/// The last look ended well: from here on the folder may be deleted.
+pub fn discard_looked_at(aside: &str, path: &str) {
+    let trash = format!(
+        "{TRASH_PREFIX}{}-{}-{}",
+        basename(path),
+        std::process::id(),
+        js::now_ms()
+    );
+    let trash = join(dirname(path), &trash);
+    if fs::rename(aside, &trash).is_ok() {
+        delete_in_background(trash);
+    }
+}
+
+/// Folders whose last look was cut off get their own name back, or one that
+/// nothing deletes. The caller sees to it that no look runs in this process.
+pub fn put_back(dir: &str) {
+    for name in marvin_base::fsx::read_dir_names(dir.as_ref()).unwrap_or_default() {
+        let parts = name
+            .strip_prefix(LOOK_PREFIX)
+            .and_then(|n| n.split_once('-'));
+        let Some((pid, own)) = parts else { continue };
+        let Ok(pid) = pid.parse::<i32>() else {
+            continue;
+        };
+        let other = pid != std::process::id() as i32 && pid > 1;
+        let signal = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
+        if !is_plain_name(own) || (other && signal() != Err(nix::errno::Errno::ESRCH)) {
+            continue;
+        }
+        let (aside, path) = (join(dir, &name), join(dir, own));
+        if exists(&path) || fs::rename(&aside, &path).is_err() {
+            keep(&aside, &path);
+        }
+    }
 }
 
 /// Gives a folder set aside for `path` a name nothing deletes, and says where

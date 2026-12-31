@@ -28,7 +28,7 @@ use crate::commit::{
 };
 use crate::commit_command::{CommitCommand, parse_commit_command};
 use crate::facts::skills_first_facts;
-use crate::numbered::{Numbered, collect_elsewhere, find_collisions, sequence_token};
+use crate::numbered::{MERGED, Numbered, collect_elsewhere, find_collisions, sequence_token};
 use crate::reviewed::{Before, foreign_review, review_of};
 use crate::search_stdin::searches_without_path;
 use crate::state::{DesignCtx, Effect, Marks, Mode, SessionFacts, Snapshot, Tree, turn_key};
@@ -189,7 +189,7 @@ async fn read_commit(marks: &Marks, ctx: &DesignCtx, parsed: &CommitCommand) -> 
         }
     }
     if !added.is_empty() {
-        match collect_elsewhere(reads, &tree, &added).await {
+        match collect_elsewhere(reads, &tree, &added, &diff.names()).await {
             Ok(elsewhere) => {
                 facts.added = added;
                 facts.elsewhere = elsewhere;
@@ -841,10 +841,10 @@ fn check_numbered(
     let lines: Vec<String> = collisions
         .iter()
         .map(|c| {
-            let place = if c.theirs.place == "HEAD" {
-                texts::NUMBERED_HEAD.to_string()
-            } else {
-                fill(texts::NUMBERED_TREE, &[&c.theirs.place])
+            let place = match c.theirs.place.as_str() {
+                "HEAD" => texts::NUMBERED_HEAD.to_string(),
+                MERGED => texts::NUMBERED_MERGED.to_string(),
+                tree => fill(texts::NUMBERED_TREE, &[tree]),
             };
             fill(
                 texts::NUMBERED_LINE,

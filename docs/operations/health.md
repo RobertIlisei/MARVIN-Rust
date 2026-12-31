@@ -25,7 +25,7 @@ curl -s http://127.0.0.1:3030/api/health | jq .
   dataDir: string;
   version: string | null; // version of the app that started the engine
   memory: {
-    rssMb: number;        // memory the engine holds
+    rssMb: number;        // memory the engine holds, as Activity Monitor shows it
     uptimeMin: number;
     level: "ok";          // always; see below
     heapUsedMb: 0;
@@ -44,8 +44,10 @@ curl -s http://127.0.0.1:3030/api/health | jq .
   model list, or else a built-in fallback. A live turn can use a different model:
   each tab picks its own.
 - `version` is `null` for an engine that the app did not start.
-- `memory.rssMb` is the figure to read. The engine has no heap limit, so the heap
-  fields are always `0` and `level` is always `ok`.
+- `memory.rssMb` is the figure to read: the physical footprint, read every 15
+  seconds. `ps` shows less, because it leaves out what macOS compressed. The
+  engine has no heap limit, so the heap fields are always `0` and `level` is
+  always `ok`.
 
 ## What it does not check
 

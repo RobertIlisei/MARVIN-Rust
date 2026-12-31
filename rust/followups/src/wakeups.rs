@@ -154,6 +154,9 @@ fn due_since(record: &WakeupRecord) -> Option<i64> {
     number(record, PLACE_SINCE).or_else(|| number(record, "fireAt"))
 }
 
+/// Set on a message of the supervisor's that a start found a day late.
+pub const LATE: &str = "late";
+
 fn by_supervisor(record: &WakeupRecord) -> bool {
     record.text("author") == Some("supervisor")
 }
@@ -458,7 +461,9 @@ impl Wakeups {
         removed || timer.is_some()
     }
 
-    /// Arms what is on disk, once. What is more than a day late is dropped.
+    /// Arms what is on disk, once. What is more than a day late is dropped. A
+    /// message of the supervisor's is marked instead: it is refused where its
+    /// turn would start, and what waits for it hears of that.
     pub fn arm_all(&self) -> ArmStats {
         let mut stats = ArmStats::default();
         if self.inner.armed.swap(true, Ordering::SeqCst) {
@@ -470,11 +475,15 @@ impl Wakeups {
             let _held = lock(&self.inner.files);
             for project in self.project_ids() {
                 let all = self.read(&project);
-                let (kept, late): (Vec<WakeupRecord>, Vec<WakeupRecord>) =
+                let (mut kept, mut late): (Vec<WakeupRecord>, Vec<WakeupRecord>) =
                     all.into_iter().partition(|w| {
                         number(w, "fireAt")
                             .is_none_or(|at| now.saturating_sub(at) <= STALE_AFTER_MS)
                     });
+                for mut told in late.extract_if(.., |w| by_supervisor(w)) {
+                    told.0.insert(LATE.into(), true.into());
+                    kept.push(told);
+                }
                 stats.dropped += late.len();
                 if !late.is_empty() {
                     let written = self.rows_to_change(&project).and_then(|mut rows| {

@@ -10,7 +10,7 @@ use marvin_followups::control::{ControlCtx, OnChainCap};
 use marvin_followups::graph_usage::Counts;
 use marvin_followups::own_consequence::Close;
 use marvin_hooks::{OWN_CONSEQUENCE_MAX_BLOCKS, OwnConsequence, ParkedItem};
-use marvin_notes::backlog::{Status, list_backlog};
+use marvin_notes::backlog::list_backlog;
 use marvin_runner::parts::{After, Closing, FollowUp, GraphCounts};
 use marvin_turns::host::{BoxFuture, RunInput};
 use serde_json::Value;
@@ -113,7 +113,7 @@ impl FollowUp for Armed {
             let work_dir = self.ctx.work_dir.clone().unwrap_or_else(|| cwd.clone());
             let parked: Vec<ParkedItem> = list_backlog(&PathBuf::from(&work_dir), None)
                 .into_iter()
-                .filter(|i| i.status == Status::Provisional && &i.session_id == session)
+                .filter(|i| i.filed_by(session) && i.proposed.is_empty())
                 .map(|i| ParkedItem {
                     id: i.id,
                     title: i.title,

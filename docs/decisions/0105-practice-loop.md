@@ -31,7 +31,7 @@ The loop reads the transcripts of a project, counts repeats with fixed rules, sc
 2. **One ledger per project, and a run writes only the ledger.** A run reads the transcripts that changed since the last run. It leaves out a session that changed in the last 5 minutes, a file above 512 MB and a line above 32 MB, and it names what it left out. Findings are counted by distinct session, inside a window of 45 days. When the extractors change, findings without a decision are counted again from the beginning.
    - The states are `observed`, `proposed`, `report`, `practice`, `active`, `fixed`, `regressed`, `confirmed` and `dismissed`. A dismissed finding comes back when it reaches twice the sessions it had.
    - The files are `config.json`, `rules.json` and `<project>/ledger.json` in the folder `practice` of MARVIN's data folder, readable by the user only. They are there and not in the project's `.marvin/` because they are about MARVIN. A damaged file is kept next to the new one.
-3. **MARVIN's own gates are rows of the same table.** Ten rows of the table start with `builtin:` (the whole list of working rules is in [ADR-0158](./0158-the-working-rules-are-the-users.md)): `graphify-first`, `graph-drift-deny`, `advisor-on-adr`, `ship-review`, `plan-spine`, `skills-named` and `skills-first` refuse, and `graph-pointer`, `go-ahead` and `prose-question` advise. The user can change the tier, the text and the on/off switch. Without a row, or without the file, a gate behaves as built. A built-in row cannot be made global or adopted by another project. The gates work with the loop switched off.
+3. **MARVIN's own gates are rows of the same table.** Ten rows of the table start with `builtin:` (the whole list of working rules is in [ADR-0158](./0158-the-working-rules-are-the-users.md)): `graphify-first`, `graph-drift-deny`, `advisor-on-adr`, `ship-review`, `plan-spine`, `skills-named`, `skills-first` and `go-ahead` refuse, and `graph-pointer` and `prose-question` advise. The user can change the tier, the text and the on/off switch. Without a row, or without the file, a gate behaves as built. A built-in row cannot be made global or adopted by another project. The gates work with the loop switched off.
 4. **A model may word a rule, never decide one.** On the user's click a model drafts the text of a proposal. It sees the counts, the last three details, the present text and the start of the project's `CLAUDE.md` (6,000 characters). It has no tools. The draft is at most 1200 characters with a reason of at most 400, and it is stored nowhere until the user accepts it.
 5. **The score is a sum the user can read.** It adds recurrence (0.30), cost (0.20), rate (0.15), how reliable the extractor is (0.20) and whether there is a rule text for it (0.15), and takes off up to 0.15 for sessions without the failure. A finding is proposed when it was seen in at least 3 sessions, scores at least 0.6, has an evidence share of at least 0.5 (recurrence, cost and rate alone), and has a rule text. With no rule text it is a `report`. A paired success seen in 3 sessions is listed as `practice`.
    - The user can let MARVIN fit the weights to the outcomes: confirmed and fixed count as 1, regressed as one half, dismissed as 0. With fewer than 8 of them it fits to the cost. The fit is a proposal; only Apply writes it.
@@ -45,6 +45,24 @@ The loop reads the transcripts of a project, counts repeats with fixed rules, sc
 9. **A rule is measured after it is accepted.** It becomes `regressed` when the failure keeps coming back, and otherwise `confirmed` after 5 later sessions. The exact test is in ADR-0136. A rule is never made stricter by itself.
 10. **When it runs.** Once a night at a local hour (3 by default), one project at a time. A missed hour is not made up. Run Now in the pane does the same at once.
 11. **What only the user can do.** Approve a proposal, with a tier and a text of up to 1200 characters, which holds only for the text the pane showed: if a run changed it since, the approval is refused with the reason; mark a finding as fixed in another way; dismiss it, which also retires its rule, and take that back; raise a rule from `prompt` to `nudge` to `deny`, which starts its clock again; change or retire a rule; make a rule valid for all projects, which cannot be undone; adopt a rule that was confirmed in another project; write a rule that asks for skills on certain paths; and count the findings again. All of it is in the Practice pane.
+
+## Addendum, 2026-12-30: what is counted, and what the user can take back
+
+Each point corrects the text above where they differ.
+
+1. **A refusal is recognised by the words of the gates themselves.** `rust/hooks/src/refusal.rs` holds one entry for each refusal text, and a test fails when a gate gets a text that is not in it. The whole result is read, because "stops every time" stands at its end. A refusal by a rule of the user's is a refusal too, and no command that failed.
+2. **`cache.recreated` needs a break of 60 minutes before the turn.** The first turn of a session and long work write a large cache without any loss.
+3. **A hand-over in a turn that a machine started counts as given,** with the edits and calls since the last hand-over. A machine's turn without one is never counted as missing.
+4. **`review.ignored` has no paired success.** A clean review is not counted anywhere, so a rate would speak only of reviews with findings.
+5. **`skill.bypassed` counts reading, not searching:** `cat` and its like, not `grep` or `find`; no path with a step up, no file beside the skills, no example name. A `Skill` call that failed is no run of the skill, and reading by hand after it is no bypass. The rule for such a finding names the skill, looks at `Read` and at the shell, and is met once the skill ran.
+6. **`error.repeated` leaves out the two messages of a restart of MARVIN.**
+7. **A finding with a rule and a "solved" mark is judged from the later of the two.**
+8. **A level without an effect is refused.** Rule 8 turns such a level into a weaker one; the user would see a level that does not hold. So the pane offers only the levels a rule has, the engine refuses the others with the reason, and a row that still stores one says what holds.
+9. **"Dismissed" and "solved" can be taken back** for as long as the finding is in the ledger. It returns to the state it had. A rule that the dismissal retired stays retired until the user switches it on.
+10. **A finding shows its rule in one plain sentence** above the exact text the assistant gets. The sentence is not shown for a text the user changed.
+11. **A missed night loses nothing.** The next run reads every transcript that changed since the last one.
+
+The extractors have a new version, so the first run after the update counts every session of the window again.
 
 ## Consequences
 
@@ -60,7 +78,8 @@ The loop reads the transcripts of a project, counts repeats with fixed rules, sc
 - `rust/practice/src/lib.rs`: `effective_tier`, `evaluate`, `sanitize_trigger`, `builtin`, `prompt_block`; `rust/practice/src/shape.rs`: the shape of a plan; `rust/practice/src/store.rs`: how files are written.
 - `rust/hooks/src/design.rs`: `check_practice`, `apply_gate`.
 - `macos/MARVIN/PracticePane.swift`, `macos/MARVIN/PracticeService.swift`. The user's guide is `docs/guides/practice.md`.
-- Tests: `rust/practice/tests/rules.rs`, `rust/practice/loop/tests/decisions.rs`, `rust/practice/loop/tests/safety.rs`, `rust/hooks/tests/rows.rs`.
+- `rust/hooks/src/refusal.rs`: what a refusal is.
+- Tests: `rust/practice/tests/rules.rs`, `rust/practice/loop/tests/extract.rs`, `rust/practice/loop/tests/decisions.rs`, `rust/practice/loop/tests/safety.rs`, `rust/hooks/tests/rows.rs`.
 
 ## Alternatives not taken
 

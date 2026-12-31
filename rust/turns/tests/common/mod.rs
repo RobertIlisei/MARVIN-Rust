@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,9 @@ pub struct Recorded {
     pub scheduled: Mutex<Vec<Value>>,
     pub rearmed: Mutex<Vec<WakeupRecord>>,
     pub spend: Mutex<Vec<Option<f64>>>,
+    /// Held: the supervisor's message is read until the test lets go.
+    pub reading: tokio::sync::Mutex<()>,
+    pub read: AtomicUsize,
 }
 
 struct Recorder(Arc<Recorded>);
@@ -59,8 +63,15 @@ impl Followups for Recorder {
 }
 
 impl Oversight for Recorder {
-    fn fire_refusal(&self, _: &WakeupRecord) -> Option<String> {
-        None
+    fn fire_refusal<'a>(
+        &'a self,
+        _: &'a WakeupRecord,
+    ) -> BoxFuture<'a, Option<(&'static str, String)>> {
+        Box::pin(async {
+            self.0.read.fetch_add(1, Ordering::SeqCst);
+            let _done = self.0.reading.lock().await;
+            None
+        })
     }
 
     fn tab_spend(&self, _: &str, cost: Option<f64>) {

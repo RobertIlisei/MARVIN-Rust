@@ -156,11 +156,11 @@ final class LaunchWindowGuard {
 @MainActor
 enum MainWindowFocus {
     /// The window the user would call "MARVIN": a normal, main-capable window that
-    /// is not the About box or Settings.
+    /// is not the About box, Settings, the review window or a panel window.
     static func isMainCandidate(_ w: NSWindow) -> Bool {
-        guard w.canBecomeMain, !(w is NSPanel) else { return false }
+        guard w.canBecomeMain, !(w is NSPanel), !PanelWindow.isPanel(w) else { return false }
         let id = w.identifier?.rawValue ?? ""
-        return w.title != "About MARVIN" && !id.localizedCaseInsensitiveContains("settings")
+        return w.title != "About MARVIN" && !id.contains("marvin-review") && !id.localizedCaseInsensitiveContains("settings")
     }
 
     static func order(_ w: NSWindow) {

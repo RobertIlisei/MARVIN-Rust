@@ -65,6 +65,14 @@ extension LiveCheck {
             try files.moveItem(atPath: folder, toPath: folder + "-away")
             try await screens(gone, folder, "none", mayRefuse: true)
         }
+        await check("a folder the engine does not take, with its reason") {
+            do {
+                try await ProjectsService.shared.addProject(workDir: root.appendingPathComponent("never").path)
+            } catch {
+                return try need(ErrorText.plain(error) == "Path does not exist.", ErrorText.plain(error))
+            }
+            throw Wrong("it was taken")
+        }
         await check("one damaged value at a time") {
             try await again {}
             var told: [String] = []

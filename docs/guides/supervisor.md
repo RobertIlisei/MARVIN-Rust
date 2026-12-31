@@ -40,6 +40,14 @@ flowchart TD
 
 **A mandate** is a category you allow in one project, under conditions, until a date: at most 90 days and 200 acts a day. It starts in shadow. You approve it with a click on a card that shows exactly what it allows; text is never enough. It is kept in MARVIN's data folder, never in the repository. An act under a mandate is recorded as the supervisor's, with the mandate, the reason and the evidence, and never as yours.
 
+A tab the supervisor answers for under a mandate does not ask you itself, also not with a question it ends its turn with. What the supervisor may not decide it brings into your conversation with it, with the card to click. MARVIN notifies you about such a tab directly, and counts it under **Needs you**, only when the supervisor is off, stopped, paused or has not dealt with it for five minutes. Until then its row says **With the supervisor**. A card the supervisor is never given, because only you may allow it, asks you at once. So does a question or a plan whose answer had to wait and no longer holds when it could be sent.
+
+A new tab whose first message can no longer be sent, because you withdrew the mandate, paused or stopped the supervisor, is taken back if nobody has used it. A queue entry waits in the queue again; for any other tab you get a card with the reason. If there is any sign of work in the tab (a message, a commit, a new or changed file, also one that git ignores), it stays, and the card opens another one.
+
+A mandate allows what its card said when you clicked it. An update that lets a mandate cover more changes none that you already gave: the page **Rights** says what each one covers, and you give it again to add the rest.
+
+The mandate for new tabs has one more box, **Opens tasks in its own words**, off unless you tick it. Without it a brief becomes a card when it names an act that is yours, or when it is in another language and its tab does not ask. With it neither does. Every brief still needs a reason of yours: a message, the charter, a text you approved or an item you marked ready. It can be misled by what a tab or a file says: it asks you when it passes on such words about pushing, paying or deleting, and it cannot notice an order it has put into its own words. When it has read more in one conversation than MARVIN keeps (32 MB without pictures), it asks about such words even when they may be its own. Tabs in `auto` and `full` run most things without asking.
+
 **A one-time permission** allows one exact act, in one tab, once, for at most 24 hours. It can cover most of the "never" column, but not switching off a check or changing the supervisor's own rights.
 
 **The emergency stop** ends the supervisor's wake, the merge pass and its test, and holds the queue. It survives a restart.
@@ -76,6 +84,7 @@ curl -s -X POST 127.0.0.1:3030/api/supervisor \
 
 - The **charter** is your stated goals. It is the strongest ground the supervisor can cite.
 - The **cap** is a daily spend limit. It counts the supervisor's own turns *and* the tab turns it starts. At the cap it pauses and asks you.
+- **Its acts are counted**: 5 in one wake, 6 of one kind on a tab and 20 in the project in ten minutes. You can set these three numbers (`{"action":"limits","perTabRate":12}`). When one held something back, the supervisor wakes once when it is over. What you ask it for in the conversation is not held back by the ten minutes.
 - **Pause** stops it waking. **Kill** also aborts the wake in flight. Both work at any time.
 
 ## Delegation, per tab
@@ -123,6 +132,21 @@ worktree, in order, as slots free. You are not asked again per tab.
   unopened.
 - An optional guard command runs before each open. A non-zero exit holds the
   queue. It is set on a card that shows the command in full.
+
+A brief can use a template: a committed file of your project that you approved.
+The supervisor's text takes the place of `{{task}}`. Name the skills in one
+line of their own, each in backticks, so that the tab's own check reads them:
+
+```
+{{task}}
+
+Skills: `test-driven-development`, `pr-review`
+
+## Done when
+
+- The new test and the whole suite pass.
+- The change is committed on this branch.
+```
 
 Decision: [ADR-0133](../decisions/0133-an-approved-queue-the-user-approves-a-list-once.md).
 
@@ -217,6 +241,8 @@ The workspace's centre is a conversation with the supervisor. Ask it how a tab i
 **Images and files.** Paste a screenshot (⌘V), drop an image or a file on the composer, type `@` or click the paperclip to pick a project file. Images appear as chips, are scaled to 1568 px on their long edge and sent as images the supervisor can see: up to four per message, PNG or JPEG. They are stored under MARVIN's data directory (never your repository) while one of the last 100 messages shows them. Before sending, MARVIN reads any text in the images on your Mac and refuses the message if it looks like a key or token. Other files go as their project path, which the supervisor can read only if it is inside the project. The supervisor's replies render as Markdown, with code blocks you can copy and **Copy Message** on right-click.
 
 **Follow.** Ask for a tab to be opened "and merged when it's done", and the new-tab card opens it at the posture and delegation you confirm, then **follows** it. While it follows, the supervisor reports in the chat when the tab hits its scope-met handoff, with links to the tab and the card, and for a merge, raises the merge card when the tab is ready. Nothing merges before your click. A chip above the composer lists each open follow with **Stop following**. At most five run at once, and a follow ends when its merge is settled or dismissed, its tab closes, or you stop it.
+
+**What ended or failed.** When a named command it started is over, a merge fails or a chain of a tab's turns reaches its limit, the supervisor tells you in the conversation. A row of commands that stops at its limit raises a card.
 
 **What is never consent:**
 

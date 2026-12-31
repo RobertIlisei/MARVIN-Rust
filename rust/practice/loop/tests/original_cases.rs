@@ -1,8 +1,9 @@
 //! The original's extractor cases (`practice.test.ts`, `practice-v10.test.ts`):
 //! every transcript, plan and todo list they use, with the original's whole
-//! answer. The words are invented. One
-//! answer is ours: a commit that passes after a review counts as
-//! `ship.reviewed` (ADR-0156, rule 8).
+//! answer. The words are invented. Some
+//! answers are ours: a commit that passes after a review counts as
+//! `ship.reviewed` (ADR-0156, rule 8), a cache is loaded again only after an
+//! hour, and a search below a skill's folder is no reading of it (ADR-0105).
 
 #![allow(clippy::unwrap_used)]
 

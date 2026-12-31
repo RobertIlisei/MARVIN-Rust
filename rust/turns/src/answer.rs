@@ -444,7 +444,10 @@ impl Engine {
             updated_permissions: None,
         };
         if !self.decide(decision, allow) {
-            return Err(refused(409, "the question was answered a moment ago"));
+            return Err(refused(
+                409,
+                "the question was already answered, a moment ago",
+            ));
         }
         Ok(built)
     }

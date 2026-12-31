@@ -81,6 +81,19 @@ impl Supervisor {
         }
     }
 
+    /// The texts the user approved, those that are still what they approved.
+    pub(crate) fn approved_texts(&self, project: &str, work_dir: &str) -> Vec<String> {
+        let all = self.texts(project).unwrap_or_default();
+        let files = all["files"].as_array().into_iter().flatten();
+        files.filter_map(|f| approved(work_dir, f).ok()).collect()
+    }
+
+    pub(crate) fn is_approved_text(&self, project: &str, work_dir: &str, path: &str) -> bool {
+        let all = self.texts(project).unwrap_or_default();
+        let mut files = all["files"].as_array().into_iter().flatten();
+        files.any(|f| f["path"] == path && approved(work_dir, f).is_ok())
+    }
+
     fn save_texts(&self, project: &str, all: &Value, what: &str) -> Told<()> {
         let dir = self.ensure_dir(project).map_err(|why| (500, why))?;
         write_private(&dir.join(FILE), all, |v| v["files"].is_array()).map_err(|why| (500, why))?;

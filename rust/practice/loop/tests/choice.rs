@@ -263,6 +263,38 @@ fn own_rules_need_the_own_list() {
     assert_eq!(reply.status, 400);
 }
 
+/// A count that cannot rise is not shown as "never".
+#[test]
+fn a_rule_says_whether_it_is_counted_and_since_when() {
+    let w = World::new();
+    let shown = view(&w);
+    let uncounted: Vec<&str> = shown["working"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["counted"] == false)
+        .map(|r| r["id"].as_str().unwrap().trim_start_matches("builtin:"))
+        .collect();
+    assert_eq!(
+        uncounted,
+        [
+            "prose-question",
+            "command-retry",
+            "plan-first",
+            "decisions",
+            "skill-moments",
+            "simple-code",
+            "wording",
+            "project-upkeep",
+        ]
+    );
+    assert!(working(&shown, REVIEW)["since"].is_null());
+    let before = marvin_base::js::now_iso();
+    w.store.rules.note(P, REVIEW, marvin_practice::Note::Fired);
+    let since = working(&view(&w), REVIEW)["since"].clone();
+    assert!(since.as_str().unwrap() >= before.as_str());
+}
+
 /// What a rule would have watched is no failure when the rule is off.
 #[test]
 fn a_finding_about_a_rule_that_is_off_is_not_shown() {
@@ -290,4 +322,58 @@ fn a_finding_about_a_rule_that_is_off_is_not_shown() {
     );
     assert_eq!(ids(&out["view"]), ["error.repeated"]);
     assert_eq!(out["view"]["offFindings"], 1);
+}
+
+/// The row of a rule says what holds in place of a level it does not have, and
+/// the level itself is refused by both ways in.
+#[test]
+fn a_level_without_effect_is_neither_offered_nor_silent() {
+    let go = "builtin:go-ahead";
+    let w = World::new();
+    let shown = view(&w);
+    assert_eq!(working(&shown, go)["levels"], json!(["deny", "prompt"]));
+    assert_eq!(
+        working(&shown, REVIEW)["levels"],
+        json!(["deny", "nudge", "prompt"])
+    );
+    assert!(working(&shown, go)["note"].is_null());
+    let (status, out) = post(&w, json!({"change": {"id": go, "tier": "nudge"}}));
+    assert_eq!(status, 409);
+    assert!(out["error"].as_str().unwrap().contains("reach nobody"));
+    let patch = |id: &str, tier: &str| {
+        let body = json!({"projectId": P, "id": id, "tier": tier});
+        routes::post_rules(&w.store, None, body.to_string().as_bytes()).status
+    };
+    assert_eq!(patch(go, "nudge"), 409);
+    assert_eq!(patch("builtin:none-such", "deny"), 404);
+
+    let set = |accepted: &str| {
+        w.store
+            .rules
+            .update(|rows| {
+                let row = rows.iter_mut().find(|r| r["id"] == go).unwrap();
+                row["tier"] = "nudge".into();
+                row["createdAt"] = "2026-09-01T10:00:00.000Z".into();
+                row["acceptedAt"] = accepted.into();
+                ((), true)
+            })
+            .unwrap();
+    };
+    set("2026-09-01T10:00:00.000Z");
+    let row = working(&view(&w), go).clone();
+    assert_eq!((&row["tier"], &row["note"]), (&json!("deny"), &Value::Null));
+    set("2026-09-02T10:00:00.000Z");
+    let row = working(&view(&w), go).clone();
+    assert_eq!(row["tier"], "deny");
+    assert_eq!(
+        row["note"],
+        "“Remind” isn't available for this rule. It stops once per turn. You can switch it off."
+    );
+    // Another text for the row does not touch its level, and is taken.
+    let body = json!({"projectId": P, "id": go, "tier": "nudge", "message": "Go on."});
+    let reply = routes::post_rules(&w.store, None, body.to_string().as_bytes());
+    assert_eq!(reply.status, 200);
+    // A rule that is off does nothing to tell of.
+    assert_eq!(post(&w, json!({"change": {"id": go, "on": false}})).0, 200);
+    assert!(working(&view(&w), go)["note"].is_null());
 }

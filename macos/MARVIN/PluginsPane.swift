@@ -173,6 +173,7 @@ struct SourceInfo: Decodable {
         m.onUpdateAll = { keys in
             desk.updateAll(keys.compactMap { desk.model.row(LibraryRow.pluginID(key: $0)) }, project: shownProject) { await refresh() }
         }
+        m.onReview = { keys in desk.sheet = .review(keys.map(LibraryRow.pluginID(key:)), project: shownProject) }
         return m
     }
 

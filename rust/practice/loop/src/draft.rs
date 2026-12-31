@@ -72,7 +72,7 @@ pub fn packet(store: &Store, project_id: &str, finding_id: &str) -> Option<Value
     let current = rule
         .map(|r| r["message"].clone())
         .filter(|m| !m.is_null())
-        .unwrap_or_else(|| texts::get().templates[kind]["message"].clone());
+        .unwrap_or_else(|| texts::template_of(f)["message"].clone());
     let mut packet = json!({
         "findingId": finding_id,
         "kind": kind,

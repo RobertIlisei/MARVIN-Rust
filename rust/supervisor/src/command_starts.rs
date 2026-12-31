@@ -543,7 +543,7 @@ impl Supervisor {
                     warn(&format!("[supervisor] a missed start was not noted: {why}"));
                 }
                 self.announce_start(project, due, "missed");
-                if matches!(code, "changed" | "ledger" | "not-approved") {
+                if matches!(code, "changed" | "ledger" | "not-approved" | "chain") {
                     self.say_not_started(project, due, &why);
                 }
             }
@@ -560,12 +560,17 @@ impl Supervisor {
 
     /// Nobody is there to read the refusal, so it is a card, once per reason.
     fn say_not_started(&self, project: &str, due: &Value, why: &str) {
+        let chain = due["chain"].as_u64() > Some(MAX_CHAIN);
         let because = json!({"code": "human-only", "label": "A command MARVIN runs is yours to approve", "rule": "ADR-0152"});
         let mut draft = Draft::new(None, "queue", because, "shadow");
         draft.queue = json!({"kind": "command-refused", "commandId": due["commandId"], "text": [
             format!("\"{}\" was due ({}) and did not start: {why}.",
                 str_of(due, "name"), str_of(due, "cause")),
-            "Approve it again if it should run as it is now.",
+            if chain {
+                "What follows it did not run either. You can start it yourself."
+            } else {
+                "Approve it again if it should run as it is now."
+            },
         ]});
         draft.dedupe_key = Some(format!("command-due:{}:{why}", str_of(due, "commandId")));
         if let Err(why) = self.add_inbox_item(project, draft) {

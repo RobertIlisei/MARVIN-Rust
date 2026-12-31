@@ -48,7 +48,7 @@ Each project has one conversation with its supervisor. It adds a way to ask, not
 
 ### 5. Reply, follow and new tab
 
-- **`reply`** exists only in a wake the user's message started, or as a report in a wake of a followed tab. Any other wake has nobody to talk to.
+- **`reply`** exists only in a wake the user's message started, as a report in a wake of a followed tab, or in a wake about something that ended or failed: a named command, a merge, a chain of turns that reached its limit. There the supervisor tells the user how it ended; before, it promised to and could not. Any other wake has nobody to talk to.
 - **`follow`** records "tell me how this tab goes", until the scope is met or until the merge is ready. It needs the user's message as its ground and a tab at `observe` or higher. At most 5 are open per project, and a sixth is refused, never swapped in. A follow adds no authority and no wakes. It ends with its goal, with the tab, or when the user or the supervisor stops it.
 - **A merge card is offered only when the user asked for the merge.** Otherwise the report points to the finished work.
 - **A tab the conversation opened** is followed by itself. Its card shows the delegation it will get (`answer-questions`); the user may lower it, narrow the posture and change the first message or title there, and cannot widen anything.
@@ -62,7 +62,7 @@ Each project has one conversation with its supervisor. It adds a way to ask, not
 
 ### 7. Limits
 
-- Conversation wakes and what they start count against the same rates and the same daily budget as any other. At the cap the budget card appears in the conversation.
+- Conversation wakes and what they start count against the same daily budget as any other. What the user asked for in them is held only by the limits of that wake (ADR-0127 §6). At the cap the budget card appears in the conversation.
 - Text shaped like a secret is refused in a message, a reply and an edited card.
 - A tab cannot post here: the control routes are closed to it, and the route needs the supervisor's token.
 - Images are [ADR-0129](./0129-images-in-the-supervisor-conversation.md).

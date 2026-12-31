@@ -207,8 +207,13 @@ enum PaneKitFixtures {
             "Ask the code graph before you read more than three source files. Read then only what it points to.",
             "Do not end a turn in the middle of approved steps. Go on, or ask one question.",
         ]
+        let plain = [
+            "A commit that changes sensitive files waits until a review has run.",
+            "Before the fifth source file of a turn, the assistant asks the code graph.",
+            "While steps of an approved plan remain, the assistant goes on without asking.",
+        ]
         func words(_ kind: String) -> String { say[kind].map { #","say":"\#($0)""# } ?? "" }
-        let states = ["proposed", "proposed", "proposed", "active", "regressed", "proposed", "fixed", "observed", "observed", "proposed", "confirmed", "dismissed", "proposed", "observed", "proposed", "confirmed", "proposed", "regressed"]
+        let states = ["proposed", "proposed", "proposed", "active", "regressed", "proposed", "fixed", "observed", "observed", "proposed", "confirmed", "dismissed", "proposed", "observed", "report", "confirmed", "proposed", "regressed"]
         // Times are counted back from the render, so the pane reads "2 hr. ago".
         let ago = { (hours: Double) in SurfaceRoutesMore.iso(hours * 60) }
         var findings: [String] = []
@@ -221,8 +226,9 @@ enum PaneKitFixtures {
             let more = k == "cache.recreated"
                 ? #","aboutMarvin":true,"places":[],"advice":"A long break in a long session causes this. Start a new tab for a new task.""#
                 : #","places":["prompt","nudge","deny","file"],"recommended":"\#(["deny", "nudge", "prompt"][i % 3])""#
-            let told = practiceUntold ? "" : #","ruleText":"\#(texts[i % texts.count])","tier":"\#(["deny", "nudge", "prompt"][i % 3])""#
-            findings.append(#"{"id":"\#(k)"\#(told),"kind":"\#(k)","polarity":"failure","state":"\#(st)","firstSeen":"\#(ago(600))","lastSeen":"\#(ago(Double(3 + i * 2)))","sessions":{"s-\#(i)":{"count":2,"cost":2,"lastAt":"\#(ago(Double(3 + i * 2)))","detail":"\#(details[i % details.count])"}},"distinctSessions":\#(3 + i % 6),"costTotal":\#(7 + i * 3),"rate":0.\#(10 + i),"value":\#(String(format: "%.2f", value)),"unit":"commits","template":\#(k != "cache.recreated")\#(rule)\#(fix)\#(dis)\#(words(k))\#(more)}"#)
+            let told = practiceUntold ? "" : #","ruleSay":"\#(plain[i % plain.count])","ruleText":"\#(texts[i % texts.count])","tier":"\#(["deny", "nudge", "prompt"][i % 3])""#
+            let covered = k == "graph.first.skipped" ? #","coveredBy":"The assistant asks the code graph before it reads files.""# : ""
+            findings.append(#"{"id":"\#(k)"\#(told)\#(covered),"kind":"\#(k)","polarity":"failure","state":"\#(st)","firstSeen":"\#(ago(600))","lastSeen":"\#(ago(Double(3 + i * 2)))","sessions":{"s-\#(i)":{"count":2,"cost":2,"lastAt":"\#(ago(Double(3 + i * 2)))","detail":"\#(details[i % details.count])"}},"distinctSessions":\#(3 + i % 6),"costTotal":\#(7 + i * 3),"rate":0.\#(10 + i),"value":\#(String(format: "%.2f", value)),"unit":"commits","template":\#(k != "cache.recreated")\#(rule)\#(fix)\#(dis)\#(words(k))\#(more)}"#)
         }
         for (i, k) in ["ship.reviewed", "graph.first.followed", "scope.met.present", "tests.first", "plan.ticked"].enumerated() {
             findings.append(#"{"id":"\#(k)","kind":"\#(k)","polarity":"success","state":"practice","firstSeen":"\#(ago(1400))","lastSeen":"\#(ago(Double(2 + i * 5)))","sessions":{"s-a\#(i)":{"count":3,"cost":3,"lastAt":"\#(ago(Double(2 + i * 5)))","detail":"done right"}},"distinctSessions":\#(19 + i * 4),"costTotal":27,"value":0.88,"unit":"commits","template":false\#(words(k))}"#)
@@ -243,7 +249,7 @@ enum PaneKitFixtures {
         ]
         var rules: [String] = []
         for (i, rule) in mine.enumerated() {
-            rules.append(#"{"id":"rule-\#(i)","builtin":false,"fingerprint":"\#(kinds[i])","title":"\#(rule.0)","tier":"\#(["deny", "prompt", "deny", "file", "nudge"][i])","message":"\#(rule.1)"\#(own[i]),"status":"\#(i == 4 ? "retired" : "active")","scope":{"projectId":\#(i == 2 ? "null" : #""tmp-demo-atlas""#)},"metrics":{"fired":\#(3 + i * 5),"bypasses":\#(i % 2)},"acceptedAt":"\#(ago(150))","updatedAt":"\#(ago(20))"\#(i == 1 ? #","suggestGlobal":true,"confirmedIn":3"# : "")}"#)
+            rules.append(#"{"id":"rule-\#(i)","builtin":false,"fingerprint":"\#(kinds[i])","title":"\#(rule.0)","tier":"\#(["deny", "prompt", "deny", "file", "nudge"][i])","message":"\#(rule.1)"\#(own[i]),"levels":\#([1, 3].contains(i) ? #"["prompt"]"# : #"["deny","nudge","prompt"]"#),"status":"\#(i == 4 ? "retired" : "active")","scope":{"projectId":\#(i == 2 ? "null" : #""tmp-demo-atlas""#)},"metrics":{"fired":\#(3 + i * 5),"bypasses":\#(i % 2)},"acceptedAt":"\#(ago(150))","updatedAt":"\#(ago(20))"\#(i == 1 ? #","suggestGlobal":true,"confirmedIn":3"# : "")}"#)
         }
         let gates = [
             ("Graph before the first structural read", "The first file search of a turn waits until the graph has been asked."),
@@ -258,7 +264,7 @@ enum PaneKitFixtures {
         }
         var runs: [String] = []
         for i in 0..<14 {
-            runs.append(#"{"at":"\#(ago(Double(2 + i * 24)))","durationMs":\#(1100 + i * 90),"sessionsRead":\#(2 + i % 5),"sessionsSkippedLive":0,"occurrences":\#(11 + i),"findingsNew":\#(i % 3),"recurring":4,"proposed":\#(i % 2),"confirmed":0,"regressed":\#(i == 0 ? 1 : 0),"trigger":"\#(i % 5 == 4 ? "manual-backtest" : "nightly")"}"#)
+            runs.append(#"{"at":"\#(ago(Double(2 + i * 24)))","durationMs":\#(1100 + i * 90),"sessionsRead":\#(2 + i % 5),"sessionsSkippedLive":0,"occurrences":\#(11 + i),"findingsNew":\#(i % 3),"recurring":4,"proposed":\#(i % 2),"confirmed":0,"regressed":\#(i == 0 ? 1 : 0),"trigger":"\#(i % 5 == 4 ? "backtest" : "schedule")"}"#)
         }
         return #"""
         {"projectId":"tmp-demo-atlas","config":{"enabled":true,"hour":3,"thresholds":{"minSessions":3,"minValue":0.6},"verifyWindow":5,"windowDays":45,
@@ -289,7 +295,7 @@ enum PaneKitFixtures {
             ("skills-named", "Work is not closed before the skills you named have run.", "deny", "session+"),
             ("skills-first", "Skills you marked as first run before the first change.", "deny", "session+"),
             ("backlog-care", "Work it finds on the way is parked, and items it claims to have done are checked.", "deny", "twice"),
-            ("go-ahead", "When your message already holds the plan, it starts without asking.", "nudge", ""),
+            ("go-ahead", "When your message already holds the plan, it starts without asking.", "deny", "once"),
             ("prose-question", "A closing question comes as a card, so that you do not miss it.", "nudge", ""),
             ("command-retry", "A command that failed is not run again without a change.", "nudge", ""),
             ("plan-first", "Larger work starts with a plan and a definition of done, and is checked against it.", "prompt", ""),
@@ -299,11 +305,19 @@ enum PaneKitFixtures {
             ("wording", "It answers briefly and starts with the result.", "prompt", ""),
             ("project-upkeep", "It points out what a project still lacks, such as decision records or a skill check.", "prompt", ""),
         ]
+        func levels(_ id: String, _ tier: String) -> String {
+            if ["prose-question", "command-retry"].contains(id) { return #"["nudge"]"# }
+            if id == "skills-named" { return #"["deny"]"# }
+            if ["go-ahead", "scope-met", "plan-upkeep", "backlog-care"].contains(id) { return #"["deny","prompt"]"# }
+            if ["graph-drift-deny", "graph-pointer", "plan-spine", "skills-first"].contains(id) { return #"["deny","nudge"]"# }
+            return tier == "prompt" ? #"["prompt"]"# : #"["deny","nudge","prompt"]"#
+        }
+        let note = #","note":"“Remind” isn't available for this rule. It stops once per turn. You can switch it off.""#
         return all.enumerated().map { i, w in
             let always = w.3.hasSuffix("+")
             let on = practiceSet != "blank" && !(practiceSet == "own" && (i == 5 || i == 20))
             let brake = w.2 == "deny" ? (always && i != 3 ? #""always""# : #""twice""#) : "null"
-            return #"{"id":"builtin:\#(w.0)","say":"\#(w.1)","on":\#(on),"tier":"\#(w.2)","builtTier":"\#(w.2)","passes":"\#(w.3.replacingOccurrences(of: "+", with: ""))","canAlways":\#(always),"brake":\#(brake),"message":null,"fired":\#(w.2 == "prompt" ? 0 : i * 7 % 40),"bypasses":\#(i % 5 == 3 ? 2 : 0)}"#
+            return #"{"id":"builtin:\#(w.0)","say":"\#(w.1)","on":\#(on),"tier":"\#(w.2)","builtTier":"\#(w.2)","passes":"\#(w.3.replacingOccurrences(of: "+", with: ""))","canAlways":\#(always),"brake":\#(brake),"message":null,"fired":\#(w.2 == "prompt" ? 0 : i * 7 % 40),"bypasses":\#(i % 5 == 3 ? 2 : 0),"counted":\#(w.2 != "prompt" && !["prose-question", "command-retry"].contains(w.0)),"levels":\#(levels(w.0, w.2))\#(w.0 == "go-ahead" && practiceSet == "own" ? note : ""),"since":"\#(SurfaceRoutesMore.iso(60 * 24 * 9))"}"#
         }
     }
 
@@ -408,6 +422,16 @@ enum PaneKitFixtures {
                 let row = LibraryRow(id: shown.id, name: shown.name, state: .update, source: .init(label: shown.source), from: shown.from, to: shown.to)
                 let desk = LibraryUpdateDesk(one: "skill", model: LibraryUpdatesModel(seed: LibraryState(items: [row]), project: nil))
                 return AnyView(LibraryWhatsNewSheet(row: row, project: nil, desk: desk, refresh: {}, seed: shown))
+            },
+            SurfaceSnapshot.Surface("library-review", "Review — seven skills with a newer version, in three groups", .populated, widths: [600, 1000], height: 900) {
+                let rows = reviewRows(changed: true)
+                let desk = LibraryUpdateDesk(one: "skill", model: LibraryUpdatesModel(seed: LibraryState(items: rows), project: nil))
+                return AnyView(LibraryReviewSheet(ids: rows.map(\.id), project: nil, desk: desk, refresh: {}))
+            },
+            SurfaceSnapshot.Surface("library-review-open", "Review — one skill's difference unfolded", .populated, widths: [600, 1000], height: 1100) {
+                let rows = reviewRows(changed: false)
+                let desk = LibraryUpdateDesk(one: "skill", model: LibraryUpdatesModel(seed: LibraryState(items: rows), project: nil))
+                return AnyView(LibraryReviewSheet(ids: rows.map(\.id), project: nil, desk: desk, refresh: {}, seed: previewFixture()))
             },
             library("panekit-skills-suggested", "Skills — Suggested", .dozens, LibraryPlace(tab: .browse)),
             library("panekit-skills-suggested-selected", "Skills — a proposed skill, its detail open", .dozens,
@@ -544,6 +568,25 @@ enum PaneKitFixtures {
                 kept: i == 0 ? [.init(id: "k1", at: "2026-11-02T08:00:00Z", version: LibraryVersion(version: "0.9.0"))] : [])
         }
         return LibraryState(look: true, checkedAt: checked ? checkTime.map { ISO8601DateFormatter().string(from: $0) } : nil, items: rows)
+    }
+
+    /// One row of each kind the review tells apart; the first has a difference
+    /// to unfold.
+    private static func reviewRows(changed: Bool) -> [LibraryRow] {
+        func row(_ name: String, _ points: [LibraryPoint] = [], local: LibraryRow.Local = .clean, tree: String = "tree:9") -> LibraryRow {
+            var kinds: [String] = []
+            for p in points where !kinds.contains(p.kind) { kinds.append(p.kind) }
+            return LibraryRow(id: "skill:\(name)", name: name, state: .update, source: .init(label: "https://github.com/example-org/example-skills"),
+                              from: LibraryVersion(version: "1.4.0"), to: LibraryVersion(version: "1.5.0"), tree: tree, attention: kinds, points: points, local: local)
+        }
+        let link = LibraryPoint(kind: "address", path: "SKILL.md", detail: "example.com/style", site: "example.com", count: 1, known: false)
+        let first = row("api-design-review", [LibraryPoint(kind: "script", path: "scripts/lint.sh", detail: "added"), link], tree: "tree:2")
+        guard changed else { return [first] }
+        let more = [LibraryPoint(kind: "address", path: "SKILL.md", detail: "docs.example/start, docs.example/faq", site: "docs.example", count: 4, known: true)]
+        let hidden = (0..<9).map { LibraryPoint(kind: "hidden", path: $0 < 7 ? "scripts/tests/case_\($0).py" : "guide-\($0).md", detail: "characters that cannot be seen") }
+        let scripts = (0..<3).map { LibraryPoint(kind: "script", path: "scripts/\($0).py", detail: "changed") }
+        return [row("changelog-writer"), row("code-explainer", [link]), row("incident-postmortem", more), first,
+                row("pdf-extract", scripts + hidden), row("release-notes", [link], local: .changed), row("sql-optimizer", local: .unknown)]
     }
 
     private static func previewFixture() -> LibraryPreview? {

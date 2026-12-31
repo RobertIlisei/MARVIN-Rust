@@ -36,7 +36,7 @@ pub const MESSAGE_RETRY_BACKOFF_MS: [u64; 3] = [10_000, 60_000, 300_000];
 const COMMANDS_TICK: Duration = Duration::from_secs(20);
 /// What a restart keeps waiting. A message is kept by itself; a question and a
 /// confirm die with their turn.
-const KEPT_TRIGGERS: [&str; 10] = [
+const KEPT_TRIGGERS: [&str; 11] = [
     "attention",
     "scope-met",
     "turn-ended",
@@ -47,7 +47,11 @@ const KEPT_TRIGGERS: [&str; 10] = [
     "job-ended",
     "command-ended",
     "question-lost",
+    LIMIT_OVER,
 ];
+/// A limit of ten minutes held something back, and is over.
+const LIMIT_OVER: &str = "limit-over";
+const MAX_HELD_BACK: usize = 20;
 /// How often a tree git could not read is looked at again.
 const LOOKS: u32 = 3;
 const FOLLOW_TRIGGERS: [&str; 4] = ["turn-ended", "scope-met", "question", "confirm"];
@@ -98,6 +102,7 @@ impl Ref {
             "merge-failed" => format!("merge:{}", self.about),
             "command-ended" => format!("command:{}", self.about),
             "question-lost" => format!("lost:{}", self.tool_use),
+            LIMIT_OVER => LIMIT_OVER.into(),
             _ => self.tool_use.clone(),
         }
     }
@@ -739,36 +744,16 @@ impl Runtime {
                     .engine()
                     .and_then(|e| e.confirms.raised(turn, tool_use))
                     .and_then(|(_, rule)| rule);
-                match rule {
-                    Some(Rule::AskUserQuestion) => {
-                        let input = s
-                            .engine()
-                            .and_then(|e| e.confirms.original_input(turn, tool_use));
-                        s.keep_question(
-                            project,
-                            json!({"session": session, "turn": turn, "toolUse": tool_use,
-                                "question": input}),
-                        );
-                        self.enqueue(project, Ref::new("question", session, turn, tool_use));
+                let Some(rule) = rule else { return };
+                if rule != Rule::AskUserQuestion {
+                    s.note_heuristic_miss(project, session, turn, rule);
+                }
+                match Self::its_card(s, project, session, turn, tool_use, rule) {
+                    Some(card) => {
+                        self.enqueue(project, card);
                         self.schedule(project);
                     }
-                    Some(rule) => {
-                        s.note_heuristic_miss(project, session, turn, rule);
-                        // Of the user's own cards only an additive database
-                        // change can have a mandate.
-                        let mandated = rule == Rule::SupervisorTouched
-                            && s.standing(project, Category::Migrations, None).is_ok();
-                        if (rule == Rule::Gated || mandated)
-                            && rank(&Self::delegation(s, project, session))
-                                >= rank("answer-confirms")
-                        {
-                            self.enqueue(project, Ref::new("confirm", session, turn, tool_use));
-                            self.schedule(project);
-                        } else {
-                            s.note_left_card(project, session, turn, tool_use);
-                        }
-                    }
-                    None => {}
+                    None => s.note_left_card(project, session, turn, tool_use),
                 }
             }
             "confirm.resolved" => {
@@ -1060,6 +1045,10 @@ impl Runtime {
             if done {
                 continue;
             }
+            if what.trigger == LIMIT_OVER && what.cut.is_empty() {
+                self.hold_until_free(project, what);
+                continue;
+            }
             // Its turn is over: the restart ended it, whatever it was.
             what.turn = String::new();
             // What a limit held back is still held back.
@@ -1340,13 +1329,19 @@ impl Runtime {
         abort: &Abort,
     ) -> (bool, &'static str, Option<Value>) {
         let mut refs = Vec::new();
+        let mut news = None;
         for r in candidates {
             if r.trigger == "message" {
                 refs.push(r);
                 continue;
             }
+            if r.trigger == LIMIT_OVER {
+                refs.push(r);
+                continue;
+            }
             // A merge and a command are the project's; there may be no open tab.
             if r.trigger == "merge-failed" || r.trigger == "command-ended" {
+                news = Some(r.trigger);
                 refs.push(r);
                 continue;
             }
@@ -1374,9 +1369,13 @@ impl Runtime {
                 continue;
             }
             let keep = match r.trigger {
-                "attention" => f
-                    .attention
-                    .is_some_and(|(_, since)| since == r.attention_since),
+                "attention" => f.attention.is_some_and(|(kind, since)| {
+                    let now = since == r.attention_since;
+                    if now && kind == "chain-cap" {
+                        news = Some("chain-cap");
+                    }
+                    now
+                }),
                 "scope-met" | "unqueued" => f.scope_met,
                 "silent" | "job-ended" | "question-lost" => true,
                 _ => !f.scope_met,
@@ -1412,6 +1411,7 @@ impl Runtime {
             wake_id: Some(wake.into()),
             conversation: conversation.clone(),
             follows: follows.clone(),
+            news,
         });
         let items = self.build_items(s, &live, &refs).await;
         if abort.aborted() {
@@ -1435,6 +1435,7 @@ impl Runtime {
                 wake: Mutex::new(WakeCount::default()),
                 conversation,
                 follows,
+                news,
                 deps: live as Arc<dyn Deps>,
             },
         });
@@ -1448,6 +1449,20 @@ impl Runtime {
                     .await
             }
         };
+        if !abort.aborted() {
+            for r in refs
+                .iter()
+                .filter(|r| r.trigger == "question" || r.trigger == "confirm")
+            {
+                verbs.leave_to_user(&r.session, &r.tool_use).await;
+            }
+            let stopped: Vec<&str> = refs
+                .iter()
+                .filter(|r| r.trigger == "attention")
+                .map(|r| r.session.as_str())
+                .collect();
+            verbs.bring_to_user(&stopped);
+        }
         let acts = lock(&verbs.cx.wake).acts;
         let breaker = state["caps"]["maxActionsPerWake"].as_u64().unwrap_or(5);
         if abort.aborted() {
@@ -1715,6 +1730,46 @@ impl Runtime {
         );
     }
 
+    /// Waits until the limit is over; what else it holds back joins it.
+    fn hold_until_free(&self, project: &str, what: Ref) {
+        let Some(s) = self.get() else { return };
+        let until = what.detail["until"].as_i64().unwrap_or(0);
+        let wait = u64::try_from(until - s.now_ms()).unwrap_or(0) + 1_000;
+        let key = (project.to_string(), what.key());
+        let (me, at) = (self.me.clone(), key.clone());
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let Some(me) = me.upgrade() else { return };
+            let held = lock(&me.inner).later.remove(&at);
+            if let Some((what, _)) = held {
+                me.limit_is_over(&at.0, what);
+            }
+        });
+        let held = (what, timer.abort_handle());
+        if let Some((_, old)) = lock(&self.inner).later.insert(key, held) {
+            old.abort();
+        }
+        self.keep(project);
+    }
+
+    /// One wake for all of it: the cards that still wait, and the other acts.
+    fn limit_is_over(&self, project: &str, what: Ref) {
+        let cards = what.detail["cards"].as_array().cloned().unwrap_or_default();
+        for card in self.waiting_cards(project) {
+            if cards.iter().any(|c| *c == card.tool_use.as_str()) {
+                self.enqueue(project, card);
+            }
+        }
+        if what.detail["acts"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            self.enqueue(project, what);
+        }
+        self.keep(project);
+        self.schedule(project);
+    }
+
     fn requeue_unanswered(&self, project: &str) {
         self.clear_retry(project);
         let Some(s) = self.get() else { return };
@@ -1734,38 +1789,122 @@ impl Runtime {
         }
     }
 
-    fn pending_questions(&self, project: &str) -> Vec<Ref> {
-        let Some(engine) = self.get().and_then(|s| s.engine()) else {
+    /// A card of an eligible tab, when the supervisor may decide it.
+    fn its_card(
+        s: &Supervisor,
+        project: &str,
+        session: &str,
+        turn: &str,
+        tool_use: &str,
+        rule: Rule,
+    ) -> Option<Ref> {
+        let category = s.card_category(turn, tool_use)?;
+        if category == Category::Questions {
+            let input = s
+                .engine()
+                .and_then(|e| e.confirms.original_input(turn, tool_use));
+            s.keep_question(
+                project,
+                json!({"session": session, "turn": turn, "toolUse": tool_use, "question": input}),
+            );
+            return Some(Ref::new("question", session, turn, tool_use));
+        }
+        let mandated = || s.standing(project, category, None).is_ok();
+        let may = rank(&Self::delegation(s, project, session)) >= rank("answer-confirms");
+        (may && (rule == Rule::Gated || mandated()))
+            .then(|| Ref::new("confirm", session, turn, tool_use))
+    }
+
+    /// The questions and cards of its tabs that wait now.
+    fn waiting_cards(&self, project: &str) -> Vec<Ref> {
+        let Some(s) = self.get() else {
+            return Vec::new();
+        };
+        let Some(engine) = s.engine() else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for turn in engine.turns.live_in(project) {
-            if turn.ended() {
+            if turn.ended() || !Self::eligible(&s, project, &turn.session) {
                 continue;
             }
             for card in engine.confirms.open(&turn.turn) {
                 let raised = engine.confirms.raised(&turn.turn, &card.tool_use);
-                if raised.and_then(|(_, rule)| rule) == Some(Rule::AskUserQuestion) {
-                    out.push(Ref::new(
-                        "question",
-                        &turn.session,
-                        &turn.turn,
-                        &card.tool_use,
-                    ));
-                }
+                let rule = raised.and_then(|(_, rule)| rule);
+                out.extend(rule.and_then(|rule| {
+                    Self::its_card(&s, project, &turn.session, &turn.turn, &card.tool_use, rule)
+                }));
             }
         }
         out
     }
 
-    /// The messages and the questions that still wait for an answer.
+    /// What waited before the supervisor was started, or before it was given
+    /// the tab. What it already decided about, or handed to the user, and what
+    /// the wake that runs has, is not asked again.
+    fn take_waiting_cards(&self, project: &str) {
+        let Some(s) = self.get() else { return };
+        let mut cards = self.waiting_cards(project);
+        if cards.is_empty() {
+            return;
+        }
+        let lines = s.followups.ledger.read(project, Some(500), None);
+        let known = |c: &Ref| s.dealt_with(project, &c.session, &c.turn, &c.tool_use, &lines);
+        let carried: HashSet<String> = lock(&self.inner)
+            .carried
+            .get(project)
+            .into_iter()
+            .flat_map(|(_, refs)| refs)
+            .map(|r| r.tool_use.clone())
+            .collect();
+        // The wake that runs is done with what it has proposed for.
+        let proposed = |c: &Ref| {
+            let of = |l: &&Value| l["toolUseId"] == c.tool_use.as_str();
+            lines.iter().filter(of).any(|l| l["decision"] == "propose")
+        };
+        cards.retain(|c| !known(c) && (!carried.contains(&c.tool_use) || proposed(c)));
+        for card in cards {
+            if proposed(&card) {
+                s.may_do_proposed(project, &card.session, &lines);
+            }
+            self.enqueue(project, card);
+        }
+    }
+
+    /// The questions tabs ended their turns with, when a mandate that the user
+    /// has just given hands them over. In shadow they were only proposed for.
+    fn take_waiting_stops(&self, project: &str) {
+        let Some(s) = self.get() else { return };
+        let state = s.state(project);
+        for (session, _) in state["delegation"].as_object().into_iter().flatten() {
+            let Some(facts) = Self::tab_facts(&s, project, session) else {
+                continue;
+            };
+            let Some((_, since)) = facts.attention.filter(|_| !facts.live && !facts.stopped) else {
+                continue;
+            };
+            let left = s
+                .open_inbox(project)
+                .iter()
+                .any(|i| i["sessionId"] == session.as_str());
+            if left || !Self::eligible(&s, project, session) || !s.settles_closing(project, session)
+            {
+                continue;
+            }
+            s.first_seen(project, &format!("attention:{session}"), &since);
+            let lines = s.followups.ledger.read(project, Some(500), Some(session));
+            s.may_do_proposed(project, session, &lines);
+            let mut what = Ref::new("attention", session, &s.last_turn_id(project, session), "");
+            what.attention_since = since;
+            self.enqueue(project, what);
+        }
+    }
+
+    /// The messages, the questions and the cards that still wait.
     fn requeue_all(&self, project: &str) {
         self.requeue_unanswered(project);
-        let Some(s) = self.get() else { return };
-        for question in self.pending_questions(project) {
-            if Self::eligible(&s, project, &question.session) {
-                self.enqueue(project, question);
-            }
+        for card in self.waiting_cards(project) {
+            self.enqueue(project, card);
         }
     }
 
@@ -1827,7 +1966,12 @@ impl Runtime {
             inner.loop_on = true;
         }
         for (project, waiting, questions) in left {
+            if s.state(&project)["paused"] != true {
+                // The start may have found the cap not reached.
+                s.supersede_inbox(&project, |i| i["kind"] == "guardrail", "expired");
+            }
             self.take_up(&s, &project, &waiting, &questions);
+            self.take_waiting_cards(&project);
             self.requeue_unanswered(&project);
             self.schedule(&project);
             self.look_around(&project);
@@ -1957,6 +2101,32 @@ impl Loop for Runtime {
         self.schedule(project);
     }
 
+    fn held_back(&self, project: &str, tab: &str, key: &str, until: i64) {
+        if !lock(&self.inner).loop_on {
+            return;
+        }
+        let held = lock(&self.inner)
+            .later
+            .get(&(project.to_string(), LIMIT_OVER.to_string()))
+            .map(|(what, _)| what.detail.clone());
+        let mut detail = held.unwrap_or_else(|| json!({"until": 0, "acts": [], "cards": []}));
+        let (verb, what) = key.split_once(':').unwrap_or((key, ""));
+        let (list, one) = if ["answer", "confirm"].contains(&verb) {
+            ("cards", Value::from(what))
+        } else {
+            ("acts", json!({"verb": verb, "tab": tab}))
+        };
+        if let Some(all) = detail[list].as_array_mut()
+            && !all.contains(&one)
+            && all.len() < MAX_HELD_BACK
+        {
+            all.push(one);
+        }
+        let last = detail["until"].as_i64().unwrap_or(0).max(until);
+        detail["until"] = last.into();
+        self.hold_until_free(project, Ref::reason(LIMIT_OVER, "", "", detail));
+    }
+
     fn control(&self, project: &str, action: &str) {
         if action == "stop-all" {
             self.stop_all(project);
@@ -1973,6 +2143,11 @@ impl Loop for Runtime {
             "kill" | "stop" | "disable" => self.kill(project),
             "pause" => self.clear_timer(project),
             "wakeNow" => self.wake_now(project),
+            "mandate" => {
+                self.take_waiting_cards(project);
+                self.take_waiting_stops(project);
+                self.schedule(project);
+            }
             "release" => {
                 self.requeue_all(project);
                 self.schedule(project);
@@ -1982,6 +2157,7 @@ impl Loop for Runtime {
                 if action != "delegate" {
                     self.requeue_unanswered(project);
                 }
+                self.take_waiting_cards(project);
                 self.schedule(project);
                 self.look_around(project);
             }

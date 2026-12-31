@@ -204,13 +204,21 @@ async fn no_original_is_started_and_the_folder_has_one_engine() {
     let health: Value = serde_json::from_str(&health.text().await.unwrap()).unwrap();
     assert_eq!(health["memory"]["level"], "ok", "{health}");
     assert!(health["memory"]["rssMb"].is_u64(), "{health}");
-    let unported = door
-        .client
-        .get(door.at("/api/not/ported"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unported.status(), 501);
+    let unknown = door.client.get(door.at("/api/not/here")).send().await;
+    let unknown = unknown.unwrap();
+    assert_eq!(unknown.status(), 404);
+    let said: Value = serde_json::from_str(&unknown.text().await.unwrap()).unwrap();
+    assert_eq!(said["error"], "MARVIN has nothing at /api/not/here.");
+    assert_eq!(said["code"], "no-such-address");
+    // Updates have an address of their own, and it is the user's.
+    for path in ["/api/skills/update", "/api/plugins/update"] {
+        let gone = door.post(path, &json!({})).await;
+        assert_eq!(gone.status(), 404, "{path}");
+        let text = gone.text().await.unwrap();
+        for part in ["/api/library/check", "/api/library/apply", "own hand"] {
+            assert!(text.contains(part), "{path}: {text}");
+        }
+    }
     // A path that is here under another method: what the original answers.
     for path in ["/api/sessions/attention", "/api/practice/findings"] {
         let wrong = door.client.get(door.at(path)).send().await.unwrap();

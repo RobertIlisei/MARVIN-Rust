@@ -367,14 +367,14 @@ enum CommandRegistry {
             id: "view.backlog", title: "Project Backlog",
             slot: .view, shortcut: "⇧⌘K", keywords: ["todo", "parked", "backlog", "review", "captured"]
         ) {
-            NotificationCenter.default.post(name: .marvinRequestBacklogPanel, object: nil)
+            PanelRequests.openBacklog()
         })
         c.append(AppCommand(
             id: "view.plans", title: "Plans",
             slot: .view, shortcut: "⌥⌘P", keywords: ["plan", "steps", "progress", "checklist"],
             isEnabled: { hasProject }
         ) {
-            NotificationCenter.default.post(name: .marvinRequestPlansPanel, object: nil)
+            PanelWindow.plans.show()
         })
         c.append(AppCommand(
             id: "view.bottomPanel", title: "Toggle Bottom Panel",

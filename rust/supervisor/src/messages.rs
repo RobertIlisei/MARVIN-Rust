@@ -128,6 +128,9 @@ fn read_origin(o: &Value) -> Option<Value> {
             .as_str()
             .filter(|f| !f.is_empty())
             .map(|f| json!({"kind": "follow", "followId": f})),
+        "event" => o["trigger"]
+            .as_str()
+            .map(|t| json!({"kind": "event", "trigger": t})),
         _ => None,
     }
 }
@@ -359,7 +362,7 @@ impl Supervisor {
             "from": "supervisor",
             "text": text,
         });
-        if origin.as_ref().is_some_and(|o| o["kind"] == "follow") {
+        if origin.as_ref().is_some_and(|o| o["kind"] != "message") {
             message["kind"] = "report".into();
         }
         if let Some((id, _)) = wake {

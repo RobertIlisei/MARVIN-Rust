@@ -4,7 +4,9 @@
 use marvin_files::reply::{Reply, stop};
 use marvin_files::routes::body_of;
 use marvin_practice::BuiltinGate;
-use marvin_practice::sets::{Change, Choice, Set, Start, WORKING_RULES};
+use marvin_practice::sets::{
+    Change, Choice, Set, Start, WORKING_RULES, Working, is_counted, levels,
+};
 use serde_json::{Map, Value, json};
 
 use crate::actions::RulePatch;
@@ -72,9 +74,23 @@ pub(crate) fn asks(warning: &str) -> Reply {
     )
 }
 
-/// The working rule a kind of finding is about.
-pub(crate) fn rule_of(kind: &str) -> Option<&'static str> {
+/// The working rule a finding is about, by the id of the finding.
+pub(crate) fn rule_of(id: &str) -> Option<&'static str> {
+    let mut parts = id.split(':');
+    let kind = parts.next().unwrap_or_default();
     Some(match kind {
+        "hook.deny.repeated" => match parts.next().unwrap_or_default() {
+            "graphify-first" => "builtin:graphify-first",
+            "graph-drift" => "builtin:graph-drift-deny",
+            "advisor-on-adr-trigger" => "builtin:advisor-on-adr",
+            "advisor-verdict" => "builtin:advisor-verdict",
+            "ship-review" => REVIEW,
+            "ship-impact" => "builtin:ship-impact",
+            "graph-pointer" => "builtin:graph-pointer",
+            "plan-spine" => "builtin:plan-spine",
+            "skills-first" => "builtin:skills-first",
+            _ => return None,
+        },
         "graph.first.skipped" | "graph.first.followed" => "builtin:graphify-first",
         "ship.unreviewed" | "ship.reviewed" | "review.ignored" | "review.acted" => REVIEW,
         "scope.met.missing" | "scope.met.present" => "builtin:scope-met",
@@ -85,6 +101,39 @@ pub(crate) fn rule_of(kind: &str) -> Option<&'static str> {
         "command.retried" | "command.adapted" => "builtin:command-retry",
         _ => return None,
     })
+}
+
+/// The working rule that already takes care of a finding, as the pane says it.
+/// Advice does not, and the review rule does not see what became of what a
+/// review found. Beside a rule of the user's a reminder is not enough.
+pub(crate) fn covered_by(store: &Store, project: &str, f: &Value) -> Option<Value> {
+    let id = text(f, "id");
+    let rule = rule_of(id).filter(|_| !id.starts_with("review."))?;
+    let gate = store.rules.gate(project, rule);
+    let reminds = !gate.off && gate.tier == "nudge" && text(f, "ruleId").is_empty();
+    (gate.stops() || reminds).then(|| texts::get().say[rule].clone())
+}
+
+/// What holds in place of a level the user chose and the rule does not have.
+fn instead(level: &str, gate: &BuiltinGate, w: &Working) -> String {
+    let does = match (gate.tier.as_str(), w.passes) {
+        ("prompt", _) => "It is advice",
+        ("nudge", _) => "It reminds",
+        _ if gate.always() => "It stops every time",
+        (_, "session") => "It stops twice in a session",
+        (_, "twice") => "It stops up to twice per turn",
+        _ => "It stops once per turn",
+    };
+    missing(level, does)
+}
+
+pub(crate) fn missing(level: &str, does: &str) -> String {
+    let level = match level {
+        "deny" => "Stop",
+        "nudge" => "Remind",
+        _ => "Advice",
+    };
+    format!("“{level}” isn't available for this rule. {does}. You can switch it off.")
 }
 
 fn shown(choice: Choice) -> Value {
@@ -128,12 +177,19 @@ pub(crate) fn view(store: &Store, project: &str) -> Map<String, Value> {
                 "on": !gate.off,
                 "tier": gate.tier,
                 "builtTier": w.tier,
+                "levels": levels(w.id),
+                "note": rules
+                    .missing_level(project, w.id)
+                    .filter(|_| !gate.off)
+                    .map(|level| instead(&level, &gate, w)),
                 "passes": w.passes,
                 "canAlways": w.can_always,
                 "brake": gate.brake,
                 "message": gate.message,
                 "fired": count["fired"].as_f64().unwrap_or(0.0),
                 "bypasses": count["bypasses"].as_f64().unwrap_or(0.0),
+                "counted": is_counted(w.id, &gate.tier),
+                "since": count["since"],
             })
         })
         .collect();

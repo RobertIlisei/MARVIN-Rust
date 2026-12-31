@@ -21,6 +21,7 @@ mod english;
 mod evidence;
 pub mod facts;
 pub mod follows;
+mod forbids;
 pub mod gate;
 pub mod grants;
 pub mod inbox;
@@ -36,6 +37,7 @@ mod new_tabs;
 pub mod notes;
 pub mod opener;
 pub mod ordinary;
+mod own_words;
 pub mod perform;
 pub mod places;
 pub mod policy;
@@ -75,9 +77,11 @@ use marvin_base::paths::{DataDir, is_safe_project_dir};
 use marvin_followups::Followups;
 use marvin_sessions::meta::{self, Meta};
 use marvin_turns::engine::Engine;
-use marvin_turns::host::{Oversight, WakeupRecord};
+use marvin_turns::host::{BoxFuture, Oversight, WakeupRecord};
 use marvin_turns::registry::Event;
 use serde_json::{Value, json};
+
+use crate::mandate::Category;
 
 /// What the wake loop, the queue and the merge pass do when this package asks.
 /// The stand-in is an engine without them: nothing wakes and nothing runs.
@@ -103,6 +107,9 @@ pub trait Loop: std::marker::Send + Sync {
     fn stop_merge(&self, _project: &str) {}
 
     fn kick_merge(&self, _project: &str) {}
+
+    /// A limit of ten minutes stopped an act, which can be tried again then.
+    fn held_back(&self, _project: &str, _tab: &str, _key: &str, _until: i64) {}
 
     /// The opener looks at this project again after so long.
     fn look_again(&self, _project: &str, _in_ms: i64) {}
@@ -168,6 +175,8 @@ pub struct Supervisor {
     pub(crate) notes_file: Mutex<()>,
     pub(crate) pull_file: Mutex<()>,
     pub(crate) texts_file: Mutex<()>,
+    /// The projects where something the supervisor read could not be kept.
+    pub(crate) reads_lost: Mutex<HashSet<String>>,
     pub(crate) halts: Mutex<HashMap<String, stop::Halt>>,
     /// The default for new tabs, read once at the start.
     pub(crate) new_tabs: Mutex<HashMap<String, Value>>,
@@ -216,6 +225,7 @@ impl Supervisor {
             notes_file: Mutex::default(),
             pull_file: Mutex::default(),
             texts_file: Mutex::default(),
+            reads_lost: Mutex::default(),
             halts: Mutex::default(),
             books: Mutex::default(),
             starts: Mutex::default(),
@@ -304,16 +314,27 @@ impl Supervisor {
 
 /// The turn core's view of the supervisor.
 impl Oversight for Supervisor {
-    fn fire_refusal(&self, record: &WakeupRecord) -> Option<String> {
-        self.queued_refusal(record).map(|r| r.reason)
+    fn fire_refusal<'a>(
+        &'a self,
+        record: &'a WakeupRecord,
+    ) -> BoxFuture<'a, Option<(&'static str, String)>> {
+        Box::pin(async move {
+            let refused = self.queued_refusal(record).await?;
+            Some((refused.code, refused.reason))
+        })
     }
 
-    fn dropped(&self, record: &WakeupRecord, why: &str) {
-        self.ledger_dropped_send(record, why);
-        if record.0.get("supervisor").is_some_and(send::is_first) {
-            let text = |key| record.text(key).unwrap_or_default();
-            self.end_start_of(text("projectId"), text("marvinSessionId"));
-        }
+    fn dropped<'a>(
+        &'a self,
+        record: &'a WakeupRecord,
+        code: &'a str,
+        why: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(self.message_dropped(record, code, why))
+    }
+
+    fn handed_as(&self, turn: &str, tool_use: &str) -> Option<&'static str> {
+        self.card_category(turn, tool_use).map(Category::as_str)
     }
 
     fn tab_spend(&self, project: &str, cost_usd: Option<f64>) {

@@ -6,11 +6,17 @@
 import Foundation
 
 public enum FriendlyDate {
+    // Kept: a list asks for the date of every row it draws, and making a formatter
+    // costs far more than using one. Both are safe to use from any thread.
+    nonisolated(unsafe) private static let withFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let plain = ISO8601DateFormatter()
+
     public static func parse(_ iso: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFraction.date(from: iso) { return d }
-        return ISO8601DateFormatter().date(from: iso)
+        withFraction.date(from: iso) ?? plain.date(from: iso)
     }
 
     /// "HH:mm" for a time on the same day as `now`, "M/d" before; the raw text

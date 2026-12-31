@@ -57,8 +57,9 @@ public enum SessionRowState: Equatable, Sendable {
 }
 
 public enum SessionRowStateDeriver {
-    public static func derive(_ e: SessionEntry, unreviewed: Bool = false) -> SessionRowState {
-        if e.needsYou > 0 { return .needsYou(e.needsYou) }
+    /// `withSupervisor`: what waits in it is the supervisor's to answer (`SupervisorHold`), so it does not need the user.
+    public static func derive(_ e: SessionEntry, unreviewed: Bool = false, withSupervisor: Bool = false) -> SessionRowState {
+        if e.needsYou > 0 { return withSupervisor ? .waiting : .needsYou(e.needsYou) }
         if e.isLive { return .working }
         if e.interrupted { return .interrupted }
         if e.lastOutcome == .error { return .failed }

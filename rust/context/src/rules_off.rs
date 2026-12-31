@@ -283,6 +283,18 @@ mod tests {
         }
     }
 
+    /// Advice is a level of the rules that have words here, and of no other:
+    /// without them it would do nothing.
+    #[test]
+    fn advice_has_words() {
+        for w in marvin_practice::sets::WORKING_RULES {
+            let cuts = RULES.iter().chain(GRAPH);
+            let words = cuts.flat_map(|c| c.rules).any(|r| *r == w.id);
+            let advice = marvin_practice::sets::levels(w.id).contains(&"prompt");
+            assert_eq!(words, advice, "{}", w.id);
+        }
+    }
+
     #[test]
     fn with_every_rule_on_nothing_moves() {
         assert_eq!(rules(texts::CORE_BEHAVIOR, &[]), texts::CORE_BEHAVIOR);

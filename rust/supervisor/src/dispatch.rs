@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
-use marvin_base::js;
+use marvin_base::{js, json};
 use marvin_claude::{
     CanUseTool, HookMatcher, Options, PermissionRequest, PermissionResult, Prompt, Query,
     SystemPrompt, can_use_tool, hook,
 };
 use marvin_graph::Graph;
 use marvin_policy::fs_constants::secret_read_deny;
+use marvin_sessions::meta;
 use marvin_settings::Ctx;
 use marvin_settings::{models, roles};
 use serde_json::{Value, json};
@@ -204,6 +205,13 @@ struct Guard {
 
 impl Guard {
     fn decide(&self, tool: &str, input: &Value, server: Option<(&str, &str)>) -> ToolDecision {
+        let hidden = self.supervisor.hidden_trees(&self.project);
+        if gate::reads_hidden(tool, input, &self.work_dir, &hidden) {
+            return ToolDecision::Deny {
+                reason: "the user set that tab to \"off\": its files are not yours to read".into(),
+                provenance: false,
+            };
+        }
         gate::tool_decision(tool, input, &self.work_dir, &self.data, server)
     }
 
@@ -284,6 +292,32 @@ impl Guard {
     }
 }
 
+impl Guard {
+    /// Keeps what files, searches and the web gave it (`own_words`).
+    fn post_tool_use(self: &Arc<Self>) -> HookMatcher {
+        let guard = self.clone();
+        HookMatcher {
+            matcher: None,
+            hooks: vec![hook(move |input: Value, _| {
+                let guard = guard.clone();
+                async move {
+                    let name = input["tool_name"].as_str().unwrap_or_default();
+                    let others = matches!(name, "Read" | "Grep" | "Glob")
+                        || name.starts_with("mcp__marvin-graph__")
+                        || name == "mcp__marvin-supervise__look_up";
+                    if others {
+                        let project = &guard.project;
+                        guard.supervisor.note_read(project, &input["tool_response"]);
+                    }
+                    Ok(json!({}))
+                }
+            })],
+            timeout: None,
+            block_on_failure: false,
+        }
+    }
+}
+
 /// The answer of the `PreToolUse` check. The program ignores a hook that
 /// fails, so a fault here refuses.
 pub(crate) fn checked(decide: impl FnOnce() -> ToolDecision) -> Value {
@@ -319,11 +353,11 @@ fn options(
     // ADR-0127: the guard sees what a call names, not what a folder search
     // returns. With these the program leaves the files out, whatever glob,
     // type or output mode the call asks for.
+    let mut deny = secret_read_deny();
+    let hidden = guard.supervisor.hidden_trees(&guard.project);
+    deny.extend(gate::hidden_deny(&hidden));
     let mut settings = marvin_claude::isolation();
-    settings.insert(
-        "permissions".into(),
-        serde_json::json!({ "deny": secret_read_deny() }),
-    );
+    settings.insert("permissions".into(), serde_json::json!({ "deny": deny }));
     Options {
         executable: launch.executable,
         cwd: Some(root.clone()),
@@ -341,7 +375,10 @@ fn options(
             marvin_graph::graph_server(launch.graph, root.clone(), root),
         ],
         can_use_tool: Some(guard.can_use_tool()),
-        hooks: vec![("PreToolUse".into(), vec![guard.pre_tool_use()])],
+        hooks: vec![
+            ("PreToolUse".into(), vec![guard.pre_tool_use()]),
+            ("PostToolUse".into(), vec![guard.post_tool_use()]),
+        ],
         system_prompt: SystemPrompt::Text(
             wake::system_prompt(state["personality"].as_str().unwrap_or_default()).to_string(),
         ),
@@ -484,6 +521,27 @@ pub(crate) async fn run(
 }
 
 impl Supervisor {
+    /// The worktrees of open tabs the user set to "off"; all of them when the
+    /// tabs cannot be read.
+    fn hidden_trees(&self, project: &str) -> Vec<String> {
+        let state = self.state(project);
+        let Ok(metas) = meta::list_session_metas(&self.data, project) else {
+            let root = self.work_dir(project).unwrap_or_default();
+            return vec![format!("{root}/.marvin/worktrees")];
+        };
+        metas
+            .iter()
+            .filter(|m| !json::truthy(m.get("closedAt")))
+            .filter(|m| {
+                let id = m.get("marvinSessionId").and_then(Value::as_str);
+                id.is_some_and(|id| !json::truthy(state["delegation"].get(id)))
+            })
+            .filter_map(|m| m.get("tree").filter(|t| t["mode"] == "worktree"))
+            .map(|t| str_of(t, "path").to_string())
+            .filter(|p| p.starts_with('/'))
+            .collect()
+    }
+
     /// `runSupervisorWake`: the packet, the turn, the spend and the ledger.
     pub async fn run_wake(
         self: &Arc<Self>,
@@ -552,6 +610,9 @@ impl Supervisor {
             start["effort"] = effort.into();
         }
         ledger.append(&project, &start);
+        if fresh {
+            self.forget_read(&project);
+        }
         let conversation = items.iter().any(|i| i["trigger"] == "message");
         let mut packet = json!({"items": items, "charter": state["charter"],
             "freshSession": fresh, "autonomy": state["autonomy"]});
@@ -631,12 +692,20 @@ impl Supervisor {
         } else {
             "watching"
         };
-        let cost = crate::util::number(ran.cost_usd);
+        // Claude reports what its session cost so far, not this wake.
+        let before = state["sdkSessionCostUsd"].as_f64().filter(|_| !fresh);
+        let own = if ran.cost_usd > 0.0 {
+            marvin_sessions::cost::cumulative_delta(ran.cost_usd, before)
+        } else {
+            0.0
+        };
+        let cost = crate::util::number(own);
+        let mut spent = json!({"addSpendUsd": own, "spendKind": kind});
+        if ran.cost_usd > 0.0 && (ran.error.is_none() || !fresh) {
+            spent["sdkSessionCostUsd"] = crate::util::number(ran.cost_usd);
+        }
         if let Some(error) = ran.error {
-            if let Err(why) = self.update_runtime(
-                &project,
-                &json!({"addSpendUsd": ran.cost_usd, "spendKind": kind}),
-            ) {
+            if let Err(why) = self.update_runtime(&project, &spent) {
                 crate::util::warn(&format!("[supervisor] spend not saved: {why}"));
             }
             ledger.append(
@@ -646,13 +715,18 @@ impl Supervisor {
             );
             return WakeResult {
                 ok: false,
-                cost_usd: ran.cost_usd,
+                cost_usd: own,
                 session: ran.session,
                 error: Some(error),
             };
         }
-        let mut patch = json!({"lastInputTokens": if ran.input_tokens > 0 { ran.input_tokens } else { last },
-            "addSpendUsd": ran.cost_usd, "spendKind": kind});
+        let mut patch = spent;
+        patch["lastInputTokens"] = if ran.input_tokens > 0 {
+            ran.input_tokens
+        } else {
+            last
+        }
+        .into();
         let same = self.state(&project)["personality"] == state["personality"];
         if let Some(session) = ran.session.as_ref().filter(|_| same) {
             patch["sdkSessionId"] = session.as_str().into();
@@ -673,7 +747,7 @@ impl Supervisor {
         );
         WakeResult {
             ok: true,
-            cost_usd: ran.cost_usd,
+            cost_usd: own,
             session: ran.session,
             error: None,
         }

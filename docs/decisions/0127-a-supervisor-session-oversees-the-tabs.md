@@ -83,7 +83,10 @@ A tool of a server MARVIN did not register, whatever name the server took (ADR-0
 
 ### 6. Limits, stop and ledger
 
-- **Rates:** 5 acts per wake, 6 per tab and 20 per project in 10 minutes, 12 model turns per wake. The same act on the same tab within 10 minutes is dropped. The counts survive a restart, and an act that cannot be counted does not happen.
+- **Rates:** 5 acts per wake, 6 of one kind per tab and 20 per project in 10 minutes, 12 model turns per wake. An act that is not about a tab counts by its kind for the project. The same act on the same tab within 10 minutes is dropped. The counts survive a restart, and an act that cannot be counted does not happen. The user can set the three counts of acts; raising one needs their own hand.
+- **What a rate held back** wakes the supervisor once, when the rate is over: with the cards that still wait, and the kinds of the other acts.
+- **What the user asks for now** is not held back by the counts of 10 minutes. In a wake their own message started, only the limits of that wake hold: 5 acts, and none of them twice. Another program's message does not count as theirs.
+- **Refused tries** did nothing, so they are no acts and the corrected act may follow. They have a brake of their own: 8 in one wake end its acts, and 24 in 10 minutes hold the project's acts until they are 10 minutes old.
 - **Budget:** 20 USD a day by default, at most 1,000. It counts the supervisor's own turns and the tab turns it started. At the cap it pauses and raises a card; only the user raises the cap or resumes. This and every other daily limit counts by the latest day seen: a clock that is set back does not start the day again.
 - **No nagging:** after two nudges at one plan step without progress, or two failed turns in a row, the user decides instead. A message still waiting for the tab is not sent twice, and a tab that closed its scope is not messaged.
 - **Secrets:** a message, answer, notice or note with text shaped like a secret is refused.

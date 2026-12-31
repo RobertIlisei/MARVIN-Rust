@@ -154,11 +154,54 @@ fn approve_regressed_and_escalation_stops_at_the_top() {
     assert_eq!(w.state("graph.first.skipped"), "regressed");
     // Nothing moves a tier but the user.
     assert_eq!(w.store.rules()[1]["tier"], "nudge");
+    // A stop would have no way out that MARVIN sees, so there is none.
+    assert!(why(w.store.escalate(P, "graph.first.skipped")).contains("only remind"));
+    assert_eq!(w.state("graph.first.skipped"), "regressed");
+}
+
+/// A level a rule of the user's does not have is refused; one stored earlier
+/// works as it can, and its row says so.
+#[test]
+fn a_rule_of_the_users_has_only_levels_that_do_something() {
+    let w = World::new();
+    w.three_bad();
+    let approve = |id: &str| w.store.approve(P, id, &Approve::default()).unwrap();
+    let (graph, advice) = (approve("graph.first.skipped"), approve("scope.met.missing"));
+    let shown = |rule: &Value| {
+        let rows = w.store.view(P).unwrap()["rules"].clone();
+        let rows = rows.as_array().unwrap().clone();
+        rows.into_iter().find(|r| r["id"] == rule["id"]).unwrap()
+    };
+    assert_eq!(shown(&graph)["levels"], json!(["nudge", "prompt"]));
+    assert_eq!(shown(&advice)["levels"], json!(["prompt"]));
     assert_eq!(
-        w.store.escalate(P, "graph.first.skipped").unwrap()["tier"],
-        "deny"
+        shown(&graph)["ruleSay"],
+        "Before the fifth source file of a turn, the assistant asks the code graph."
     );
-    assert_eq!(w.state("graph.first.skipped"), "active");
+    let deny = RulePatch {
+        tier: Some("deny"),
+        ..RulePatch::default()
+    };
+    let set = |rule: &Value| w.store.update_rule(rule["id"].as_str().unwrap(), &deny);
+    assert!(why(set(&graph)).contains("only remind"));
+    assert!(why(set(&advice)).contains("only be advice"));
+    w.store
+        .rules
+        .update(|rows| {
+            let row = rows.iter_mut().find(|r| r["id"] == graph["id"]).unwrap();
+            row["tier"] = "deny".into();
+            row["message"] = "In my words.".into();
+            ((), true)
+        })
+        .unwrap();
+    let row = shown(&graph);
+    assert_eq!(row["tier"], "nudge");
+    assert_eq!(
+        row["note"],
+        "“Stop” isn't available for this rule. It reminds. You can switch it off."
+    );
+    // The sentence is about MARVIN's words.
+    assert!(row.get("ruleSay").is_none());
 }
 
 #[test]
@@ -364,15 +407,62 @@ fn a_dismissal_can_be_undone_and_undo_says_what_it_refuses() {
     );
     w.store.dismiss(P, id, "scouting is fine here").unwrap();
     assert_eq!(w.state(id), "dismissed");
-    // As in the original, a reason alone reads as "a rule stays retired".
-    assert!(w.store.undismiss(P, id).unwrap());
+    // No rule hung off it, so none stays off.
+    assert!(!w.store.undismiss(P, id).unwrap());
     let f = w.finding(id);
-    assert_eq!(f["state"], "observed");
+    assert_eq!(f["state"], "proposed");
     for key in ["dismissedAt", "dismissReason", "dismissedAtSessions"] {
         assert!(f.get(key).is_none(), "{key}");
     }
     w.run(w.day(3) + 2);
     assert_eq!(w.state(id), "proposed");
+}
+
+#[test]
+fn solved_can_be_taken_back() {
+    let w = World::new();
+    w.three_bad();
+    let id = "graph.first.skipped";
+    w.store.mark_fixed(P, id, "a new script").unwrap();
+    assert!(!w.store.undismiss(P, id).unwrap());
+    let f = w.finding(id);
+    assert_eq!(f["state"], "proposed");
+    for key in ["fixedAt", "fixNote", "baseline", "sessionsAfter"] {
+        assert!(f.get(key).is_none(), "{key}");
+    }
+    // With a rule of its own it goes back to that rule's check.
+    w.store.approve(P, id, &Approve::default()).unwrap();
+    w.store.mark_fixed(P, id, "another script").unwrap();
+    assert!(!w.store.undismiss(P, id).unwrap());
+    assert_eq!(w.state(id), "active");
+    w.run(js::now_ms() + 1000);
+    assert_eq!(w.state(id), "active");
+    assert_eq!(w.finding(id)["baseline"]["hits"], 3);
+}
+
+/// A finding that is solved while its rule stands is judged from that day.
+#[test]
+fn solved_beside_a_rule_is_judged_from_when_it_was_solved() {
+    let w = World::new();
+    w.three_bad();
+    let id = "ship.unreviewed";
+    let rule = w.store.approve(P, id, &Approve::default()).unwrap();
+    let accepted = at(&rule["acceptedAt"]);
+    for (name, day) in [("d", 1000), ("d2", 1500)] {
+        w.put(name, &bad("2027-01-04"), accepted + day);
+    }
+    w.run(accepted + 3000);
+    assert_eq!(w.state(id), "regressed");
+    w.store.mark_fixed(P, id, "a hook in the project").unwrap();
+    w.store
+        .update_ledger(P, |ledger| {
+            ledger["findings"][id]["fixedAt"] = "2027-02-01T00:00:00.000Z".into();
+            ((), true)
+        })
+        .unwrap();
+    w.run(accepted + 4000);
+    assert_eq!(w.state(id), "fixed");
+    assert_eq!(w.finding(id)["recurrenceAfter"], 0);
 }
 
 #[test]

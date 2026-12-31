@@ -387,6 +387,39 @@ runner.suite("pane standard") {
         runner.expect(same[0], equals: "Nothing changes for the assistant.", "no difference")
     }
 
+    runner.test("only what waits for a decision stands under “Needs a decision”") {
+        for state in ["proposed", "regressed"] {
+            runner.expect(PracticeGroup.of(state: state, covered: false) == .decide, state)
+            runner.expect(PracticeGroup.of(state: state, covered: true) == .know, "\(state), and a rule takes care of it")
+        }
+        runner.expect(PracticeGroup.of(state: "report", covered: false) == .know, "a fact")
+        for state in ["active", "fixed", "confirmed", "dismissed"] {
+            runner.expect(PracticeGroup.of(state: state, covered: false) == .decided && PracticeGroup.of(state: state, covered: true) == .decided, state)
+        }
+        runner.expect(PracticeGroup.of(state: "observed", covered: true) == .below, "below the bar")
+    }
+
+    runner.test("a share names its cases, and a percentage needs twenty of them") {
+        runner.expect(PracticeShare.judged(4, rate: 4.0 / 7) ?? "", equals: "4 of 7 times it could be judged", "few cases")
+        runner.expect(PracticeShare.judged(3, rate: 1) ?? "", equals: "3 of 3 times it could be judged", "never right")
+        runner.expect(PracticeShare.judged(4, rate: 0.2) ?? "", equals: "4 of 20 times it could be judged (20%)", "enough of them")
+        runner.expect(PracticeShare.judged(23, rate: 23.0 / 2187) ?? "", equals: "23 of 2187 times it could be judged (1.1%)", "a small share keeps a decimal")
+        runner.expect(PracticeShare.judged(0, rate: 0) == nil, "nothing to say")
+        runner.expect(PracticeShare.since("rule", hits: 1, of: 12, before: (9, 38)), equals: "Since the rule: 1 of 12 sessions. Before: 9 of 38 sessions (24%)", "both sides")
+        runner.expect(PracticeShare.since("fix", hits: 0, of: 1, before: nil), equals: "Since the fix: 0 of 1 session", "what was before is not known")
+    }
+
+    runner.test("a run reads as sentences") {
+        runner.expect(PracticeRunWords.title("schedule"), equals: "Nightly run", "by itself")
+        runner.expect(PracticeRunWords.title("backtest"), equals: "Full recount", "everything again")
+        runner.expect(PracticeRunWords.title("manual"), equals: "Started by you", "by hand")
+        runner.expect(PracticeRunWords.summary(read: 1, new: 6, proposed: 3), equals: "1 session read · 6 new · 3 for you to decide", "one line")
+        runner.expect(PracticeRunWords.detail(again: 4, counted: 11, open: 1, ms: 1840), equals: "4 earlier findings came up again. 11 events counted in all. 1 session was still going and waits for the next run. It took 1 second.", "all of it")
+        runner.expect(PracticeRunWords.detail(again: 1, counted: 0, open: 0, ms: 90), equals: "1 earlier finding came up again. 0 events counted in all. It took less than a second.", "nothing left out")
+        runner.expect(PracticeRunWords.detail(again: 0, counted: 1, open: 2, ms: 180_000).hasSuffix("2 sessions were still going and wait for the next run. It took 3 minutes."), "a long one")
+        for word in ["dismissed", "solved", "cannot be undone", "Your rules stay"] { runner.expect(PracticeRunWords.reset.contains(word), word) }
+    }
+
     runner.test("a rule says how it gives way and how often it did") {
         runner.expect(PracticeBrakeWords.text(brake: "always", passes: "twice").hasPrefix("Always stops"), "the brake it is built with")
         runner.expect(PracticeBrakeWords.text(brake: "always", passes: "twice").contains("cannot be met"), "and what happens when nothing can meet it")
@@ -395,6 +428,10 @@ runner.suite("pane standard") {
         runner.expect(PracticeBrakeWords.text(brake: nil, passes: ""), equals: "", "advice has no brake")
         runner.expect(PracticeBrakeWords.tally(fired: 0, passed: 0), equals: "Has not acted yet", "never")
         runner.expect(PracticeBrakeWords.tally(fired: 14, passed: 3), equals: "Acted 14 times, let through 3", "both counts")
+        runner.expect(PracticeBrakeWords.tally(fired: 14, passed: 3, since: "3 December"), equals: "Acted 14 times since 3 December, let through 3", "from when")
+        runner.expect(PracticeBrakeWords.tally(fired: 0, passed: 0, since: "3 December"), equals: "Has not acted yet", "no day for nothing")
+        runner.expect(PracticeBrakeWords.notCounted(tier: "prompt"), equals: "Advice, not counted", "advice has no moment")
+        runner.expect(PracticeBrakeWords.notCounted(tier: "nudge"), equals: "Reminder, not counted", "not “never”")
     }
 
     runner.test("trying a rule reads as a sentence") {
@@ -985,6 +1022,127 @@ runner.suite("library: updates") {
         run.record("bad", status: "failed")
         runner.expect(run.outcome(one: "plugin").detail, equals: "Could not be updated: bad. Left for you to look at: notes, late.", "a failure does not hide the rest")
         runner.expect(run.isClean, equals: false, "so the notice stays")
+        var review = LibraryBulk([])
+        review.record("notes", status: "moved")
+        runner.expect(review.outcome(one: "skill").detail, equals: "Changed since you looked, so not installed: notes.", "the review says why it left one out")
+        runner.expect(review.isClean, equals: false, "and that notice stays too")
+    }
+
+    // The review: one sheet for all that waits (ADR-0154).
+    func point(_ kind: String, _ path: String = "", _ detail: String = "added", site: String? = nil, count: Int? = nil, known: Bool? = nil) -> LibraryPoint {
+        LibraryPoint(kind: kind, path: path, detail: detail, site: site, count: count, known: known)
+    }
+    func waits(_ name: String, _ points: [LibraryPoint] = [], local: LibraryRow.Local = .clean, tree: String = "t") -> LibraryRow {
+        var kinds: [String] = []
+        for p in points where !kinds.contains(p.kind) { kinds.append(p.kind) }
+        return LibraryRow(id: "skill:\(name)", name: name, state: .update, tree: tree, attention: kinds, points: points, local: local)
+    }
+    let plainRow = waits("plain")
+    let linked = waits("linked", [point("address", "SKILL.md", "docs.example", site: "docs.example", count: 1, known: false)])
+    let scripted = waits("scripted", [point("script", "run.sh"), point("address", "SKILL.md", "a.dev", site: "a.dev", count: 1, known: false)])
+    let mine = waits("mine", local: .changed)
+    let unsure = waits("unsure", local: .unknown)
+    let all = [plainRow, linked, scripted, mine, unsure]
+
+    runner.test("the button leads somewhere: a review when something needs a look, else Update All") {
+        runner.expect(LibraryReview.button(all, filtering: false).title, equals: "Review 5\u{2026}", "a review")
+        runner.expect(LibraryReview.button(all, filtering: false).reviews, equals: true, "which opens the sheet")
+        runner.expect(LibraryReview.button([plainRow], filtering: false).title, equals: "Update All", "nothing to look at")
+        runner.expect(LibraryReview.button([plainRow, waits("b")], filtering: true).title, equals: "Update These 2", "only what the filter shows")
+        runner.expect(LibraryReview.button([plainRow], filtering: false).reviews, equals: false, "no sheet")
+        runner.expect(LibraryReview.why([plainRow]) == nil, "nothing to explain")
+        runner.expect(LibraryReview.why(all), equals: "4 of these 5 bring new links, scripts or settings, or you changed your copy. So you review them before anything is installed.", "one sentence")
+        runner.expect(LibraryReview.why([scripted, plainRow])?.hasPrefix("1 of these 2 brings new") == true, "of one")
+        runner.expect(LibraryReview.why([scripted])?.hasPrefix("It brings new links, scripts or settings, or you changed your copy. So you review it") == true, "the only one")
+    }
+
+    runner.test("three groups, and only text and links are ticked at the start") {
+        let groups = LibraryReview.groups(all)
+        runner.expect(groups.map(\.group), equals: [.text, .runs, .mine], "in this order")
+        runner.expect(groups.map { $0.rows.map(\.name) }, equals: [["plain", "linked"], ["scripted"], ["mine", "unsure"]], "each row once")
+        runner.expect(LibraryReview.groups([scripted]).map(\.group), equals: [.runs], "no empty group")
+        for kind in ["script", "program", "mcp", "hook", "command", "agent", "tools", "settings", "link", "hidden", "long", "a word of tomorrow"] {
+            runner.expect(LibraryReview.group(of: waits("x", [point(kind)])), equals: .runs, "\(kind) is not only text")
+        }
+        let ticks = LibraryTicks(all)
+        runner.expect(ticks.going(all).map(\.name), equals: ["plain", "linked"], "ticked at the start")
+    }
+
+    runner.test("a tick is for what was on screen") {
+        var ticks = LibraryTicks(all)
+        ticks.set(.runs, all, to: true)
+        runner.expect(ticks.going(all).map(\.name), equals: ["plain", "linked", "scripted"], "a group's own tick")
+        ticks.set(.mine, all, to: true)
+        runner.expect(ticks.isOn(mine), equals: false, "a group never decides about the user's own changes")
+        ticks.set(mine, to: true)
+        runner.expect(ticks.isOn(mine), equals: true, "the row itself does")
+        ticks.set(.text, all, to: false)
+        runner.expect(ticks.going(all).map(\.name), equals: ["scripted", "mine"], "and off again")
+        runner.expect(ticks.isOn(waits("scripted", scripted.points, tree: "newer")), equals: false, "another version was not seen")
+        runner.expect(ticks.isOn(waits("scripted", scripted.points + [point("hook")])), equals: false, "nor another reason to look")
+        runner.expect(ticks.isOn(waits("scripted", scripted.points, local: .changed)), equals: false, "nor a copy changed since")
+        runner.expect(LibraryTicks([]).going(all).isEmpty, "what comes in later is not ticked")
+        runner.expect(LibraryTicks([LibraryRow(id: "a", name: "a", state: .update)]).going([LibraryRow(id: "a", name: "a", state: .update)]).isEmpty, "a version without a digest cannot go")
+    }
+
+    runner.test("what is new, in plain words") {
+        func say(_ points: [LibraryPoint]) -> [String] { LibraryReview.words(waits("x", points)) }
+        runner.expect(say([]), equals: ["Only its text changed"], "nothing to look at")
+        runner.expect(LibraryReview.words(linked), equals: ["1 new link: docs.example"], "one link")
+        runner.expect(say([point("address", site: "a.dev", count: 2, known: false), point("address", site: "b.dev", count: 1, known: false),
+                           point("address", site: "code.dev", count: 3, known: true)]),
+                      equals: ["3 new links to 2 sites: a.dev, b.dev", "3 more links to code.dev, which your version names too"], "by site")
+        runner.expect(say((1...5).map { point("address", site: "\($0).dev", count: 1, known: false) }), equals: ["5 new links to 5 sites: 1.dev, 2.dev, 3.dev and 2 more"], "not a wall of names")
+        runner.expect(say([point("script", "a.sh", "changed"), point("script", "b.sh", "changed"), point("script", "c.sh", "changed"), point("script", "d.py")]),
+                      equals: ["1 new script", "3 changed scripts"], "scripts")
+        let hidden = (0..<9).map { point("hidden", $0 < 7 ? "scripts/tests/\($0).py" : "\($0).md", "characters that cannot be seen") }
+        runner.expect(say(hidden), equals: ["Hidden characters in 9 files, 7 of them tests"], "hidden characters")
+        runner.expect(say([point("hidden", "a.test.js")]), equals: ["Hidden characters in 1 file, a test"], "one test")
+        runner.expect(say([point("hidden", "latest.md")]), equals: ["Hidden characters in 1 file"], "not a test")
+        runner.expect(say([point("tools", "SKILL.md", "allowed-tools: Bash")]), equals: ["It allows itself more: allowed-tools: Bash"], "tools")
+        runner.expect(say([point("mcp", ".mcp.json"), point("hook", "hooks/a"), point("settings", "bin/x")]),
+                      equals: ["New or changed hooks", "New or changed MCP servers", "New or changed settings"], "what a plugin brings")
+        runner.expect(say([point("a word of tomorrow", "x", "y")]), equals: ["a word of tomorrow: y"], "an unknown reason is not hidden")
+        let old = LibraryRow(id: "a", name: "a", state: .update, tree: "t", attention: ["script", "address"])
+        runner.expect(LibraryReview.words(old), equals: ["Scripts, new addresses"], "found by an engine that did not say more")
+        runner.expect(LibraryReview.lacksWords([old]), equals: true, "so the sheet asks again")
+        runner.expect(LibraryReview.lacksWords(all), equals: false, "here it need not")
+        runner.expect(point("address", "SKILL.md", "code.dev/new", site: "code.dev", count: 2, known: true).line,
+                      equals: "SKILL.md: code.dev/new (your version names code.dev too)", "the whole address in the detail")
+    }
+
+    runner.test("only what the sheet showed is installed") {
+        func fetched(tree: String = "t", local: String = "clean", kinds: [String] = []) -> LibraryPreview? {
+            let points = kinds.map { #"{"kind":"\#($0)","path":"p","detail":"d"}"# }.joined(separator: ",")
+            let json = #"{"id":"skill:x","name":"x","source":"s","from":{},"to":{},"tree":"\#(tree)","base":"b","local":"\#(local)","files":[],"texts":[],"attention":[\#(points)]}"#
+            return try? JSONDecoder().decode(LibraryPreview.self, from: Data(json.utf8))
+        }
+        runner.expect(fetched().map { LibraryReview.mayGo(plainRow, $0) }, equals: true, "as shown")
+        runner.expect(fetched(tree: "u").map { LibraryReview.mayGo(plainRow, $0) }, equals: false, "another version")
+        runner.expect(fetched(local: "changed").map { LibraryReview.mayGo(plainRow, $0) }, equals: false, "changed here since")
+        runner.expect(fetched(local: "changed").map { LibraryReview.mayGo(mine, $0) }, equals: true, "that was shown and answered")
+        runner.expect(fetched(kinds: ["long"]).map { LibraryReview.mayGo(plainRow, $0) }, equals: false, "a reason to look that was not on screen")
+        runner.expect(fetched(kinds: ["script"]).map { LibraryReview.mayGo(scripted, $0) }, equals: true, "one that was")
+    }
+
+    runner.test("a source that has it no more: said once, and two ways out") {
+        let gone = LibraryRow(id: "skill:a", name: "a", state: .gone, reason: "The folder is not there any more.", source: .init(label: "s"))
+        runner.expect(gone.update, equals: .gone("The folder is not there any more."), "not the same as no answer")
+        let entry = LibraryEntry(id: "a", name: "a", summary: "", place: .installed(on: true), update: gone.update)
+        let shown = LibraryPlan.sections(.updates, [entry])
+        runner.expect(shown.map(\.title), equals: ["Gone from its source"], "its own group")
+        runner.expect(shown.first?.startsCollapsed, equals: false, "open, until the user decides")
+        runner.expect(gone.goneNote, equals: "Its source no longer has it, so there will be no updates. Your copy on this Mac keeps working.", "and what it means")
+        runner.expect(gone.standing, equals: "The folder is not there any more.", "with the reason beside it")
+        let held = LibraryRow(id: "skill:a", name: "a", state: .held, reason: "The folder is not there any more.", source: .init(label: "s"), hold: true)
+        runner.expect(held.standing, equals: "MARVIN stopped asking. The folder is not there any more.", "after Stop Asking")
+        runner.expect(held.goneNote == nil && LibraryPlan.sections(.updates, [LibraryEntry(id: "a", name: "a", summary: "", place: .installed(on: true), update: held.update)]).isEmpty, "and out of the list")
+        runner.expect(LibraryRemoval.of(gone).text, equals: "Its folder goes to the Trash, where you can take it back. Claude Code uses the same folder, so it loses the skill too.", "a skill")
+        let plugin = LibraryRow(id: "plugin:a@m", kind: "plugin", name: "a", state: .gone)
+        runner.expect(LibraryRemoval.of(plugin).text.contains("the list that MARVIN and Claude Code share"), "a plugin")
+        runner.expect(LibraryRemoval.of(plugin).text.contains("cannot be installed again from there"), "and what that means")
+        let own = LibraryRow(id: "project:a", name: "a", state: .gone)
+        runner.expect(LibraryRemoval.of(own).text.contains("part of this project"), "a project's own skill")
     }
 
     runner.test("the sheet asks about the copy here only when it may hold the user's changes") {
@@ -2152,6 +2310,52 @@ runner.suite("tab-notifications (N-01)") {
         runner.expect(settle(&q, [tab("a", .working)], [tab("a", .needsYou(1))]).first?.body, equals: "1 thing is waiting for your answer", "singular")
         var r = TabNotificationPlanner()
         runner.expect(settle(&r, [tab("a", .needsYou(1))], [tab("a", .needsYou(2))]).isEmpty, "1 to 2 is not a new event")
+    }
+    runner.test("what the supervisor answers does not need the user, until it leaves it, stops or takes too long") {
+        func status(_ of: String) -> SupervisorStatus? {
+            SupervisorStatus.decodeEnvelope(Data(#"{"status":{"revision":1,"mode":"shadow","autonomy":{},"run":"idle","queuedEvents":0,"health":"ok","watchedTabs":1,"openEscalations":0,"budget":{"capUsd":1,"spentUsd":0,"level":"ok"},"answersFor":\#(of)}}"#.utf8))
+        }
+        let start = SessionLedger.parseISO("2027-01-15T08:00:00.000Z")!
+        // Each card is named after what the engine says it is handed over as.
+        func entry(_ cards: [String], _ attention: String? = nil, since: String? = "2027-01-15T08:00:00.000Z") -> SessionEntry {
+            var e = SessionEntry(id: "a")
+            for c in cards {
+                e.pendingConfirms[c] = PendingConfirmInfo(turnId: "t", toolUseId: c, toolName: "Bash", since: since, handedAs: c == "nobody" ? nil : c)
+            }
+            e.attention = attention.map { .init(kind: $0, excerpt: "Which one?", since: since) }
+            return e
+        }
+        func holds(_ e: SessionEntry, _ of: String = #"{"a":["questions"]}"#, left: Bool = false, after: TimeInterval = 10) -> Bool {
+            SupervisorHold.holds(e, status: status(of), left: left, now: start.addingTimeInterval(after))
+        }
+        let wire = try? JSONDecoder().decode(PendingConfirmInfo.self, from: Data(#"{"turnId":"t","toolUseId":"u","toolName":"Bash","handedAs":"confirms"}"#.utf8))
+        runner.expect(wire?.handedAs, equals: "confirms", "the engine says it")
+        let asks = entry(["questions"])
+        runner.expect(holds(asks), "a question")
+        runner.expect(holds(entry([], "prose-question"), #"{"a":["questions","closing"]}"#), "a question it ended its turn with")
+        runner.expect(!holds(entry([], "prose-question")), "which a mandate from an older card leaves to the user")
+        runner.expect(!holds(entry([], "chain-cap")), "a tab that restarted itself too often")
+        runner.expect(!holds(entry([], "prose-question"), #"{"a":["confirms"]}"#), "questions are not handed over")
+        runner.expect(!holds(entry(["questions", "confirms"])), "a command beside it")
+        runner.expect(holds(entry(["questions", "confirms"]), #"{"a":["questions","confirms"]}"#), "both handed over")
+        runner.expect(!holds(entry(["nobody"]), #"{"a":["questions","confirms","migrations","plans"]}"#), "a card the supervisor is never given, whatever is handed over")
+        runner.expect(holds(entry(["migrations"]), #"{"a":["migrations"]}"#), "a migration, by its own mandate")
+        runner.expect(!holds(entry(["migrations"]), #"{"a":["confirms"]}"#), "not by the one for ordinary cards")
+        runner.expect(!holds(entry([])), "nothing waits")
+        runner.expect(!holds(asks, #"{"b":["questions"]}"#), "another tab")
+        runner.expect(!holds(asks, "{}"), "off, paused or stopped")
+        runner.expect(!SupervisorHold.holds(asks, status: nil, left: false, now: start), "no word from the engine")
+        runner.expect(!holds(asks, left: true), "left to the user")
+        runner.expect(holds(asks, after: 299) && !holds(asks, after: 300), "too long")
+        runner.expect(!holds(entry(["questions"], since: nil)), "nobody knows since when")
+
+        runner.expect(SessionRowStateDeriver.derive(asks, withSupervisor: true), equals: .waiting, "it waits")
+        runner.expect(SessionRowStateDeriver.derive(asks), equals: .needsYou(1), "it needs the user")
+        runner.expect(SessionRowText.stateSentence(.waiting, asks, now: start), equals: "With the supervisor", "the row says for whom")
+        var p = TabNotificationPlanner()
+        runner.expect(settle(&p, [tab("a", .working)], [tab("a", .waiting)]).isEmpty, "not announced")
+        var q = TabNotificationPlanner()
+        runner.expect(settle(&q, [tab("a", .waiting)], [tab("a", .needsYou(1))]).first?.kind, equals: .needsYou, "announced when it is the user's")
     }
     runner.test("nothing is posted before the coalescing window has passed, then everything at once") {
         var p = TabNotificationPlanner()
@@ -4334,6 +4538,24 @@ runner.suite("ContextUsageReader.resolveWindow") {
             "server figure beats the id guess when nothing was reported")
     }
 
+    runner.test("the figure is how near the tab is to being summarised, the same everywhere") {
+        runner.expect(ContextUsageReader.resolveWindow(engine: 367_000, reported: 1_000_000, server: 1_000_000, modelId: "claude-opus-5"), equals: 367_000, "the engine's word first")
+        runner.expect(ContextUsageReader.resolveWindow(engine: nil, reported: 400_000, server: 1_000_000, modelId: nil), equals: 400_000, "without it the tab's own events")
+        let start = { (n: String) in Data(#"{"type":"system","subtype":"marvin.context.baseline","maxTokens":400000\#(n)}"#.utf8) }
+        let end = { (n: Int) in Data(#"{"type":"result","modelUsage":{"m":{"contextWindow":\#(n)}}}"#.utf8) }
+        var window = ContextUsageReader.window(after: nil, cliEventData: start(#","autoCompactThreshold":367000"#))
+        runner.expect(window ?? 0, equals: 367_000, "a turn says where it is")
+        window = ContextUsageReader.window(after: window, cliEventData: end(1_000_000))
+        runner.expect(window ?? 0, equals: 367_000, "the model's window does not hide it")
+        runner.expect(ContextUsageReader.window(after: window, cliEventData: Data(#"{"type":"assistant"}"#.utf8)) ?? 0, equals: 367_000, "another event says nothing of it")
+        runner.expect(ContextUsageReader.window(after: 367_000, cliEventData: end(200_000)) ?? 0, equals: 200_000, "a smaller model fills sooner")
+        runner.expect(ContextUsageReader.window(after: ContextUsageReader.window(after: window, cliEventData: start("")), cliEventData: end(1_000_000)) ?? 0, equals: 1_000_000, "a turn that is not summarised has the model's")
+        let load = try? JSONDecoder().decode(SessionContextLoad.self, from: Data(#"{"tokens":140000,"window":367000,"band":"climbing"}"#.utf8))
+        runner.expect(load?.text == nil && load?.with(tokens: nil) == load, "as the engine told it")
+        runner.expect(load?.with(tokens: 300_000).text ?? "", equals: StatusBarText.context(residentTokens: 300_000, window: 367_000, full: true), "the row of the tab on screen reads as the status bar")
+        runner.expect(load?.with(tokens: 300_000).band == .critical, "and is as urgent")
+    }
+
     runner.test("zero and negative windows never win — they fall through") {
         runner.expect(
             ContextUsageReader.resolveWindow(reported: 0, server: 1_000_000, modelId: "claude-opus-5") == 1_000_000,
@@ -5277,6 +5499,26 @@ runner.suite("session-ledger") {
         runner.expect(l["c"]?.isLive == true && l["c"]?.brainState == "thinking", "activity before registered still means live")
         l.apply(.registered(sessionId: "b", turnId: "t10", kind: nil, startedAt: 0), now: t0)
         runner.expect(l["b"]?.activity == nil && l["b"]?.brainState == "thinking", "a new turn starts over")
+    }
+    runner.test("what a running turn does now is kept beside the ledger, so it does not change it") {
+        var l = SessionLedger(), a = SessionActivities()
+        runner.expect(a.take(.activity(sessionId: "a", turnId: "t1", state: .tool, tool: "Bash"), ledger: l), equals: false, "the first word of a turn is the ledger's")
+        l.apply(.registered(sessionId: "a", turnId: "t1", kind: nil, startedAt: 0), now: t0)
+        let before = l
+        runner.expect(a.take(.activity(sessionId: "a", turnId: "t1", state: .tool, tool: "Bash"), ledger: l), equals: true, "a known turn")
+        runner.expect(l, equals: before, "the ledger stays as it is")
+        runner.expect(a.applied(to: l["a"]!).activityLabel, equals: "using Bash", "the row says it")
+        runner.expect(a.applied(to: l["a"]!).brainState, equals: "tool", "and so does the orb")
+        runner.expect(a.take(.activity(sessionId: "a", turnId: "t0", state: .writing, tool: nil), ledger: l), equals: false, "another turn's is not taken")
+        l.apply(.registered(sessionId: "a", turnId: "t2", kind: nil, startedAt: 0), now: t0)
+        runner.expect(a.applied(to: l["a"]!).activityLabel == nil, "a new turn starts over")
+        runner.expect(a.take(.activity(sessionId: "a", turnId: "t2", state: .writing, tool: nil), ledger: l), equals: true, "it is heard of")
+        l.apply(.confirmPending(sessionId: "a", card: .init(turnId: "t2", toolUseId: "u", toolName: "Bash")), now: t0)
+        runner.expect(SessionRowStateDeriver.derive(a.applied(to: l["a"]!)), equals: .needsYou(1), "a tab that needs the person says so, whatever its turn did last")
+        l.apply(.ended(sessionId: "a", turnId: "t2", outcome: .error, costUsd: nil), now: t0)
+        runner.expect(a.applied(to: l["a"]!), equals: l["a"]!, "after the end nothing of the turn is left, forgotten or not")
+        a.forget("a")
+        runner.expect(a, equals: SessionActivities(), "and forgotten")
     }
     runner.test("ADR-0124 — a snapshot carries graphUsage and the plan watermark; a stale list is flagged") {
         var l = SessionLedger()
@@ -7369,6 +7611,7 @@ runner.suite("plain-labels") {
         runner.expect(ToolLabel.plain("Write"), equals: "Write file", "Write")
         runner.expect(ToolLabel.plain("NotebookEdit"), equals: "Edit notebook", "NotebookEdit")
         runner.expect(ToolLabel.plain("ExitPlanMode"), equals: "Plan", "ExitPlanMode is the plan, not a tool")
+        runner.expect(ToolLabel.plain("AskUserQuestion"), equals: "Question", "AskUserQuestion")
         runner.expect(ToolLabel.plain("WebFetch"), equals: "Fetch web page", "WebFetch")
         runner.expect(ToolLabel.plain("Agent"), equals: "Subagent", "Agent")
         runner.expect(ToolLabel.plain("Task"), equals: "Subagent", "Task")
@@ -8128,6 +8371,24 @@ runner.suite("supervisor-rights") {
         runner.expect(d.change(from: m), equals: .wider, "another category is a new one")
         runner.expect(SupervisorMandateDraft(v!.mandates[1]).change(from: v!.mandates[1]), equals: .wider, "one that counts for nothing is given anew")
     }
+    runner.test("own words are off until ticked, for new tabs only, and widen a mandate") {
+        var d = SupervisorMandateDraft(category: "open", view: v!, now: supNow)
+        runner.expect(d.proposeBody(projectId: "p")["ownWords"] == nil, "off")
+        d.ownWords = true
+        runner.expect(d.proposeBody(projectId: "p")["ownWords"] as? Bool, equals: true, "ticked")
+        d.category = "questions"
+        runner.expect(d.proposeBody(projectId: "p")["ownWords"] == nil, "for nothing else")
+        let m = SupervisorMandate(id: "m", category: "open", on: true, perDay: 5, expiresAt: "2099-01-01T00:00:00.000Z")
+        var w = SupervisorMandateDraft(m)
+        w.ownWords = true
+        runner.expect(w.change(from: m), equals: .wider, "over a card")
+        let given = SupervisorMandate(id: "m", category: "open", on: true, perDay: 5, expiresAt: "2099-01-01T00:00:00.000Z", ownWords: true)
+        var n = SupervisorMandateDraft(given)
+        n.ownWords = false
+        runner.expect(n.change(from: given), equals: .narrower, "taken back at once")
+        runner.expect(n.narrowBody(projectId: "p", from: given)["ownWords"] as? Bool, equals: false, "and said")
+        runner.expect(given.line().contains("in its own words"), "the row says it")
+    }
     runner.test("a proposal names what the engine asks for") {
         var d = SupervisorMandateDraft(category: "confirms", view: v!, now: supNow)
         runner.expect(d.proposeBody(projectId: "p")["rules"] as? [String] ?? [], equals: ["gated"], "confirms name their rule")
@@ -8440,7 +8701,7 @@ runner.suite("supervisor-tolerance") {
     }
     runner.test("why a page has no answer") {
         runner.expect(SupervisorProblem.of(status: 405, message: "HTTP 405"), equals: .tooOld, "the route is not there")
-        runner.expect(SupervisorProblem.of(status: 501, message: "This part of MARVIN is not in the engine yet."), equals: .tooOld, "nor is the part")
+        runner.expect(SupervisorProblem.of(status: 404, message: "MARVIN has nothing at /api/x.", code: "no-such-address"), equals: .tooOld, "nor is the address")
         runner.expect(SupervisorProblem.of(status: 404, message: "HTTP 404"), equals: .tooOld, "nor known")
         runner.expect(SupervisorProblem.of(status: 404, message: "unknown project"), equals: .refused("unknown project"), "a reason is shown")
     }
@@ -8934,7 +9195,7 @@ runner.suite("supervisor-consent") {
             #","queue":{"kind":"guard-refused","text":["t"]}"#,
             #","queue":{"kind":"program","text":["t"]}"#,
             #","newTab":{"firstMessage":"m","title":"t","tree":{"baseRef":"r","baseSha":"s","mode":"worktree"},"posture":{"model":"m","modelLabel":"M","effort":"high","strategy":"auto","mode":"agent"},"wider":[],"requestedBy":{"kind":"user-message","ref":"r","at":"a"},"delegation":"observe","follow":{"until":"scope-met"}}"#,
-            #","guardrail":{"kind":"budget","detail":"d","verb":"raise-cap"},"postureChange":{"from":{},"to":{},"widenedDimensions":[]},"heuristic":{"matched":"m"},"preview":{"kind":"merge-tree","verdict":"clean","behind":0,"added":1,"removed":0,"conflictFiles":[],"mergeNote":"n"},"linkedConfirm":{"sessionId":"s","turnId":"t","toolUseId":"u","raisingRule":"r"},"origin":{"kind":"message"},"ledgerId":"l","burstRank":0,"resolvedBy":null,"resolvedAt":null,"modeAtCreation":"shadow","wakeId":"w","tabTitle":"t""#,
+            #","guardrail":{"kind":"budget","detail":"d","verb":"raise-cap"},"postureChange":{"from":{},"to":{},"widenedDimensions":[]},"heuristic":{"matched":"m"},"preview":{"kind":"merge-tree","verdict":"clean","behind":0,"added":1,"removed":0,"conflictFiles":[],"mergeNote":"n","branches":[{"branch":"b","commits":1,"filesChanged":1}]},"linkedConfirm":{"sessionId":"s","turnId":"t","toolUseId":"u","raisingRule":"r"},"origin":{"kind":"message"},"ledgerId":"l","burstRank":0,"resolvedBy":null,"resolvedAt":null,"modeAtCreation":"shadow","wakeId":"w","tabTitle":"t""#,
         ]
         for c in cards { runner.expect(item(c, kind: "queue")?.unread.map(\.title) ?? ["no card"], equals: [], String(c.prefix(40))) }
         // The keys a card is built with, read from the engine.
@@ -8952,6 +9213,31 @@ runner.suite("supervisor-consent") {
         runner.expect(!said("worktrees.merge", #"{"slugs":["a"],"push":true}"#), "a merge that also pushes")
         let close = SupervisorAct(summary: "Close tab s and archive it", toolName: "close_session", input: supJSON(#"{"marvinSessionId":"s","worktree":"archive"}"#))
         runner.expect(!close.words { _ in nil }.contains("keep"), "never said to keep what may be lost")
+    }
+    runner.test("a merge is said in lines anybody can read") {
+        func act(_ input: String, _ tool: String = "worktrees.merge") -> SupervisorInboxItem.RawAct { .init(toolName: tool, input: supJSON(input), summary: "s") }
+        let one = #""head":"85a0492e1c7f3b6d","branches":{"x":{"branch":"marvin/tab/x","tip":"4f1c2d3e5a6b7c8d"}}"#
+        let whole = act(#"{"slugs":["x"],"seen":{"target":"main",\#(one)}}"#)
+        let preview = try? JSONDecoder().decode(SupervisorInboxItem.Preview.self, from: Data(#"{"kind":"merge-tree","verdict":"behind","behind":1,"added":12,"removed":3,"conflictFiles":[],"branches":[{"branch":"marvin/tab/x","commits":3,"filesChanged":1}]}"#.utf8))
+        runner.expect(SupervisorCards.merge(whole, preview) ?? [], equals: [
+            .init("This branch", "marvin/tab/x at 4f1c2d3e5a: 3 commits, 1 file changed", isCode: true),
+            .init("Goes into", "main at 85a0492e1c", isCode: true)], "which, how much, into what")
+        runner.expect(SupervisorCards.merge(whole, nil)?.first?.text ?? "", equals: "marvin/tab/x at 4f1c2d3e5a", "an engine that did not count them")
+        runner.expect(preview.map(SupervisorCards.ahead) ?? "", equals: "No conflicts · 1 commit behind · +12 −3 lines", "what git says")
+        let all = #""head":"85a0492e1c7f3b6d","branches":{"x":{"branch":"b/x","tip":"1"},"y":{"branch":"b/y","tip":"2"}}"#
+        runner.expect(SupervisorCards.merge(act(#"{"slugs":[],"seen":{"target":"main",\#(all)}}"#, "worktrees.merge-all"), nil)?.first ?? .init("", ""),
+                      equals: .init("These branches", "b/x at 1\nb/y at 2", isCode: true), "all of them")
+        for (why, other) in [
+            ("a field more", #"{"slugs":["x"],"push":true,"seen":{"target":"main",\#(one)}}"#),
+            ("a branch more", #"{"slugs":["x"],"seen":{"target":"main",\#(all)}}"#),
+            ("another branch", #"{"slugs":["y"],"seen":{"target":"main",\#(one)}}"#),
+            ("a slug that is no text", #"{"slugs":["x",5],"seen":{"target":"main",\#(one)}}"#),
+            ("a target more", #"{"slugs":["x"],"seen":{"target":"main","also":"next",\#(one)}}"#),
+            ("no target", #"{"slugs":["x"],"seen":{"target":"",\#(one)}}"#),
+            ("no commits", #"{"slugs":["x"]}"#),
+            ("more of a branch", #"{"slugs":["x"],"seen":{"target":"main","head":"1","branches":{"x":{"branch":"b","tip":"2","work":"w"}}}}"#),
+        ] { runner.expect(SupervisorCards.merge(act(other), nil) == nil, "\(why): every field is shown as it is") }
+        runner.expect(SupervisorCards.merge(act(#"{"slugs":["x"],"seen":{"target":"main",\#(one)}}"#, "worktrees.prepare-mr"), nil) == nil, "another act")
     }
     runner.test("an entry's settings are said in words, one this version does not know as well") {
         runner.expect(SupervisorQueuePresentation.postureLine(supJSON(#"{"permissionStrategy":"auto","mode":"agent","model":"claude-x","thinkingMode":"high","personality":"marvin","empty":null}"#)),
@@ -10082,8 +10368,6 @@ runner.suite("backlog live count") {
         runner.expect(BacklogSurface.chipText(active: 1), equals: "1 backlog item parked", "singular")
         runner.expect(!BacklogSurface.showsChip(active: 0), "zero: no strip row, as before")
         runner.expect(BacklogSurface.showsChip(active: 1), "one")
-        runner.expect(BacklogSurface.windowSubtitle(BacklogCounts(open: 6, review: 2, resolved: 13)), equals: "6 open \u{B7} 2 to review", "window header")
-        runner.expect(BacklogSurface.windowSubtitle(BacklogCounts(open: 6, review: 0, resolved: 13)), equals: "6 open", "nothing to review")
     }
 
     runner.test("a burst of events reduces to the last one's numbers") {
@@ -10902,15 +11186,162 @@ runner.suite("backlog-browse-pane-standard") {
         d.prune(keeping: ["high"])
         runner.expect(d.raw, equals: "", "choices about vanished groups are dropped")
     }
+}
 
-    runner.test("the remembered window size survives, clamped to what the window allows") {
-        runner.expect(WindowSizeMemory.encode(width: 940.4, height: 700), equals: "940,700", "encode")
-        let ok = WindowSizeMemory.decode("940,700", minWidth: 720, minHeight: 520)
-        runner.expect(ok?.width == 940 && ok?.height == 700, "decode")
-        let small = WindowSizeMemory.decode("300,200", minWidth: 720, minHeight: 520)
-        runner.expect(small?.width == 720 && small?.height == 520, "never below the minimum")
-        runner.expect(WindowSizeMemory.decode("garbage", minWidth: 1, minHeight: 1) == nil, "garbage is ignored")
-        runner.expect(WindowSizeMemory.decode("", minWidth: 1, minHeight: 1) == nil, "empty is ignored")
+runner.suite("panel-windows") {
+    let screen = CGRect(x: 0, y: 25, width: 1440, height: 875)
+    let second = CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+    let main = CGRect(x: 200, y: 100, width: 1100, height: 700)
+    let ideal = CGSize(width: 1080, height: 720), least = CGSize(width: 480, height: 428)
+    func open(_ saved: String?, _ screens: [CGRect] = [screen, second], over: CGRect? = main) -> CGRect {
+        PanelFrame.opening(saved: saved, screens: screens, over: over, ideal: ideal, least: least)
+    }
+
+    runner.test("a window opens where it was left, at the size it had") {
+        let left = CGRect(x: 1500, y: 120, width: 940, height: 700)
+        runner.expect(open(PanelFrame.encode(left)), equals: left, "on the second screen too")
+    }
+
+    runner.test("a window left on a screen that is gone comes back whole") {
+        let back = open("1500,120,940,700", [screen])
+        runner.expect(screen.contains(back), "on the screen: \(back)")
+        runner.expect(back.size, equals: CGSize(width: 940, height: 700), "with its size")
+        runner.expect(back.midX, equals: main.midX, "at the main window")
+    }
+
+    runner.test("a window that hangs over the edge or is too big is moved back") {
+        runner.expect(open("1300,-300,940,700", [screen]), equals: CGRect(x: 500, y: 25, width: 940, height: 700), "moved, not shrunk")
+        runner.expect(open("0,0,3000,2000", [screen]), equals: screen, "shrunk to the screen")
+        runner.expect(open("300,300,250,180", [screen]).size, equals: least, "the size of an earlier version, under the minimum")
+    }
+
+    runner.test("the first time: a size for the screen, centred on the main window") {
+        runner.expect(open(nil), equals: CGRect(x: 210, y: 90, width: 1080, height: 720), "centred")
+        let small = CGRect(x: 0, y: 0, width: 1000, height: 640)
+        let first = open(nil, [small], over: nil)
+        runner.expect(first, equals: CGRect(x: 50, y: 32, width: 900, height: 576), "nine tenths of a small screen")
+        runner.expect(open("garbage"), equals: open(nil), "a memory that says nothing is none")
+        runner.expect(open("940,700"), equals: open(nil), "nor does the size of an earlier version")
+        runner.expect(screen.contains(open(nil, over: CGRect(x: 1000, y: 25, width: 440, height: 300))), "never over the edge")
+    }
+
+    runner.test("a screen smaller than the minimum keeps the title bar") {
+        let tiny = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let f = open(nil, [tiny], over: nil)
+        runner.expect(f.size, equals: least, "the minimum holds")
+        runner.expect(f.maxY == tiny.maxY && f.minX == tiny.minX, "top left on the screen: \(f)")
+    }
+
+    runner.test("a frame under the minimum grows down and to the right") {
+        runner.expect(PanelFrame.held(CGRect(x: 10, y: 500, width: 200, height: 200), least: least),
+                      equals: CGRect(x: 10, y: 272, width: 480, height: 428), "the top left corner stays")
+        let was = CGRect(x: 100, y: 100, width: 600, height: 500)
+        runner.expect(PanelFrame.held(CGRect(x: 500, y: 100, width: 200, height: 500), least: least, from: was),
+                      equals: CGRect(x: 220, y: 100, width: 480, height: 500), "the left edge is dragged: the right one stays")
+        runner.expect(PanelFrame.held(CGRect(x: 100, y: 100, width: 200, height: 500), least: least, from: was),
+                      equals: CGRect(x: 100, y: 100, width: 480, height: 500), "the right edge is dragged: the left one stays")
+        runner.expect(PanelFrame.held(CGRect(x: 100, y: 100, width: 600, height: 50), least: least, from: was),
+                      equals: CGRect(x: 100, y: 100, width: 600, height: 428), "the top edge is dragged: the bottom one stays")
+        runner.expect(PanelFrame.held(CGRect(x: 100, y: 550, width: 600, height: 50), least: least, from: was),
+                      equals: CGRect(x: 100, y: 172, width: 600, height: 428), "the bottom edge is dragged: the top one stays")
+        runner.expect(PanelFrame.held(main, least: least), equals: main, "a bigger one is left alone")
+    }
+
+    runner.test("list and detail stand side by side when both keep their minimum") {
+        typealias L = BacklogWindowLayout
+        let shown = [480, 640, 641, 720, 940, 1400].map { L.isSplit(width: $0) }
+        runner.expect(shown, equals: [false, false, true, true, true, true], "one column up to 640")
+        for width in stride(from: 641.0, through: 2400, by: 7) {
+            for chosen in [0.0, 300, 380, 700, 5000] {
+                let list = L.listWidth(chosen: chosen, width: width)
+                guard list >= L.leastList, width - list - L.divider >= L.leastDetail else {
+                    return runner.expect(false, "list \(list) of \(width)")
+                }
+            }
+        }
+        runner.expect(L.listWidth(chosen: 380, width: 1400), equals: 380, "a growing window gives its room to the detail")
+        runner.expect(L.listWidth(chosen: 600, width: 720), equals: 379, "less room, less list")
+        runner.expect(L.listWidth(chosen: 600, width: 1400), equals: 600, "and the choice is back with the room")
+    }
+
+    runner.test("a step of a resize that changes nothing is the same arrangement") {
+        typealias L = BacklogWindowLayout
+        let parts = L.ToolbarParts(scopes: 260, scopeMenu: 110, named: [65, 70, 72, 74], icons: [34, 34, 40, 34], filterIcon: 40, moreIcon: 34)
+        func at(_ width: Double) -> L.Arrangement { L.Arrangement(width: width, parts, chosenList: 380) }
+        runner.expect(at(1000), equals: at(1400), "wide")
+        runner.expect(at(480), equals: at(540), "narrow")
+        runner.expect(at(700) != at(690), "the list gives way below 721")
+        runner.expect(at(640).split, equals: false, "one column")
+    }
+
+    runner.test("the toolbar gives up names, then icons, then the row of scopes") {
+        typealias L = BacklogWindowLayout
+        func parts(scopes: Double) -> L.ToolbarParts {
+            L.ToolbarParts(scopes: scopes, scopeMenu: scopes / 2.4, named: [65, 70, 72, 74], icons: [34, 34, 40, 34], filterIcon: 40, moreIcon: 34)
+        }
+        let usual = parts(scopes: 260)
+        let steps = [1400, 940, 720, 600, 480].map { L.toolbar(width: $0, usual) }
+        runner.expect(steps, equals: [.names, .names, .icons, .more, .menu], "at the usual counts")
+        let long = parts(scopes: 340)
+        runner.expect([1400, 940, 720, 600, 480].map { L.toolbar(width: $0, long) }, equals: [.names, .names, .icons, .menu, .menu], "five-digit counts step down earlier")
+        let widths = L.Toolbar.allCases.map { L.needed($0, usual) }
+        runner.expect(widths, equals: widths.sorted(by: >), "every step needs less than the one before")
+        runner.expect(L.needed(.menu, long) <= L.least.width, "the last step fits in the smallest window")
+        runner.expect(L.toolbar(width: 100, usual), equals: .menu, "nothing under the last step")
+    }
+}
+
+runner.suite("backlog-selection-click") {
+    let order = ["a", "b", "c", "d", "e"]
+    func click(_ how: BacklogSelectionClick, _ now: Set<String>, _ id: String) -> Set<String> { how.applied(to: now, id, in: order) }
+    runner.test("a click takes an item, Command adds one, Shift takes a run") {
+        runner.expect(click(.replace, ["a", "b"], "c"), equals: ["c"], "a plain click takes one")
+        runner.expect(click(.toggle, ["a"], "c"), equals: ["a", "c"], "Command adds")
+        runner.expect(click(.toggle, ["a", "c"], "c"), equals: ["a"], "and takes away")
+        runner.expect(click(.extend, ["b"], "d"), equals: ["b", "c", "d"], "Shift goes down to it")
+        runner.expect(click(.extend, ["d"], "b"), equals: ["b", "c", "d"], "and up")
+        runner.expect(click(.extend, ["a", "d"], "b"), equals: ["a", "b"], "from the first one, when it lies between")
+        runner.expect(click(.extend, [], "c"), equals: ["c"], "nothing to go from")
+        runner.expect(click(.extend, ["gone"], "c"), equals: ["c"], "nor from one that is not shown")
+        runner.expect(click(.extend, ["a"], "gone"), equals: ["gone"], "one that is not in the order is taken alone")
+    }
+}
+
+runner.suite("backlog-browse-cache") {
+    func item(_ id: String, _ severity: String, _ status: String = "open") -> BacklogItem {
+        let json = "{\"id\":\"\(id)\",\"title\":\"\(id)\",\"body\":\"\",\"status\":\"\(status)\",\"severity\":\"\(severity)\",\"created\":\"2026-11-14\"}"
+        return try! JSONDecoder().decode(BacklogItem.self, from: Data(json.utf8))
+    }
+    runner.test("it sorts again only when something in the list can have changed") {
+        let cache = BacklogBrowseCache()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var items = [item("a", "low"), item("b", "high"), item("c", "med", "doing")]
+        func view(_ f: BacklogFilter = BacklogFilter(), _ s: BacklogSort = .severity, _ g: BacklogGroup = .severity, at: Date = now) -> [BacklogSection] {
+            cache.view(items, filter: f, sort: s, group: g, now: at)
+        }
+        for _ in 0..<5 { runner.expect(view(), equals: BacklogBrowse.view(items, filter: BacklogFilter(), sort: .severity, group: .severity, now: now), "the same answer") }
+        runner.expect(cache.sorted, equals: 1, "asked five times, sorted once")
+        _ = view(BacklogFilter(query: "b")); _ = view(BacklogFilter(), .severity, .none); _ = view(at: now.addingTimeInterval(3600))
+        runner.expect(cache.sorted, equals: 4, "a search, a group, an hour later")
+        items[0] = item("a", "high")
+        runner.expect(view().flatMap(\.items).filter { $0.severity == "high" }.count, equals: 2, "a changed item is in its new place")
+        for _ in 0..<2 {
+            runner.expect(cache.statusCounts(items, BacklogFilter()), equals: BacklogBrowse.statusCounts(items, BacklogFilter()), "the counts of the filter menu")
+        }
+    }
+}
+
+runner.suite("windows of the checks") {
+    runner.test("AppKit cannot move them onto a display") {
+        let app = EngineSource.root.appendingPathComponent("macos")
+        let sources = BacklogCountSourceScan.loadSources(macosDir: app.path)
+        runner.expect(sources.count > 100, "the sources are read")
+        let plain = sources.filter { $0.value.range(of: #"[=(,]\s*NSWindow\("#, options: .regularExpression) != nil }.keys.sorted()
+        runner.expect(plain, equals: [], "a check opens a CheckWindow, not an NSWindow")
+        let starts = ["LiveCheck", "SurfaceSnapshot", "MarkdownSnapshot", "TodoStripSnapshot"].filter {
+            sources[$0 + ".swift"]?.contains("CheckWindows.keepOffDisplays") != true
+        }
+        runner.expect(starts, equals: [], "every start that checks or draws ends itself rather than show a window")
     }
 }
 
@@ -12314,6 +12745,22 @@ runner.suite("error text") {
         runner.expect(ErrorText.plain(CancellationError()), equals: "The request was cancelled.", "cancelled")
     }
 
+    runner.test("no way to open a project keeps a refusal to itself") {
+        let views = (try? FileManager.default.contentsOfDirectory(at: EngineSource.root.appendingPathComponent("macos/MARVIN"), includingPropertiesForKeys: nil)) ?? []
+        let silent = views.filter {
+            let text = (try? String(contentsOf: $0, encoding: .utf8)) ?? ""
+            return text.contains("try? await ProjectsService.shared.addProject(") || text.contains("try? await ProjectsService.shared.setActive(")
+        }.map(\.lastPathComponent).sorted()
+        runner.expect(views.count > 50, "the app's files were read")
+        runner.expect(silent, equals: [], "each says why")
+        runner.expect(ErrorText.plain(Wrapped.httpStatus(404, body: #"{"error":"MARVIN does not know this project. Open its folder again, then try again."}"#)),
+                      equals: "MARVIN does not know this project. Open its folder again, then try again.", "the engine's words")
+        runner.expect(ProjectOpenRefusal.title("retry"), equals: "“retry” was not opened", "what")
+        runner.expect(ProjectOpenRefusal.reason(isFolder: true) == nil, "a folder")
+        runner.expect(ProjectOpenRefusal.reason(isFolder: false) ?? "", equals: "This is a file, not a folder. Open the project's folder.", "a file")
+        runner.expect(ProjectOpenRefusal.reason(isFolder: nil) ?? "", equals: "The folder is not there any more.", "nothing")
+    }
+
     runner.test("an error's own sentence is kept, tidied") {
         runner.expect(ErrorText.plain(Said(text: "The branch already exists")), equals: "The branch already exists.", "full stop")
         runner.expect(ErrorText.plain(Said(text: "Can't read file:///Users/someone/x/token.\nstack")),
@@ -12746,6 +13193,7 @@ runner.suite("MARVIN with the Rust engine in place of Node") {
              "MARVIN_CLAUDE_BIN": "/installed", "PATH": "/usr/bin:/usr/local/bin"],
             port: 3030, version: "1", home: home, claude: "/bundled", node: "/r/node")
         runner.expect(env["MARVIN_NODE"] ?? "", equals: "/r/node", "the bundle's node")
+        runner.expect(env["MallocLargeCache"] ?? "", equals: "0", "freed memory goes back to the system")
         runner.expect(env["MARVIN_RUST_REPLACES"] ?? "", equals: "1", "the switch")
         runner.expect(env["MARVIN_RUST_APP"] ?? "", equals: "1", "app mode")
         runner.expect(env["MARVIN_RUST_TURNS"] ?? "", equals: "rust", "turns in Rust")

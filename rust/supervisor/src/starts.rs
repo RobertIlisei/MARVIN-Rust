@@ -64,6 +64,9 @@ pub(crate) struct Start {
     pub at: String,
     /// The tab as it was asked for, until the start is over.
     pub tab: Value,
+    /// Its message was dropped, `code` and `reason`: the opener takes the tab
+    /// back.
+    pub dropped: Value,
 }
 
 /// Where the first message of a tab is.
@@ -96,6 +99,7 @@ fn read(raw: &Value) -> Option<Vec<Start>> {
                 stage: Stage::of(str_of(s, "stage"))?,
                 at: s["at"].as_str()?.into(),
                 tab: s["tab"].clone(),
+                dropped: s["dropped"].clone(),
             })
         })
         .collect()
@@ -111,7 +115,7 @@ pub(crate) fn tab_to_json(tab: &NewTab) -> Value {
     })
 }
 
-fn tab_of(v: &Value) -> Option<NewTab> {
+pub(crate) fn tab_of(v: &Value) -> Option<NewTab> {
     let text = |key: &str| v[key].as_str().map(str::to_string);
     Some(NewTab {
         key: text("key")?,
@@ -209,6 +213,9 @@ impl Supervisor {
                         "stage": s.stage.name(), "at": s.at});
                     if !s.stage.over() {
                         row["tab"] = s.tab.clone();
+                        if s.dropped.is_object() {
+                            row["dropped"] = s.dropped.clone();
+                        }
                     }
                     row
                 })
@@ -248,6 +255,7 @@ impl Supervisor {
                 stage: Stage::Making,
                 at,
                 tab: asked,
+                dropped: Value::Null,
             };
             starts.all.push(made.clone());
             (made, true)
@@ -335,6 +343,7 @@ impl Supervisor {
                         .map(|u| u.ledger_id.as_str())
                         .or(tab.ledger_id.as_deref()),
                     edited_by_user: tab.edited_by_user,
+                    bound: None,
                 })
                 .await
             }
@@ -409,18 +418,41 @@ impl Supervisor {
         }
     }
 
-    /// The first message of this tab was dropped, or its wakeup was ended.
-    pub(crate) fn end_start_of(&self, project: &str, session: &str) {
-        let key = self.with_starts(project, |starts| {
-            let one = starts
-                .all
-                .iter()
-                .find(|s| s.session == session && s.stage == Stage::Sent);
-            (one.map(|s| s.key.clone()), false)
+    /// The start of this tab whose message was handed over.
+    pub(crate) fn sent_start(&self, project: &str, session: &str) -> Option<Start> {
+        self.with_starts(project, |starts| {
+            let sent = |s: &&Start| s.session == session && s.stage == Stage::Sent;
+            (starts.all.iter().find(sent).cloned(), false)
+        })
+        .ok()?
+    }
+
+    /// The first message of this tab was dropped, or its wakeup was ended. The
+    /// opener takes the tab back: here its start may still be under way.
+    pub(crate) fn drop_start(&self, project: &str, session: &str, code: &str, why: &str) {
+        let done = self.with_starts(project, |starts| {
+            let sent = |s: &&mut Start| s.session == session && s.stage == Stage::Sent;
+            let Some(start) = starts.all.iter_mut().find(sent) else {
+                return (false, false);
+            };
+            start.dropped = json!({"code": code, "reason": why});
+            (true, true)
         });
-        if let Ok(Some(key)) = key {
-            self.settle_start(project, &key, Stage::Failed);
+        match done {
+            Ok(true) => self.loops.look_again(project, 0),
+            Ok(false) => {}
+            // After a restart the message is missing, and that is looked at.
+            Err(why) => warn(&format!("[supervisor] a start could not be ended: {why}")),
         }
+    }
+
+    pub(crate) fn dropped_starts(&self, project: &str) -> Vec<(Start, Option<NewTab>)> {
+        self.with_starts(project, |starts| {
+            let dropped = |s: &&Start| s.stage == Stage::Sent && s.dropped.is_object();
+            let all = starts.all.iter().filter(dropped);
+            (all.map(|s| (s.clone(), tab_of(&s.tab))).collect(), false)
+        })
+        .unwrap_or_default()
     }
 
     /// The starts an earlier process left unfinished, oldest first.
@@ -461,8 +493,14 @@ impl Supervisor {
             .is_some_and(|file| file.exists())
     }
 
-    /// Nobody wrote to the tab, nothing runs in it and its tree holds no work.
-    async fn unused(&self, project: &str, work_dir: &str, session: &str) -> bool {
+    /// The tab's tree goes, if nobody wrote to the tab, nothing runs in it and
+    /// its tree holds no work. The caller holds the session.
+    async fn take_back_tree(
+        &self,
+        project: &str,
+        work_dir: &str,
+        session: &str,
+    ) -> Result<(), String> {
         let written = self
             .data
             .session_file(project, session)
@@ -471,28 +509,46 @@ impl Supervisor {
             .engine()
             .is_some_and(|e| e.turns.get(session).is_some_and(|t| !t.ended()));
         if written || live {
-            return false;
+            return Err("somebody wrote to it".into());
         }
+        let meta = self
+            .meta(project, session)
+            .ok_or("its record cannot be read")?;
+        let own = meta.get("tree").and_then(Value::as_object);
+        let own = own.filter(|t| t.get("mode").is_some_and(|m| m == "worktree"));
+        let own = own.ok_or("it works in the shared checkout now")?;
         let trees = &self.followups.trees;
-        let Some(record) = trees.find_session_worktree(work_dir, session) else {
-            return true;
-        };
-        let [path, base, base_ref] = ["path", "base", "baseRef"]
-            .map(|key| record.get(key).and_then(Value::as_str).unwrap_or_default());
-        let own = trees.session_own_changes(path, base, base_ref).await;
-        own.files.is_empty()
+        let listed = trees.find_session_worktree(work_dir, session);
+        let record = listed.unwrap_or_else(|| own.clone());
+        cleaning_until(
+            self.halt(project).listen(),
+            trees.take_back_unused(work_dir, &record),
+        )
+        .await
     }
 
     /// Takes back a start whose mandate no longer covers it, the tab's record
-    /// with it. A tab that somebody used in the meantime stays: false.
+    /// with it. In doubt whether somebody used the tab in the meantime it
+    /// stays, and the error says why.
     pub(crate) async fn take_back_start(
         &self,
         project: &str,
         work_dir: &str,
         start: &Start,
-    ) -> bool {
+    ) -> Result<(), String> {
         let session = start.session.as_str();
-        if self.has_record(project, session) && self.unused(project, work_dir, session).await {
+        // To the end of the removal: a message of the user's waits for it, and
+        // then finds the tab whole or gone.
+        let engine = self.engine();
+        let _held = match &engine {
+            Some(engine) => Some(engine.hold_session(session).await),
+            None => None,
+        };
+        if self.has_record(project, session) {
+            if let Err(why) = self.take_back_tree(project, work_dir, session).await {
+                self.settle_start(project, &start.key, Stage::Failed);
+                return Err(why);
+            }
             self.end_follows(project, |f| f["sessionId"] == session, "closed");
             if let Err(why) = self.undelegate(project, session) {
                 warn(&format!("[supervisor] a tab kept its delegation: {why}"));
@@ -508,7 +564,7 @@ impl Supervisor {
             );
         }
         self.abandon_start(project, work_dir, start).await;
-        !self.has_record(project, session)
+        Ok(())
     }
 
     /// Takes back what a start made that will not go on: only while the tab
@@ -520,12 +576,19 @@ impl Supervisor {
         }
         let trees = &self.followups.trees;
         trees.recover_interrupted(work_dir).await;
-        if let Some(record) = trees.find_session_worktree(work_dir, &start.session) {
-            cleaning_until(
+        if let Some(record) = trees.find_session_worktree(work_dir, &start.session)
+            && let Err(why) = cleaning_until(
                 self.halt(project).listen(),
-                trees.discard_fresh_session_worktree(work_dir, &record),
+                trees.take_back_unused(work_dir, &record),
             )
-            .await;
+            .await
+        {
+            warn(&format!("[supervisor] the tree of a start stays: {why}"));
+            // No tab holds it, so the user can remove it with the others.
+            let closed = trees.mark_session_closed(work_dir, &start.session, self.now_ms());
+            if let Err(why) = closed {
+                warn(&format!("[supervisor] its record was not changed: {why}"));
+            }
         }
         self.forget_start(project, &start.key, None);
     }

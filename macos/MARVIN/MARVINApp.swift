@@ -95,7 +95,7 @@ import SwiftUI
                 Button(project.name) {
                     // ADR-0021 M2 — ProjectsService owns project state;
                     // no WebView dispatch needed.
-                    Task { try? await ProjectsService.shared.setActive(id: project.id) }
+                    Task { await ProjectOpening.known(project) }
                 }
             }
         }
@@ -284,12 +284,7 @@ func openProjectWithPanel() {
     panel.allowsMultipleSelection = false
     panel.begin { response in
         guard response == .OK, let url = panel.url else { return }
-        Task {
-            try? await ProjectsService.shared.addProject(
-                workDir: url.path,
-                name: url.lastPathComponent
-            )
-        }
+        Task { await ProjectOpening.folder(url) }
     }
 }
 
@@ -583,7 +578,10 @@ struct MARVINApp: App {
 
     /// Dev-only: `MARVIN_LIVE_CHECK=<folder>` calls a real engine with the
     /// app's services and exits, before there is a window. See LiveCheck.swift.
-    init() { LiveCheck.runIfRequested() }
+    init() {
+        LiveCheck.runIfRequested()
+        PanelWindowCheck.runIfRequested()
+    }
 
     var body: some Scene {
         Window("MARVIN", id: "marvin-main") {

@@ -60,6 +60,7 @@ enum MarkdownSnapshot {
     static func runIfRequested() -> Bool {
         guard let path = ProcessInfo.processInfo.environment["MARVIN_SNAPSHOT_MD"],
               !path.isEmpty else { return false }
+        CheckWindows.keepOffDisplays()
 
         // Snapshot with a workDir so file-reference linkification is exercised
         // too, not just the block layout.
@@ -98,7 +99,7 @@ enum MarkdownSnapshot {
             height: max(fitted.height, 10)
         )
 
-        let window = NSWindow(
+        let window = CheckWindow(
             contentRect: host.frame,
             styleMask: [.borderless],
             backing: .buffered,

@@ -69,7 +69,7 @@ public enum RustApp {
         if let version { env["MARVIN_APP_VERSION"] = version }
         env["MARVIN_RUST_CLAUDE"] = claude
         env["MARVIN_CLAUDE_BIN"] = claude
-        return env
+        return env.merging(RustEngine.memorySettings) { $1 }
     }
 }
 #endif

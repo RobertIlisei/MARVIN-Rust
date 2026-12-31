@@ -3,7 +3,7 @@
 
 use marvin_base::{js, json};
 use marvin_followups::supervisor::state::{
-    AUTONOMY_CATEGORIES, DELEGATION_LEVELS, MAX_CHARTER_CHARS, MAX_DAILY_BUDGET_USD,
+    ACT_LIMITS, AUTONOMY_CATEGORIES, DELEGATION_LEVELS, MAX_CHARTER_CHARS, MAX_DAILY_BUDGET_USD,
 };
 use marvin_turns::answer::Hand;
 use serde_json::{Value, json};
@@ -41,12 +41,23 @@ pub fn category_mode(state: &Value, category: &str) -> &'static str {
     }
 }
 
+/// The limits as `/status` names them, and as the state does.
+const LIMIT_NAMES: [(&str, &str); 3] = [
+    ("maxActionsPerWake", "maxActionsPerWake"),
+    ("perTabRate", "perTabActsPer10Min"),
+    ("globalRate", "globalActsPer10Min"),
+];
+
 /// The second state lets the supervisor do something the first did not.
 fn allows_more(before: &Value, after: &Value) -> bool {
     let cap = |s: &Value| s["caps"]["dailyBudgetUsd"].as_f64().unwrap_or(0.0);
     let on = |s: &Value| s["mode"] != "off";
     let level = |s: &Value, tab: &str| rank(s["delegation"][tab].as_str());
+    let limit = |s: &Value, name: &str| s["caps"][name].as_u64().unwrap_or(0);
     cap(after) > cap(before)
+        || ACT_LIMITS
+            .iter()
+            .any(|(name, _)| limit(after, name) > limit(before, name))
         || on(after) && !on(before)
         || AUTONOMY_CATEGORIES
             .iter()
@@ -214,6 +225,29 @@ impl Supervisor {
                 s["caps"]["dailyBudgetUsd"] = number(cap);
                 detail = format!("${}", js::number_to_string(cap));
             }
+            "limits" => {
+                let mut said = Vec::new();
+                for (name, cap) in LIMIT_NAMES {
+                    let Some(wanted) = input.get(name) else {
+                        continue;
+                    };
+                    let most = ACT_LIMITS.iter().find(|(c, _)| *c == cap);
+                    let most = most.map_or(0, |(_, most)| *most);
+                    let Some(n) = wanted.as_u64().filter(|n| (1..=most).contains(n)) else {
+                        return refuse(
+                            400,
+                            format!("{name} must be a whole number from 1 to {most}"),
+                        );
+                    };
+                    s["caps"][cap] = n.into();
+                    said.push(format!("{name}={n}"));
+                }
+                if said.is_empty() {
+                    let names = LIMIT_NAMES.map(|(name, _)| name);
+                    return refuse(400, format!("give one of {}", names.join(", ")));
+                }
+                detail = said.join(" ");
+            }
             "autonomy" => {
                 let category = str_of(input, "category");
                 if !AUTONOMY_CATEGORIES.contains(&category) {
@@ -284,6 +318,7 @@ impl Supervisor {
                 if s["personality"].as_str() != Some(wanted) {
                     s["sdkSessionId"] = Value::Null;
                     s["sdkSessionStartedAt"] = Value::Null;
+                    s["sdkSessionCostUsd"] = 0.into();
                     s["lastInputTokens"] = 0.into();
                 }
                 s["personality"] = wanted.into();
@@ -479,6 +514,7 @@ impl Supervisor {
             "lastWake",
             "sdkSessionId",
             "sdkSessionStartedAt",
+            "sdkSessionCostUsd",
             "lastInputTokens",
         ] {
             if let Some(value) = patch.get(key) {

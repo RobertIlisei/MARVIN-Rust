@@ -320,8 +320,8 @@ final class MarvinBridge {
     /// `residentContextTokens`). The AppStatusBar's "graph N · reads M"
     /// chip reads these to show how often files are read without
     /// asking the code graph.
-    /// The context window the SDK reported on the last result event — the
-    /// authoritative figure, preferred over inferring one from the model id.
+    /// What there is to fill, as this tab's own events said last
+    /// (`ContextUsageReader.window`): used until the engine's figure is there.
     var reportedContextWindow: Int? = nil
     var sessionGraphCalls: Int = 0
     var sessionFileReadCalls: Int = 0

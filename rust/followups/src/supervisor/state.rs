@@ -40,6 +40,13 @@ pub struct SupervisorState {
     token: Mutex<Option<String>>,
 }
 
+/// The limits on its acts the user can set, and the most each can be.
+pub const ACT_LIMITS: [(&str, u64); 3] = [
+    ("maxActionsPerWake", 50),
+    ("perTabActsPer10Min", 100),
+    ("globalActsPer10Min", 500),
+];
+
 fn default_state(project: &str, now: i64) -> Value {
     let at = js::iso(now);
     json!({
@@ -66,6 +73,7 @@ fn default_state(project: &str, now: i64) -> Value {
         "supervisorSessionId": null,
         "sdkSessionId": null,
         "sdkSessionStartedAt": null,
+        "sdkSessionCostUsd": 0,
         "lastInputTokens": 0,
         "spend": { "day": &at[..10], "usd": 0, "ownUsd": 0, "tabsUsd": 0, "conversationUsd": 0 },
         "pause": null,
@@ -133,6 +141,15 @@ fn sanitize(raw: &Value, project: &str, now: i64) -> Value {
     {
         base["caps"]["dailyBudgetUsd"] = number(cap);
     }
+    for (name, most) in ACT_LIMITS {
+        let kept = r.get("caps").and_then(|c| c.get(name));
+        if let Some(n) = kept
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=most).contains(n))
+        {
+            base["caps"][name] = n.into();
+        }
+    }
     if let Some(at) = text("charterUpdatedAt") {
         base["charterUpdatedAt"] = at.into();
     }
@@ -191,6 +208,9 @@ fn sanitize(raw: &Value, project: &str, now: i64) -> Value {
     if let Some(at) = text("sdkSessionStartedAt") {
         base["sdkSessionStartedAt"] = at.into();
     }
+    if let Some(cost) = r.get("sdkSessionCostUsd").and_then(Value::as_f64) {
+        base["sdkSessionCostUsd"] = number(cost.max(0.0));
+    }
     if let Some(spend) = r.get("spend")
         && let (Some(day), Some(usd)) = (
             spend.get("day").and_then(Value::as_str),
@@ -247,6 +267,75 @@ fn sanitize(raw: &Value, project: &str, now: i64) -> Value {
     base
 }
 
+/// A state without `sdkSessionCostUsd` added up running totals: Claude reports
+/// what its session cost so far, and every wake added all of it again. The
+/// day's own cost is counted anew from the ledger; without a wake in it the
+/// sum stands. The answer: what changed, for the ledger.
+fn correct_spend(state: &mut Value, lines: &[Value], now: i64) -> Option<String> {
+    let today = &js::iso(now)[..10];
+    if state["spend"]["day"] != today {
+        return None;
+    }
+    let text = |l: &Value, key: &str| l[key].as_str().unwrap_or_default().to_string();
+    let (mut own, mut talk, mut total) = (0.0, 0.0, None);
+    let mut talking = std::collections::HashSet::new();
+    let mut wakes = 0;
+    for l in lines.iter().filter(|l| text(l, "at").starts_with(today)) {
+        let cost = l["costUsd"].as_f64();
+        match (l["kind"].as_str(), l["verb"].as_str(), cost) {
+            (Some("rotation"), ..) => total = None,
+            (Some("wake"), Some("start"), _) => {
+                let triggers = l["triggers"].as_array();
+                if triggers.is_some_and(|t| t.iter().any(|t| t == "message")) {
+                    talking.insert(text(l, "wakeId"));
+                }
+            }
+            (Some("wake"), Some("end"), Some(cost)) => {
+                wakes += 1;
+                // One that ended without a result reports nothing.
+                if cost > 0.0 {
+                    let share = marvin_sessions::cost::cumulative_delta(cost, total);
+                    own += share;
+                    if talking.contains(&text(l, "wakeId")) {
+                        talk += share;
+                    }
+                    total = Some(cost);
+                }
+            }
+            (Some("verb"), _, Some(cost)) => own += cost.max(0.0),
+            _ => {}
+        }
+    }
+    if wakes == 0 {
+        return None;
+    }
+    state["sdkSessionCostUsd"] = number(total.unwrap_or(0.0));
+    let spent = |key: &str| state["spend"][key].as_f64().unwrap_or(0.0);
+    let (before, tabs) = (spent("usd"), spent("tabsUsd"));
+    let own = own.min(spent("ownUsd"));
+    let usd = tabs + own;
+    if usd >= before {
+        return None;
+    }
+    state["spend"]["usd"] = number(usd);
+    state["spend"]["ownUsd"] = number(own);
+    state["spend"]["conversationUsd"] = number(talk.min(own));
+    let cap = state["caps"]["dailyBudgetUsd"].as_f64().unwrap_or(0.0);
+    let lifted = state["pause"]["reason"] == "budget" && usd < cap;
+    if lifted {
+        state["paused"] = false.into();
+        state["pause"] = Value::Null;
+    }
+    let goes_on = if lifted {
+        "; the cap is not reached, so it goes on"
+    } else {
+        ""
+    };
+    Some(format!(
+        "today's cost was counted several times over: ${before:.2} is ${usd:.2}{goes_on}"
+    ))
+}
+
 impl SupervisorState {
     pub fn new(data: DataDir, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -266,17 +355,34 @@ impl SupervisorState {
     pub fn boot(&self, ledger: &Ledger) -> Result<Vec<String>, String> {
         let now = self.clock.now_ms();
         let mut states = BTreeMap::new();
+        let mut corrected = Vec::new();
         for name in fsx::read_dir_names(&self.root()).unwrap_or_default() {
             if !is_safe_project_dir(&name) {
                 continue;
             }
             let path = self.root().join(&name).join("state.json");
             if let Some(raw) = fsx::read_text(&path).ok().and_then(|t| json::parse(&t)) {
-                states.insert(name.clone(), sanitize(&raw, &name, now));
+                let mut state = sanitize(&raw, &name, now);
+                if raw.is_object() && raw.get("sdkSessionCostUsd").is_none() {
+                    let lines = ledger.read(&name, None, None);
+                    if let Some(what) = correct_spend(&mut state, &lines, now) {
+                        corrected.push((name.clone(), state.clone(), what));
+                    }
+                }
+                states.insert(name.clone(), state);
             }
         }
         *lock(&self.states) = states.clone();
         self.mint()?;
+        for (project, state, what) in corrected {
+            // What is held counts either way; a failure to save is warned of.
+            let _ = self.commit(&project, state);
+            ledger.append(
+                &project,
+                &json!({"kind": "control", "verb": "spend.corrected", "by": "marvin",
+                    "tab": null, "wakeId": null, "reason": what}),
+            );
+        }
         let mut armed = Vec::new();
         for (project, state) in &states {
             if state["mode"] == "off" {

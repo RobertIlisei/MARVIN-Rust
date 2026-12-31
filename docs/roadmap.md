@@ -58,6 +58,8 @@ Smaller things in the same area:
 - Give a tab its own graph when the project's `graphify-out/` is ignored by git ([ADR-0122](./decisions/0122-a-tab-gets-its-worktree-or-is-refused.md)).
 - Show in the Sessions pane that another tab is compacting its context.
 - Keep a message in the queue of a tab from staying there after a turn failed.
+- Move a checkout aside that a power cut left half made, so that its tab gets a complete one.
+- Notice edits that git was told to overlook (`skip-worktree`, `assume-unchanged`) before an unused tab is taken back.
 
 **Checking the work**
 

@@ -251,6 +251,11 @@ pub struct BacklogItem {
 }
 
 impl BacklogItem {
+    /// The tab noted it down itself and nobody has decided about it.
+    pub fn filed_by(&self, session: &str) -> bool {
+        self.status == Status::Provisional && !session.is_empty() && self.session_id == session
+    }
+
     /// The item as the original's object serialises it: same keys, same order.
     pub fn to_json(&self) -> Value {
         let mut map = serde_json::Map::new();
@@ -1394,7 +1399,8 @@ pub fn propose_resolution(
 ) -> Result<(), Fail> {
     with_item_lock(work_dir, id, || {
         let mut item = existing_item(work_dir, id)?;
-        if item.status != Status::Doing || item.claimed_by != session {
+        let held = item.status == Status::Doing && item.claimed_by == session;
+        if !held && !item.filed_by(session) {
             return refused(format!("backlog item \"{id}\" is not held by this tab."));
         }
         let note = js::collapse_ws(note.unwrap_or_default());

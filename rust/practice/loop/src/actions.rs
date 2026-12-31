@@ -17,7 +17,9 @@ const TEXT_CHANGED: &str =
     "The rule's text changed after it was shown. Read the new text and approve again.";
 const ONLY_ADVICE: &str = "MARVIN cannot see when this rule is broken, so it can only be advice";
 const TIERS: [&str; 3] = ["prompt", "nudge", "deny"];
+const ONLY_REMINDS: &str = "MARVIN cannot see that this rule was met, so it can only remind";
 const RULE_SKILLS_MAX: usize = 10;
+pub(crate) const UNKNOWN_RULE: &str = "unknown rule";
 const DAY_MS: f64 = 86_400_000.0;
 
 #[derive(Debug)]
@@ -94,6 +96,22 @@ fn metrics() -> Value {
     json!({ "fired": 0, "lastFiredAt": null, "bypasses": 0 })
 }
 
+/// Whether a rule of the user's does something of its own at this level.
+fn has_level(rule: &Value, tier: &str) -> bool {
+    let mut rule = rule.clone();
+    rule["tier"] = tier.into();
+    marvin_practice::effective_tier(&rule) == tier
+}
+
+/// Why it cannot work there.
+fn refuses_level(rule: &Value, tier: &str) -> Option<&'static str> {
+    (!has_level(rule, tier)).then_some(if rule["trigger"].is_object() {
+        ONLY_REMINDS
+    } else {
+        ONLY_ADVICE
+    })
+}
+
 /// `message.trim() || fallback`, clamped.
 fn words(given: Option<&str>, fallback: &str, max: usize) -> String {
     let given = given.map(js::trim).filter(|m| !m.is_empty());
@@ -130,6 +148,13 @@ fn accept(f: &mut Value, rule_id: &Value, now: &str) {
     f["recurrenceAfter"] = 0.into();
 }
 
+/// Where a finding stood before the user put it aside, for an undo.
+fn keep_state(f: &mut Value) {
+    if !matches!(text(f, "state"), "dismissed" | "fixed") {
+        f["stateBefore"] = f["state"].clone();
+    }
+}
+
 /// The kind whose rule is the user's own sentence.
 const CORRECTION: &str = "user.correction";
 
@@ -144,7 +169,8 @@ fn latest_words(f: &Value) -> &str {
 /// the ones MARVIN proposes.
 fn rule_text(f: &Value, own: Option<&str>) -> String {
     let kind = text(f, "kind");
-    let proposed = text(&texts::get().templates[kind], "message");
+    let template = texts::template_of(f);
+    let proposed = text(&template, "message");
     let proposed = match text(f, "id").strip_prefix("hook.deny.repeated:") {
         _ if kind == CORRECTION => latest_words(f).to_string(),
         Some(rest) => {
@@ -181,7 +207,7 @@ fn describe(f: &mut Value, ledger: &Value) {
     if t.about_marvin.contains(&kind) {
         f["aboutMarvin"] = true.into();
     }
-    let template = &t.templates[&kind];
+    let template = texts::template_of(f);
     let trigger = Some(&template["trigger"]).filter(|t| t.is_object());
     let mut places = Vec::new();
     if template.is_object() {
@@ -194,6 +220,7 @@ fn describe(f: &mut Value, ledger: &Value) {
         }
         places.push("file");
         f["recommended"] = template["tier"].clone();
+        f["ruleSay"] = texts::rule_say(text(f, "id")).into();
         if !has_rule(f) {
             f["ruleText"] = rule_text(f, None).into();
             f["tier"] = template["tier"].clone();
@@ -201,13 +228,63 @@ fn describe(f: &mut Value, ledger: &Value) {
     }
     f["places"] = places.into();
     if kind == "plan.horizontal" {
-        f["compared"] = compared(ledger, "plan.horizontal", "plan.vertical");
+        let compared = compared(ledger);
+        let side = |k: &str| {
+            let (bad, all) = (&compared[k]["trouble"], &compared[k]["sessions"]);
+            format!("{bad} of {all}")
+        };
+        let advice = text(&t.advice, &kind)
+            .replace("{with}", &side("with"))
+            .replace("{without}", &side("without"));
+        f["advice"] = advice.into();
+        f["compared"] = compared;
     }
 }
 
-/// How sessions with a finding ended beside sessions with its opposite, by the
-/// failures of the same ledger. A session with both says nothing.
-fn compared(ledger: &Value, with: &str, without: &str) -> Value {
+/// What the pane says about a rule of the user's: its levels, what holds in
+/// place of one it does not have, and what it asks for in plain words.
+fn own_row(r: &mut Value) {
+    let levels = ["deny", "nudge", "prompt"].map(|t| (t, has_level(r, t)));
+    let levels = levels.into_iter().filter(|(_, has)| *has);
+    r["levels"] = levels.map(|(t, _)| t).collect::<Vec<_>>().into();
+    let works = marvin_practice::effective_tier(r).to_string();
+    if works != text(r, "tier") {
+        let does = if works == "nudge" {
+            "It reminds"
+        } else {
+            "It is advice"
+        };
+        r["note"] = choice::missing(text(r, "tier"), does).into();
+        r["tier"] = works.into();
+    }
+    // The sentence is about MARVIN's own words, not about the user's.
+    let id = text(r, "fingerprint");
+    if let Some(kind) = texts::kind_of(id)
+        && let Some(say) = texts::rule_say(id)
+        && rule_text(&json!({ "id": id, "kind": kind }), None) == text(r, "message")
+    {
+        r["ruleSay"] = say.into();
+    }
+}
+
+/// Whether the sessions with such a plan ended worse, by more than chance: two
+/// standard errors, with at least twenty sessions on each side.
+fn ends_worse(compared: &Value) -> bool {
+    let of = |side: &str, k: &str| number(compared[side].get(k));
+    let (n, m) = (of("with", "sessions"), of("without", "sessions"));
+    if n < 20.0 || m < 20.0 {
+        return false;
+    }
+    let (bad, other) = (of("with", "trouble"), of("without", "trouble"));
+    let all = (bad + other) / (n + m);
+    let error = (all * (1.0 - all) * (1.0 / n + 1.0 / m)).sqrt();
+    bad / n - other / m > 2.0 * error
+}
+
+/// How sessions with a plan by layers ended beside sessions with one that
+/// starts end to end, by the failures of the same ledger. A session with both
+/// says nothing.
+fn compared(ledger: &Value) -> Value {
     const TROUBLE: [&str; 5] = [
         "plan.stale",
         "scope.met.missing",
@@ -222,7 +299,7 @@ fn compared(ledger: &Value, with: &str, without: &str) -> Value {
             .flat_map(|m| m.keys().map(String::as_str))
             .collect()
     };
-    let (a, b) = (of(with), of(without));
+    let (a, b) = (of("plan.horizontal"), of("plan.vertical"));
     let trouble: HashSet<&str> = TROUBLE.iter().flat_map(|id| of(id)).collect();
     let side = |own: &HashSet<&str>, other: &HashSet<&str>| {
         let only: Vec<&&str> = own.difference(other).collect();
@@ -256,7 +333,7 @@ impl Store {
                 return no(format!("unknown finding {finding_id}"));
             };
             let kind = text(f, "kind");
-            let template = &texts::get().templates[kind];
+            let template = texts::template_of(f);
             let in_file = options.tier == Some("file");
             if !in_file && !self.rules.own_rules_work(project_id) {
                 return no(NOT_OWN);
@@ -300,6 +377,9 @@ impl Store {
                 "acceptedAt": now,
                 "updatedAt": now,
             });
+            if let Some(why) = refuses_level(&rule, text(&rule, "tier")) {
+                return no(why);
+            }
             self.rules.update(|rules| {
                 rules.push(rule.clone());
                 ((), true)
@@ -461,6 +541,7 @@ impl Store {
             };
             let base = baseline(self, ledger, f, js::date_parse(&now).unwrap_or_default());
             let f = &mut ledger["findings"][finding_id];
+            keep_state(f);
             f["state"] = "fixed".into();
             f["fixedAt"] = now.into();
             f["fixNote"] = js::slice_to(js::trim(note), 300).into();
@@ -480,8 +561,9 @@ impl Store {
         })
     }
 
-    /// The same transition recurrence makes, asked for by the user. `true` when
-    /// the dismissal had retired a rule, which stays retired.
+    /// Takes a dismissal or "solved" back: the finding stands where it stood,
+    /// and the next run judges it. `true` when the dismissal had retired a
+    /// rule, which stays retired.
     pub fn undismiss(&self, project_id: &str, finding_id: &str) -> Result<bool, Refused> {
         self.ledger_verb(project_id, |ledger| {
             let Some(f) = ledger["findings"]
@@ -490,16 +572,45 @@ impl Store {
             else {
                 return no("no such finding");
             };
-            if text(f, "state") != "dismissed" {
+            let state = text(f, "state").to_string();
+            if state != "dismissed" && state != "fixed" {
                 return no(format!(
-                    "{finding_id} is {}, not dismissed",
-                    text(f, "state")
+                    "{finding_id} is {state}, not dismissed or marked solved"
                 ));
             }
-            let had_rule = !text(f, "dismissReason").is_empty() && f.get("ruleId").is_none();
-            f["state"] = "observed".into();
-            remove(f, &["dismissedAt", "dismissReason", "dismissedAtSessions"]);
-            Ok(had_rule)
+            let retired = text(f, "retiredRuleId");
+            let still_retired = !retired.is_empty()
+                && self
+                    .rules()
+                    .iter()
+                    .any(|r| text(r, "id") == retired && text(r, "status") == "retired");
+            let before = text(f, "stateBefore").to_string();
+            f["state"] = if !text(f, "ruleId").is_empty() {
+                "active".into()
+            } else if matches!(before.as_str(), "proposed" | "report") {
+                before.into()
+            } else {
+                "observed".into()
+            };
+            if state == "fixed" {
+                remove(f, &["baseline", "rateAfter"]);
+                if text(f, "ruleId").is_empty() {
+                    remove(f, &["sessionsAfter", "recurrenceAfter"]);
+                }
+            }
+            remove(
+                f,
+                &[
+                    "dismissedAt",
+                    "dismissReason",
+                    "dismissedAtSessions",
+                    "fixedAt",
+                    "fixNote",
+                    "stateBefore",
+                    "retiredRuleId",
+                ],
+            );
+            Ok(still_retired)
         })
     }
 
@@ -511,6 +622,7 @@ impl Store {
             else {
                 return no("unknown finding");
             };
+            keep_state(f);
             // Nothing would verify the rule any more, so it goes.
             let rule_id = text(f, "ruleId").to_string();
             if !rule_id.is_empty() {
@@ -525,6 +637,7 @@ impl Store {
                     f,
                     &["ruleId", "acceptedAt", "sessionsAfter", "recurrenceAfter"],
                 );
+                f["retiredRuleId"] = rule_id.into();
             }
             f["state"] = "dismissed".into();
             remove(f, &["fixedAt", "fixNote"]);
@@ -550,14 +663,14 @@ impl Store {
                 let Some(rule) = rules.iter_mut().find(|r| text(r, "id") == rule_id) else {
                     return (no("rule not found"), false);
                 };
-                if !rule["trigger"].is_object() {
-                    return (no(ONLY_ADVICE), false);
-                }
                 // The project's file is advice, as the prompt is.
                 let at = TIERS.iter().position(|t| *t == text(rule, "tier"));
                 let Some(tier) = TIERS.get(at.unwrap_or(0) + 1) else {
                     return (no("already at the top tier"), false);
                 };
+                if let Some(why) = refuses_level(rule, tier) {
+                    return (no(why), false);
+                }
                 rule["tier"] = (*tier).into();
                 rule["acceptedAt"] = now.clone().into();
                 rule["updatedAt"] = now.clone().into();
@@ -613,9 +726,21 @@ impl Store {
     }
 
     pub fn update_rule(&self, rule_id: &str, patch: &RulePatch) -> Result<Value, Refused> {
+        let rules = self.rules();
+        // The level a row has already is no change of it.
+        if let Some(row) = rules.iter().find(|r| text(r, "id") == rule_id)
+            && let Some(tier) = patch.tier.filter(|t| *t != text(row, "tier"))
+            && let Some(why) = if json::truthy(row.get("builtin")) {
+                marvin_practice::sets::refuses_level(rule_id, tier)
+            } else {
+                refuses_level(row, tier)
+            }
+        {
+            return no(why);
+        }
         match self.patch_rule(rule_id, patch)? {
             Some(rule) => Ok(rule),
-            None => no("unknown rule"),
+            None => no(UNKNOWN_RULE),
         }
     }
 
@@ -637,16 +762,12 @@ impl Store {
                     continue;
                 }
                 let seed = &texts::get().seeds[id];
-                let nudge = matches!(
-                    id,
-                    "builtin:graph-pointer" | "builtin:go-ahead" | "builtin:prose-question"
-                );
                 rules.push(json!({
                     "id": id,
                     "builtin": true,
                     "fingerprint": seed["fingerprint"],
                     "title": seed["title"],
-                    "tier": if nudge { "nudge" } else { "deny" },
+                    "tier": marvin_practice::sets::working(id).map_or("deny", |w| w.tier),
                     "trigger": null,
                     "message": seed["message"],
                     "status": "active",
@@ -681,17 +802,25 @@ impl Store {
             // What was said once is no finding to look at.
             .filter(|f| text(f, "kind") != CORRECTION || text(f, "state") != "observed")
             .filter(|f| {
-                let rule = choice::rule_of(text(f, "kind"));
+                let rule = choice::rule_of(text(f, "id"));
                 let shown = rule.is_none_or(|id| !self.rules.gate(project_id, id).off);
                 off_findings += usize::from(!shown);
                 shown
+            })
+            .filter(|f| {
+                text(f, "kind") != "plan.horizontal"
+                    || !matches!(text(f, "state"), "observed" | "report")
+                    || text(f, "state") == "report" && ends_worse(&compared(&ledger))
             })
             .map(|f| {
                 let kind = text(f, "kind");
                 let mut f = f.clone();
                 describe(&mut f, &ledger);
-                let kind = kind.to_string();
-                let kind = kind.as_str();
+                if text(&f, "polarity") != "success"
+                    && let Some(rule) = choice::covered_by(self, project_id, &f)
+                {
+                    f["coveredBy"] = rule;
+                }
                 let unit = texts::get().units[kind].clone();
                 if !unit.is_null() {
                     f["unit"] = unit;
@@ -735,6 +864,9 @@ impl Store {
                         .and_then(|dir| project_line::holds(dir, text(&r, "message")))
                 {
                     r["inFile"] = file.into();
+                }
+                if !json::truthy(r.get("builtin")) {
+                    own_row(&mut r);
                 }
                 if json::truthy(r.get("builtin"))
                     || r["scope"]["projectId"].is_null()

@@ -49,6 +49,7 @@ There is no release yet. This part lists what MARVIN can do today.
 **Project knowledge**
 
 - Durable facts that show up beside the file or the failure they are about, a backlog and plans as Markdown files in the project's `.marvin/` folder.
+- A window of its own for the backlog and one for the plans: list and detail side by side, or one after the other when the window is narrow.
 - A code graph and a document graph, if graphify is installed.
 - Skills and Claude Code plugins, switched on per project.
 - Working rules: MARVIN's, your own in plain words, or none. A rule can be tried on past sessions before it counts.

@@ -487,6 +487,7 @@ impl World {
                 wake: Mutex::new(WakeCount::default()),
                 conversation,
                 follows: Vec::new(),
+                news: None,
                 deps: fake,
             },
         }

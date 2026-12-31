@@ -63,7 +63,7 @@ MARVIN sets `MARVIN_PORT_BASE` and `MARVIN_PORT_COUNT` for turns in a tab's work
 | `GRAPHIFY_WORKTREE_REFRESH_MIN_INTERVAL_MS` | `60000` | The same for a tab's worktree graph. |
 | `MARVIN_GRAPH_REFRESH_MAX` | `1` | Graph refreshes that may run at once on the machine (1 to 4). |
 | `MARVIN_GRAPH_REFRESH_MIN_FREE_PCT` | `30` | Skip a refresh below this share of available memory (5 to 90). |
-| `MARVIN_GRAPH_INPROC_MAX_MB` | `240` | Largest graph file the engine parses in its own process (8 to 1024). |
+| `MARVIN_GRAPH_INPROC_MAX_MB` | `400` | Largest graph file the engine parses in its own process (8 to 1024). At 400 MB the start of a turn takes about 1.4 s and 300 MB for it; six tabs together up to 4.5 s and 900 MB. |
 | `MARVIN_KNOWLEDGE_GRAPH_SCRIPT` | found near the repo | Path to `build-knowledge-graph.py`. |
 | `MARVIN_SLICE_PYTHON` | `python3` | Python used to slice a large graph for change impact. |
 | `MARVIN_GRAPH_POSTGRES_DSN` | — | Default variable name the `graph_index_schema` tool reads a PostgreSQL connection string from. |

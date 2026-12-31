@@ -101,7 +101,10 @@ async fn no_tool_of_its_set_writes_to_the_project() {
     for name in &names {
         verbs.call(name, &args).await;
     }
-    assert_eq!(snapshot(Path::new(&w.repo())), before);
+    // The notice board of the tabs is the one file a verb writes there.
+    let mut after = snapshot(Path::new(&w.repo()));
+    after.retain(|(path, _)| !path.ends_with(".marvin/notices.json"));
+    assert_eq!(after, before);
 }
 
 fn tool_names() -> Vec<String> {
@@ -714,6 +717,7 @@ async fn every_act_that_widens_waits_for_the_users_own_hand() {
     fn body(route: &str, action: &str, widens: bool) -> Value {
         let mut body = match (route, action) {
             ("", "cap") => json!({"capUsd": if widens { 21 } else { 1 }}),
+            ("", "limits") => json!({"perTabRate": if widens { 7 } else { 1 }}),
             ("", "autonomy") => json!({"category": "questions",
                 "value": if widens { "autonomous" } else { "shadow" }}),
             ("", "mode") => json!({"mode": if widens { "shadow" } else { "off" }}),

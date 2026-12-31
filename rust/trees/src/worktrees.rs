@@ -8,14 +8,16 @@ use std::time::Duration;
 use marvin_base::projects::slugify_work_dir;
 use marvin_base::{disk, fsx, js, json};
 use marvin_policy::containment::{BRANCH_PREFIX, is_inside_worktree};
+use marvin_policy::read_git::READ_GIT_ARGS;
 use serde_json::{Map, Value, json};
 
 use crate::git::GitFail;
-use crate::git::{Opts, status_path};
+use crate::git::{Opts, nul_fields, status_path};
 use crate::lifecycle::flag;
 use crate::merge::unlike;
 use crate::paths::{self, basename, canonical, exists, join, worktrees_dir};
 use crate::seen::{Purpose, Seen};
+use crate::setup::is_the_projects;
 use crate::{BoxFuture, Trees, clone, lock};
 use marvin_base::spawn;
 
@@ -999,6 +1001,202 @@ impl Trees {
         });
     }
 
+    /// Takes back a tab's tree that nobody used. What could be somebody's work,
+    /// and a git that cannot say, keep all of it: the error says why.
+    pub async fn take_back_unused(&self, work_dir: &str, record: &Record) -> Result<(), String> {
+        let _held = self
+            .inner
+            .locks
+            .hold(&format!("worktree:{}", canonical(work_dir)))
+            .await;
+        self.put_back_looked_at(work_dir).await;
+        let (path, branch) = (text(record, "path"), text(record, "branch"));
+        if exists(path) {
+            if !paths::owned_checkout(work_dir, path) {
+                return Err(paths::outside_refusal(path));
+            }
+            let made = AsMade::New(record);
+            self.untouched(work_dir, path, path, made).await?;
+            self.remove_untouched(work_dir, path, made).await?;
+            // What a commit put on it in between is kept under an archive ref.
+            if !self.delete_branch_preserving(work_dir, branch).await.0 {
+                eprintln!("[marvin] the branch {branch} of a tab that was taken back stays");
+            }
+        } else if self.has_branch(work_dir, branch).await? {
+            return Err("its folder is gone and its branch is not".into());
+        }
+        let slug = text(record, "slug");
+        // The registry reconciles a record whose ref is gone.
+        let _ = self.edit(work_dir, |all| {
+            all.retain(|w| text(w, "slug") != slug);
+            ((), true)
+        });
+        Ok(())
+    }
+
+    /// Looked at once more under another name, where nobody writes to it any
+    /// more: git's own check does not see what is ignored.
+    async fn remove_untouched(
+        &self,
+        work_dir: &str,
+        path: &str,
+        made: AsMade<'_>,
+    ) -> Result<(), String> {
+        // A prune while the folder is aside would take git's entry for it.
+        let _entry = self.inner.entries.lock().await;
+        let aside = paths::set_aside_to_look(path).ok_or("its folder could not be renamed")?;
+        let gone = match self.untouched(work_dir, path, &aside, made).await {
+            Ok(()) => {
+                self.unlock_cut_off(work_dir, path, &aside).await;
+                let remove = ["worktree", "remove", path];
+                let done = self.git().run(work_dir, &remove).await;
+                done.map(drop).map_err(|e| git_reason(&e))
+            }
+            Err(why) => Err(why),
+        };
+        match gone {
+            Ok(()) => {
+                paths::discard_looked_at(&aside, path);
+                Ok(())
+            }
+            Err(why) if fs::rename(&aside, path).is_ok() => Err(why),
+            Err(why) => Err(format!(
+                "{why}; its folder is now {}",
+                paths::keep(&aside, path)
+            )),
+        }
+    }
+
+    /// Git locks a tree while it makes it. Where it was killed the lock stays.
+    async fn unlock_cut_off(&self, work_dir: &str, path: &str, tree: &str) {
+        let args = ["rev-parse", "--absolute-git-dir"];
+        let Ok(own) = self.git().run(tree, &args).await else {
+            return;
+        };
+        let why = paths::read_small(&join(&own, "locked"), 4096);
+        if why.is_some_and(|w| js::trim(&w) == "initializing") {
+            self.git().ok(work_dir, &["worktree", "unlock", path]).await;
+        }
+    }
+
+    /// Puts back the folders whose last look a crash cut off.
+    async fn put_back_looked_at(&self, work_dir: &str) {
+        let _no_look = self.inner.entries.lock().await;
+        paths::put_back(&worktrees_dir(work_dir));
+    }
+
+    /// The checkout of `path`, now in `tree`, is as it was made, with nothing
+    /// in it but the project's own files.
+    async fn untouched(
+        &self,
+        work_dir: &str,
+        path: &str,
+        tree: &str,
+        made: AsMade<'_>,
+    ) -> Result<(), String> {
+        let git = self.git();
+        let on = ["rev-parse", "--symbolic-full-name", "HEAD"];
+        let on = git.run(tree, &on).await.map_err(unsaid)?;
+        match made {
+            AsMade::New(record) => {
+                let own = format!("refs/heads/{}", text(record, "branch"));
+                let base = text(record, "base");
+                let tip = ["rev-parse", "--verify", &own];
+                let tip = git.run(tree, &tip).await.map_err(unsaid)?;
+                if on != own || tip != base || base.is_empty() {
+                    return Err("its branch is not where it was cut".into());
+                }
+            }
+            AsMade::Again => {
+                // The registry says which tab is open before its turn runs.
+                let open = |w: &Record| {
+                    is_session(w)
+                        && !set(w, "finishedAt")
+                        && basename(text(w, "path")) == basename(path)
+                };
+                if list_worktrees(work_dir).iter().any(open) {
+                    return Err("an open tab uses it".into());
+                }
+                // Without `.git` the answer above is the project's.
+                if !exists(&join(tree, ".git")) || !on.starts_with("refs/heads/") {
+                    return Err("it is on no branch".into());
+                }
+            }
+        }
+        self.only_the_projects(work_dir, tree, made).await
+    }
+
+    async fn only_the_projects(
+        &self,
+        work_dir: &str,
+        tree: &str,
+        made: AsMade<'_>,
+    ) -> Result<(), String> {
+        let git = self.git();
+        let own = ["rev-parse", "--absolute-git-dir"];
+        let own = git.run(tree, &own).await.map_err(unsaid)?;
+        let submodule = || Err("a submodule is set up in it".to_string());
+        // Its commits stay here also when its folder was emptied.
+        if holds_something(&join(&own, "modules")) {
+            return submodule();
+        }
+        // Git writes the index last. Without one it was killed before all
+        // files were there, so what is missing was not deleted by anybody. An
+        // index made aside then says what is there and differs.
+        let half = matches!(made, AsMade::Again) && !exists(&join(&own, "index"));
+        let index = join(&own, "marvin-look-index");
+        let env: &[(&str, &str)] = &[
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_INDEX_FILE", index.as_str()),
+        ];
+        let env = if half { env } else { &env[..1] };
+        let ask = async |args: &[&str]| {
+            let opts = Opts {
+                env,
+                ..Opts::default()
+            };
+            let all = [&READ_GIT_ARGS[..], args].concat();
+            let out = git.raw(tree, &all, opts).await.map_err(unsaid)?;
+            Ok::<_, String>(nul_fields(&out.stdout))
+        };
+        let found = async {
+            if half {
+                ask(&["read-tree", "HEAD"]).await?;
+            }
+            let files = ask(&["ls-files", "--stage", "-z"]).await?;
+            let status = [
+                "status",
+                "--porcelain",
+                "--no-renames",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=traditional",
+                "--ignore-submodules=none",
+            ];
+            Ok::<_, String>((files, ask(&status).await?))
+        }
+        .await;
+        if half {
+            let _ = fs::remove_file(&index);
+        }
+        let (files, status) = found?;
+        for file in files.iter().filter(|f| f.starts_with("160000 ")) {
+            let at = file.split_once('\t').map_or("", |(_, at)| at);
+            if holds_something(&join(tree, at)) {
+                return submodule();
+            }
+        }
+        for entry in status {
+            let file = status_path(&entry);
+            let added = entry.starts_with("?? ") || entry.starts_with("!! ");
+            let missing = half && entry.starts_with(" D ");
+            if !missing && !(added && is_the_projects(work_dir, tree, file)) {
+                return Err(format!("{file} is in it"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn not_other_marvin_refs(&self, cwd: &str, own_ref: &str) -> Vec<String> {
         let heads = format!("refs/heads/{BRANCH_PREFIX}");
         self.git()
@@ -1562,8 +1760,12 @@ impl Trees {
             .locks
             .hold(&format!("worktree-recover:{}", canonical(work_dir)))
             .await;
+        if paths::linked_folder(work_dir).is_some() {
+            return;
+        }
+        self.put_back_looked_at(work_dir).await;
         // A registry that cannot be read may be the one that claims a tree.
-        if paths::linked_folder(work_dir).is_some() || registry_unreadable(work_dir) {
+        if registry_unreadable(work_dir) {
             return;
         }
         let dir = worktrees_dir(work_dir);
@@ -1583,13 +1785,13 @@ impl Trees {
         else {
             return;
         };
-        let session_trees: HashSet<String> = metas
-            .iter()
-            .filter_map(|m| m.get("tree"))
-            .filter(|t| t["mode"] == "worktree")
-            .filter_map(|t| t["path"].as_str())
-            .map(canonical)
-            .collect();
+        let tree_of = |m: &Record| {
+            let tree = m.get("tree").filter(|t| t["mode"] == "worktree")?;
+            tree["path"].as_str().map(canonical)
+        };
+        let session_trees: HashSet<String> = metas.iter().filter_map(tree_of).collect();
+        let open = metas.iter().filter(|m| !set(m, "closedAt"));
+        let open_trees: HashSet<String> = open.filter_map(tree_of).collect();
         for name in markers {
             let tree = name
                 .get(CREATING_PREFIX.len()..name.len().saturating_sub(5))
@@ -1607,8 +1809,27 @@ impl Trees {
             let again = paths::read_small(&marker, 4096)
                 .and_then(|raw| json::parse(&raw))
                 .is_some_and(|v| v["again"] == true);
+            if again && holds_more_than_git(&path) {
+                // The tab may have been used since, and what is in the folder
+                // may be nowhere else. In doubt it stays, and is the tab's.
+                let made = AsMade::Again;
+                let mut kept = Err("an open tab uses it".to_string());
+                if !open_trees.contains(&canonical(&path)) {
+                    kept = self.untouched(work_dir, &path, &path, made).await;
+                }
+                if kept.is_ok() {
+                    kept = self.remove_untouched(work_dir, &path, made).await;
+                }
+                if let Err(why) = kept {
+                    self.world().telemetry(
+                        json!({"kind": "worktree.again.kept", "path": path, "reason": why}),
+                    );
+                }
+                let _ = fs::remove_file(&marker);
+                continue;
+            }
             if again {
-                // No turn has run in it yet. The branch holds the tab's work.
+                // Nothing is in it. The branch holds the tab's work.
                 let _ = self
                     .remove_checkout(work_dir, &path, &["--force", "--force"])
                     .await;
@@ -1659,6 +1880,29 @@ impl Trees {
             let _ = fs::remove_file(&marker);
         }
     }
+}
+
+/// What a tree has to be like to be taken back.
+#[derive(Clone, Copy)]
+enum AsMade<'a> {
+    /// A new tab's: its branch is still where it was cut.
+    New(&'a Record),
+    /// A closed tab's, checked out again on the branch with its work.
+    Again,
+}
+
+fn unsaid(e: GitFail) -> String {
+    format!("git did not say whether it was used: {}", git_reason(&e))
+}
+
+/// A folder that cannot be read holds something.
+fn holds_something(dir: &str) -> bool {
+    exists(dir) && fsx::read_dir_names(dir.as_ref()).map_or(true, |names| !names.is_empty())
+}
+
+fn holds_more_than_git(dir: &str) -> bool {
+    let names = || fsx::read_dir_names(dir.as_ref());
+    exists(dir) && names().map_or(true, |names| names.iter().any(|n| n != ".git"))
 }
 
 fn creation_is_alive(marker: &str) -> bool {

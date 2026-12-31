@@ -1,6 +1,6 @@
 // PlansPanel — browse and act on every plan the session has produced
 // (ADR-0046 revision list / ADR-0052 durable spine). The tray strip only ever
-// shows the ACTIVE plan; this sheet shows all of them, grouped (Active /
+// shows the ACTIVE plan; this window shows all of them, grouped (Active /
 // Recent / Older), searchable, and is where the user switches the active
 // plan, re-opens a plan file, continues execution, or drops a plan from the
 // list.
@@ -13,12 +13,6 @@
 import MARVINLogic
 import SwiftUI
 
-extension Notification.Name {
-    /// Posted by View → Plans (⌥⌘P). Opens the plans panel; the chat view
-    /// that owns the session's plans presents it.
-    static let marvinRequestPlansPanel = Notification.Name("marvin.requestPlansPanel")
-}
-
 @MainActor struct PlansPanel: View {
     let plans: [Plan]
     let activePlanId: String?
@@ -30,7 +24,6 @@ extension Notification.Name {
     let onContinue: () -> Void
     /// Remove a plan from the session list (does not delete its file).
     let onRemove: (String) -> Void
-    let onClose: () -> Void
     /// When each plan last changed, by id. Empty = read the plan file's
     /// modification time. A fixture can pass dates instead of files.
     var updatedAt: [String: Date] = [:]
@@ -49,13 +42,6 @@ extension Notification.Name {
 
     var body: some View {
         VStack(spacing: 0) {
-            PaneHeader(title: "Plans", symbol: "map", uppercase: false, subtitle: subtitle) {
-                Button(action: onClose) { Image(systemName: "xmark") }
-                    .paneIconButton(10)
-                    .help("Close (Esc)")
-                    .accessibilityLabel("Close the plans")
-            }
-            MarvinDivider()
             if !plans.isEmpty {
                 HStack(spacing: 8) {
                     PaneSearchField(text: $query, prompt: "Search plans", width: nil, focus: $searchFocused)
@@ -66,24 +52,11 @@ extension Notification.Name {
             }
             content
         }
-        .frame(minWidth: 560, idealWidth: 680, maxWidth: .infinity,
-               minHeight: 380, idealHeight: 560, maxHeight: .infinity)
         .background(MarvinTheme.panel)
-        .background(PaneWindowMemory(key: "marvin.plans.windowSize", minWidth: 560, minHeight: 380))
         .background {
-            VStack {
-                Button("Search") { searchFocused = true }.keyboardShortcut("f", modifiers: .command)
-                Button("Close") { onClose() }.keyboardShortcut("w", modifiers: .command)
-                Button("Close") { onClose() }.keyboardShortcut(.cancelAction)
-            }
-            .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+            Button("Search") { searchFocused = true }.keyboardShortcut("f", modifiers: .command)
+                .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
         }
-    }
-
-    private var subtitle: String? {
-        guard !plans.isEmpty else { return nil }
-        let open = plans.filter { !$0.isComplete }.count
-        return open > 0 ? "\(plans.count) · \(open) unfinished" : "\(plans.count)"
     }
 
     // MARK: Content
@@ -128,13 +101,14 @@ extension Notification.Name {
                                     onToggle: { toggle(plan.id) },
                                     onSelect: { onSelect(plan.id) },
                                     onOpenFile: onOpenFile,
-                                    onContinue: { onContinue(); onClose() },
+                                    onContinue: onContinue,
                                     onRemove: { onRemove(plan.id) })
                             }
                         }
                     }
                 }
                 .padding(.bottom, 12)
+                .background(alignment: .top) { FloatingScrollBar().frame(width: 0, height: 0) }
             }
         }
     }

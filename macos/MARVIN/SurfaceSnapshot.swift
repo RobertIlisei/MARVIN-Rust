@@ -270,7 +270,7 @@ enum SurfaceSnapshot {
                 AnyView(PracticePane())
             }
             + [
-                Surface("pane-practice-working", "Left pane: Practice — Working", .populated,
+                Surface("pane-practice-working", "Left pane: Practice — Done right", .populated,
                         widths: paneWidths, height: paneHeight, interact: selectSegment(1)) { AnyView(PracticePane()) },
                 Surface("pane-practice-rules", "Left pane: Practice — Rules", .populated,
                         widths: paneWidths, height: paneHeight, interact: selectSegment(2)) { AnyView(PracticePane()) },
@@ -605,6 +605,8 @@ enum SurfaceSnapshot {
             return true
         }
 
+        CheckWindows.keepOffDisplays()
+
         // The app's own window is alive behind the harness. Offline, it would
         // spawn a real sidecar on MARVIN_PORT; keep it from doing that, and put
         // the preference back afterwards (ContentView writes a default when
@@ -832,7 +834,7 @@ enum SurfaceSnapshot {
                 // to fit instead, hiding a pane whose minimum height is too
                 // big. Without it the window stays 700pt and overflow shows.
                 host.sizingOptions = []
-                let window = NSWindow(
+                let window = CheckWindow(
                     contentRect: NSRect(x: 0, y: 0, width: width + 500, height: 700),
                     styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                     backing: .buffered, defer: false
@@ -929,7 +931,7 @@ enum SurfaceSnapshot {
 
         // Hosted in a real (offscreen) window — ImageRenderer cannot rasterise
         // NSViewRepresentable content (see MarkdownSnapshot).
-        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = CheckWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = appearance
         window.contentView = host

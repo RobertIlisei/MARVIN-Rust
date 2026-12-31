@@ -15,7 +15,11 @@ mod talk;
 mod trees;
 mod turns;
 
-use std::collections::HashMap;
+pub(crate) use mandated::plan_card;
+pub(crate) use turns::send_card;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use marvin_base::js;
@@ -28,7 +32,9 @@ use serde_json::{Value, json};
 use crate::Supervisor;
 use crate::inbox::Draft;
 use crate::perform::{Act, Performed, Under};
-use crate::policy::{GroundContext, GroundRef, Messages, Outcome, Said, Tab, resolve_ground};
+use crate::policy::{
+    Asking, GroundContext, GroundRef, Messages, Outcome, Said, Tab, resolve_ground,
+};
 use crate::stop::STOP_CODE;
 use crate::util::{lock, str_of};
 
@@ -142,8 +148,17 @@ pub struct WakeFollow {
 #[derive(Debug, Default)]
 pub struct WakeCount {
     pub acts: u64,
+    /// The tab and the key of each act.
+    pub own: Vec<(String, String)>,
+    pub refused: usize,
+    /// The questions and cards it came to a decision about, or that a limit
+    /// brings back.
+    pub decided: HashSet<String>,
     /// The user wrote during this wake: acts wait for them.
     pub message_hold: bool,
+    /// The verb whose brief becomes a card, and why the supervisor may not
+    /// open it.
+    pub asks_because: Option<(String, String)>,
 }
 
 /// One wake, or one turn of the conversation.
@@ -155,12 +170,26 @@ pub struct Context {
     /// The user's messages that started it.
     pub conversation: Option<Vec<String>>,
     pub follows: Vec<WakeFollow>,
+    /// What ended or failed, when the user is to hear of it.
+    pub news: Option<&'static str>,
     pub deps: Arc<dyn Deps>,
 }
 
 pub struct Verbs {
     pub supervisor: Arc<Supervisor>,
     pub cx: Context,
+}
+
+/// What one call of a verb did, once its lines say so.
+#[derive(Default)]
+struct Try {
+    counted: Option<(String, String)>,
+    did: bool,
+    refused: bool,
+}
+
+tokio::task_local! {
+    static TRY: RefCell<Try>;
 }
 
 /// Why an act may not happen now, although the policy allowed it.
@@ -273,6 +302,11 @@ impl Verbs {
     }
 
     fn append(&self, line: &Value) {
+        let _ = TRY.try_with(|t| match str_of(line, "decision") {
+            "refuse" | "drop" => t.borrow_mut().refused = true,
+            "act" | "propose" | "escalate" => t.borrow_mut().did = true,
+            _ => {}
+        });
         self.supervisor
             .followups
             .ledger
@@ -302,6 +336,10 @@ impl Verbs {
 
     /// A card, after the line that announces it. `None`: nothing was raised.
     fn raise(&self, mut draft: Draft, mode: &str, ledger_id: &str, verb: &str) -> Option<String> {
+        let asks = lock(&self.cx.wake).asks_because.take();
+        if let Some((_, why)) = asks.filter(|(of, _)| of == verb) {
+            draft.because = json!({"code": "human-only", "label": why, "rule": "ADR-0151"});
+        }
         let follow = (!self.message_wake())
             .then_some(draft.session.as_deref())
             .flatten()
@@ -373,14 +411,59 @@ impl Verbs {
         })
     }
 
-    /// Counts the act against the caps, or says why it is one too many.
+    /// The user's own message started this wake.
+    fn by_user(&self) -> bool {
+        let said = |id: &String| self.cx.deps.message(id).is_some_and(|m| !m.external);
+        self.message_ids().iter().any(said)
+    }
+
+    /// Counts the act against the caps, or says why it is one too many. What
+    /// only has to wait wakes the supervisor once when that is over.
     fn limit(&self, tab: &str, key: &str) -> Result<(), String> {
         let caps = self.state()["caps"].clone();
+        let by_user = self.by_user();
         let mut wake = lock(&self.cx.wake);
-        self.supervisor
-            .count_act(&self.cx.project, tab, key, wake.acts, &caps)?;
+        let asking = Asking {
+            acts: wake.acts,
+            refused: wake.refused,
+            own: &wake.own,
+            by_user,
+        };
+        let project = &self.cx.project;
+        if let Err(over) = self.supervisor.count_act(project, tab, key, asking, &caps) {
+            if over.until.is_some() || over.why.starts_with("duplicate") {
+                wake.decided.insert(key.into());
+            }
+            drop(wake);
+            let Some(until) = over.until else {
+                return Err(over.why);
+            };
+            self.supervisor.loops.held_back(project, tab, key, until);
+            return Err(format!(
+                "{}; you are woken once when that is over",
+                over.why
+            ));
+        }
         wake.acts += 1;
+        let act = (tab.to_string(), key.to_string());
+        wake.own.push(act.clone());
+        wake.decided.insert(key.into());
+        let _ = TRY.try_with(|t| t.borrow_mut().counted = Some(act));
         Ok(())
+    }
+
+    /// A counted try that only refused was no act.
+    fn close_try(&self, done: Try) {
+        let Some((tab, key)) = done.counted.filter(|_| done.refused && !done.did) else {
+            return;
+        };
+        let mut wake = lock(&self.cx.wake);
+        wake.acts = wake.acts.saturating_sub(1);
+        wake.refused += 1;
+        wake.own.retain(|(t, k)| *t != tab || *k != key);
+        wake.decided.remove(&key);
+        drop(wake);
+        self.supervisor.take_act_back(&self.cx.project, &tab, &key);
     }
 
     /// Runs `f` with what a ground of this tab (or of the project) is checked
@@ -442,6 +525,15 @@ impl Verbs {
         if let Some(why) = self.supervisor.stopped(&self.cx.project) {
             return self.note(name, None, "refuse", STOP_CODE, why, json!({}));
         }
+        TRY.scope(RefCell::default(), async {
+            let reply = self.run(name, args).await;
+            self.close_try(TRY.with(RefCell::take));
+            reply
+        })
+        .await
+    }
+
+    async fn run(&self, name: &str, args: &Value) -> String {
         match name {
             "sessions" => self.sessions().await,
             "read" => self.read(args).await,

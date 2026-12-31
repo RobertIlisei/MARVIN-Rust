@@ -82,7 +82,9 @@ and tell you what is missing. If it insists that the work is done while a rule
 refuses that, the turn ends after eight refusals in a row, and MARVIN does not
 count the work as done.
 
-Each rule shows how often it acted and how often it let something through.
+Each rule shows how often it acted, since when, and how often it let something
+through. Advice and a few reminders have no moment that MARVIN could count, and
+say so.
 
 The line in the project's file is shown as a change first and written by your
 click, into a marked section that MARVIN can find again. Use *Take It Out* to
@@ -117,8 +119,13 @@ estimate, because a session does not always name the files.
 
 ## What MARVIN's rules are
 
-A stop or a reminder can be made firmer or softer. The last six cannot be
-checked, so they are advice.
+Each rule offers only the levels at which it does something. *Remind* is
+offered when MARVIN can say it before the step, so not for the rules about the end
+of a turn. *Tell the assistant* is offered when the text a session starts with has
+words about the rule: they stay, and nothing is checked. The last two reminders in
+the list can only remind.
+When a rule does not have a level that you chose earlier, its row says what holds
+now. The last six cannot be checked, so they are advice.
 
 Eight stops never give way as they are built. For these you can choose *Stop
 Twice, Then Let It Pass*; the table says in brackets what that means for each.
@@ -138,7 +145,7 @@ Twice, Then Let It Pass*; the table says in brackets what that means for each.
 | Run the skills you named before closing | stop | never (2 refusals in a session) |
 | Run the skills you marked as first before the first change | stop | never (2 refusals in a session) |
 | Park work found on the way, check claimed items | stop | 2 refusals in a turn |
-| Start when your message holds the plan | reminder | |
+| Start when your message holds the plan | stop | 1 refusal in a turn |
 | Put a closing question on a card | reminder | |
 | Do not run a failed command again unchanged | reminder | |
 | Plan larger work and define "done" | advice | |
@@ -175,7 +182,9 @@ flowchart LR
 3. **Score** is a small linear model over recurrence, cost, rate, reliability
    and actionability, minus decay. Three sessions, a score of 0.6 and an
    evidence share of 0.5 (recurrence, cost and rate on their own) make a
-   finding **proposed**.
+   finding **proposed**. One that falls below that, or that was not seen in the
+   last 50 sessions read, leaves the list by itself. It returns when it is seen
+   again.
 4. **You decide.** Make it a rule and pick where it works, say that you solved it
    another way, or dismiss it until it is seen in twice as many sessions.
 5. **Verification** runs on the next sessions. It is `regressed` when at least two
@@ -189,7 +198,7 @@ flowchart LR
 
 ## What it looks for
 
-Every failure kind has a paired success, so a finding carries a **rate**: how
+Where a failure has a paired success, its finding carries a **rate**: how
 often the act went wrong out of all the times it was attempted. Five skipped
 turns out of two hundred is not five out of six.
 
@@ -198,17 +207,17 @@ turns out of two hundred is not five out of six.
 | `ship.unreviewed` | a commit that takes files of CI, credentials, sudo, shell scripts or migrations, with no review skill run this session. The files are the ones that `git add` named, or the ones edited since the last commit when a command takes everything | `ship.reviewed` |
 | `graph.first.skipped` | five or more source files read before the first graph query | `graph.first.followed` |
 | `turn.stalled` | a turn ended with no question and no handoff, and you typed a bare "continue" | `turn.continued` |
-| `scope.met.missing` | a turn that edited files ended without the scope-met handoff | `scope.met.present` |
-| `skill.bypassed:<name>` | a skill's folder was read by hand instead of invoking the skill | `skill.invoked` |
-| `review.ignored` | a review skill reported findings and nothing was edited afterwards | `review.acted` |
+| `scope.met.missing` | a turn that edited files ended without the scope-met handoff. A handoff in a turn that MARVIN started itself, for example when a job was done, counts as given | `scope.met.present` |
+| `skill.bypassed:<name>` | a skill's files were read by hand instead of invoking the skill. A search below its folder, a skill that could not start and an example name in a path do not count | `skill.invoked` |
+| `review.ignored` | a review skill reported findings and nothing was edited afterwards | — |
 | `plan.stale` | three or more edits under a plan whose checklist was never updated | `plan.kept` |
-| `plan.horizontal` | a plan of three or more milestones stacked by layer — each step lives in one *area* of the project and none crosses two — so nothing runs end to end until the last one lands. Areas are discovered from the project's own graph (its directories and file names), never assumed. Only reported: nothing shows yet that such plans end worse | `plan.vertical` |
+| `plan.horizontal` | a plan of three or more milestones stacked by layer — each step lives in one *area* of the project and none crosses two — so nothing runs end to end until the last one lands. Areas are discovered from the project's own graph (its directories and file names), never assumed. Shown only when, over at least 20 sessions of each kind, such plans ended worse by more than chance | `plan.vertical` |
 | `command.retried` | the same failing command re-run unchanged | `command.adapted` |
-| `skill.named.unused:<name>` | a skill that a task named never ran | — |
+| `skill.named.unused:<name>` | a skill that a task named never ran | `skill.invoked:<name>` |
 | `user.correction:<words>` | you typed the same short instruction in three sessions, such as "use pnpm, not npm" | — |
 | `hook.deny.repeated:<gate>` | one of MARVIN's gates refused the same thing again in the same turn | — |
-| `cache.recreated` | a turn re-created a very large prompt cache (report only) | — |
-| `error.repeated` | the same error ended two or more turns (report only) | — |
+| `cache.recreated` | after a break of an hour or more a turn loaded a very large conversation again (report only) | — |
+| `error.repeated` | the same error ended two or more turns (report only). A restart of MARVIN is no error | — |
 | `turn.overbudget` | a single turn cost more than the threshold (report only) | — |
 
 **Your corrections.** Only what you typed counts, never a message of a machine or
@@ -234,7 +243,7 @@ its job.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/practice-working-dark.png">
-    <img src="../assets/practice-working-light.png" alt="Practice pane, Working tab: five things done right, with how many sessions and when last" width="380">
+    <img src="../assets/practice-working-light.png" alt="Practice pane, Done right tab: five things done right, with how many sessions and when last" width="380">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/practice-rules-dark.png">
@@ -248,14 +257,21 @@ menu has *New Rule*, *Working Rules* (the choice above), *Backtest*, which reads
 everything again, and *Fit Weights* (see below). The schedule is at the end of
 the list.
 
-**Findings.** What went wrong, most valuable first, each as a sentence, with the
-number of sessions, the rate and when it was last seen. The internal name is in
-the detail. Findings below the proposal threshold and the ones you decided fold
-away.
+**Findings.** What went wrong, most valuable first, each as a sentence, with how
+often and when it was last seen. "4 of 7 times it could be judged" counts the
+times it went wrong and the times the same act went right; a percentage follows
+from twenty on. The internal name is in the detail. The findings stand in groups:
+
+- **Needs a decision** waits for you. The number on the tab counts only these.
+- **Good to know** has facts that no rule can change, and findings that one of
+  MARVIN's rules already takes care of. Those say *Covered by the rule …* and
+  offer nothing to accept.
+- **Below the proposal bar**, **Decided** and **About MARVIN itself** need
+  nothing from you.
 
 | state | meaning |
 |---|---|
-| `observed` | seen, under the threshold |
+| `observed` | seen, under the threshold, or not seen for 50 sessions |
 | `proposed` | earned a rule; waiting on you |
 | `active` | rule accepted, verification running |
 | `fixed` | solved another way; verification running |
@@ -275,11 +291,15 @@ What you can do with a finding:
 - **Solved Another Way** — you changed a script, a setting or a habit. Say what.
   It is verified exactly like a rule.
 - **Dismiss** — with a reason. It comes back if the count doubles.
+- **Undo** — on everything you dismissed or marked as solved, for as long as it is
+  in the list. The finding goes back to where it stood. A rule that was switched
+  off by the dismissal stays off, and MARVIN says so; switch it on under *Rules*.
 - **Make It Firmer** — on a rule that did not hold: advice becomes a reminder, a
   reminder becomes a stop, and the check starts again.
-  A rule about something MARVIN cannot see in a call stays advice, and says so.
+  A rule about something MARVIN cannot see in a call stays advice, and one that
+  MARVIN cannot see being met only reminds. Both say so.
 
-**Working.** The paired successes: what MARVIN keeps doing right in this
+**Done right.** The paired successes: what MARVIN keeps doing right in this
 project. They are the denominators for every rate, and the evidence a rule
 held.
 
@@ -287,7 +307,11 @@ held.
 same rule is confirmed in two or more projects, MARVIN offers to use it
 everywhere.
 
-**Runs.** The log: when, how many sessions read, what changed.
+**Runs.** The log: when, who started it, how many sessions were read, what is new.
+
+**A missed night costs nothing.** When the Mac sleeps or MARVIN is closed at that
+hour, the run is not made up. The next one, at night or by *Run Now*, reads every
+session that changed since the last run.
 
 ---
 
@@ -311,9 +335,10 @@ next run: the session total, the rate, the decay, and the "N of M since"
 clock. Its watermark stays, so it is never read again. Widen the window and
 run **Backtest** to bring old sessions back.
 
-**Reset findings…** (header) clears every finding, watermark and run record
-for the project and keeps your rules. The next run re-reads every session
-inside the window; a fingerprint that already has a rule attaches to that
+**Reset findings…** (header) deletes every finding of the project with its counts,
+what you dismissed and why, what you marked as solved, and the list of runs. It
+cannot be undone. Your rules stay. The next run reads every session inside the
+window again, and what you had dismissed can come back; a fingerprint that already has a rule attaches to that
 rule's verification instead of being proposed a second time. Use it after a
 batch of MARVIN fixes when the old rows are noise, or when the extractors
 changed under you.

@@ -85,6 +85,11 @@ import SwiftUI
             row("exact-rule-merge", "A tab's merge: why it is here once, how much its short form leaves out, and no Allow yet", ruleMerge),
             row("exact-rule-merge-open", "The same, opened: Allow is there", ruleMerge, open: true),
             row("exact-rule-unknown", "The engine's reason, and the supervisor's own words beside it", ruleUnknown),
+            row("exact-act-merge", "A merge of a branch in readable lines, the act as it was sent folded under them", F.mergeItem),
+            SurfaceSnapshot.Surface("exact-act-merge-raw", "The same act with its raw data open", .fixture, widths: [260, 420]) {
+                guard let act = F.mergeItem.rawAct, let lines = SupervisorCards.merge(act, F.mergeItem.preview) else { return nil }
+                return AnyView(ExactAct(parts: lines, isOpen: .constant(false), raw: act.input?.prettyText, showsRaw: true).padding(MarvinSpace.m))
+            },
             row("exact-act-untold", "Only the short form was sent: nobody can say yes", actUntold),
             row("exact-answer-words", "A proposed answer with free text beside the option", answerWords),
             SurfaceSnapshot.Surface("proposal-revealed", "What the supervisor would have answered in a tab: options with free text, free text alone, a permission", .fixture, widths: [260, 420]) {

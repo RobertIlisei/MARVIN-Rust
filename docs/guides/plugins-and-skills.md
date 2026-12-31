@@ -90,8 +90,16 @@ running keeps the text it has already read.
 - **You changed the installed copy.** MARVIN says so and asks: keep yours, or take
   the new version. The replaced copy is kept.
 - **Go Back** returns to one of the last two versions.
-- **Update All** updates each one on its own. Items that deserve a look, and items
-  with your changes, are left out and listed.
+- **Update All** updates each one on its own. It is there when nothing in the list
+  needs a look.
+- **Review…** takes its place when something does. One sheet lists everything that
+  waits, with what is new in each and its difference behind a fold. Text and links
+  are ticked already; scripts, hooks, MCP servers and the like wait for your tick,
+  and for a copy you changed you decide one by one. **Update** installs what is
+  ticked, exactly as it was shown.
+- **An item that its source no longer has** keeps working. **Stop Asking** leaves it
+  in peace; **Remove…** asks first, then moves a skill to the Trash or takes a
+  plugin out of the list that MARVIN and Claude Code share.
 - **Update by Itself** is off for every item. When it is on, MARVIN still asks
   when something deserves a look or when you changed the copy, and the row says
   when it updated.

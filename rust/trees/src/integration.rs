@@ -255,7 +255,7 @@ impl Trees {
                 verdict("unknown")
             };
             let mut row = json!({"slug": slug, "branch": branch});
-            for key in ["sessionId", "task", "state", "commits"] {
+            for key in ["sessionId", "task", "state", "commits", "filesChanged"] {
                 if let Some(v) = w.get(key) {
                     row[key] = v.clone();
                 }

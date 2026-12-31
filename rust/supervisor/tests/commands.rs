@@ -895,6 +895,44 @@ async fn a_chain_has_an_end() {
         .map(|r| r["chain"].as_u64().unwrap_or(0))
         .collect();
     assert_eq!(chains, [0, 1, 2, 3, 4, 5]);
+    let said = || -> Vec<String> {
+        let cards = w.supervisor.open_inbox(PROJECT);
+        let said = cards.iter().map(|c| c["queue"]["text"].to_string());
+        said.filter(|t| t.contains("one after the other")).collect()
+    };
+    w.until("the user is told", || !said().is_empty()).await;
+    let said = said();
+    assert_eq!(said.len(), 1, "{}", w.dump());
+    assert!(said[0].contains("start it yourself"), "{said:?}");
+}
+
+/// The supervisor promised to say how a run ended, and can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_hears_how_a_run_ended() {
+    let answer = json!({"text": "The report says 12.", "refs": []});
+    let w = World::new(scripts(json!([
+        {"name": "ended", "match": "the named command", "steps": [
+            supervise("s1", "reply", answer, true), {"result": {}}]},
+    ])));
+    w.tab("tab", "gated");
+    w.start_supervisor(json!({"charter": CHARTER,
+        "delegations": [{"sessionId": "tab", "level": "observe"}]}));
+    w.state_edit(|s| s["caps"]["debounceMs"] = 50.into());
+    use marvin_supervisor::Loop;
+    w.runtime.ensure();
+    script(&w, "report.sh", "echo 12");
+    given(&w, wanted("report", "./report.sh")).await;
+    let said = ask(&w, "report").await;
+    assert!(said.contains("You are woken when it ends"), "{said}");
+    let replies = || {
+        let all = w.supervisor.list_messages(PROJECT, None);
+        all.into_iter()
+            .filter(|m| m["from"] == "supervisor")
+            .collect::<Vec<_>>()
+    };
+    w.until("the user is told", || replies().len() == 1).await;
+    let origin = json!({"kind": "event", "trigger": "command-ended"});
+    assert_eq!(replies()[0]["origin"], origin);
 }
 
 /// A start nobody asked for has nobody to read why it did not happen.

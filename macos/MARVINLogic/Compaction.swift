@@ -18,6 +18,8 @@ public enum Compaction {
 
     public static let headline = "Summarising the conversation so far"
     public static let detail = "This makes room for the next steps. The turn goes on by itself; the chat here stays as it is."
+    /// Beside how full the context is.
+    public static let whenFull = "At 100% MARVIN summarises the conversation so far and goes on."
     /// In the input bar, where the tab says what it does.
     public static let activity = "Summarising…"
 }

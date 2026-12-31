@@ -31,6 +31,11 @@ final class SessionRegistry {
     private(set) var draftIds: Set<String> = []
     /// Per-session state, every session of the project.
     private(set) var ledger = SessionLedger()
+    /// What each running turn does now. Read it only where it is said: a view
+    /// that reads it is drawn again up to twice a second.
+    private(set) var activities = SessionActivities()
+    @ObservationIgnored private var heard = SessionActivities()
+    @ObservationIgnored private var activityTask: Task<Void, Never>?
     /// True while the project feed is attached.
     private(set) var feedConnected = false
     /// A clock for "4m ago" and idle collapse. Ticked from a Task, never from
@@ -41,6 +46,16 @@ final class SessionRegistry {
     private var clockTask: Task<Void, Never>?
 
     private init() {}
+
+    /// Every write goes through here: a write that changes nothing would still
+    /// draw every view again that reads the ledger, and that is the whole window.
+    @discardableResult
+    private func change<T>(_ edit: (inout SessionLedger) -> T) -> T {
+        var next = ledger
+        let out = edit(&next)
+        if next != ledger { ledger = next }
+        return out
+    }
 
     // MARK: - Lifecycle
 
@@ -53,7 +68,7 @@ final class SessionRegistry {
         loadOpenTabs(projectId: pid)
         loadReviewed(projectId: pid)
         loadGroupCollapse(projectId: pid)
-        for id in openTabs { ledger.ensure(id) }
+        for id in openTabs { change { $0.ensure(id) } }
         refreshSnapshot()
         ensureFeed(projectId: pid)
         ensureClock()
@@ -81,6 +96,7 @@ final class SessionRegistry {
         firstMessages = [:]
         snapshotSeen = []
         ledger = SessionLedger()
+        forgetActivities()
     }
 
     // MARK: - Reading
@@ -89,7 +105,14 @@ final class SessionRegistry {
 
     func rowState(_ id: String) -> SessionRowState {
         guard let e = ledger[id] else { return draftIds.contains(id) ? .draft : .idle }
-        return SessionRowStateDeriver.derive(e, unreviewed: isUnreviewed(e))
+        return SessionRowStateDeriver.derive(e, unreviewed: isUnreviewed(e), withSupervisor: isWithSupervisor(e))
+    }
+
+    /// What this tab waits with is the supervisor's to answer, not the user's.
+    private func isWithSupervisor(_ e: SessionEntry) -> Bool {
+        guard e.needsYou > 0 else { return false }
+        let supervisor = SupervisorModel.shared
+        return SupervisorHold.holds(e, status: supervisor.status, left: supervisor.inbox.contains { $0.sessionId == e.id }, now: now)
     }
 
     // MARK: - Finished, not yet reviewed (W-08)
@@ -193,8 +216,8 @@ final class SessionRegistry {
         persistOpenTabs()
     }
 
-    /// Confirms and questions waiting on the user, across every session.
-    var needsYouCount: Int { ledger.needsYouCount }
+    /// Confirms and questions waiting on the user, across every session. What the supervisor answers is not theirs.
+    var needsYouCount: Int { ledger.entries.values.reduce(0) { $0 + (isWithSupervisor($1) ? 0 : $1.needsYou) } }
 
     /// Open tabs plus every other session the feed reports as working, waiting,
     /// needing the person, failed, cut off or finished and not yet looked at —
@@ -273,7 +296,7 @@ final class SessionRegistry {
 
     /// Add a session to the strip (idempotent, appends right).
     func openTab(_ id: String) {
-        ledger.ensure(id, draft: draftIds.contains(id))
+        change { $0.ensure(id, draft: draftIds.contains(id)) }
         guard !openTabs.contains(id) else { return }
         openTabs.append(id)
         persistOpenTabs()
@@ -286,7 +309,7 @@ final class SessionRegistry {
         let next = ChatTabsMigration.neighbour(after: id, in: openTabs)
         openTabs.removeAll { $0 == id }
         draftIds.remove(id)
-        ledger.markClosed(id)
+        change { $0.markClosed(id) }
         persistOpenTabs()
         return next
     }
@@ -297,7 +320,7 @@ final class SessionRegistry {
     func mintDraft() -> String {
         let id = UUID().uuidString.lowercased()
         draftIds.insert(id)
-        ledger.ensure(id, draft: true)
+        change { $0.ensure(id, draft: true) }
         openTab(id)
         return id
     }
@@ -320,7 +343,7 @@ final class SessionRegistry {
         }
         for s in summaries where openTabs.contains(s.sessionId) {
             if ledger[s.sessionId]?.title == nil, let first = s.firstUserMessage, !first.isEmpty {
-                ledger.setTitle(s.sessionId, title: first)
+                change { $0.setTitle(s.sessionId, title: first) }
             }
         }
         // R2-02 — every session's first message, tab or not: a fleet row for a
@@ -371,11 +394,11 @@ final class SessionRegistry {
             // ADR-0146 — turns of an engine that is gone are dropped before the
             // rows apply, and the chat on screen lets go of its own.
             if let started = snapshot.sidecarStartedAt {
-                for id in self.ledger.forgetTurns(engineStartedAt: started) {
+                for id in self.change({ $0.forgetTurns(engineStartedAt: started) }) {
                     ChatPreviewModel.shared.noteTurnLost(sessionId: id, engineStartedAt: started)
                 }
             }
-            self.ledger.apply(snapshot: rows, now: Date())
+            self.change { $0.apply(snapshot: rows, now: Date()) }
             // Git had not answered for some row: ask again soon, not on the slow clock.
             if rows.contains(where: { $0.notKnownYet?.isEmpty == false }) { self.scheduleStateRefresh(after: 5) }
             // A session closed from another client no longer comes back in the
@@ -386,7 +409,7 @@ final class SessionRegistry {
             let listed = Set(rows.map(\.marvinSessionId))
             let known = self.ledger.entries.values.filter { self.snapshotSeen.contains($0.id) }
             for id in SessionFleet.vanished(entries: Array(known), openTabs: Set(self.openTabs), inSnapshot: listed) {
-                self.ledger.markClosed(id)
+                self.change { $0.markClosed(id) }
             }
             self.snapshotSeen.formUnion(listed)
             self.dropClosedTabs(onScreen: MarvinBridge.shared.activeMarvinSessionId)
@@ -428,7 +451,10 @@ final class SessionRegistry {
                         // never seen as offline).
                         if SessionLedger.restatesWait(after: event) { self.scheduleStateRefresh() }
                         if case .attached = event { continue }
-                        self.ledger.apply(event, now: Date())
+                        if self.heard.take(event, ledger: self.ledger) { self.showActivities() } else {
+                            self.change { $0.apply(event, now: Date()) }
+                            if case .ended = event { self.heard.forget(event.sessionId) }
+                        }
                         if case .registered = event { self.promoteDraft(event.sessionId) }
                         // ADR-0107 addendum — the brain follows the SELECTED
                         // session's activity from the feed, so switching to a
@@ -449,10 +475,29 @@ final class SessionRegistry {
                     /* fall through to the reconnect wait */
                 }
                 self.feedConnected = false
+                self.forgetActivities()
                 try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
                 backoffMs = min(backoffMs * 2, 15_000)
             }
         }
+    }
+
+    /// Twice a second at most, however many tabs work.
+    private func showActivities() {
+        guard activityTask == nil else { return }
+        activityTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self else { return }
+            self.activityTask = nil
+            if self.activities != self.heard { self.activities = self.heard }
+        }
+    }
+
+    private func forgetActivities() {
+        activityTask?.cancel()
+        activityTask = nil
+        heard = SessionActivities()
+        activities = heard
     }
 
     private func ensureClock() {
@@ -495,38 +540,38 @@ final class SessionRegistry {
         let bridge = MarvinBridge.shared
         guard bridge.activeMarvinSessionId == id, bridge.marvinState != "cancelling" else { return }
         guard let e = ledger[id] else { return }
-        bridge.setMarvinState(e.brainState, forSession: id)
+        bridge.setMarvinState(heard.applied(to: e).brainState, forSession: id)
     }
 
     // MARK: - Local observations (the selected session sees its own events first)
 
     func noteLocalTurnStarted(id: String, turnId: String) {
-        ledger.noteTurnStarted(id, turnId: turnId)
+        change { $0.noteTurnStarted(id, turnId: turnId) }
         promoteDraft(id)
     }
 
     func noteLocalTurnEnded(id: String, outcome: TurnOutcome, costUsd: Double?) {
-        ledger.noteTurnEnded(id, outcome: outcome, costUsd: costUsd)
+        change { $0.noteTurnEnded(id, outcome: outcome, costUsd: costUsd) }
     }
 
     func noteLocalConfirm(id: String, turnId: String, toolUseId: String, toolName: String) {
-        ledger.apply(.confirmPending(sessionId: id, card: .init(turnId: turnId, toolUseId: toolUseId, toolName: toolName)))
+        change { $0.apply(.confirmPending(sessionId: id, card: .init(turnId: turnId, toolUseId: toolUseId, toolName: toolName))) }
     }
 
     func noteLocalConfirmResolved(id: String, turnId: String, toolUseId: String) {
-        ledger.apply(.confirmResolved(sessionId: id, turnId: turnId, toolUseId: toolUseId))
+        change { $0.apply(.confirmResolved(sessionId: id, turnId: turnId, toolUseId: toolUseId)) }
     }
 
     func noteTree(id: String, tree: SessionTreeWire) {
-        ledger.setMode(id, tree: tree)
+        change { $0.setMode(id, tree: tree) }
     }
 
     func noteDiff(id: String, added: Int, removed: Int, files: Int) {
-        ledger.setDiff(id, diff: files > 0 ? SessionDiffSummary(added: added, removed: removed, files: files) : nil)
+        change { $0.setDiff(id, diff: files > 0 ? SessionDiffSummary(added: added, removed: removed, files: files) : nil) }
     }
 
     func notePlan(id: String, done: Int, total: Int) {
-        ledger.setPlan(id, done: done, total: total)
+        change { $0.setPlan(id, done: done, total: total) }
     }
 
     // MARK: - Integration (ADR-0111)
@@ -616,7 +661,7 @@ final class SessionRegistry {
         do {
             let out = try await SessionMetaService.close(projectId: pid, sessionId: id, action: .discard)
             integrationNotice = out.message ?? "Discarded."
-            ledger.remove(id)
+            change { $0.remove(id) }
         } catch {
             integrationNotice = "Discard failed. \(ErrorText.plain(error))"
         }
@@ -640,7 +685,7 @@ final class SessionRegistry {
                 decision: allow ? .allow : .deny,
                 denyMessage: allow ? nil : "Denied from the Sessions pane."
             )
-            ledger.apply(.confirmResolved(sessionId: sessionId, turnId: c.turnId, toolUseId: c.toolUseId))
+            change { $0.apply(.confirmResolved(sessionId: sessionId, turnId: c.turnId, toolUseId: c.toolUseId)) }
         } catch {
             integrationNotice = "Could not answer. \(ErrorText.plain(error))"
         }
@@ -663,7 +708,7 @@ final class SessionRegistry {
         guard let pid = projectId else { return }
         do {
             try await SessionMetaService.resume(projectId: pid, sessionId: id)
-            ledger.markInterrupted(id, false)
+            change { $0.markInterrupted(id, false) }
         } catch {
             NSLog("[SessionRegistry] resume failed: \(error)")
         }
@@ -675,7 +720,7 @@ final class SessionRegistry {
         guard let pid = projectId else { return }
         do {
             try await SessionMetaService.dismissAttention(projectId: pid, sessionId: id)
-            ledger.clearAttention(id)
+            change { $0.clearAttention(id) }
         } catch {
             integrationNotice = "Could not dismiss. \(ErrorText.plain(error))"
         }
@@ -683,7 +728,7 @@ final class SessionRegistry {
 
     /// Hide the interrupted banner for this session without resuming.
     func dismissInterrupted(_ id: String) {
-        ledger.markInterrupted(id, false)
+        change { $0.markInterrupted(id, false) }
     }
 
     /// Reopen a closed tab: clear its closed mark server-side (a kept
@@ -695,9 +740,9 @@ final class SessionRegistry {
         } catch {
             NSLog("[SessionRegistry] reopen failed: \(error)")
         }
-        var e = ledger.ensure(id)
+        var e = change { $0.ensure(id) }
         e.closedAt = nil
-        ledger.replace(e)
+        change { $0.replace(e) }
         openTab(id)
         MarvinBridge.shared.requestChatTab(.select(id))
     }

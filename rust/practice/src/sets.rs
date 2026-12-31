@@ -51,7 +51,7 @@ pub const WORKING_RULES: [Working; 22] = [
     rule("builtin:skills-named", "deny", "session", true),
     rule("builtin:skills-first", "deny", "session", true),
     rule("builtin:backlog-care", "deny", "twice", false),
-    rule("builtin:go-ahead", "nudge", "", false),
+    rule("builtin:go-ahead", "deny", "once", false),
     rule("builtin:prose-question", "nudge", "", false),
     rule("builtin:command-retry", "nudge", "", false),
     rule("builtin:plan-first", "prompt", "", false),
@@ -61,6 +61,60 @@ pub const WORKING_RULES: [Working; 22] = [
     rule("builtin:wording", "prompt", "", false),
     rule("builtin:project-upkeep", "prompt", "", false),
 ];
+
+/// Whether a rule at this tier leaves a count behind.
+pub fn is_counted(id: &str, tier: &str) -> bool {
+    match id {
+        "builtin:command-retry" | "builtin:prose-question" => false,
+        _ => tier != "prompt",
+    }
+}
+
+/// The levels at which a rule does something, the firmest first. A rule that
+/// speaks when the turn is over has nobody to remind, and advice needs words in
+/// the text a session starts with (`rules_off.rs` in the context crate).
+pub fn levels(id: &str) -> &'static [&'static str] {
+    match id {
+        "builtin:command-retry" | "builtin:prose-question" => &["nudge"],
+        "builtin:skills-named" => &["deny"],
+        "builtin:go-ahead"
+        | "builtin:scope-met"
+        | "builtin:plan-upkeep"
+        | "builtin:backlog-care" => &["deny", "prompt"],
+        "builtin:graph-drift-deny"
+        | "builtin:graph-pointer"
+        | "builtin:plan-spine"
+        | "builtin:skills-first" => &["deny", "nudge"],
+        _ if working(id).is_some_and(|w| w.tier == "prompt") => &["prompt"],
+        _ => &["deny", "nudge", "prompt"],
+    }
+}
+
+pub(crate) fn has_level(id: &str, tier: &str) -> bool {
+    levels(id).contains(&tier)
+}
+
+/// The level a stored one works at: as built, when the rule does not have it.
+pub(crate) fn level(id: &str, stored: &str) -> String {
+    if TIERS.contains(&stored) && has_level(id, stored) {
+        stored.into()
+    } else {
+        native_gate(id).tier
+    }
+}
+
+/// Why a rule cannot work at this level.
+pub fn refuses_level(id: &str, tier: &str) -> Option<&'static str> {
+    if !TIERS.contains(&tier) {
+        return Some("a rule can stop, remind or advise");
+    }
+    (!has_level(id, tier)).then(|| match levels(id) {
+        ["prompt"] => "nothing can check this rule, so it can only be advice",
+        ["nudge"] => "this rule can only remind",
+        _ if tier == "prompt" => "the text a session starts with says nothing about this rule, so advice would do nothing",
+        _ => "the turn is over when this rule speaks, so a reminder would reach nobody; it stops, or you switch it off",
+    })
+}
 
 pub fn working(id: &str) -> Option<&'static Working> {
     WORKING_RULES.iter().find(|w| w.id == id)
@@ -217,10 +271,7 @@ fn with(mut gate: BuiltinGate, id: &str, change: &Value) -> BuiltinGate {
     }
     match &change["tier"] {
         Value::Null => {}
-        tier => {
-            let known = tier.as_str().filter(|t| TIERS.contains(t));
-            gate.tier = known.map_or(built.tier, Into::into);
-        }
+        tier => gate.tier = level(id, tier.as_str().unwrap_or_default()),
     }
     match &change["brake"] {
         Value::Null => {}
@@ -320,6 +371,33 @@ impl Rules {
     /// How one of MARVIN's rules works in a project.
     pub fn gate(&self, project: &str, id: &str) -> BuiltinGate {
         self.gate_under(self.choice(project), project, id)
+    }
+
+    /// The level the user chose for a rule that does not have it, so that the
+    /// rule works as it is built. Nothing for a level MARVIN wrote itself: a
+    /// row's `acceptedAt` moves only when its level is changed.
+    pub fn missing_level(&self, project: &str, id: &str) -> Option<String> {
+        let choice = self.choice(project);
+        if choice.set != Set::Own {
+            return None;
+        }
+        let sets = self.sets();
+        let change = &sets["projects"][project]["changes"][choice.from.as_str()][id]["tier"];
+        let chosen = if !change.is_null() {
+            change.as_str()?.to_string()
+        } else if choice.from == Start::Table {
+            let rows = self.read();
+            let row = rows
+                .iter()
+                .find(|r| crate::is_builtin(r) && text(r, "id") == id)?;
+            if row["acceptedAt"] == row["createdAt"] {
+                return None;
+            }
+            text(row, "tier").to_string()
+        } else {
+            return None;
+        };
+        (TIERS.contains(&chosen.as_str()) && !has_level(id, &chosen)).then_some(chosen)
     }
 
     /// The same under a choice that is not made yet.
@@ -454,13 +532,10 @@ impl Rules {
         if self.choice(project).set != Set::Own {
             return Err(NOT_OWN.into());
         }
-        if let Some(tier) = change.tier.filter(|t| !t.is_empty()) {
-            if w.tier == "prompt" && tier != "prompt" {
-                return Err("nothing can check this rule, so it can only be advice".into());
-            }
-            if !TIERS.contains(&tier) {
-                return Err("a rule can stop, remind or advise".into());
-            }
+        if let Some(tier) = change.tier.filter(|t| !t.is_empty())
+            && let Some(why) = refuses_level(id, tier)
+        {
+            return Err(why.into());
         }
         match change.brake {
             None | Some("") => Ok(()),
@@ -487,12 +562,16 @@ impl Rules {
             Note::Fired => "fired",
             Note::Bypass => "bypasses",
         };
+        // A count that began without its day never gets a later one.
+        if row.is_empty() {
+            row.insert("since".into(), js::now_iso().into());
+        }
         let n = row.get(key).and_then(Value::as_f64).unwrap_or(0.0) + 1.0;
         row.insert(key.into(), n.into());
         let _ = store::write(&self.counts_path, &Value::Object(counts));
     }
 
-    /// Rule id to `fired` and `bypasses` in this project.
+    /// Rule id to `fired`, `bypasses` and `since` in this project.
     pub fn counts(&self, project: &str) -> Map<String, Value> {
         let mut all = self.all_counts();
         let mine = all.get_mut("projects").and_then(|p| p.get_mut(project));

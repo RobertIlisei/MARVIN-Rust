@@ -73,15 +73,16 @@ impl Verbs {
         };
         let refuse =
             |code: &str, why: &str| self.note("reply", None, "refuse", code, why, json!({}));
-        if !conversation && follows.is_empty() {
+        let named = args["followId"].as_str().filter(|f| !f.is_empty());
+        let news = self.cx.news.filter(|_| !conversation && named.is_none());
+        if !conversation && follows.is_empty() && news.is_none() {
             return refuse(
                 "no-conversation",
-                "no conversation is open this wake — only a wake the user's message started, or a followed tab's trigger, can reply",
+                "no conversation is open this wake — only a wake the user's message started, one about a followed tab, or one about a command, merge or chain that ended can reply",
             );
         }
         let mut followed = None;
-        if !conversation {
-            let named = args["followId"].as_str().filter(|f| !f.is_empty());
+        if !conversation && news.is_none() {
             followed = match named {
                 Some(id) => follows.iter().find(|f| f.id == id),
                 None if follows.len() == 1 => follows.first(),
@@ -122,8 +123,13 @@ impl Verbs {
                 .collect(),
             None => Vec::new(),
         };
-        raw_items.extend(args["items"].as_array().into_iter().flatten().cloned());
+        if news.is_none() {
+            raw_items.extend(args["items"].as_array().into_iter().flatten().cloned());
+        }
         let items = match followed {
+            _ if news.is_some() => self
+                .supervisor
+                .items_for_event(&self.cx.project, &raw_items),
             Some(f) => self
                 .supervisor
                 .items_for_follow(&self.cx.project, &raw_items, &f.id),
@@ -134,7 +140,7 @@ impl Verbs {
             ),
         };
         let refs = self.resolve_refs(&args["refs"]);
-        let verb = if followed.is_some() {
+        let verb = if followed.is_some() || news.is_some() {
             "report"
         } else {
             "reply"
@@ -167,16 +173,24 @@ impl Verbs {
         };
         let mut entry = json!({"id": line, "kind": "message", "verb": verb, "by": "supervisor", "tab": tab,
             "wakeId": self.cx.wake_id,
-            "reason": if followed.is_some() { "supervisor: reported on a followed tab" } else { "supervisor: replied to the user" },
+            "reason": match (followed, news) {
+                (Some(_), _) => "supervisor: reported on a followed tab",
+                (None, Some(_)) => "supervisor: told the user what ended",
+                (None, None) => "supervisor: replied to the user",
+            },
             "reasonCode": verb,
             "argSummary": format!("message {message}{cards}{links}")});
         put(
             &mut entry,
             "origin",
-            followed.map(|f| json!({"kind": "follow", "followId": f.id})),
+            match (followed, news) {
+                (Some(f), _) => Some(json!({"kind": "follow", "followId": f.id})),
+                (None, Some(what)) => Some(json!({"kind": "event", "trigger": what})),
+                (None, None) => None,
+            },
         );
         self.append(&entry);
-        if followed.is_some() {
+        if verb == "report" {
             "Reported to the user.".into()
         } else {
             "Sent to the user.".into()

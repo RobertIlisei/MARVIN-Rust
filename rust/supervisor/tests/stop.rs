@@ -332,6 +332,7 @@ async fn nothing_starts_while_it_is_on() {
             grounds: json!([]),
             ledger_id: None,
             edited_by_user: false,
+            bound: None,
         })
         .await
         .unwrap_err();

@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
+use aho_corasick::AhoCorasick;
 use marvin_base::{fsx, js};
 use marvin_files::collate;
 use regex::Regex;
 
+use crate::exec;
 use crate::impact::git_raw;
 use crate::path::{basename, extname, join};
 
@@ -175,7 +177,6 @@ regex!(
 );
 regex!(DOT_ENTRY, r"(^|/)\.");
 regex!(DIFF_NAME, &format!(r" b/({dot}+)$", dot = js::DOT));
-regex!(GREP_LINE, r"(?s)^([^:]+):([0-9]+):(.*)$");
 
 fn test(re: &LazyLock<Option<Regex>>, text: &str) -> bool {
     re.as_ref().is_some_and(|r| r.is_match(text))
@@ -454,9 +455,27 @@ fn search_terms(plan: &Plan) -> Vec<String> {
     all.list
 }
 
+/// `file:line:text`, as `git grep -n` writes it.
+fn hit_of(line: &str) -> Option<Hit> {
+    let (file, rest) = line.split_once(':')?;
+    let (at, text) = rest.split_once(':')?;
+    let number = !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit());
+    (number && !file.is_empty()).then(|| Hit {
+        file: file.to_string(),
+        line: at.to_string(),
+        text: text.to_string(),
+    })
+}
+
 /// Grep hits → the report; the branch's own files are not in it.
 pub fn build_report(plan: &Plan, hits: &[Hit], changed: &HashSet<&str>) -> Report {
     let terms = search_terms(plan);
+    // All terms in one pass over a line: a wide change has some hundred, and
+    // some hundred thousand lines name one.
+    let Ok(all) = AhoCorasick::new(&terms) else {
+        return Report::default();
+    };
+    let mut named: Vec<usize> = Vec::new();
     let mut by_token: HashMap<&str, Vec<&Hit>> = HashMap::new();
     let mut files_with: HashMap<&str, Ordered> = HashMap::new();
     for h in hits {
@@ -467,11 +486,16 @@ pub fn build_report(plan: &Plan, hits: &[Hit], changed: &HashSet<&str>) -> Repor
         if one_of(&ext(&h.file), DOC) {
             continue;
         }
-        for t in &terms {
-            if h.text.contains(t.as_str()) {
-                by_token.entry(t).or_default().push(h);
-                files_with.entry(t).or_default().add(&h.file);
-            }
+        named.clear();
+        named.extend(
+            all.find_overlapping_iter(&h.text)
+                .map(|m| m.pattern().as_usize()),
+        );
+        named.sort_unstable();
+        named.dedup();
+        for t in named.iter().filter_map(|i| terms.get(*i)) {
+            by_token.entry(t).or_default().push(h);
+            files_with.entry(t).or_default().add(&h.file);
         }
     }
 
@@ -540,6 +564,40 @@ pub fn build_report(plan: &Plan, hits: &[Hit], changed: &HashSet<&str>) -> Repor
     report
 }
 
+/// `git grep` for any of `names`. As one expression it takes a tenth of the time
+/// of a list, which git tries name by name on every line; a git without that
+/// kind of expression gets the list.
+async fn git_grep(
+    env: &[(String, String)],
+    work_dir: &str,
+    options: &[&str],
+    names: &[&str],
+    of: Option<&str>,
+    max_buffer: usize,
+) -> Result<String, exec::Failure> {
+    let start = ["-c", "core.quotePath=false", "grep", "-I", "--no-color"];
+    // The longest first: of two that start at one place, `-F` takes it too.
+    let mut longest = names.to_vec();
+    longest.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let any: Vec<String> = longest.iter().map(|n| regex::escape(n)).collect();
+    let any = any.join("|");
+    let mut args = [&start[..], options, &["-P", "-e", &any]].concat();
+    args.extend(of);
+    // Bytes, not characters: a file need not be UTF-8.
+    let mut plain = env.to_vec();
+    plain.push(("LC_ALL".into(), "C".into()));
+    match git_raw(&plain, work_dir, &args, max_buffer).await {
+        Err(f) if f.code == Some(128) => {}
+        done => return done,
+    }
+    let mut args = [&start[..], options, &["-F"]].concat();
+    for name in names {
+        args.extend(["-e", name]);
+    }
+    args.extend(of);
+    git_raw(env, work_dir, &args, max_buffer).await
+}
+
 /// Diff against `base`, plan the tokens, one `git grep`, the report.
 pub async fn cross_layer_references(
     env: &[(String, String)],
@@ -592,21 +650,10 @@ pub async fn cross_layer_references(
     let mut plan = plan_tokens(&hunks, changed_files, &read_changed);
     // Parity is about values new to the repository.
     if !plan.siblings.is_empty() {
-        let mut args = vec![
-            "-c",
-            "core.quotePath=false",
-            "grep",
-            "-h",
-            "-o",
-            "-I",
-            "-F",
-            "--no-color",
-        ];
-        for (t, _) in &plan.siblings {
-            args.extend(["-e", t.as_str()]);
-        }
-        args.push(base);
-        let existed = git_raw(env, work_dir, &args, BIG).await.unwrap_or_default();
+        let new: Vec<&str> = plan.siblings.iter().map(|(t, _)| t.as_str()).collect();
+        let existed = git_grep(env, work_dir, &["-h", "-o"], &new, Some(base), BIG)
+            .await
+            .unwrap_or_default();
         let seen: HashSet<&str> = existed
             .split('\n')
             .map(js::trim)
@@ -618,36 +665,14 @@ pub async fn cross_layer_references(
     if search.is_empty() {
         return Report::default();
     }
-    let mut args = vec![
-        "-c",
-        "core.quotePath=false",
-        "grep",
-        "-n",
-        "-I",
-        "-F",
-        "--no-color",
-    ];
-    for t in &search {
-        args.extend(["-e", t.as_str()]);
-    }
+    let names: Vec<&str> = search.iter().map(String::as_str).collect();
     // `git grep` exits 1 when nothing matches.
-    let out = match git_raw(env, work_dir, &args, BIG).await {
+    let out = match git_grep(env, work_dir, &["-n"], &names, None, BIG).await {
         Ok(out) => out,
         Err(f) if f.code == Some(1) => String::new(),
         Err(f) => f.out.stdout,
     };
-    let hits: Vec<Hit> = out
-        .split('\n')
-        .filter_map(|line| {
-            let m = GREP_LINE.as_ref()?.captures(line)?;
-            // A CRLF file keeps its `\r`: the original dropped such a line.
-            Some(Hit {
-                file: m.get(1)?.as_str().to_string(),
-                line: m.get(2)?.as_str().to_string(),
-                text: m.get(3)?.as_str().to_string(),
-            })
-        })
-        .collect();
+    let hits: Vec<Hit> = out.split('\n').filter_map(hit_of).collect();
     let changed: HashSet<&str> = changed_files.iter().map(String::as_str).collect();
     build_report(&plan, &hits, &changed)
 }

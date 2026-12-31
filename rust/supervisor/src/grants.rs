@@ -20,7 +20,7 @@ use crate::Supervisor;
 use crate::inbox::{Draft, build_raw_act};
 use crate::nameable::nameable;
 use crate::ordinary::Tree;
-use crate::util::{append_line, lock, str_of};
+use crate::util::{append_line, clock, lock, str_of};
 
 const FILE: &str = "grants.jsonl";
 pub const MAX_HOURS: i64 = 24;
@@ -186,10 +186,11 @@ impl Supervisor {
             .and_then(|m| m.get("title").cloned())
             .unwrap_or_default();
         let files: Vec<&String> = pins.keys().collect();
+        let until = js::date_parse(expires).map_or_else(|| expires.to_string(), clock);
         let mut text = vec![
             "Once, in this tab only, and only for exactly the act shown above.".to_string(),
             format!(
-                "Until {expires}. It is used up before the act starts, also when the act then fails."
+                "Until {until}. It is used up before the act starts, also when the act then fails."
             ),
         ];
         if !files.is_empty() {

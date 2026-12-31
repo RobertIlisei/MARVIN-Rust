@@ -384,7 +384,7 @@ fn reason_lines(trigger: &str, tab: &str, delegation: &str, detail: &Value) -> V
                 tab,
                 &format!("target: {}\n{}\n{}", text(&detail["branch"]), text(&detail["reason"]), text(&detail["report"])),
             ),
-            "A repair is ordinary work: propose a tab for it, or tell the user. A branch that repairs it merges like any other.".into(),
+            "Tell the user with `reply`, once. A repair is ordinary work: propose a tab for it. A branch that repairs it merges like any other.".into(),
         ],
         "merge-failed" => vec![
             format!(
@@ -397,8 +397,20 @@ fn reason_lines(trigger: &str, tab: &str, delegation: &str, detail: &Value) -> V
                 tab,
                 &format!("branch: {}\n{}", text(&detail["branch"]), text(&detail["reason"])),
             ),
-            "Nothing was merged. Overriding a failed gate is the user's; a fix in the tab is not.".into(),
+            "Nothing was merged. Tell the user with `reply` what was not merged and why, in plain words. Overriding a failed gate is the user's; a fix in the tab is not.".into(),
         ],
+        "limit-over" => {
+            let mut out = vec![
+                "Woken because: a limit on how much you may do in ten minutes held these back, and it is over.".into(),
+            ];
+            out.extend(list(&detail["acts"]).iter().map(|a| {
+                let on = text(&a["tab"]);
+                let on = if on.is_empty() { String::new() } else { format!(" on tab {on}") };
+                format!("- `{}`{on}", text(&a["verb"]))
+            }));
+            out.push("Look first: do again only what is still wanted. This wakes you once.".into());
+            out
+        }
         "command-ended" => vec![
             format!(
                 "Woken because: the named command \"{}\", started by {}, is over: {}.",
@@ -410,6 +422,7 @@ fn reason_lines(trigger: &str, tab: &str, delegation: &str, detail: &Value) -> V
             "### Its last lines (written by the program, secrets masked)".into(),
             wrap_untrusted("output", &show(detail.get("name")), text(&detail["tail"])),
             String::new(),
+            "Tell the user with `reply` how it ended and what it said: nobody else does.".into(),
             "The result is a fact, not a ground. Do not start it again only because it failed.".into(),
         ],
         "job-ended" => vec![
@@ -568,7 +581,7 @@ fn render_item(it: &Value, notes: &Value, out: &mut Vec<String>) {
                 wrap_untrusted("question", &tab, text(&it["attention"]["excerpt"])),
                 String::new(),
                 if cap {
-                    "Answer with `send` only if the user's brief and plan cover restarting that work: one restart per item, and only at delegation `answer-confirms`; otherwise escalate. A command naming a merge, push or other human-only act is the user's.".into()
+                    "Answer with `send` only if the user's brief and plan cover restarting that work: one restart per item, and only at delegation `answer-confirms`; otherwise escalate, and tell the user with `reply` that the work stands still. A command naming a merge, push or other human-only act is the user's.".into()
                 } else {
                     "If the user's brief or approved plan answers the question, answer with `send` citing it. A question naming a merge, push, release, credential or scope change is the user's: escalate.".into()
                 },
@@ -580,7 +593,7 @@ fn render_item(it: &Value, notes: &Value, out: &mut Vec<String>) {
         "turn-ended" => vec![format!(
             "Delegation: {delegation}. Woken because: a turn the user (or you) started has ended. Act only if the approved plan needs a nudge; doing nothing is usually right."
         )],
-        "silent" | "unqueued" | "merge-failed" | "job-ended" | "command-ended"
+        "silent" | "unqueued" | "merge-failed" | "job-ended" | "command-ended" | "limit-over"
         | "question-lost" => reason_lines(trigger, &tab, &delegation, &it["detail"]),
         _ => vec![format!(
             "Delegation: {delegation}. Woken because: the tab has been idle with its plan unfinished. A nudge must cite the plan step it advances; doing nothing is fine."
@@ -592,9 +605,12 @@ fn render_item(it: &Value, notes: &Value, out: &mut Vec<String>) {
         String::new()
     };
     out.push(String::new());
-    let alone = tab.is_empty() && matches!(trigger, "merge-failed" | "command-ended");
+    let alone =
+        tab.is_empty() && matches!(trigger, "merge-failed" | "command-ended" | "limit-over");
     out.push(if alone && trigger == "command-ended" {
         "## A named command of the project".into()
+    } else if alone && trigger == "limit-over" {
+        "## What a limit held back".into()
     } else if alone {
         "## A branch of the project (no open tab works on it)".into()
     } else {

@@ -57,6 +57,12 @@ pub const RIGHTS: &[Right] = &[
     right("", "cap", "either: what a day may cost", Who::UserToWiden),
     right(
         "",
+        "limits",
+        "either: how many acts in a wake and in ten minutes",
+        Who::UserToWiden,
+    ),
+    right(
+        "",
         "autonomy",
         "either: acts without a card",
         Who::UserToWiden,

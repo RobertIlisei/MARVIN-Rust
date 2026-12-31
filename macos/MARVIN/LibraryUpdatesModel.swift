@@ -171,6 +171,54 @@ final class LibraryUpdatesModel {
         return run
     }
 
+    /// Install what the user ticked in the review, one after another. Each is
+    /// fetched, and goes in only when it is what the sheet showed; anything else
+    /// is left out and shown again. A
+    /// row that was changed here is among them only when the user took the new
+    /// version for it.
+    func installReviewed(_ rows: [LibraryRow], project: String?) async -> LibraryBulk {
+        var run = LibraryBulk([])
+        guard bulk == nil else { return run }
+        defer { bulk = nil }
+        for (i, row) in rows.enumerated() {
+            bulk = (i, rows.count)
+            do {
+                let fetched = try await preview(row.id, project: project)
+                guard LibraryReview.mayGo(row, fetched) else {
+                    run.record(row.name, status: "moved")
+                    await load(project: project)
+                    continue
+                }
+                try await install(fetched, replaceMine: row.local != .clean, project: project)
+                run.record(row.name, status: "updated")
+            } catch {
+                let moved = (error as? Refusal)?.asksForAnotherLook == true
+                run.record(row.name, status: moved ? "moved" : "failed")
+                if !moved { outcomes[key(row.id, project)] = .failed(ErrorText.plain(error)) }
+                await load(project: project)
+            }
+        }
+        return run
+    }
+
+    /// Takes a skill's folder to the Trash. The live check, which must not
+    /// reach the user's own, sets another place.
+    static var trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+
+    /// What its source has no more. A plugin is an entry in a list the engine
+    /// keeps; a skill is a folder.
+    func remove(_ row: LibraryRow, folder: URL?, project: String?) async throws {
+        busy.insert(row.id)
+        defer { busy.remove(row.id) }
+        if row.kind == "plugin" {
+            try await act("remove", ["id": row.id], project: project)
+        } else if let folder {
+            try Self.trash(folder)
+            await load(project: project)
+        }
+        outcomes[key(row.id, project)] = nil
+    }
+
     func goBack(_ id: String, to kept: String, replaceMine: Bool, project: String?) async throws {
         busy.insert(id)
         defer { busy.remove(id) }

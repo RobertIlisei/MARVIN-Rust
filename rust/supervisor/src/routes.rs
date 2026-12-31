@@ -124,7 +124,8 @@ impl Supervisor {
     }
 
     fn state_and_status(&self, state: Value) -> Value {
-        let status = self.status(&state);
+        let mut status = self.status(&state);
+        status["answersFor"] = self.answers_for(str_of(&state, "projectId")).into();
         json!({"state": state, "status": status})
     }
 

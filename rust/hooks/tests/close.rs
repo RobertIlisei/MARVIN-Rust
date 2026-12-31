@@ -206,6 +206,9 @@ fn which_items_are_candidates() {
         );
     };
     item("mine", "doing", "sess-1", "");
+    // A pulled tab can only propose, and did.
+    let proposed = "sess-1\nproposed: done 2026-05-01: all of it";
+    item("said-to-be-done", "doing", proposed, "");
     item(
         "someone-elses",
         "doing",
@@ -335,11 +338,13 @@ fn a_go_ahead_question_over_a_seeded_plan() {
 }
 
 #[test]
-fn the_go_ahead_rule_ships_at_nudge() {
+fn the_go_ahead_rule_stops_once_a_turn() {
     let p = Project::new();
-    let said = stop(&mut p.ctx(), ASK, false, &go_facts());
-    assert_eq!(said.output, json!({}));
-    assert_eq!(kinds(&said.effects), ["plan.goahead.nudge"]);
+    let mut ctx = p.ctx();
+    let said = stop(&mut ctx, ASK, false, &go_facts());
+    assert!(blocked(&said));
+    assert_eq!(kinds(&said.effects), ["plan.goahead.block"]);
+    assert_eq!(stop(&mut ctx, ASK, false, &go_facts()).output, json!({}));
 
     // A row whose message is the seed's keeps the rule's own words.
     let seed = marvin_practice::builtin_seed_message("builtin:go-ahead");

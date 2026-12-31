@@ -87,11 +87,15 @@ import SwiftUI
     private let fill: Color
     /// Where nothing around it scrolls: how tall it may be once it is open.
     private let cap: CGFloat?
+    /// The act as it was sent, where `parts` say it in words: a click away.
+    private let raw: String?
+    @State private var showsRaw: Bool
     @State private var height: CGFloat = 0
 
     init(parts: [SupervisorActPart], isOpen: Binding<Bool>, label: String = "The exact act", most: Int = ActText.mostLines,
-         fill: Color = MarvinTheme.background, cap: CGFloat? = nil) {
+         fill: Color = MarvinTheme.background, cap: CGFloat? = nil, raw: String? = nil, showsRaw: Bool = false) {
         self.parts = parts; shown = ActParts(parts, most: most); _isOpen = isOpen; self.label = label; self.fill = fill; self.cap = cap
+        self.raw = raw; _showsRaw = State(initialValue: showsRaw)
     }
 
     var body: some View {
@@ -114,13 +118,19 @@ import SwiftUI
                     .buttonStyle(.link)
                     .font(MarvinFont.detail)
             }
+            if let raw {
+                Button(showsRaw ? "Hide Raw Data" : "Show Raw Data") { showsRaw.toggle() }
+                    .buttonStyle(.link)
+                    .font(MarvinFont.detail)
+                if showsRaw { ExactText(text: ActText(raw)) }
+            }
         }
         .padding(MarvinSpace.m)
         .background(RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip, style: .continuous).fill(fill))
         .contextMenu {
             Button("Copy") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(parts.map(\.text).joined(separator: "\n\n"), forType: .string)
+                NSPasteboard.general.setString((parts.map(\.text) + [raw].compactMap { $0 }).joined(separator: "\n\n"), forType: .string)
             }
         }
         .accessibilityElement(children: .contain)

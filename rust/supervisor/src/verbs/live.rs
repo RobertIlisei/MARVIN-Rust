@@ -28,6 +28,7 @@ pub struct Live {
     pub wake_id: Option<String>,
     pub conversation: Option<Vec<String>>,
     pub follows: Vec<WakeFollow>,
+    pub news: Option<&'static str>,
 }
 
 impl Live {
@@ -341,17 +342,12 @@ impl Deps for Live {
 
     fn new_tab_base(&self) -> BoxFuture<'_, Option<Value>> {
         Box::pin(async move {
-            let mut recent: Vec<meta::Meta> = self
-                .open_metas()
-                .into_iter()
-                .filter(|m| {
-                    let id = m
-                        .get("marvinSessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    !self.supervisor.is_supervisor_session(id) && json::truthy(m.get("posture"))
-                })
-                .collect();
+            let s = &self.supervisor;
+            let mut recent = meta::list_session_metas(&s.data, &self.project).unwrap_or_default();
+            recent.retain(|m| {
+                let id = m.get("marvinSessionId").and_then(Value::as_str);
+                !s.is_supervisor_session(id.unwrap_or_default()) && json::truthy(m.get("posture"))
+            });
             let updated = |m: &meta::Meta| {
                 m.get("updatedAt")
                     .and_then(Value::as_str)
@@ -359,7 +355,13 @@ impl Deps for Live {
                     .to_string()
             };
             recent.sort_by(|a, b| js::locale_compare(&updated(b), &updated(a)));
-            let posture = recent.first()?.get("posture")?.clone();
+            let of = |m: &meta::Meta| m.get("posture").cloned();
+            let posture = recent
+                .iter()
+                .find(|m| !json::truthy(m.get("closedAt")))
+                .and_then(of)
+                .or_else(|| s.users_posture(&self.project))
+                .or_else(|| recent.first().and_then(of))?;
             let mut base = self.supervisor.tree_base(&self.work_dir).await;
             base["posture"] = posture;
             Some(base)
@@ -377,7 +379,10 @@ impl Deps for Live {
         let origin = match (&self.conversation, followed) {
             (Some(ids), _) => json!({"kind": "message", "messageIds": ids}),
             (None, Some(f)) => json!({"kind": "follow", "followId": f.id}),
-            (None, None) => return Err("a report names one of this wake's follows".into()),
+            (None, None) => match self.news {
+                Some(what) => json!({"kind": "event", "trigger": what}),
+                None => return Err("a report names one of this wake's follows".into()),
+            },
         };
         let wake = self.wake_id.as_deref().unwrap_or_default();
         let message = self.supervisor.add_supervisor_reply(
@@ -428,6 +433,7 @@ impl Deps for Live {
                     grounds: m.grounds.into(),
                     ledger_id: Some(&m.ledger_id),
                     edited_by_user: false,
+                    bound: None,
                 })
                 .await
                 .map_err(|r| (r.code.to_string(), r.reason))

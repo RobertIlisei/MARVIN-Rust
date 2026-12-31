@@ -283,7 +283,7 @@ impl TurnHost for Host {
         let row = open.iter().find(|c| c.tool_use == tool_use);
         let mut data = row.map_or_else(
             || json!({"turnId": turn.turn, "toolUseId": tool_use, "toolName": tool_name, "whole": false}),
-            CardSummary::to_json,
+            |card| self.engine.card_row(card),
         );
         data["marvinSessionId"] = turn.session.as_str().into();
         data["projectId"] = turn.project.as_str().into();
@@ -326,6 +326,15 @@ fn meta_text<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a str> {
 }
 
 impl Engine {
+    /// A card that waits, as the feed and the watch rows show it.
+    pub fn card_row(&self, card: &CardSummary) -> Value {
+        let mut out = card.to_json();
+        if let Some(category) = self.parts.oversight.handed_as(&card.turn, &card.tool_use) {
+            out["handedAs"] = category.into();
+        }
+        out
+    }
+
     /// `appendSessionTurn`.
     pub fn append(&self, project: &str, session: &str, record: &Value) -> Result<(), String> {
         append_session_turn(&self.data, project, session, record).map_err(|e| e.to_string())
@@ -1082,6 +1091,10 @@ impl Engine {
                 "code": "worktree-missing",
             });
             let _ = self.append(&project, &session, &skipped);
+            if record.text("author") == Some("supervisor") {
+                let (code, why) = ("worktree-missing", "the tab's worktree is missing");
+                self.parts.oversight.dropped(&record, code, why).await;
+            }
             return None;
         }
         let tree = tab.as_ref().and_then(|m| m.get("tree").cloned());
@@ -1090,10 +1103,6 @@ impl Engine {
             .as_ref()
             .and_then(|t| self.session_context_of(t, &work_dir, setup));
         let by_supervisor = record.text("author") == Some("supervisor");
-        if by_supervisor && let Some(why) = self.parts.oversight.fire_refusal(&record) {
-            self.parts.oversight.dropped(&record, &why);
-            return None;
-        }
         let prompt = record.text("prompt").unwrap_or_default();
         let message = if by_supervisor {
             prompt.to_string()
@@ -1116,13 +1125,24 @@ impl Engine {
             .await;
 
         let held = self.hold_session(&session).await;
-        if self.stopping()
-            || self.parts.followups.defer_if_busy(
-                &record,
-                self.busy(&session) || self.parts.trees.is_rewinding(&session),
-            )
-        {
+        let later = || {
+            let busy = self.busy(&session) || self.parts.trees.is_rewinding(&session);
+            self.stopping() || self.parts.followups.defer_if_busy(&record, busy)
+        };
+        if later() {
             return None;
+        }
+        let oversight = &self.parts.oversight;
+        if by_supervisor {
+            if let Some((code, why)) = oversight.fire_refusal(&record).await {
+                drop(held);
+                oversight.dropped(&record, code, &why).await;
+                return None;
+            }
+            // A turn started past the lock while it was read.
+            if later() {
+                return None;
+            }
         }
         // The supervisor's own message is its own, whatever came before.
         let marks = if by_supervisor {

@@ -126,6 +126,50 @@ async fn never_reports_the_branchs_own_files() {
     }));
 }
 
+/// A name that starts another, one with signs of an expression in it, and a
+/// file that is not UTF-8.
+#[tokio::test]
+async fn finds_each_name_as_it_is_written() {
+    let p = repo();
+    p.write("infra/pool.v1+a.toml", "size_limit = 1\n");
+    p.write("lib/old.ts", "const a = ORDER_STATE_NEW_LATE;\n");
+    p.write(
+        "lib/label.ts",
+        "INVOICE_FINAL, REPORT_SUMMARY\nORDER_STATE_NEW_LATE\n",
+    );
+    p.write(
+        "scripts/pool.sh",
+        "# pool-v1+a.toml\ncp infra/pool.v1+a.toml x\n",
+    );
+    let latin = std::path::Path::new(&p.dir()).join("scripts/latin.sh");
+    std::fs::write(latin, b"# gr\xf6\xdfe\n\xf6 pool.v1+a.toml\n").expect("file");
+    p.commit_all("more");
+    p.write("infra/pool.v1+a.toml", "size_limit = 2\n");
+    p.write(
+        "api/DocumentType.java",
+        &ENUM.replace(
+            "ORIGIN,\n",
+            "ORIGIN,\n  ORDER_STATE_NEW,\n  ORDER_STATE_NEW_LATE,\n",
+        ),
+    );
+    let changed = ["infra/pool.v1+a.toml", "api/DocumentType.java"].map(String::from);
+    let r = cross_layer_references(&p.env(), &p.dir(), "HEAD", &changed).await;
+    let places: Vec<(&str, &[String])> = r
+        .refs
+        .iter()
+        .map(|f| (f.token.as_str(), &f.locations[..]))
+        .collect();
+    let two = ["scripts/latin.sh:2", "scripts/pool.sh:2"].map(String::from);
+    assert_eq!(places, [("pool.v1+a.toml", &two[..])]);
+    // The longer name was there before; the shorter one only within it.
+    let gaps: Vec<(&str, &str)> = r
+        .gaps
+        .iter()
+        .map(|g| (g.token.as_str(), g.file.as_str()))
+        .collect();
+    assert_eq!(gaps, [("ORDER_STATE_NEW", "spec/document.openapi.yaml")]);
+}
+
 #[test]
 fn keeps_only_static_distinctive_segments() {
     let found = route_segments("x(\"/api/v1/{accountId}/export-settings/scheduled-export-user\")");

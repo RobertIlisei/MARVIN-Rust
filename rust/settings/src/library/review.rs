@@ -1,7 +1,7 @@
 //! What an update would change: the files, their text, and the parts that
 //! deserve a look because they run, reach out or widen what is allowed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -20,6 +20,10 @@ pub struct Changed {
     pub change: &'static str,
 }
 
+/// Counted up whenever [`points`] says other things than before, so that what
+/// was found by the old rules is found again.
+pub const RULES: u32 = 1;
+
 /// One reason to look before saying yes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Point {
@@ -28,6 +32,19 @@ pub struct Point {
     pub kind: &'static str,
     pub path: String,
     pub detail: String,
+    /// Of an `address`: who is reached.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub site: Option<Site>,
+}
+
+/// The new addresses of one site.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Site {
+    pub site: String,
+    /// How many different links go there.
+    pub count: usize,
+    /// The version here names the site already, with other addresses.
+    pub known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -153,9 +170,12 @@ static NUMBER: LazyLock<Regex> =
 static HEADER_KEY: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:(.*)$"));
 
+/// What ends a sentence and not a link.
+const ENDS: [char; 6] = ['.', ',', ';', ':', '*', '_'];
+
 /// The host and the first part of the path: who is reached, not which page.
 fn address_of(url: &str) -> String {
-    let url = url.trim_end_matches(['.', ',', ';', ':', '*', '_']);
+    let url = url.trim_end_matches(ENDS);
     if let Some(rest) = url.to_lowercase().strip_prefix("git@") {
         return rest.split('/').next().unwrap_or(rest).to_string();
     }
@@ -169,10 +189,94 @@ fn address_of(url: &str) -> String {
     }
 }
 
-fn addresses(text: &str) -> BTreeSet<String> {
-    let urls = ADDRESS.find_iter(text).map(|m| address_of(m.as_str()));
-    let numbers = NUMBER.find_iter(text).map(|m| m.as_str().to_string());
-    urls.chain(numbers).filter(|a| !a.is_empty()).collect()
+/// Names of XML vocabularies, as their standards spell them. They look like
+/// links and nobody follows them. One that is not here is an address.
+const VOCABULARIES: [&str; 8] = [
+    "http://ns.adobe.com/",
+    "http://purl.oclc.org/ooxml/",
+    "http://purl.org/dc/",
+    "http://schemas.microsoft.com/office/",
+    "http://schemas.openxmlformats.org/",
+    "http://schemas.xmlsoap.org/",
+    "http://www.inkscape.org/namespaces/",
+    "http://www.sitemaps.org/schemas/",
+];
+static W3: LazyLock<Regex> = LazyLock::new(|| pattern(r"^http://www\.w3\.org/(?:XML|[12]\d{3})/"));
+
+fn is_vocabulary(url: &str) -> bool {
+    VOCABULARIES.iter().any(|v| url.starts_with(v)) || W3.is_match(url)
+}
+
+/// Where the well-known licence texts point: a host and how the path starts.
+const LICENCE_LINKS: [(&str, &str); 14] = [
+    ("apache.org", "licenses"),
+    ("boost.org", "license_1_0"),
+    ("creativecommons.org", "licenses"),
+    ("creativecommons.org", "publicdomain"),
+    ("fsf.org", ""),
+    ("gnu.org", "licenses"),
+    ("gnu.org", "philosophy"),
+    ("mozilla.org", "mpl"),
+    ("openfontlicense.org", ""),
+    ("opensource.org", "license"),
+    ("opensource.org", "licenses"),
+    ("scripts.sil.org", "ofl"),
+    ("spdx.org", "licenses"),
+    ("unlicense.org", ""),
+];
+
+fn is_licence_link(url: &str) -> bool {
+    let url = url.trim_end_matches(ENDS).to_lowercase();
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    LICENCE_LINKS.iter().any(|(site, start)| {
+        let after = path.strip_prefix(start);
+        host == *site
+            && after.is_some_and(|a| {
+                start.is_empty() || !a.starts_with(|c: char| c.is_ascii_alphanumeric())
+            })
+    })
+}
+
+/// A file that by its name holds a licence.
+fn is_licence(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = match extension(path).as_str() {
+        "" => name,
+        "txt" | "md" => name.rsplit_once('.').map_or(name, |(stem, _)| stem),
+        _ => return false,
+    };
+    let plain = stem.to_lowercase();
+    ["license", "licence", "copying", "notice", "ofl"].contains(&plain.as_str())
+        || ["LICENSE-", "LICENCE-"].iter().any(|p| stem.starts_with(p))
+        || stem.ends_with("-OFL")
+}
+
+/// The addresses of a file and the links that go to each.
+fn addresses(path: &str, text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let licence = is_licence(path);
+    let urls = ADDRESS.find_iter(text).map(|m| m.as_str());
+    let urls = urls.filter(|u| !is_vocabulary(u) && !(licence && is_licence_link(u)));
+    let numbers = NUMBER.find_iter(text).map(|m| m.as_str());
+    let all = urls
+        .map(|u| (address_of(u), u))
+        .chain(numbers.map(|n| (n.to_string(), n)));
+    for (address, link) in all.filter(|(a, _)| !a.is_empty()) {
+        let link = link.trim_end_matches(ENDS).to_string();
+        out.entry(address).or_default().insert(link);
+    }
+    out
+}
+
+/// Who answers at an address, without a name and a password before it.
+fn site_of(address: &str) -> String {
+    let host = address.split('/').next().unwrap_or(address);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    host.split(':').next().unwrap_or(host).to_string()
 }
 
 /// Characters that are there and are not seen, or that turn a line around.
@@ -267,6 +371,7 @@ impl Sides<'_> {
                 kind,
                 path: path.to_string(),
                 detail,
+                site: None,
             });
         };
         for key in ["allowed-tools", "allowedTools", "tools"] {
@@ -333,6 +438,7 @@ impl Sides<'_> {
                 kind,
                 path: path.to_string(),
                 detail: clip(&format!("{key}: {value}")),
+                site: None,
             });
         }
     }
@@ -365,9 +471,10 @@ pub fn points(old_root: &Path, old: &Tree, new_root: &Path, new: &Tree) -> Vec<P
     let mut out = Vec::new();
     let mut known = BTreeSet::new();
     for path in old.keys() {
-        known.extend(addresses(&text_of(old_root, path, old).unwrap_or_default()));
+        let text = text_of(old_root, path, old).unwrap_or_default();
+        known.extend(addresses(path, &text).into_keys());
     }
-    let mut fresh = BTreeSet::new();
+    let mut fresh: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
     for Changed { path, change } in changed(old, new) {
         if change == "removed" {
             continue;
@@ -377,6 +484,7 @@ pub fn points(old_root: &Path, old: &Tree, new_root: &Path, new: &Tree) -> Vec<P
                 kind,
                 path: path.clone(),
                 detail: detail.to_string(),
+                site: None,
             });
         };
         let (runs, size) = match &new[&path] {
@@ -410,12 +518,12 @@ pub fn points(old_root: &Path, old: &Tree, new_root: &Path, new: &Tree) -> Vec<P
         if long(&text) > long(&before) {
             say("long", "a very long line");
         }
-        fresh.extend(
-            addresses(&text)
-                .into_iter()
-                .filter(|a| !known.contains(a))
-                .map(|a| (a, path.clone())),
-        );
+        for (address, links) in addresses(&path, &text) {
+            if !known.contains(&address) {
+                let first = || (path.clone(), BTreeSet::new());
+                fresh.entry(address).or_insert_with(first).1.extend(links);
+            }
+        }
         if ext == "md" {
             sides.header_points(&path, &mut out);
         }
@@ -423,17 +531,34 @@ pub fn points(old_root: &Path, old: &Tree, new_root: &Path, new: &Tree) -> Vec<P
             sides.manifest_points(&path, &mut out);
         }
     }
-    let mut named = BTreeSet::new();
-    for (address, path) in fresh {
-        if named.insert(address.clone()) {
-            out.push(Point {
-                kind: "address",
-                path,
-                detail: clip(&address),
-            });
-        }
-    }
+    out.extend(sites(fresh, &known));
     out
+}
+
+/// One point for each site, with everything new that goes there.
+fn sites(
+    fresh: BTreeMap<String, (String, BTreeSet<String>)>,
+    known: &BTreeSet<String>,
+) -> Vec<Point> {
+    let known: BTreeSet<String> = known.iter().map(|a| site_of(a)).collect();
+    let mut by_site: BTreeMap<String, (String, Vec<String>, usize)> = BTreeMap::new();
+    for (address, (path, links)) in fresh {
+        let first = || (path, Vec::new(), 0);
+        let (_, all, count) = by_site.entry(site_of(&address)).or_insert_with(first);
+        all.push(address);
+        *count += links.len();
+    }
+    let point = |(site, (path, all, count)): (String, (String, Vec<String>, usize))| Point {
+        kind: "address",
+        path,
+        detail: list(all),
+        site: Some(Site {
+            known: known.contains(&site),
+            site: clip(&site),
+            count,
+        }),
+    };
+    by_site.into_iter().map(point).collect()
 }
 
 /// The kinds alone, for a row.
@@ -511,6 +636,7 @@ pub fn texts(
                 kind: "long",
                 path,
                 detail: "not all of the text is shown".into(),
+                site: None,
             });
         }
     }

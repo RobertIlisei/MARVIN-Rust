@@ -36,6 +36,7 @@ final class LiveCheck {
         // The services ask whether the app is in front. It never is.
         NSApplication.shared.setActivationPolicy(.prohibited)
         let check = LiveCheck(root: root)
+        CheckWindows.keepOffDisplays { if check.engine.isRunning { check.engine.terminate() } }
         var done = false
         Task { await check.run(engine: engine, claude: claude); done = true }
         let deadline = Date().addingTimeInterval(240)
@@ -248,6 +249,7 @@ final class LiveCheck {
         await mandates()
         await rules()
         await pages()
+        await library()
         await usersOnly()
         await key()
         await damaged(engine: engine, claude: claude)
@@ -730,6 +732,7 @@ final class LiveCheck {
         let calls: [(String, String, [String: Any])] = [
             ("POST", "api/library/check", [:]), ("POST", "api/library/preview", ["id": "skill:none"]),
             ("POST", "api/library/apply", ["all": [String]()]), ("POST", "api/library/back", ["id": "skill:none", "kept": "x"]),
+            ("POST", "api/library/remove", ["id": "skill:none"]),
             ("POST", "api/library/source", ["id": "skill:none", "url": "https://example.invalid/x"]), ("POST", "api/library/prefs", ["look": false]),
             ("POST", "api/skills/add", ["url": "nonsense", "scope": "user-global"]), ("POST", "api/plugins/install", ["url": "nonsense"]),
             ("POST", "api/plugins", ["workDir": work, "enabled": [String]()]),

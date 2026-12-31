@@ -105,6 +105,7 @@ Confirm cards and question sheets use `⌘↩` for the main action, and `Esc` to
 | Source control list | Arrows move. `Space` stages or unstages. `↩` opens. `⌘↩` in the commit box commits. |
 | Terminal | `⌘K` clears. Other keys go to your shell. |
 | Backlog and Plans windows | `⌘F` search, `⌘W` or `Esc` close. |
+| Backlog window, narrow | `→` shows the selected item, `⌘[` goes back to the list. |
 | Offline screen | `⌘R` retry. |
 
 Standard macOS keys also work: `⌘,` Settings, `⌘Q` Quit, `⌘H` Hide, `⌘M` Minimize, and the usual text editing keys.

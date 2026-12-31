@@ -42,7 +42,7 @@ const TURN_ROUTES: &[&str] = &[
 ];
 
 /// What installs, updates, moves or removes something under `~/.claude`.
-const SHARED_WRITES: [&str; 10] = [
+const SHARED_WRITES: [&str; 11] = [
     "/api/skills/park",
     "/api/skills/scaffold",
     "/api/skills/add",
@@ -51,6 +51,7 @@ const SHARED_WRITES: [&str; 10] = [
     "/api/library/preview",
     "/api/library/apply",
     "/api/library/back",
+    "/api/library/remove",
     "/api/library/source",
     "/api/library/prefs",
 ];

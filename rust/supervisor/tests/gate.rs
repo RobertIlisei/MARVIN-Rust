@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use marvin_supervisor::gate::{ToolDecision, tool_decision};
+use marvin_supervisor::gate::{ToolDecision, hidden_deny, reads_hidden, tool_decision};
 use serde_json::{Value, json};
 
 fn allowed(
@@ -77,6 +77,50 @@ fn a_link_is_followed_before_deciding() {
         &own,
         None
     ));
+}
+
+/// A tab set to "off" is not the supervisor's to look into: neither by a file
+/// of its worktree nor by a search that starts in it or in MARVIN's folder.
+#[test]
+fn the_files_of_a_tab_that_is_off_are_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let tree = |name: &str| work.join(".marvin/worktrees").join(name);
+    std::fs::create_dir_all(tree("tab-a/src")).unwrap();
+    std::fs::create_dir_all(tree("tab-b/src")).unwrap();
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    std::os::unix::fs::symlink(tree("tab-a"), work.join("shortcut")).unwrap();
+    let off = vec![tree("tab-a").to_string_lossy().into_owned()];
+    let read = |tool: &str, input: Value| reads_hidden(tool, &input, &work.to_string_lossy(), &off);
+    for (tool, input) in [
+        ("Read", json!({"file_path": tree("tab-a/src/new.rs")})),
+        (
+            "Read",
+            json!({"file_path": ".marvin/worktrees/tab-a/src/new.rs"}),
+        ),
+        ("Read", json!({"file_path": "shortcut"})),
+        (
+            "Grep",
+            json!({"pattern": "x", "path": ".marvin/worktrees/tab-a"}),
+        ),
+        ("Grep", json!({"pattern": "x", "path": ".marvin/worktrees"})),
+        (
+            "Glob",
+            json!({"pattern": ".marvin/worktrees/tab-*/src/*.rs"}),
+        ),
+    ] {
+        assert!(read(tool, input.clone()), "{tool} {input}");
+    }
+    for (tool, input) in [
+        ("Read", json!({"file_path": tree("tab-b/src/new.rs")})),
+        ("Read", json!({"file_path": "src/new.rs"})),
+        ("Grep", json!({"pattern": "x", "path": "src"})),
+        ("Grep", json!({"pattern": "x"})),
+    ] {
+        assert!(!read(tool, input.clone()), "{tool} {input}");
+    }
+    let rules = hidden_deny(&off);
+    assert_eq!(rules, [format!("Read(/{}/**)", off[0])]);
 }
 
 #[test]

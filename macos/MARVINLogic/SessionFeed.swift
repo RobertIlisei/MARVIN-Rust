@@ -87,6 +87,8 @@ public struct PendingConfirmInfo: Decodable, Equatable, Sendable {
     public let reason: String?
     /// ADR-0127 §5 — only the user may resolve it (a supervisor-touched turn).
     public let userOnly: Bool?
+    /// The category of mandate under which the supervisor is given the card. nil: only the user gets it.
+    public let handedAs: String?
     /// ADR-0127 brief §6.4 — the supervisor's shadow proposal, blind until revealed.
     /// Absent when the supervisor is off.
     public let supervisorProposal: SupervisorProposalWire?
@@ -107,7 +109,7 @@ public struct PendingConfirmInfo: Decodable, Equatable, Sendable {
     }
 
     public init(turnId: String, toolUseId: String, toolName: String, since: String? = nil,
-                excerpt: String? = nil, whole: Bool? = nil, raisedBy: String? = nil, reason: String? = nil, userOnly: Bool? = nil,
+                excerpt: String? = nil, whole: Bool? = nil, raisedBy: String? = nil, reason: String? = nil, userOnly: Bool? = nil, handedAs: String? = nil,
                 supervisorProposal: SupervisorProposalWire? = nil, proposalRevealed: Bool? = nil) {
         self.turnId = turnId
         self.toolUseId = toolUseId
@@ -118,6 +120,7 @@ public struct PendingConfirmInfo: Decodable, Equatable, Sendable {
         self.raisedBy = raisedBy
         self.reason = reason
         self.userOnly = userOnly
+        self.handedAs = handedAs
         self.supervisorProposal = supervisorProposal
         self.proposalRevealed = proposalRevealed
     }

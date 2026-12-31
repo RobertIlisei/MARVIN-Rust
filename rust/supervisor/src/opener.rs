@@ -15,7 +15,7 @@ use crate::inbox::{Draft, build_raw_act};
 use crate::locks::QUEUE_LOCK;
 use crate::mandate::Raw;
 use crate::perform::{Act, Failed, Hands, MANDATE_CODE, NewTab, Perform, Under};
-use crate::queue::effective_cap;
+use crate::queue::{effective_cap, is_gated};
 use crate::starts::{Stage, Start, under_of};
 use crate::stop::STOP_CODE;
 use crate::util::{str_of, to_you, warn};
@@ -254,9 +254,14 @@ impl Supervisor {
         if let Some(mandate) = e["mandateId"].as_str() {
             let (texts, wider) = crate::queue::texts_and_wider(std::slice::from_ref(e));
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let gated = is_gated(&e["posture"]);
+            let grounds = e["grounds"].as_array().map_or(&[][..], Vec::as_slice);
+            let own = self.own_words(project, &texts, gated, grounds);
             let raw = Raw::Open {
                 texts: &texts,
                 wider: &wider,
+                gated,
+                own: &own,
             };
             if let Err(why) = self.under(project, None, &raw, mandate, || ()) {
                 // A pause or a stop passes; anything else is the user's to decide.
@@ -442,7 +447,8 @@ impl Supervisor {
             first_message: str_of(e, "brief").to_string(),
             title: e["title"].as_str().map(str::to_string),
             posture: e["posture"].clone(),
-            grounds: json!([]),
+            // Read again at each step: a mandate's tab needs a reason too.
+            grounds: e["grounds"].as_array().cloned().unwrap_or_default().into(),
             ledger_id: Some(line.clone()),
             edited_by_user: false,
             delegation: "answer-questions".into(),
@@ -631,7 +637,17 @@ impl Supervisor {
             match &went {
                 Ok(_) => self.settle_card_of(project, &start.key),
                 Err(why) if why.code.as_deref() == Some(MANDATE_CODE) => {
-                    self.raise_start_card(project, work_dir, tab, &why.error)
+                    let what = "A restart cut this start off, and it was taken back";
+                    self.raise_start_card(project, work_dir, tab, what, &why.error)
+                        .await;
+                }
+                // The user's yes opens another tab.
+                Err(why)
+                    if under.is_some() && why.code.as_deref() == Some("first-message-refused") =>
+                {
+                    self.forget_start(project, &start.key, None);
+                    let what = "A restart cut this start off";
+                    self.raise_start_card(project, work_dir, tab, what, &why.error)
                         .await;
                 }
                 Err(_) => {}
@@ -648,6 +664,85 @@ impl Supervisor {
             }
         }
         self.interrupted_openings(project)
+    }
+
+    /// Tabs whose first message was dropped while it waited. An empty one is
+    /// taken back, and what asked for it says so: the entry waits in the queue
+    /// again, the item is open again, or the user gets the card to open it.
+    async fn take_back_dropped(&self, project: &str, work_dir: &str) {
+        for (start, tab) in self.dropped_starts(project) {
+            let session = start.session.as_str();
+            let _one = match self.engine() {
+                Some(engine) => {
+                    let name = format!("start:{project}:{}", start.key);
+                    Some(engine.locks.hold(&name).await)
+                }
+                None => None,
+            };
+            // Another pass may have been here meanwhile.
+            let same = |s: Start| s.session == session && s.dropped.is_object();
+            if !self.start_of(project, &start.key).is_some_and(same) {
+                continue;
+            }
+            let closed = self
+                .meta(project, session)
+                .is_some_and(|m| json::truthy(m.get("closedAt")));
+            if closed {
+                self.settle_start(project, &start.key, Stage::Failed);
+                continue;
+            }
+            let taken = self.take_back_start(project, work_dir, &start).await;
+            let gone = taken.is_ok();
+            let what = match taken {
+                Ok(()) => "Its first message was not sent, so the empty tab was taken back".into(),
+                Err(kept) => format!("Its first message was not sent; the tab stays ({kept})"),
+            };
+            let why = str_of(&start.dropped, "reason");
+            let said = format!("{what}: {why}");
+            self.queue_line(
+                project,
+                json!({"verb": "start.abandoned", "decision": "drop", "tab": session,
+                    "reason": said, "reasonCode": start.dropped["code"]}),
+            );
+            let at = self.now_iso();
+            let mut queued = false;
+            let edited = self.edit_queue(project, "blocked", |f| {
+                for e in f["entries"].as_array_mut().into_iter().flatten() {
+                    if e["status"] != "opened" || e["openedSessionId"] != session {
+                        continue;
+                    }
+                    queued = true;
+                    if gone {
+                        e["status"] = "queued".into();
+                        for key in ["openedAt", "openedSessionId", "openedBranch"] {
+                            e[key] = Value::Null;
+                        }
+                    } else {
+                        e["status"] = "failed".into();
+                        e["blocked"] =
+                            json!({"code": "first-message-dropped", "reason": said, "at": at});
+                    }
+                }
+            });
+            if let Err(why) = edited {
+                warn(&format!(
+                    "[supervisor] the queue still names a tab that was taken back: {why}"
+                ));
+            }
+            let Some(tab) = tab.filter(|_| !queued) else {
+                continue;
+            };
+            if tab.pull.is_some() {
+                self.release_pull(project, work_dir, &start.key, &said);
+                continue;
+            }
+            if !gone {
+                // The user's yes opens another tab.
+                self.forget_start(project, &start.key, None);
+            }
+            self.raise_start_card(project, work_dir, &tab, &what, why)
+                .await;
+        }
     }
 
     /// What became of an act under a mandate whose outcome a restart left open.
@@ -678,7 +773,14 @@ impl Supervisor {
     }
 
     /// The tab a mandate no longer opens, for the user to open.
-    async fn raise_start_card(&self, project: &str, work_dir: &str, tab: &NewTab, why: &str) {
+    async fn raise_start_card(
+        &self,
+        project: &str,
+        work_dir: &str,
+        tab: &NewTab,
+        what: &str,
+        why: &str,
+    ) {
         let because = json!({"code": "human-only", "label": "Opening a tab is the user's act", "rule": "ADR-0151"});
         let mut draft = Draft::new(None, "new-tab", because, "shadow");
         draft.raw_act = build_raw_act(
@@ -699,13 +801,13 @@ impl Supervisor {
         let by = json!({"kind": by, "ref": request});
         draft.new_tab = self.own_tab_card(project, work_dir, tab, &by).await;
         draft.recommendation = json!({"actionId": "open",
-            "text": format!("A restart cut this start off, and it was taken back: {}", to_you(why))});
+            "text": format!("{what}: {}", to_you(why))});
         draft.grounds = tab.grounds.as_array().cloned().unwrap_or_default();
         draft.act = json!({"type": "new-tab", "requestId": request, "title": tab.title,
             "posture": tab.posture, "grounds": tab.grounds, "delegation": tab.delegation,
-            "follow": follow});
+            "follow": follow, "tookBack": true});
         draft.dedupe_key = Some(format!("start:{}", tab.key));
-        if let Err(why) = self.add_inbox_item(project, draft) {
+        if let Err(why) = self.ask_anew(project, draft) {
             warn(&format!("[supervisor] no card for the start: {why}"));
         }
     }
@@ -849,6 +951,7 @@ impl Supervisor {
         let first = self.first_look_at_starts(project);
         if !left
             && !first
+            && self.dropped_starts(project).is_empty()
             && !self.pulls_matter(project)
             && !entries(&self.read_queue(project))
                 .any(|e| e["status"] == "queued" || e["status"] == "opening")
@@ -864,6 +967,7 @@ impl Supervisor {
             );
             return opened;
         }
+        self.take_back_dropped(project, &work_dir).await;
         let state = self.state(project);
         let done = if state["mode"] == "off" || state["paused"] == true {
             Ok(())

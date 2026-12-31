@@ -806,6 +806,7 @@ dependencies = [
 name = "marvin-graph"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "form_urlencoded",
  "marvin-base",
  "marvin-claude",

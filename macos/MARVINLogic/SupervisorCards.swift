@@ -126,6 +126,40 @@ public enum SupervisorCards {
             + other.compactMap { part(SupervisorLabels.readable($0), fields[$0]!, code: false) }
     }
 
+    /// A merge in lines anybody can read: what goes in, and into what. Nil when the act holds anything they would not
+    /// say; then its fields are shown one by one. The act as it was sent stays beside them, folded.
+    public static func merge(_ act: SupervisorInboxItem.RawAct, _ preview: SupervisorInboxItem.Preview?) -> [SupervisorActPart]? {
+        guard ["worktrees.merge", "worktrees.merge-all"].contains(act.toolName), let input = act.input, Set(input.fields.keys) == ["slugs", "seen"],
+              case .array(let slugs) = input["slugs"], slugs.allSatisfy({ $0.text != nil }) else { return nil }
+        let seen = input["seen"], branches = seen["branches"].fields, asked = Set(slugs.compactMap(\.text))
+        guard Set(seen.fields.keys) == ["target", "head", "branches"], let target = seen["target"].words, let head = seen["head"].words,
+              !branches.isEmpty, asked == Set(branches.keys) || (asked.isEmpty && act.toolName == "worktrees.merge-all") else { return nil }
+        var lines: [String] = []
+        for (_, b) in branches.sorted(by: { $0.key < $1.key }) {
+            guard Set(b.fields.keys) == ["branch", "tip"], let name = b["branch"].words, let tip = b["tip"].words else { return nil }
+            var line = "\(name) at \(tip.prefix(10))"
+            if let brings = preview?.branches?.first(where: { $0.branch == name }) {
+                line += ": \(count(brings.commits, "commit")), \(count(brings.filesChanged, "file")) changed"
+            }
+            lines.append(line)
+        }
+        return [.init(lines.count == 1 ? "This branch" : "These branches", lines.joined(separator: "\n"), isCode: true),
+                .init("Goes into", "\(target) at \(head.prefix(10))", isCode: true)]
+    }
+
+    private static func count(_ n: Int, _ what: String) -> String { "\(n) \(what)\(n == 1 ? "" : "s")" }
+
+    /// What git says of the merge before it is made.
+    public static func ahead(_ p: SupervisorInboxItem.Preview) -> String {
+        let lines = "+\(p.added) −\(p.removed) lines"
+        switch p.verdict {
+        case "clean": return "No conflicts · \(lines)"
+        case "behind": return "No conflicts · \(count(p.behind ?? 0, "commit")) behind · \(lines)"
+        case "conflict": return "Conflicts in " + p.conflictFiles.joined(separator: ", ")
+        default: return "Git could not say yet whether it merges cleanly"
+        }
+    }
+
     /// For a tab nobody can name: its id would tell the user nothing.
     public static let unknownTab = "Its title is not known"
 

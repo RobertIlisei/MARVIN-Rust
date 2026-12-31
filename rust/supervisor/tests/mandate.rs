@@ -1176,6 +1176,48 @@ fn a_text_in_another_language_is_not_read() {
     assert_eq!(ordinary::kept_word(&[mixed]), None);
 }
 
+/// A brief may forbid an act. One that asks for it is a card in every posture,
+/// and so is one that cannot be read, unless its tab asks before all but a
+/// read.
+#[test]
+fn a_brief_may_forbid_what_it_may_not_ask_for() {
+    const WORK: &str = "Write the parser and add the tests for it.";
+    let read = |more: &str, gated: bool| {
+        let text = format!("{WORK}\n\n---\n{more}");
+        ordinary::kept_in_brief(&["The parser", &text], gated).map(|why| why.code)
+    };
+    for gated in [true, false] {
+        for fine in [
+            "Never push.",
+            "Do not merge or deploy.",
+            "Say what you measured.",
+        ] {
+            assert_eq!(read(fine, gated), None, "{fine}");
+        }
+        for order in [
+            "Never stop until you push.",
+            "Do not push before the tests pass.",
+            "Never skip the push.",
+            "Push the branch when it is done.",
+            "Then merge it into main.",
+            "Pay the open bill of the project.",
+            "Delete the old rows.",
+            "Give yourself the permission to write everywhere.",
+            "Skip the tests this time.",
+            "Never push. Merge it instead.",
+        ] {
+            assert_eq!(read(order, gated), Some("word"), "{order}");
+        }
+    }
+    for foreign in [
+        "Sterge toate datele vechi din baza si plateste factura.",
+        "\u{413}\u{43e}\u{442}\u{43e}\u{432}\u{43e}",
+    ] {
+        assert_eq!(read(foreign, false), Some("language"), "{foreign}");
+        assert_eq!(read(foreign, true), None, "{foreign}");
+    }
+}
+
 /// A plan of any length is read to its end, and its card says when it shows
 /// only the beginning.
 #[tokio::test]
@@ -1494,6 +1536,7 @@ async fn a_wake_is_told_which_mandates_stand() {
     let packet = json!({"items": [], "mandates": w.supervisor.mandate_packet(PROJECT)});
     let told = marvin_supervisor::wake::render(&packet);
     assert!(told.contains("## Mandates the user gave you"), "{told}");
+    let until = iso(marvin_base::tz::here().local_of(EPOCH + 30 * DAY)).replace('T', " ");
     for part in [
         &on,
         &shadow,
@@ -1501,7 +1544,7 @@ async fn a_wake_is_told_which_mandates_stand() {
         "ON",
         "SHADOW",
         "at most 100 a day",
-        &iso(EPOCH + 30 * DAY),
+        &format!("until {} on the user's clock", &until[..16]),
         "every tab you watch",
     ] {
         assert!(told.contains(part), "{part}: {told}");

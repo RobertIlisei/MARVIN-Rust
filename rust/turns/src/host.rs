@@ -232,7 +232,8 @@ pub trait Followups: Send + Sync {
         (0, None)
     }
 
-    /// The session waits on a job or a wakeup, anyone's.
+    /// The session waits on a job or a wakeup, anyone's. Not on an answer to
+    /// the question it had stopped with: that one does not outlast a turn.
     fn waiting(&self, _session: &str) -> bool {
         false
     }
@@ -240,12 +241,31 @@ pub trait Followups: Send + Sync {
 
 /// The supervisor's part (P9).
 pub trait Oversight: Send + Sync {
-    /// Why a supervisor's message may not start a turn now.
-    fn fire_refusal(&self, _record: &WakeupRecord) -> Option<String> {
-        Some("the supervisor is not available in this engine yet".into())
+    /// Why a supervisor's message may not start a turn now: a code and the
+    /// reason. Nothing else starts in its session meanwhile.
+    fn fire_refusal<'a>(
+        &'a self,
+        _record: &'a WakeupRecord,
+    ) -> BoxFuture<'a, Option<(&'static str, String)>> {
+        let why = "the supervisor is not available in this engine yet";
+        ready(Some(("refused", why.into())))
     }
 
-    fn dropped(&self, _record: &WakeupRecord, _why: &str) {}
+    /// That message is gone. Its session is free again.
+    fn dropped<'a>(
+        &'a self,
+        _record: &'a WakeupRecord,
+        _code: &'a str,
+        _why: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        ready(())
+    }
+
+    /// The mandate category under which the supervisor is given a card that
+    /// waits. None: it never gets this card, only the user does.
+    fn handed_as(&self, _turn: &str, _tool_use: &str) -> Option<&'static str> {
+        None
+    }
 
     fn tab_spend(&self, _project: &str, _cost_usd: Option<f64>) {}
 }

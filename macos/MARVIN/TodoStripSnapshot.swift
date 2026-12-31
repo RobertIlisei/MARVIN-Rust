@@ -49,6 +49,7 @@ enum TodoStripSnapshot {
     static func runIfRequested() -> Bool {
         guard let path = ProcessInfo.processInfo.environment["MARVIN_SNAPSHOT_TODO"],
               !path.isEmpty else { return false }
+        CheckWindows.keepOffDisplays()
 
         let view = TodoListStrip(
             steps: sampleSteps,
@@ -67,7 +68,7 @@ enum TodoStripSnapshot {
         host.frame = NSRect(x: 0, y: 0, width: MarkdownSnapshot.renderWidth,
                             height: max(fitted.height, 10))
 
-        let window = NSWindow(
+        let window = CheckWindow(
             contentRect: host.frame,
             styleMask: [.borderless],
             backing: .buffered,

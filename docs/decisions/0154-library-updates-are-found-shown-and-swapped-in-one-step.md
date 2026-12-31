@@ -1,6 +1,6 @@
 # ADR-0154 — Updates of skills and plugins are looked for, shown before they are installed, and swapped in one step
 
-**Status:** Proposed (the engine is built and tested; the app's part is written and not compiled yet) · **Date:** 2026-12-29
+**Status:** Proposed (built and tested, the app's part against a real engine and made-up repositories) · **Date:** 2026-12-29
 
 ## Context
 
@@ -23,7 +23,7 @@ Plugins are shared with Claude Code, which has a command for updates. Checked wi
 
 **Showing**
 
-4. **An update is shown before it is installed:** from and to, the changed files, the difference in the text, and apart from them what deserves attention: new or changed scripts, programs, MCP servers, hooks, commands, agents and settings, a wider tool list, new addresses, links, hidden characters, and text too long to show.
+4. **An update is shown before it is installed:** from and to, the changed files, the difference in the text, and apart from them what deserves attention: new or changed scripts, programs, MCP servers, hooks, commands, agents and settings, a wider tool list, new addresses, links, hidden characters, and text too long to show. New addresses are named by site, with their number and whether the installed version names that site already. The names of the well-known XML vocabularies are not addresses in this sense, and neither are the links of the well-known licence texts in a licence file, compared by host and by how the path starts. Any other address in a licence file is reported, because the assistant can read that file too. What is left out does not make an address known either.
 5. **What is installed is the copy that was shown.** The preview names a digest of the whole tree: paths, contents, executable bits and links. Installing takes that digest and that copy. When the copy, the installed version or the newest known version is another one, nothing is installed and the change is shown again.
 
 **Installing**
@@ -38,21 +38,26 @@ Plugins are shared with Claude Code, which has a command for updates. Checked wi
 10. **Only the user, in the app.** Every local program may read the state, `GET /api/library/updates`. The other `/api/library/` routes, `POST /api/skills/add` and `POST /api/plugins/install` need the user's own hand in an engine that has the app's key. Without a key "Update by itself" cannot be switched on. A tab is refused these routes and MARVIN's folder with fetched and kept copies.
 11. **A repository is untrusted.** An address goes behind `--`; only `https`, `http`, `ssh`, `git` and `file` are allowed. No hooks, submodules, templates, file filters or prompts. The number and size of files are read before anything is written out. A marketplace entry that names a commit is fetched at that commit; one that names a command is refused. Nothing from a repository runs.
 
+**The review**
+
+12. **When something needs a look, there is one review and no "Update all".** The sheet lists everything that waits, says what is new in plain words, and has the whole difference behind a fold. Its groups have a tick each: text and links are ticked at the start; scripts, programs, hooks, MCP servers, settings, hidden characters and everything else are not; what was changed on this Mac is decided for each item and never by a group. One button installs what is ticked, one after another. Before each, the version is fetched again and goes in only when its digest, its attention points and the copy here are the ones that the sheet showed. A tick is for that version only.
+13. **A source that has an item no more is said once.** The installed copy keeps working. "Stop asking" keeps it and does not contact that source again. "Remove" asks first: a skill's folder goes to the Trash, and a plugin leaves the list that MARVIN shares with Claude Code, its folder marked as in rule 8. The engine removes only what its source has no more.
+
 ## Consequences
 
 - An installed version can be older than the newest one, when the source moved after it was shown. The next look says so.
 - The kept versions use disk space, at most two copies per item.
-- "Update all" installs content whose text the user may not have opened. It takes only versions that were in the list and need no look.
+- "Update all" and a ticked row of the review install content whose text the user may not have opened. They take only versions that were on screen, and the review says what each brings.
 - A new version counts at the latest from a tab's next message, because every turn builds its skills and plugins anew. A running turn keeps the text it has read; a skill it opens later may be the new one.
 - Another program's write to the registry can be lost only between two readings of the file. The second reading notices it.
 - To install a skill anew, the user deletes its folder first. Of a marketplace plugin with several skills nothing is installed while one of them is there.
 
 ## Where it is enforced
 
-- `rust/settings/src/library/`: `source.rs` (1, 4), `mod.rs` (2, 3, 5, 7, 9), `review.rs` (4), `swap.rs` (6, 8), `tree.rs` (5), `store.rs`. `rust/settings/src/skill_installer.rs`: `refuse_existing` (7). `rust/settings/src/git.rs` (11), `rust/settings/src/registry.rs` (8).
+- `rust/settings/src/library/`: `source.rs` (1, 4), `mod.rs` (2, 3, 5, 7, 9, 13), `review.rs` (4), `swap.rs` (6, 8, 13), `tree.rs` (5), `store.rs`. `rust/settings/src/skill_installer.rs`: `refuse_existing` (7). `rust/settings/src/git.rs` (11), `rust/settings/src/registry.rs` (8).
 - `rust/app/src/settings.rs`: `only_the_user`, `look_for_updates`. `rust/policy/src/supervisor_boundary.rs` (10).
-- `macos/MARVINLogic/LibraryUpdates.swift`; `macos/MARVIN/LibraryUpdatesModel.swift`, `macos/MARVIN/LibraryUpdatesUI.swift`.
-- Tests: `rust/settings/tests/library.rs`, `rust/settings/tests/install.rs`, `rust/app/tests/routes/user_key.rs`.
+- `macos/MARVINLogic/LibraryUpdates.swift`, `macos/MARVINLogic/LibraryReview.swift` (12, 13); `macos/MARVIN/LibraryUpdatesModel.swift`, `macos/MARVIN/LibraryUpdatesUI.swift`, `macos/MARVIN/LibraryReviewSheet.swift` (12).
+- Tests: `rust/settings/tests/library.rs`, `rust/settings/tests/install.rs`, `rust/app/tests/routes/user_key.rs`; `macos/MARVIN/LiveCheckLibrary.swift` presses the panes' buttons against a real engine.
 
 ## Alternatives not taken
 

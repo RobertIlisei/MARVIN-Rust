@@ -519,6 +519,10 @@ async fn skipped_as(how: As, files: &[(&str, &str)], code: &str) {
         (&json!("skipped"), &json!(code)),
         "{rec}"
     );
+    // Another pass finds the same and has nothing new to say.
+    let said = lab.w.says("merge.skipped", code);
+    lab.run().await;
+    assert_eq!((said, lab.w.says("merge.skipped", code)), (1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

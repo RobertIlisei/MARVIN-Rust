@@ -500,6 +500,26 @@ async fn supervisor_files_that_cannot_be_read_are_never_replaced() {
     assert!(refused.contains("merge.json cannot be read"), "{refused}");
 }
 
+/// Whoever changes how many tabs may be open is in the ledger, once a change.
+#[tokio::test]
+async fn a_change_of_the_number_of_open_tabs_is_written_down() {
+    let w = started();
+    for n in [2, 2, 5] {
+        w.supervisor
+            .set_user_cap(PROJECT, Some(&json!(n)), Hand::User)
+            .unwrap();
+    }
+    let lines = w.supervisor.followups.ledger.read(PROJECT, None, None);
+    let said: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l["verb"] == "queue.cap")
+        .map(|l| &l["reason"])
+        .collect();
+    let last = json!("user: open tabs at most 5, before 2");
+    assert_eq!(said.last(), Some(&&last), "{said:?}");
+    assert!(said.len() <= 2, "{said:?}");
+}
+
 /// The count of what was said is not worth silence: it is moved aside.
 #[tokio::test]
 async fn reminders_go_on_when_their_count_cannot_be_read() {

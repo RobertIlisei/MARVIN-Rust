@@ -19,6 +19,7 @@ mod guard;
 mod nested;
 mod numbered;
 mod posix;
+mod refusal;
 mod reminders;
 mod reviewed;
 mod search_stdin;
@@ -61,6 +62,7 @@ pub use guard::{
 pub use marvin_context::instructions::rule_matches;
 pub use nested::Nested;
 pub use numbered::{Collision, Numbered, find_collisions, sequence_token};
+pub use refusal::{Refusal, refusal_of};
 pub use search_stdin::searches_without_path;
 pub use state::{DesignCtx, Effect, Marks, Mode, PreAnswer, SessionFacts, TurnSetup};
 pub use turn_close::{

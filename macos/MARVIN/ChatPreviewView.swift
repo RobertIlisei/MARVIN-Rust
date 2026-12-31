@@ -1756,7 +1756,7 @@ final class ChatPreviewModel {
                     let usage = ContextUsageReader.read(cliEventData: data)
                     if let r = usage.resident { replayResident = r }
                     if let b = usage.billable { replayBillable = b }
-                    if let w = ContextUsageReader.reportedContextWindow(cliEventData: data) { replayWindow = w }
+                    replayWindow = ContextUsageReader.window(after: replayWindow, cliEventData: data)
                 }
             case let .turnError(_, failure, cut):
                 // ADR-0107 addendum 4 — the banner belongs to the LAST
@@ -2218,7 +2218,7 @@ final class ChatPreviewModel {
             let compacting = Compaction.running(cliEventData: data)
             Task { @MainActor in
                 if let s = peek.state { b.setMarvinState(s, forSession: marvinSessionId) }
-                if let label = peek.activity { currentActivity = label }
+                if let label = peek.activity, label != currentActivity { currentActivity = label }
                 if let compacting, isSending { isCompacting = compacting }
                 ContextUsageReader.applyTo(bridge: b, cliEventData: data, forSession: marvinSessionId)
                 ToolUseCounter.applyTo(bridge: b, cliEventData: data, forSession: marvinSessionId)
@@ -2529,12 +2529,6 @@ final class ChatPreviewModel {
     @State private var statusStripChoice: Bool? = nil
     @State private var statusCardsFlipped: Set<ChatStatusKind> = []
     @State private var columnHeight: CGFloat = 0
-    /// ADR-0044 — backlog browser sheet.
-    @State private var backlogPanelOpen = false
-    /// The chat's "N backlog items parked" line opens the window at the
-    /// auto-captured review (it falls back to Open when there is none).
-    @State private var backlogStartsAtReview = false
-    @State private var plansPanelOpen = false
     // ADR-0059 — session auditor. `auditReport` drives the findings sheet;
     // the audit runs out-of-band and never touches the executor's context.
     @State private var auditRunning = false
@@ -2554,7 +2548,7 @@ final class ChatPreviewModel {
         VStack(spacing: 0) {
             sessionTabs
             MarvinDivider()
-            header
+            HeaderRow { header }.equatable()
             MarvinDivider()
             // The message log OWNS the flexible vertical space — it expands
             // and contracts so the docked tray below never overlaps it.
@@ -2853,12 +2847,18 @@ final class ChatPreviewModel {
 
     private var chatStageD: some View {
         chatStageC
-        .onReceive(NotificationCenter.default.publisher(for: .marvinRequestBacklogPanel)) { _ in
-            backlogStartsAtReview = false
-            backlogPanelOpen = true
+        // What the Project Backlog and Plans windows ask of this chat. `initial`:
+        // the main window may be opened by the request itself.
+        .onChange(of: PanelRequests.shared.promotion, initial: true) { _, asked in
+            guard let asked else { return }
+            PanelRequests.shared.promotion = nil
+            guard asked.workDir == bridge.projectWorkDir else { return }
+            promoteBacklog(asked.item, workDir: asked.workDir)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .marvinRequestPlansPanel)) { _ in
-            plansPanelOpen = true
+        .onChange(of: PanelRequests.shared.continuesPlan, initial: true) { _, asked in
+            guard asked else { return }
+            PanelRequests.shared.continuesPlan = false
+            continuePlan()
         }
         // Editor right-click AI actions. Queued when a turn is in flight rather
         // than dropped — `sendControl` guards on `!isSending`, and the backlog
@@ -2874,30 +2874,6 @@ final class ChatPreviewModel {
             } else {
                 model.sendControl(instruction: prompt, display: display, cwd: cwd)
             }
-        }
-        // ADR-0044 — the backlog browser.
-        .sheet(isPresented: $backlogPanelOpen) {
-            if let wd = bridge.projectWorkDir {
-                BacklogPanel(
-                    workDir: wd,
-                    startAtReview: backlogStartsAtReview,
-                    onPromote: { item in promoteBacklog(item, workDir: wd) },
-                    onClose: { backlogPanelOpen = false },
-                    onChanged: { model.refreshBacklogCount() }
-                )
-            }
-        }
-        // ADR-0046/0052 — browse every session plan with full steps.
-        .sheet(isPresented: $plansPanelOpen) {
-            PlansPanel(
-                plans: model.plans,
-                activePlanId: model.activePlanId,
-                onSelect: { model.selectPlan($0) },
-                onOpenFile: { model.openPlanInEditor() },
-                onContinue: { continuePlan() },
-                onRemove: { model.removePlan($0) },
-                onClose: { plansPanelOpen = false }
-            )
         }
         // ADR-0059 — session-audit findings. Advisory only; closing it changes
         // nothing, and the report never reaches the executor's context.
@@ -4261,7 +4237,7 @@ final class ChatPreviewModel {
                 activePlanId: model.activePlanId,
                 onSelectPlan: { model.selectPlan($0) },
                 onOpenPlanFile: { model.openPlanInEditor() },
-                onOpenPlansPanel: { plansPanelOpen = true },
+                onOpenPlansPanel: { PanelWindow.plans.show() },
                 onClose: { model.dismissPlan() }
             )))
         } else if !model.todos.isEmpty {
@@ -4969,7 +4945,7 @@ final class ChatPreviewModel {
                 .font(MarvinFont.detail)
                 .foregroundStyle(MarvinTheme.textMuted)
             Spacer()
-            Button("Open") { backlogStartsAtReview = true; backlogPanelOpen = true }
+            Button("Open") { PanelRequests.openBacklog(review: true) }
                 .controlSize(.small)
         }
         .padding(.horizontal, 12)
@@ -5149,6 +5125,70 @@ final class ChatPreviewModel {
     }
 }
 
+/// The chat's header, drawn again when something it reads changes, and not with
+/// every answer of the chat below. `ViewThatFits` makes the menus and the dot
+/// anew each time, and each new one asks for a layout pass of the window
+/// (ADR-0062). It must not read a `@State` of the chat: only what is observed
+/// inside reaches it.
+private struct HeaderRow<Content: View>: View, Equatable {
+    @ViewBuilder let content: () -> Content
+    nonisolated static func == (a: Self, b: Self) -> Bool { true }
+    var body: some View { content() }
+}
+
+/// A dot whose pulse Core Animation runs, 1 → 0.4 → 1 over two seconds.
+///
+/// Both ways to do it in SwiftUI cost the whole window. A `repeatForever`
+/// animation was picked up by layout changes in the same transaction, and the
+/// dot slid over the text beside it. A `TimelineView` that drew it 20 times a
+/// second made AppKit lay out the window each time: 75,000 requests and 8 s of
+/// processor in 8 s, against 2,000 and 2 s with this (ADR-0062).
+private struct PulsingDot: NSViewRepresentable {
+    let color: NSColor
+    let pulses: Bool
+
+    final class Dot: NSView {
+        var color = NSColor.clear { didSet { if color != oldValue { needsDisplay = true } } }
+        var pulses = false { didSet { beat() } }
+
+        override func draw(_ dirtyRect: NSRect) {
+            color.setFill()
+            NSBezierPath(ovalIn: bounds).fill()
+        }
+
+        // A layer loses its animations when its view leaves the window.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            beat()
+        }
+
+        private func beat() {
+            guard pulses, window != nil else { layer?.removeAnimation(forKey: "pulse"); return }
+            guard layer?.animation(forKey: "pulse") == nil else { return }
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 1
+            pulse.toValue = 0.4
+            pulse.duration = 1
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.isRemovedOnCompletion = false
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer?.add(pulse, forKey: "pulse")
+        }
+    }
+
+    func makeNSView(context: Context) -> Dot {
+        let dot = Dot()
+        dot.wantsLayer = true
+        return dot
+    }
+
+    func updateNSView(_ dot: Dot, context: Context) {
+        dot.color = color
+        if dot.pulses != pulses { dot.pulses = pulses }
+    }
+}
+
 @MainActor private struct ChatStateIndicator: View {
     let indicator: ChatHeaderState.Indicator
     let long: Bool
@@ -5169,16 +5209,7 @@ final class ChatPreviewModel {
 
     var body: some View {
         HStack(spacing: 5) {
-            // The pulse is computed from the clock, not run as a repeating implicit
-            // animation: a `repeatForever` animation attached here was picked up by
-            // layout changes in the same transaction (the label changing width, the
-            // header reflowing), so the dot slid back and forth over the text on
-            // both sides for as long as the view lived, idle included (2026-11-25).
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !pulses)) { context in
-                Circle()
-                    .fill(tint)
-                    .opacity(pulses ? Self.pulseOpacity(at: context.date) : 1)
-            }
+            PulsingDot(color: NSColor(tint), pulses: pulses)
             .frame(width: 7, height: 7)
             .transaction { $0.animation = nil }
             Text(indicator.label)
@@ -5191,11 +5222,5 @@ final class ChatPreviewModel {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Tab state: \(indicator.label)")
         .transaction { $0.animation = nil }
-    }
-
-    /// 1 → 0.4 → 1 over two seconds, eased.
-    private static func pulseOpacity(at date: Date) -> Double {
-        let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.0) / 2.0
-        return 0.7 + 0.3 * cos(phase * 2 * .pi)
     }
 }

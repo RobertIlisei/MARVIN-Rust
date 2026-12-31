@@ -15,7 +15,7 @@ use marvin_files::routes::{Query, body_of, json_body, trimmed};
 use marvin_graph::Graph;
 use serde_json::{Map, Value, json};
 
-use crate::actions::{Approve, NewSkillRule, Refused, RulePatch};
+use crate::actions::{Approve, NewSkillRule, Refused, RulePatch, UNKNOWN_RULE};
 use crate::model::Host;
 use crate::own::{self, OwnRule};
 use crate::run::RunOptions;
@@ -211,11 +211,10 @@ pub fn post_rules(store: &Store, query: Option<&str>, body: &[u8]) -> Reply {
         if let Some(warning) = warning.filter(|_| body["confirm"] != true) {
             return Ok(crate::choice::asks(warning));
         }
-        done(
-            store
-                .update_rule(&id, &patch)
-                .map_err(|e| refused(404, e))?,
-        )
+        done(store.update_rule(&id, &patch).map_err(|e| match &e {
+            Refused::No(why) if why.as_str() != UNKNOWN_RULE => refused(409, e),
+            _ => refused(404, e),
+        })?)
     })())
 }
 

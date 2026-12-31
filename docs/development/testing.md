@@ -55,6 +55,19 @@ The script is there because `swift build` alone marks the app for the oldest
 macOS it runs on, and macOS then gives it the look and the layout of that time.
 `MARVIN_SNAPSHOT_VIEW` and the live check refuse such a build.
 
+The windows of the checks and of the pictures are never on a display. They are
+`CheckWindow`s, and every start of this kind calls `CheckWindows.keepOffDisplays`,
+which ends the run with exit code 3 rather than show a window.
+
+The Project Backlog and Plans windows have a check of their own. It opens the
+real windows outside of every screen, with invented data and a home of its own,
+sets their frames, and reads that the smallest size holds and that no control is
+cut off or covered at ten widths:
+
+```bash
+scripts/panel-window-check.sh /tmp/pictures
+```
+
 ## The app against a real engine
 
 ```bash

@@ -68,8 +68,8 @@ impl World for Fake {
         self.cancelled.lock().unwrap().push(id.into());
         true
     }
-    fn forget_skill_runs(&self, _project: &str, _session: &str, since: &str) {
-        self.forgot.lock().unwrap().push(since.into());
+    fn forget_skill_runs(&self, _project: &str, _session: &str, cwd: &str) {
+        self.forgot.lock().unwrap().push(cwd.into());
     }
     fn resume_session<'a>(
         &'a self,

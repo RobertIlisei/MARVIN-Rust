@@ -260,8 +260,15 @@ impl marvin_turns::host::Followups for Followups {
     fn waiting(&self, session: &str) -> bool {
         !session.is_empty()
             && (!self.jobs.list(Some(session)).is_empty()
-                || !self.wakeups.list(None, Some(session)).is_empty())
+                || (self.wakeups.list(None, Some(session)).iter()).any(|w| !answers_a_question(w)))
     }
+}
+
+/// The supervisor's answer to the question a tab stopped with. It is dropped
+/// once another turn has run, so a tab that stops again does not wait on it.
+fn answers_a_question(wakeup: &WakeupRecord) -> bool {
+    let mark = wakeup.0.get("supervisor");
+    mark.is_some_and(|m| m["answers"].is_object())
 }
 
 impl stop_all::Turns for EngineTurns {

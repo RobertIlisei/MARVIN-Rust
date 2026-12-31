@@ -70,6 +70,10 @@ impl Verbs {
                     .unwrap_or_default()
                     .clamp(0, MAX_DAYS + 1);
                 let mut wanted = args.clone();
+                // Only the user ticks this.
+                if let Some(wanted) = wanted.as_object_mut() {
+                    wanted.shift_remove("ownWords");
+                }
                 wanted["expiresAt"] = js::iso(s.now_ms() + days * 24 * 60 * 60_000).into();
                 let why = head(&trimmed_arg(args, "reason"), 500);
                 match s.ask_for_mandate(project, &wanted, &why) {

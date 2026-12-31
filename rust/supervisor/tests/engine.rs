@@ -516,6 +516,54 @@ async fn the_budget_holds_across_a_restart() {
     assert!(w.supervisor.over_budget(&next.get(PROJECT)));
 }
 
+/// Claude reports what its session cost so far. Each wake counts its own part
+/// of it, a new session counts from nothing, and a wake that failed counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_wake_costs_its_own_part_of_the_sessions_total() {
+    let wake = |errand: &str, result: Value| {
+        json!({"name": errand, "match": errand, "steps": [
+            supervise(errand, "reply", json!({"text": "Done."}), true),
+            {"result": result},
+        ]})
+    };
+    let cost = |total: f64| json!({"total_cost_usd": total});
+    let mut failed = cost(0.375);
+    failed["subtype"] = "error_during_execution".into();
+    let w = World::new(scripts(json!([
+        wake("the first errand", cost(0.25)),
+        wake("the second errand", cost(0.75)),
+        wake("the third errand", cost(0.125)),
+        wake("the fourth errand", failed),
+    ])));
+    w.start_supervisor(json!({}));
+    let ends = || -> Vec<Value> {
+        w.ledger()
+            .iter()
+            .filter(|l| l["kind"] == "wake" && l["verb"] == "end")
+            .map(|l| l["costUsd"].clone())
+            .collect()
+    };
+    let errands = ["first", "second", "third", "fourth"];
+    for (n, errand) in errands.iter().enumerate() {
+        if *errand == "third" {
+            // Another personality is another session.
+            let body =
+                json!({"projectId": PROJECT, "action": "personality", "personality": "neutral"});
+            w.supervisor.apply_action(&body, Some(&w.token)).unwrap();
+        }
+        let body = json!({"projectId": PROJECT, "text": format!("the {errand} errand")});
+        let sent =
+            w.supervisor
+                .message_post(Some(&w.token), Hand::User, body.to_string().as_bytes());
+        assert_eq!(sent.status, 200);
+        w.until("the wake ends", || ends().len() > n).await;
+    }
+    assert_eq!(ends()[..4], [0.25, 0.5, 0.125, 0.25].map(Value::from));
+    let spend = w.supervisor.state(PROJECT)["spend"].clone();
+    assert_eq!(spend["ownUsd"].as_f64(), Some(1.125), "{spend}");
+    assert_eq!(spend["conversationUsd"].as_f64(), Some(1.125), "{spend}");
+}
+
 /// An entry says it was opening, and no start is recorded for it: it is shown
 /// as interrupted and is never opened a second time by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

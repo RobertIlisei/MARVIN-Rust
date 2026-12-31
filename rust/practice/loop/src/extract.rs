@@ -34,6 +34,8 @@ pub struct Call {
     /// The first 400 units of the tool result.
     pub result: Option<String>,
     pub is_error: bool,
+    /// The rule of MARVIN's that refused the call, read from the whole result.
+    pub refusal: Option<marvin_hooks::Refusal>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,7 +121,7 @@ pattern!(SUPERVISOR, r"^Supervisor|^\[supervisor\]|^\[queued ");
 pattern!(
     TRANSIENT,
     format!(
-        "^stopped\\.?$|aborted by user|stream idle|econnreset|socket hang up|timeout|rate{}?limit|overloaded|529|502|503",
+        "^stopped\\.?$|aborted by user|stream idle|econnreset|socket hang up|timeout|rate{}?limit|overloaded|529|502|503|turn interrupted (by a marvin restart|— the marvin process was stopped)",
         js::DOT
     )
 );
@@ -134,7 +136,7 @@ pattern!(
 pattern!(
     READ_SHAPED,
     format!(
-        r"^{ws}*(cat|sed{ws}+-n|head|tail|grep|rg|find|awk|less|bat)(?-u:\b)",
+        r"^{ws}*(cat|sed{ws}+-n|head|tail|awk|less|bat)(?-u:\b)",
         ws = js::WS
     )
 );
@@ -186,13 +188,13 @@ fn kept_input(input: Option<&Value>) -> Value {
 
 fn result_text(content: Option<&Value>) -> String {
     match content {
-        Some(Value::String(s)) => js::slice_to(s, 400),
+        Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => {
             let texts: Vec<&str> = blocks
                 .iter()
                 .map(|x| x.get("text").and_then(Value::as_str).unwrap_or_default())
                 .collect();
-            js::slice_to(&texts.join("\n"), 400)
+            texts.join("\n")
         }
         _ => String::new(),
     }
@@ -310,6 +312,7 @@ impl Parser {
                                 .is_some_and(Value::is_string),
                             result: None,
                             is_error: false,
+                            refusal: None,
                         });
                     }
                     "text" => {
@@ -336,6 +339,7 @@ impl Parser {
                 parent: false,
                 result: None,
                 is_error: false,
+                refusal: None,
             });
         } else if kind == "user" {
             for block in content {
@@ -350,8 +354,13 @@ impl Parser {
                     continue;
                 };
                 if let Some(call) = self.turns.get_mut(turn).and_then(|t| t.tools.get_mut(call)) {
-                    call.result = Some(result_text(block.get("content")));
+                    let result = result_text(block.get("content"));
                     call.is_error = block.get("is_error") == Some(&Value::Bool(true));
+                    call.refusal = call
+                        .is_error
+                        .then(|| marvin_hooks::refusal_of(&result))
+                        .flatten();
+                    call.result = Some(js::slice_to(&result, 400));
                 }
             }
         }
@@ -729,13 +738,24 @@ fn result(call: &Call) -> &str {
     call.result.as_deref().unwrap_or_default()
 }
 
+/// The gate that refused the call, by the words it refuses with now or by an
+/// older wording a transcript may still hold.
+fn refused_by(call: &Call) -> Option<&'static str> {
+    if !call.is_error {
+        return None;
+    }
+    if let Some(refusal) = call.refusal {
+        return refusal.gate;
+    }
+    let rule = hook_deny_rules()
+        .iter()
+        .find(|(_, r)| r.is_match(result(call)));
+    rule.map(|(name, _)| *name)
+}
+
 /// One of MARVIN's own gates refused the call: it never ran.
 fn is_gate_deny(call: &Call) -> bool {
-    call.is_error
-        && !result(call).is_empty()
-        && hook_deny_rules()
-            .iter()
-            .any(|(_, r)| r.is_match(result(call)))
+    call.refusal.is_some() || refused_by(call).is_some()
 }
 
 pub(crate) fn str_input<'a>(call: &'a Call, key: &str) -> &'a str {
@@ -830,7 +850,7 @@ fn ship_commits(s: &Session, out: &mut Vec<Occurrence>) {
         let mut gate_denies = 0;
         for call in own(turn) {
             if call.name == "Skill" {
-                if REVIEW_SKILL.is_match(str_input(call, "skill")) {
+                if !call.is_error && REVIEW_SKILL.is_match(str_input(call, "skill")) {
                     reviewed = true;
                     answered = sent_back;
                     gate_denies = 0;
@@ -846,10 +866,10 @@ fn ship_commits(s: &Session, out: &mut Vec<Occurrence>) {
                 continue;
             }
             if is_gate_deny(call) {
-                if result(call).contains("ship-review gate") {
+                if refused_by(call) == Some("ship-review") {
                     // One that stops every time lets no commit through: what
                     // passes after it is another commit.
-                    gate_denies += i32::from(!result(call).contains("stops every time"));
+                    gate_denies += i32::from(!call.refusal.is_some_and(|r| r.always));
                     (sent_back, answered) = (true, false);
                 }
                 continue;
@@ -1001,16 +1021,24 @@ fn turn_endings(s: &Session, out: &mut Vec<Occurrence>) {
     }
 }
 
+/// Work that MARVIN's own wakeups finish is handed over in a machine turn: that
+/// closes what was done since the last hand-over, and is never one that is
+/// missing.
 fn scope_met_turns(s: &Session, out: &mut Vec<Occurrence>) {
+    let (mut open_edits, mut open_calls) = (0, 0);
     for turn in &s.turns {
-        if turn.machine || turn.error.as_deref().is_some_and(|e| !e.is_empty()) {
+        let (mut calls, mut edits) = (own(turn).count(), edits(turn));
+        open_calls += calls;
+        open_edits += edits;
+        if turn.error.as_deref().is_some_and(|e| !e.is_empty()) {
             continue;
         }
         let Some(ended_at) = &turn.ended_at else {
             continue;
         };
-        let calls = own(turn).count();
-        let edits = edits(turn);
+        if turn.machine {
+            (calls, edits) = (open_calls, open_edits);
+        }
         if edits < 1 || calls < 10 {
             continue;
         }
@@ -1023,7 +1051,11 @@ fn scope_met_turns(s: &Session, out: &mut Vec<Occurrence>) {
             Ending::Background | Ending::BlockedOnHuman | Ending::Asked | Ending::ScopeNotMet => {
                 continue;
             }
-            Ending::ScopeMet => ("scope.met.present", "handed off with scope-met"),
+            Ending::ScopeMet => {
+                (open_edits, open_calls) = (0, 0);
+                ("scope.met.present", "handed off with scope-met")
+            }
+            _ if turn.machine => continue,
             _ => ("scope.met.missing", "no scope-met handoff"),
         };
         out.push(occurrence(
@@ -1044,14 +1076,17 @@ fn edits(turn: &Turn) -> usize {
 
 pub const CACHE_RECREATED_THRESHOLD: f64 = 300_000.0;
 
-/// How long the tab sat before the turn, and who woke it.
-fn idle_note(s: &Session, turn: &Turn) -> String {
-    let Some(prev) = turn.index.checked_sub(1).and_then(|i| s.turns.get(i)) else {
-        return String::new();
-    };
+/// The cache is kept for an hour. Inside it, what a turn writes to the cache is
+/// its own work and no loss.
+const CACHE_KEPT_MIN: f64 = 60.0;
+
+/// How long the tab sat before the turn, and who woke it; nothing while the
+/// cache was still there.
+fn idle_note(s: &Session, turn: &Turn) -> Option<String> {
+    let prev = turn.index.checked_sub(1).and_then(|i| s.turns.get(i))?;
     let idle = seconds_between(ended_or_started(prev), &turn.started_at) / 60.0;
-    if idle < 60.0 {
-        return String::new();
+    if idle < CACHE_KEPT_MIN {
+        return None;
     }
     let by = if turn.message.starts_with(JOB_WAKEUP) {
         "its own background job"
@@ -1064,10 +1099,10 @@ fn idle_note(s: &Session, turn: &Turn) -> String {
     } else {
         "a supervisor message"
     };
-    format!(
+    Some(format!(
         "; idle {} min, woken by {by}",
         js::number_to_string(crate::round(idle))
-    )
+    ))
 }
 
 fn cache_recreated(s: &Session, out: &mut Vec<Occurrence>) {
@@ -1075,16 +1110,18 @@ fn cache_recreated(s: &Session, out: &mut Vec<Occurrence>) {
         if turn.cache_creation_tokens < CACHE_RECREATED_THRESHOLD {
             continue;
         }
+        let Some(idle) = idle_note(s, turn) else {
+            continue;
+        };
         out.push(occurrence(
             "cache.recreated",
             turn,
             ended_or_started(turn),
             turn.cache_creation_tokens,
             format!(
-                "{} cache-creation tokens in one turn (${}){}",
+                "{} cache-creation tokens in one turn (${}){idle}",
                 js::number_to_string(turn.cache_creation_tokens),
-                fixed2(turn.cost_usd),
-                idle_note(s, turn)
+                fixed2(turn.cost_usd)
             ),
         ));
     }
@@ -1109,13 +1146,7 @@ fn hook_deny_repeated(s: &Session, out: &mut Vec<Occurrence>) {
     for turn in &s.turns {
         let mut seen: HashMap<&str, u32> = HashMap::new();
         for call in own(turn) {
-            if !call.is_error || result(call).is_empty() {
-                continue;
-            }
-            let Some((rule, _)) = hook_deny_rules()
-                .iter()
-                .find(|(_, r)| r.is_match(result(call)))
-            else {
+            let Some(rule) = refused_by(call) else {
                 continue;
             };
             let k = seen.entry(rule).or_insert(0);
@@ -1168,11 +1199,17 @@ fn error_repeated(s: &Session, out: &mut Vec<Occurrence>) {
     }
 }
 
+/// The skill whose folder a path or command names. A step up, a file beside the
+/// folders and the name in an example are none.
 fn skill_dir(target: &str) -> Option<String> {
-    SKILL_DIR
-        .captures(target)
-        .and_then(|m| m.get(3))
-        .map(|g| g.as_str().to_ascii_lowercase())
+    const EXAMPLES: [&str; 4] = ["name", "skill", "skill-name", "example"];
+    let name = SKILL_DIR.captures(target)?.get(3)?.as_str();
+    let name = name.to_ascii_lowercase();
+    let is_skill = name.len() >= 2
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !name.ends_with(".md")
+        && !EXAMPLES.contains(&name.as_str());
+    is_skill.then_some(name)
 }
 
 /// Skills read by hand against skills invoked.
@@ -1191,7 +1228,10 @@ fn skill_usage(s: &Session, out: &mut Vec<Occurrence>) {
                 let skill = str_input(call, "skill");
                 let base = skill.rsplit(':').next().unwrap_or(skill);
                 let name = js::trim(base).to_lowercase();
-                if !name.is_empty() && !invoked.iter().any(|(n, _)| *n == name) {
+                if call.is_error {
+                    // It did not run, so reading it by hand is all that is left.
+                    earlier.insert(name);
+                } else if !name.is_empty() && !invoked.iter().any(|(n, _)| *n == name) {
                     invoked.push((name, call.seq));
                 }
                 continue;
@@ -1255,9 +1295,9 @@ fn has_findings(report: &[&str]) -> bool {
 
 fn review_outcome(s: &Session, out: &mut Vec<Occurrence>) {
     for turn in &s.turns {
-        let Some(review) =
-            own(turn).find(|c| c.name == "Skill" && REVIEW_SKILL.is_match(str_input(c, "skill")))
-        else {
+        let Some(review) = own(turn).find(|c| {
+            c.name == "Skill" && !c.is_error && REVIEW_SKILL.is_match(str_input(c, "skill"))
+        }) else {
             continue;
         };
         // The report is what is said before the next skill or commit.

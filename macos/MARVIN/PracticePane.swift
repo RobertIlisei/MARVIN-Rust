@@ -25,7 +25,7 @@ import SwiftUI
         var label: String {
             switch self {
             case .findings: return "Findings"
-            case .working: return "Working"
+            case .working: return "Done right"
             case .rules: return "Rules"
             case .runs: return "Runs"
             }
@@ -192,16 +192,26 @@ import SwiftUI
         let rows: [(id: String, title: String)]
     }
 
-    private var findingGroups: (live: [PracticeFinding], below: [PracticeFinding], done: [PracticeFinding], marvin: [PracticeFinding]) {
-        guard let view else { return ([], [], [], []) }
-        let all = view.findings.filter { !$0.isSuccess }
-        let failures = all.filter { $0.aboutMarvin != true }
-        let live = failures.filter { $0.state != "confirmed" && $0.state != "dismissed" && $0.state != "observed" }
-            .sorted { $0.value > $1.value }
-        return (live,
-                failures.filter { $0.state == "observed" }.sorted { $0.value > $1.value },
-                failures.filter { $0.state == "confirmed" || $0.state == "dismissed" },
-                all.filter { $0.aboutMarvin == true })
+    private struct FindingGroups {
+        var decide: [PracticeFinding] = []
+        var know: [PracticeFinding] = []
+        var below: [PracticeFinding] = []
+        var decided: [PracticeFinding] = []
+        var marvin: [PracticeFinding] = []
+    }
+
+    private var findingGroups: FindingGroups {
+        var out = FindingGroups()
+        for f in (view?.findings ?? []).filter({ !$0.isSuccess }).sorted(by: { $0.value > $1.value }) {
+            if f.aboutMarvin == true { out.marvin.append(f); continue }
+            switch PracticeGroup.of(state: f.state, covered: f.coveredBy != nil) {
+            case .decide: out.decide.append(f)
+            case .know: out.know.append(f)
+            case .below: out.below.append(f)
+            case .decided: out.decided.append(f)
+            }
+        }
+        return out
     }
 
     private func plans(for tab: Section) -> [GroupPlan] {
@@ -213,9 +223,10 @@ import SwiftUI
             if !view.starters.isEmpty {
                 out.append(GroupPlan(id: "starters", startsCollapsed: false, rows: view.starters.map { (id: "starter:\($0.id)", title: $0.title) }))
             }
-            out.append(GroupPlan(id: "findings.live", startsCollapsed: false, rows: g.live.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "findings.live", startsCollapsed: false, rows: g.decide.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "findings.know", startsCollapsed: true, rows: g.know.map { (id: $0.id, title: $0.title) }))
             out.append(GroupPlan(id: "findings.below", startsCollapsed: true, rows: g.below.map { (id: $0.id, title: $0.title) }))
-            out.append(GroupPlan(id: "findings.done", startsCollapsed: true, rows: g.done.map { (id: $0.id, title: $0.title) }))
+            out.append(GroupPlan(id: "findings.done", startsCollapsed: true, rows: g.decided.map { (id: $0.id, title: $0.title) }))
             out.append(GroupPlan(id: "findings.marvin", startsCollapsed: true, rows: g.marvin.map { (id: $0.id, title: $0.title) }))
         case .working:
             out.append(GroupPlan(id: "working", startsCollapsed: false, rows: view.findings.filter { $0.isSuccess }.map { (id: $0.id, title: $0.title) }))
@@ -293,7 +304,7 @@ import SwiftUI
         guard let view else { return s.label }
         switch s {
         case .findings:
-            let n = findingGroups.live.count
+            let n = findingGroups.decide.count
             return n > 0 ? "\(s.label) \(n)" : s.label
         case .working:
             let n = view.findings.filter { $0.isSuccess }.count
@@ -365,7 +376,7 @@ import SwiftUI
                     ForEach(view.starters) { s in starterRow(s) }
                 }
             }
-            if g.live.isEmpty && g.below.isEmpty && g.done.isEmpty && g.marvin.isEmpty {
+            if g.decide.isEmpty && g.know.isEmpty && g.below.isEmpty && g.decided.isEmpty && g.marvin.isEmpty {
                 PaneEmptyView(
                     state: .nothingYet("findings",
                         hint: view.lastRun == nil
@@ -373,11 +384,19 @@ import SwiftUI
                             : "Nothing went wrong in three sessions yet. When it does, it appears here after the next run, with a rule against it."))
             } else {
                 PaneGroup(
-                    store: groups, id: "findings.live", title: "Needs a decision", count: g.live.count, tint: MarvinTheme.warning,
+                    store: groups, id: "findings.live", title: "Needs a decision", count: g.decide.count, tint: MarvinTheme.warning,
                     help: "Priority: " + PracticeScoreBand.legend
                 ) {
-                    if g.live.isEmpty { PaneNote(text: "Nothing waiting. Findings that clear the bar appear here, highest priority first.") }
-                    ForEach(g.live) { f in findingRow(f) }
+                    if g.decide.isEmpty { PaneNote(text: "Nothing waiting. Findings that clear the bar appear here, highest priority first.") }
+                    ForEach(g.decide) { f in findingRow(f) }
+                }
+                if !g.know.isEmpty {
+                    PaneGroup(
+                        store: groups, id: "findings.know", title: "Good to know", count: g.know.count,
+                        help: "Nothing to decide: facts that no rule can change, and what a rule already takes care of.", startsCollapsed: true
+                    ) {
+                        ForEach(g.know) { f in findingRow(f) }
+                    }
                 }
                 if !g.below.isEmpty {
                     PaneGroup(
@@ -387,12 +406,12 @@ import SwiftUI
                         ForEach(g.below) { f in findingRow(f) }
                     }
                 }
-                if !g.done.isEmpty {
+                if !g.decided.isEmpty {
                     PaneGroup(
-                        store: groups, id: "findings.done", title: "Confirmed or dismissed", count: g.done.count,
-                        help: "Decided. Confirmed means the fix held; dismissed means you said it is not a problem here.", startsCollapsed: true
+                        store: groups, id: "findings.done", title: "Decided", count: g.decided.count,
+                        help: "You made a rule of it, solved it or dismissed it. MARVIN checks in the next sessions whether a rule or a fix holds. If not, it is back under “Needs a decision”.", startsCollapsed: true
                     ) {
-                        ForEach(g.done) { f in findingRow(f) }
+                        ForEach(g.decided) { f in findingRow(f) }
                     }
                 }
                 if !g.marvin.isEmpty {
@@ -465,9 +484,10 @@ import SwiftUI
         case "confirmed", "practice": trailingText = f.isSuccess ? nil : "Confirmed"; trailingTint = tint
         case "fixed": trailingText = "Solved"; trailingTint = tint
         case "dismissed": trailingText = "Dismissed"
-        case "report": trailingText = "For you"; trailingTint = tint
+        case "active": trailingText = "Rule on"; trailingTint = tint
         default: break
         }
+        if f.coveredBy != nil, PracticeGroup.of(state: f.state, covered: true) == .know { trailingText = "Covered"; trailingTint = MarvinTheme.textMuted }
         return PaneListRow(
             rowID: f.id, title: f.title, titleIsIdentifier: f.say == nil, titleIsSentence: f.say != nil,
             leading: .glyph(stateGlyph(f.state), tint),
@@ -492,7 +512,7 @@ import SwiftUI
     }
 
     private func canApprove(_ f: PracticeFinding) -> Bool {
-        f.template && (f.state == "proposed" || (f.state == "regressed" && f.ruleId == nil))
+        f.template && f.coveredBy == nil && (f.state == "proposed" || (f.state == "regressed" && f.ruleId == nil))
     }
 
     /// The text that a yes to this finding is for: a new rule's, or that of the rule that stands.
@@ -501,14 +521,20 @@ import SwiftUI
         return .init(text: f.ruleText, tier: f.tier)
     }
 
+    /// What “Make It Firmer” turns the rule of a finding into, when it has such a level.
+    private func firmer(_ f: PracticeFinding) -> String? {
+        guard let rule = view?.rules.first(where: { $0.id == f.ruleId }) else { return nil }
+        return PracticeConsent.firmer(rule.tier).flatMap { rule.levels?.contains($0) == true ? $0 : nil }
+    }
+
     /// One primary verb per finding; everything else is in the menu. The review
     /// found four buttons per card in small grey text.
     private func findingItems(_ f: PracticeFinding) -> [PaneRowItem] {
         var items: [PaneRowItem] = []
         let isTold = offer(f) != nil
-        if f.state == "regressed", f.ruleId != nil {
-            items.append(PaneRowItem(id: "escalate", title: "Make It Firmer", systemImage: "arrow.up.circle", role: .primary, enabled: !busy && offer(f).flatMap { PracticeConsent.firmer($0.tier) } != nil,
-                                     help: offer(f).map { PracticeConsent.firmer($0.tier) == nil } == true ? "Nothing is firmer than what this rule does now." : "The rule is not holding. Advice becomes a reminder, a reminder becomes a stop, and the check starts again.", perform: { Task { await escalate(f) } }))
+        if f.state == "regressed", f.ruleId != nil, f.coveredBy == nil {
+            items.append(PaneRowItem(id: "escalate", title: "Make It Firmer", systemImage: "arrow.up.circle", role: .primary, enabled: !busy && firmer(f) != nil,
+                                     help: offer(f) != nil && firmer(f) == nil ? "Nothing is firmer than what this rule does now." : "The rule is not holding. Advice becomes a reminder, a reminder becomes a stop, and the check starts again.", perform: { Task { await escalate(f) } }))
         }
         if canApprove(f) {
             let places = PracticePlace.offered(f.places ?? ["prompt", "nudge", "deny"], recommended: f.recommended)
@@ -527,8 +553,12 @@ import SwiftUI
             items.append(PaneRowItem(id: "try", title: "Try It First…", systemImage: "clock.arrow.circlepath", enabled: !busy,
                                      help: "What this rule would have done in the last 30 days.", perform: { trying = f }))
         }
+        if ["dismissed", "fixed"].contains(f.state) {
+            items.append(PaneRowItem(id: "undo", title: "Undo", systemImage: "arrow.uturn.backward", enabled: !busy,
+                                     help: "Puts it back where it stood.", perform: { Task { await undo(f.id) } }))
+        }
         let decidable = ["proposed", "observed", "report", "regressed"].contains(f.state)
-        if f.template && decidable {
+        if f.template && decidable && f.coveredBy == nil {
             items.append(PaneRowItem(id: "draft", title: "Draft the Message…", systemImage: "text.badge.star", enabled: !busy,
                                      help: "Ask a read-only model to write the rule from this finding's totals. One small model call; you accept or discard.",
                                      perform: { draftText = ""; draft = nil; draftFor = f }))
@@ -544,25 +574,21 @@ import SwiftUI
         return items
     }
 
-    /// The one secondary line of a finding: the verdict if there is one ("was
-    /// 31 %, now 5 %"), otherwise how often and when.
+    /// The one secondary line of a finding: the verdict if there is one,
+    /// otherwise how often and when.
     private func summary(_ f: PracticeFinding, band: PracticeScoreBand?) -> String {
         if let v = verification(f) { return v }
         var parts = [band.map { "\($0.label) priority" }].compactMap { $0 }
-        parts.append("\(f.distinctSessions) session\(f.distinctSessions == 1 ? "" : "s")")
-        if let rate = f.rate { parts.append(String(format: "%.0f%% of sessions", rate * 100)) }
+        parts.append(f.rate.flatMap { PracticeShare.judged(f.distinctSessions, rate: $0) }
+            ?? "\(f.distinctSessions) session\(f.distinctSessions == 1 ? "" : "s")")
         parts.append("last \(Self.relative(f.lastSeen))")
         return parts.joined(separator: " · ")
     }
 
     private func verification(_ f: PracticeFinding) -> String? {
         guard let after = f.sessionsAfter, let rec = f.recurrenceAfter, f.ruleId != nil || f.fixNote != nil else { return nil }
-        let what = f.ruleId != nil ? "rule" : "fix"
-        let now = Self.percent(f.rateAfter ?? (after > 0 ? Double(rec) / Double(after) : 0))
-        if let base = f.baseline, base.sessions > 0 {
-            return "was \(Self.percent(base.rate)) of sessions, now \(now) (\(rec) of \(after) since \(what))"
-        }
-        return "now \(now) of sessions (\(rec) of \(after) since \(what)); the rate before was not kept"
+        return PracticeShare.since(f.ruleId != nil ? "rule" : "fix", hits: rec, of: after,
+                                   before: f.baseline.map { ($0.hits, $0.sessions) })
     }
 
     /// What a selected finding adds: the evidence, the whole tally, and — for a
@@ -570,16 +596,23 @@ import SwiftUI
     @ViewBuilder
     private func findingDetail(_ f: PracticeFinding) -> some View {
         VStack(alignment: .leading, spacing: PaneSpace.tight) {
-            if canApprove(f) || (f.state == "regressed" && f.ruleId != nil) { offerDetail(f) }
+            if let rule = f.coveredBy {
+                Text("Covered by the rule “\(rule)” There is nothing to accept.").foregroundStyle(MarvinTheme.textPrimary)
+            } else if canApprove(f) || (f.state == "regressed" && f.ruleId != nil) {
+                offerDetail(f)
+            }
             if !f.latestDetail.isEmpty { ExactText(text: ActText(f.latestDetail), isCode: false, color: MarvinTheme.textMuted) }
             Text(metaLine(f))
             if !f.isSuccess {
                 Text("Priority \(PracticeScoreBand.summary(f.value, proposalBar: view?.config.thresholds.minValue ?? 0.6)). \(PracticeScoreBand.legend)")
             }
             if let reason = f.dismissReason, f.state == "dismissed" { Text("Dismissed: \(reason)") }
+            if f.state == "dismissed", view?.rules.contains(where: { $0.id == f.retiredRuleId && $0.status == "retired" }) == true {
+                Text("Its rule was switched off with it. Undo leaves the rule off; you can switch it on under Rules.")
+            }
             if let note = f.fixNote, !note.isEmpty, f.state == "fixed" { Text("Solved: \(note)") }
             if let advice = f.advice, !f.isSuccess { Text(advice) }
-            if ownList, f.state == "proposed", let place = f.recommended.flatMap(PracticePlace.init(rawValue:)) {
+            if ownList, canApprove(f), let place = f.recommended.flatMap(PracticePlace.init(rawValue:)) {
                 Text("Recommended: \(place.title). \(place.explanation)")
             }
         }
@@ -593,11 +626,14 @@ import SwiftUI
     @ViewBuilder
     private func offerDetail(_ f: PracticeFinding) -> some View {
         if let offer = offer(f) {
+            if let say = f.ruleId == nil ? f.ruleSay : view?.rules.first(where: { $0.id == f.ruleId })?.ruleSay {
+                Text(say).foregroundStyle(MarvinTheme.textPrimary)
+            }
             Text("What the assistant is told").font(PaneFont.group)
             ExactText(text: offer.text, isCode: false)
             if f.ruleId == nil {
                 Text("Accepted for every project, it would be: \(PracticePlace.word(offer.tier))")
-            } else if let firmer = PracticeConsent.firmer(offer.tier) {
+            } else if let firmer = firmer(f) {
                 Text("Now: \(PracticePlace.word(offer.tier)). Made firmer: \(PracticePlace.word(firmer)).")
             } else {
                 Text("Now: \(PracticePlace.word(offer.tier))")
@@ -612,12 +648,6 @@ import SwiftUI
     /// The extras the secondary line leaves out: what it cost, and when.
     private func metaLine(_ f: PracticeFinding) -> String {
         "\(Self.compact(f.costTotal)) \(f.unit) · first seen \(Self.relative(f.firstSeen)) · last seen \(Self.relative(f.lastSeen))"
-    }
-
-    /// One decimal under 10 %, none above: "0.4 %" and "26 %" both read right.
-    static func percent(_ r: Double) -> String {
-        let p = r * 100
-        return p > 0 && p < 10 ? String(format: "%.1f%%", p) : String(format: "%.0f%%", p)
     }
 
     func fixedSheet(_ f: PracticeFinding) -> some View {
@@ -734,10 +764,8 @@ import SwiftUI
         if !ownList {
             // The group's note says how to change them.
         } else if r.on {
-            if r.builtTier != "prompt" {
-                for place in [PracticePlace.deny, .nudge] where place.rawValue != r.tier {
-                    item("tier-\(place.rawValue)", place.menuTitle, ["tier": place.rawValue])
-                }
+            for place in (r.levels ?? []).compactMap(PracticePlace.init(rawValue:)) where place.rawValue != r.tier {
+                item("tier-\(place.rawValue)", place.menuTitle, ["tier": place.rawValue])
             }
             if r.canAlways, r.tier == "deny" {
                 if r.brake == "always" {
@@ -758,13 +786,16 @@ import SwiftUI
         return PaneListRow(
             rowID: r.id, title: r.title, titleIsSentence: true,
             leading: .glyph(r.on ? tierGlyph(r.tier) : "pause.circle", r.on ? tierTint(r.tier) : MarvinTheme.textMuted),
-            secondary: PracticeBrakeWords.tally(fired: r.fired, passed: r.bypasses),
+            secondary: r.note ?? (r.counted == false
+                ? PracticeBrakeWords.notCounted(tier: r.tier)
+                : PracticeBrakeWords.tally(fired: r.fired, passed: r.bypasses, since: r.since.map(Self.day))),
             trailingText: r.on ? PracticePlace.word(r.tier) : "Off",
             selected: selection == r.id, items: reading(r.id, tier: r.tier, items), menuLabel: "More actions for \(r.title)",
             onSelect: { selection = r.id },
             showsDetail: selection == r.id,
             detail: {
                 VStack(alignment: .leading, spacing: PaneSpace.tight) {
+                    if let note = r.note { Text(note).foregroundStyle(MarvinTheme.textPrimary) }
                     if !brake.isEmpty { Text(brake) }
                     if r.tier == "deny", !r.canAlways { Text(PracticeBrakeWords.noAlways) }
                     if r.tier == "prompt" { Text(PracticePlace.prompt.explanation) }
@@ -800,7 +831,7 @@ import SwiftUI
                                          perform: { Task { await showLine(r.message, remove: false) } }))
             }
             if r.tier != "file" {
-                for place in [PracticePlace.deny, .nudge, .prompt] where place.rawValue != r.tier && (r.whenText != "In every turn." || place == .prompt) {
+                for place in (r.levels ?? []).compactMap(PracticePlace.init(rawValue:)) where place.rawValue != r.tier {
                     items.append(PaneRowItem(id: "tier-\(place.rawValue)", title: place.menuTitle, enabled: !busy, help: place.explanation,
                                              perform: { Task { await setRule(r, tier: place.rawValue) } }))
                 }
@@ -822,13 +853,15 @@ import SwiftUI
         return PaneListRow(
             rowID: r.id, title: r.title, titleIsSentence: true,
             leading: .glyph(active ? tierGlyph(r.tier) : "pause.circle", working ? tierTint(r.tier) : MarvinTheme.textMuted),
-            secondary: r.whenText ?? r.message,
+            secondary: r.note ?? r.whenText ?? r.ruleSay ?? r.message,
             trailingText: state, trailingHelp: r.inFile.map { "One line of \($0)" },
             selected: selection == r.id, items: reading(r.id, tier: r.tier, items), menuLabel: "More actions for \(r.title)",
             onSelect: { selection = r.id },
             showsDetail: selection == r.id,
             detail: {
                 VStack(alignment: .leading, spacing: PaneSpace.tight) {
+                    if let note = r.note { Text(note).foregroundStyle(MarvinTheme.textPrimary) }
+                    if let say = r.ruleSay { Text(say).foregroundStyle(MarvinTheme.textPrimary) }
                     ExactText(text: ActText(r.message), isCode: false)
                     if r.tier == "deny" { Text(PracticeBrakeWords.text(brake: r.brake, passes: "twice")) }
                     if r.tier == "nudge" || r.tier == "deny" {
@@ -860,14 +893,14 @@ import SwiftUI
     private func runRow(_ run: PracticeRun) -> some View {
         let id = "run:\(run.id)"
         return PaneListRow(
-            rowID: id, title: "\(Self.relative(run.at)) · \(run.trigger)", leading: .glyph("clock"),
-            secondary: "\(run.sessionsRead) read · \(run.findingsNew) new · \(run.proposed) proposed",
-            trailingText: run.regressed > 0 ? "\(run.regressed) regressed" : (run.confirmed > 0 ? "\(run.confirmed) confirmed" : nil),
+            rowID: id, title: "\(Self.relative(run.at)) · \(PracticeRunWords.title(run.trigger))", leading: .glyph("clock"),
+            secondary: PracticeRunWords.summary(read: run.sessionsRead, new: run.findingsNew, proposed: run.proposed),
+            trailingText: run.regressed > 0 ? "\(run.regressed) did not hold" : (run.confirmed > 0 ? "\(run.confirmed) held" : nil),
             trailingSymbol: run.regressed > 0 ? "exclamationmark.triangle.fill" : nil,
             trailingTint: run.regressed > 0 ? GitDecorationColor.deleted : MarvinTheme.textMuted,
             selected: selection == id, onSelect: { selection = id }, showsDetail: selection == id,
             detail: {
-                Text("\(run.recurring) recurring · \(run.occurrences) occurrences · \(run.sessionsSkippedLive) skipped as live · \(run.durationMs) ms")
+                Text(PracticeRunWords.detail(again: run.recurring, counted: run.occurrences, open: run.sessionsSkippedLive, ms: run.durationMs))
                     .font(PaneFont.secondary).foregroundStyle(MarvinTheme.textMuted)
             })
     }
@@ -913,7 +946,7 @@ import SwiftUI
                     .confirmationDialog("Reset this project's findings?", isPresented: $confirmingReset) {
                         Button("Reset Findings", role: .destructive) { Task { await resetFindings() } }
                     } message: {
-                        Text("Findings, watermarks and run records are cleared. Rules are kept. The next run re-reads every session inside the window.")
+                        Text(PracticeRunWords.reset)
                     }
                 }
                 .padding(.horizontal, PaneSpace.gutter)
@@ -1173,6 +1206,11 @@ import SwiftUI
         return f.localizedString(for: date, relativeTo: Date())
     }
 
+    private static func day(_ iso: String) -> String {
+        guard let date = ISO8601DateFormatter.flexible.date(from: iso) else { return iso }
+        return date.formatted(.dateTime.day().month(.wide).locale(Locale(identifier: "en_GB")))
+    }
+
     private static func compact(_ n: Double) -> String {
         if n >= 1_000_000 { return String(format: "%.1fM", n / 1_000_000) }
         if n >= 1_000 { return String(format: "%.1fk", n / 1_000) }
@@ -1260,16 +1298,14 @@ import SwiftUI
         } catch { fail(error); await refresh() }  // the text may be another one now
     }
 
-    /// Take back a dismissal. The same transition recurrence would make on
-    /// its own, asked for by a person — dismissing used to be a one-way door
-    /// behind a required reason (ADR-0114).
-    private func undoDismiss(_ id: String) async {
+    /// Takes a dismissal or “solved” back (ADR-0114).
+    private func undo(_ id: String) async {
         guard let projectId else { return }
         busy = true; defer { busy = false }
         do {
-            view = try await PracticeService.shared.undismiss(projectId: projectId, id: id)
-            undoable = nil
-            flash("It is back in the findings")
+            let back = try await PracticeService.shared.undismiss(projectId: projectId, id: id)
+            view = back.view
+            flash(back.stillRetired ? "It is back. Its rule stays off; you can switch it on under Rules." : "It is back where it stood")
         } catch { fail(error) }
     }
 
@@ -1282,7 +1318,7 @@ import SwiftUI
             // success and a silent failure looked identical — and the
             // dismissal itself had no reverse anywhere (ADR-0114).
             undoable = f.id
-            action = { await undoDismiss(f.id) }
+            action = { await undo(f.id) }
             show(PaneNotice(kind: .success, headline: "Dismissed: \(f.title)", detail: "It stays quiet until it recurs in twice as many sessions."))
         } catch { fail(error) }
     }
@@ -1292,7 +1328,9 @@ import SwiftUI
         busy = true; defer { busy = false }
         do {
             view = try await PracticeService.shared.markFixed(projectId: projectId, id: f.id, note: note)
-            flash("MARVIN checks the next sessions for it")
+            undoable = f.id
+            action = { await undo(f.id) }
+            show(PaneNotice(kind: .success, headline: "Solved: \(f.title)", detail: "MARVIN checks the next sessions for it."))
         } catch { fail(error) }
     }
 

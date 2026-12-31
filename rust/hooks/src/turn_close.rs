@@ -101,6 +101,8 @@ pub fn backlog_close_candidates(
                 matches!(i.status, Status::Doing)
                     && !session_id.is_empty()
                     && i.claimed_by == session_id
+                    // A pulled tab can only propose; that was its answer.
+                    && i.proposed.is_empty()
             })
             .map(brief)
             .collect(),

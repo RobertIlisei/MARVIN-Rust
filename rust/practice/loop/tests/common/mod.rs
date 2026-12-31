@@ -129,7 +129,7 @@ pub fn bad(day: &str) -> String {
         ..Turn::default()
     }));
     all.extend(lines(Turn {
-        at: &t("11:00:00"),
+        at: &t("11:45:00"),
         message: "commit it",
         tools: vec![commit_ci()],
         text: "Committed. **Scope met:** ci updated.\n<!-- marvin:scope-met -->",
@@ -137,7 +137,7 @@ pub fn bad(day: &str) -> String {
         ..Turn::default()
     }));
     all.extend(lines(Turn {
-        at: &t("11:30:00"),
+        at: &t("11:50:00"),
         message: "look around",
         tools: vec![
             refused("/p/src/x.ts"),

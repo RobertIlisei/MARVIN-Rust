@@ -54,6 +54,12 @@ pub(crate) fn to_you(text: &str) -> String {
     WORDS.into_iter().fold(text.to_string(), said)
 }
 
+/// A time as the user reads it, on this Mac's clock.
+pub(crate) fn clock(ms: i64) -> String {
+    let local = js::iso(marvin_base::tz::local_of_utc(ms));
+    js::slice_to(&local, 16).replace('T', " ")
+}
+
 /// `${value}` for what a JSON field can hold.
 pub(crate) fn show(value: &Value) -> String {
     match value {

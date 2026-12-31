@@ -1039,38 +1039,50 @@ impl Session {
         let big = self.too_large(&path);
         let root = self.root().root;
         let graph = &self.graph;
-        let index = match big {
-            None => {
-                let (graph, root) = (graph.clone(), root.clone());
-                let built = tokio::task::spawn_blocking(move || {
-                    graph.indexes.build(&graph.memo, &graph.env, &root, None)
+        let mut changed = strings(args, "files");
+        let all_changes = args.get("files").is_none();
+        // The graph and git at the same time.
+        let (built, branch) = tokio::join!(
+            async {
+                if big.is_some() {
+                    return Ok(None);
+                }
+                let (graph, root, path) = (graph.clone(), root.clone(), path.clone());
+                tokio::task::spawn_blocking(move || {
+                    let memo = graph.memo.for_one_call(&graph.env, &path);
+                    let index = graph.indexes.build(&memo, &graph.env, &root, None);
+                    index.map(|index| Some((memo, index)))
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?
+            },
+            async {
+                if !all_changes {
+                    return None;
+                }
+                let (dir, asked) = (self.git_root(), string(args, "base"));
+                let found =
+                    impact::changed_files_on_branch(&graph.env, dir, asked, impact::MAX_FILES);
+                Some(found.await)
+            }
+        );
+        let index = match built? {
+            Some((memo, built)) => {
                 if built.files == 0 {
                     return error(
                         "No call data — neither `calls` edges in graphify-out/graph.json nor an extraction cache. Change impact needs one. Build the code graph first: `graphify . --code-only`.",
                     );
                 }
-                Some(built)
+                Some((memo, built))
             }
-            Some(_) => None,
+            None => None,
         };
-        let mut changed = strings(args, "files");
         let mut base = None;
         let mut note = String::new();
         // What the text diff is taken against (ADR-0121).
         let mut diff_base = "HEAD".to_string();
-        if args.get("files").is_none() {
-            let asked = string(args, "base");
-            match impact::changed_files_on_branch(
-                &graph.env,
-                self.git_root(),
-                asked,
-                impact::MAX_FILES,
-            )
-            .await
-            {
+        if let Some(branch) = branch {
+            match branch {
                 Ok(branch) => {
                     changed = branch.files;
                     base = Some(branch.base);
@@ -1088,50 +1100,30 @@ impl Session {
                 None => "No files given.".to_string(),
             });
         }
-        let report = match (big, index) {
-            (None, Some(index)) => self.report(&root, &path, index, &changed, None).await?,
-            _ => {
-                let mb = big.unwrap_or_default();
-                match graph.slice_large_graph(&path, &root, &changed).await {
-                    Ok(slice) => {
-                        let index = graph.indexes.build(
-                            &graph.memo,
-                            &graph.env,
-                            &root,
-                            Some(&slice.file),
-                        )?;
-                        let whole = Whole {
-                            gods: slice.god_ids.iter().cloned().collect(),
-                            defined: slice.defined.clone(),
-                        };
-                        let report = self
-                            .report(&root, &slice.file, index, &changed, Some(whole))
-                            .await?;
-                        note.push_str(&format!(
-                            "Large graph ({mb} MB): analysed from a subprocess slice of its {} nodes.\n\n",
-                            js::number_to_string(slice.total_nodes)
-                        ));
-                        report
-                    }
-                    Err(SliceError::Refused(why)) => return error(why),
-                    Err(SliceError::Failed(why)) => {
-                        let report = graph
-                            .change_impact_via_cli(&root, &path, mb, &changed)
-                            .await;
-                        note.push_str(&format!(
-                            "The subprocess slice was not available ({}); answered from the capped terse CLI.\n\n",
-                            js::slice_to(&why, 200)
-                        ));
-                        report
-                    }
+        // The call graph sees callers; this sees what reaches the change
+        // through text.
+        let layers =
+            cross::cross_layer_references(&graph.env, self.git_root(), &diff_base, &changed);
+        let calls = async {
+            match (big, index) {
+                (None, Some((memo, index))) => self
+                    .report(&root, &path, memo, index, &changed, None)
+                    .await
+                    .map(|report| (String::new(), report))
+                    .map_err(Err),
+                _ => {
+                    self.large_report(&root, &path, big.unwrap_or_default(), &changed)
+                        .await
                 }
             }
         };
-        // The call graph sees callers; this sees what reaches the change
-        // through text.
-        let layers = cross::render(
-            &cross::cross_layer_references(&graph.env, self.git_root(), &diff_base, &changed).await,
-        );
+        let (calls, layers) = tokio::join!(calls, layers);
+        let (how, report) = match calls {
+            Ok(calls) => calls,
+            Err(answer) => return answer,
+        };
+        note.push_str(&how);
+        let layers = cross::render(&layers);
         let limit = int(args, "limit").unwrap_or(40).max(0) as usize;
         text(format!(
             "{note}{}{layers}",
@@ -1139,10 +1131,58 @@ impl Session {
         ))
     }
 
+    /// The report on a graph over the limit, and how it came about; or the
+    /// answer when there is none.
+    async fn large_report(
+        &self,
+        root: &str,
+        path: &str,
+        mb: u64,
+        changed: &[String],
+    ) -> Result<(String, impact::Impact), Answer> {
+        let graph = &self.graph;
+        match graph.slice_large_graph(path, root, changed).await {
+            Ok(slice) => {
+                let (memo, file) = (graph.memo.clone(), &slice.file);
+                let index = graph
+                    .indexes
+                    .build(&memo, &graph.env, root, Some(file))
+                    .map_err(Err)?;
+                let whole = Whole {
+                    gods: slice.god_ids.iter().cloned().collect(),
+                    defined: slice.defined.clone(),
+                };
+                let report = self
+                    .report(root, file, memo, index, changed, Some(whole))
+                    .await
+                    .map_err(Err)?;
+                let nodes = js::number_to_string(slice.total_nodes);
+                Ok((
+                    format!(
+                        "Large graph ({mb} MB): analysed from a subprocess slice of its {nodes} nodes.\n\n"
+                    ),
+                    report,
+                ))
+            }
+            Err(SliceError::Refused(why)) => Err(error(why)),
+            Err(SliceError::Failed(why)) => {
+                let report = graph.change_impact_via_cli(root, path, mb, changed).await;
+                Ok((
+                    format!(
+                        "The subprocess slice was not available ({}); answered from the capped terse CLI.\n\n",
+                        js::slice_to(&why, 200)
+                    ),
+                    report,
+                ))
+            }
+        }
+    }
+
     async fn report(
         &self,
         root: &str,
         graph_path: &str,
+        memo: read::Memo,
         index: Arc<crate::calls::CallIndex>,
         files: &[String],
         whole: Option<Whole>,
@@ -1156,7 +1196,7 @@ impl Session {
             files.to_vec(),
         );
         tokio::task::spawn_blocking(move || {
-            let doc = read::load(&graph.memo, &graph.env, &path);
+            let doc = read::load(&memo, &graph.env, &path);
             let nodes: &[Node] = match &doc {
                 Some(doc) if doc.null_node => {
                     return Err(doc::null_property("source_file"));
@@ -1164,11 +1204,11 @@ impl Session {
                 Some(doc) => &doc.nodes,
                 None => &[],
             };
-            let resolver = graph.resolvers.get(&graph.memo, &graph.env, &path);
+            let resolver = graph.resolvers.get(&memo, &graph.env, &path);
             let (god_ids, defined) = match whole {
                 Some(whole) => (whole.gods, Some(whole.defined)),
                 None => {
-                    let gods = read::summarize(&graph.memo, &graph.env, &path)?.god_nodes;
+                    let gods = read::summarize(&memo, &graph.env, &path)?.god_nodes;
                     (gods.into_iter().map(|g| g.id).collect(), None)
                 }
             };

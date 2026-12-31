@@ -73,6 +73,8 @@ import SwiftUI
                 }
             }
             .padding(14)
+            // A line of text stays readable in a wide window.
+            .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         // Selecting another item, or closing the window, must not drop a body
@@ -212,6 +214,7 @@ import SwiftUI
                 } else if link.target.contains("/") || link.target.contains(".") {
                     Button {
                         MarvinBridge.shared.openFileFromChat(path: workDir + "/" + link.target, line: nil)
+                        MainWindowFocus.bringForward()
                     } label: {
                         Label(link.label, systemImage: "doc.text").font(MarvinFont.label)
                     }
@@ -229,27 +232,9 @@ import SwiftUI
     private var classification: some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle("Classification")
-            HStack(spacing: 12) {
-                Picker("Severity", selection: $severity) {
-                    Text("Low").tag("low")
-                    Text("Medium").tag("med")
-                    Text("High").tag("high")
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 220)
-                .onChange(of: severity) { _, next in
-                    guard next != item.severity else { return }
-                    Task { await save(severity: next) }
-                }
-                Picker("Kind", selection: $kind) {
-                    ForEach(BacklogBrowse.kindOrder, id: \.self) { Text(BacklogBrowse.kindTitle($0)).tag($0) }
-                }
-                .frame(maxWidth: 190)
-                .onChange(of: kind) { _, next in
-                    guard next != item.kindOrUnspecified else { return }
-                    Task { await classify(kind: next) }
-                }
-                Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { severityPicker; kindPicker }
+                VStack(alignment: .leading, spacing: 8) { severityPicker; kindPicker }
             }
             Toggle("Blocked — waiting on something outside the repo", isOn: $blocked)
                 .font(MarvinFont.label)
@@ -267,10 +252,35 @@ import SwiftUI
                     .font(MarvinFont.detail).foregroundStyle(MarvinTheme.textMuted)
             }
             if item.status != "done" && item.status != "dismissed" {
-                TextField("Optional note, appended when you mark it done or dismiss it", text: $note)
+                TextField("Note for Done or Dismiss (optional)", text: $note)
                     .textFieldStyle(.roundedBorder)
                     .font(MarvinFont.label)
             }
+        }
+    }
+
+    private var severityPicker: some View {
+        Picker("Severity", selection: $severity) {
+            Text("Low").tag("low")
+            Text("Medium").tag("med")
+            Text("High").tag("high")
+        }
+        .pickerStyle(.segmented)
+        .fixedSize()
+        .onChange(of: severity) { _, next in
+            guard next != item.severity else { return }
+            Task { await save(severity: next) }
+        }
+    }
+
+    private var kindPicker: some View {
+        Picker("Kind", selection: $kind) {
+            ForEach(BacklogBrowse.kindOrder, id: \.self) { Text(BacklogBrowse.kindTitle($0)).tag($0) }
+        }
+        .fixedSize()
+        .onChange(of: kind) { _, next in
+            guard next != item.kindOrUnspecified else { return }
+            Task { await classify(kind: next) }
         }
     }
 

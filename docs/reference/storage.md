@@ -28,7 +28,7 @@ Logs go to `~/Library/Logs/MARVIN/`: the engine's log and `exceptions.log`.
 ├── reminders.json             optional: when what waits is said again, and the quiet hours (ADR-0152)
 ├── sandbox.json               optional: the shell command sandbox setting (ADR-0150)
 ├── background-jobs.json       running background jobs, reconciled at start
-├── memory-state.json          the engine's memory readings
+├── memory-state.json          the engine's last memory reading, at most 15 seconds old
 ├── model-list.json            the last model list
 ├── engine.lock                held while an engine uses this folder
 ├── core-skills/               MARVIN's own skills, written again when a turn starts

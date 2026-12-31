@@ -22,11 +22,11 @@ fn padded(p: &Project, mb: usize) {
 }
 
 #[test]
-fn the_limit_defaults_to_240_and_rejects_garbage() {
+fn the_limit_defaults_to_400_and_rejects_garbage() {
     let at = |v: &str| inproc_max_mb(&[("MARVIN_GRAPH_INPROC_MAX_MB".into(), v.into())]);
-    assert_eq!(inproc_max_mb(&[]), 240);
+    assert_eq!(inproc_max_mb(&[]), 400);
     for bad in ["", "abc", "7", "1025", "-5", "12.5", "0x20", "1e3"] {
-        assert_eq!(at(bad), 240, "{bad}");
+        assert_eq!(at(bad), 400, "{bad}");
     }
     assert_eq!((at("8"), at("1024")), (8, 1024));
 }

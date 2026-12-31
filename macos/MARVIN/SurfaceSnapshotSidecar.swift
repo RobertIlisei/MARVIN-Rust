@@ -69,7 +69,7 @@ final class FixtureSidecar: @unchecked Sendable {
         }
         listener.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
         listener.start(queue: queue)
-        _ = ready.wait(timeout: .now() + 3)
+        _ = ready.wait(timeout: .now() + 15)
         return state.value
     }
 

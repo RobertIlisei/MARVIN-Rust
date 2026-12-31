@@ -400,14 +400,8 @@ fn clear(ctx: &Ctx, pending: &Pending) {
         let entries = registry::entries_of(Some(&plugin.before));
         let folder = items::entry_of(&entries)
             .and_then(|e| e.get("installPath")?.as_str().map(|p| ctx.cwd.join(p)));
-        // Claude Code clears such a folder away once no session uses it.
-        if let Some(folder) = folder.filter(|f| {
-            *f != pending.dest
-                && safety::within(&pending.root, f)
-                && f.is_dir()
-                && !is_named(ctx, f)
-        }) {
-            let _ = fs::write(folder.join(".orphaned_at"), js::now_ms().to_string());
+        if let Some(folder) = folder.filter(|f| *f != pending.dest) {
+            orphan(ctx, &pending.root, &folder);
         }
     }
     let _ = fs::remove_dir_all(store::stage_dir(ctx, &pending.row));
@@ -440,6 +434,46 @@ fn undo(ctx: &Ctx, pending: &Pending) -> Result<(), No> {
     store::change(ctx, |state| state.pending = None).map_err(No::failed)?;
     prune(ctx);
     Ok(())
+}
+
+/// The registry without a plugin's entries for the installed folder, and what
+/// MARVIN knew about it. The caller holds [`hold`].
+pub fn unregister(ctx: &Ctx, item: &Item) -> Result<(), No> {
+    let key = item.plugin_key();
+    let folder = item.entry.as_ref().and_then(|e| e.get("installPath"));
+    registry::change(ctx, |file| {
+        let mut left = list_of(file, key);
+        let Some(entries) = left.as_array_mut() else {
+            return Ok(None);
+        };
+        let before = entries.len();
+        entries.retain(|e| e.get("installPath") != folder);
+        if entries.len() == before {
+            return Ok(None);
+        }
+        let none = entries.is_empty();
+        let mut next = file.clone();
+        if none && let Some(plugins) = next["plugins"].as_object_mut() {
+            plugins.shift_remove(key);
+        } else {
+            next["plugins"][key] = left;
+        }
+        Ok(Some(next))
+    })
+    .map_err(|e| No::refused("registry", e))?;
+    provenance::remove_plugin(ctx, key);
+    orphan(ctx, &items::cache_root(ctx), &item.dir);
+    let _ = fs::remove_dir_all(store::stage_dir(ctx, &item.key));
+    let _ = fs::remove_dir_all(store::kept_dir(ctx, &item.key));
+    store::change(ctx, |state| state.items.remove(&item.key)).map_err(No::failed)?;
+    Ok(())
+}
+
+/// Claude Code clears such a folder away once no session uses it.
+fn orphan(ctx: &Ctx, root: &Path, folder: &Path) {
+    if safety::within(root, folder) && folder.is_dir() && !is_named(ctx, folder) {
+        let _ = fs::write(folder.join(".orphaned_at"), js::now_ms().to_string());
+    }
 }
 
 /// Finish or drop what a cut-off left: a swap by its note, the copy of an

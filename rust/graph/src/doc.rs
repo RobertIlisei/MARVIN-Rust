@@ -3,8 +3,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::io::Read as _;
 use std::sync::Arc;
 
+use serde::Deserialize as _;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::v8_json;
@@ -114,6 +116,20 @@ pub fn null_property(name: &str) -> String {
 }
 
 impl Doc {
+    fn of(nodes: Elements<Node>, links: Elements<Link>, edges: Elements<Link>) -> Doc {
+        let (nodes, null_node) = nodes.unwrap_or_default();
+        let from_edges = links.is_none();
+        let (links, null_link) = links.or(edges).unwrap_or_default();
+        Doc {
+            nodes,
+            links,
+            null_root: false,
+            null_node: null_node.is_some(),
+            nodes_before_null: null_node.unwrap_or_default(),
+            null_link: null_link.is_some(),
+            from_edges,
+        }
+    }
     /// The nodes, as a loop that reads `n.id` over them sees them.
     pub fn nodes(&self) -> Result<&[Node], String> {
         if self.null_root {
@@ -477,19 +493,7 @@ impl<'de> Visitor<'de> for Root<'_> {
                 }
             }
         }
-        let (nodes, null_node) = nodes.unwrap_or_default();
-        let from_edges = links.is_none();
-        let (links, null_link) = links.or(edges).unwrap_or_default();
-        let null_link = null_link.is_some();
-        Ok(Doc {
-            nodes,
-            links,
-            null_root: false,
-            null_node: null_node.is_some(),
-            nodes_before_null: null_node.unwrap_or_default(),
-            null_link,
-            from_edges,
-        })
+        Ok(Doc::of(nodes, links, edges))
     }
 }
 
@@ -499,6 +503,150 @@ fn read(text: &str) -> Result<Doc, serde_json::Error> {
     let doc = Root(&mut pool).deserialize(&mut d)?;
     d.end()?;
     Ok(doc)
+}
+
+/// The text of a file, a part of it at a time.
+struct Pieces<R> {
+    from: R,
+    held: String,
+    /// What stands before it in `held` is read.
+    at: usize,
+    /// The start of a character that goes on in the next piece.
+    cut: Vec<u8>,
+    ended: bool,
+    piece: usize,
+}
+
+const PIECE: usize = 1024 * 1024;
+
+impl<R: std::io::Read> Pieces<R> {
+    /// Another piece behind what is not read yet; nothing when it is no UTF-8.
+    fn more(&mut self) -> Option<()> {
+        self.held.drain(..self.at);
+        self.at = 0;
+        // Twice as much for a value that is longer than a piece.
+        let piece = self.piece.max(self.held.len()) as u64;
+        let mut bytes = std::mem::take(&mut self.cut);
+        let read = std::io::Read::take(&mut self.from, piece).read_to_end(&mut bytes);
+        self.ended = read.ok()? == 0;
+        let whole = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) if e.error_len().is_none() && !self.ended => e.valid_up_to(),
+            Err(_) => {
+                self.ended = false;
+                return None;
+            }
+        };
+        self.held
+            .push_str(std::str::from_utf8(&bytes[..whole]).ok()?);
+        self.cut = bytes.split_off(whole);
+        Some(())
+    }
+
+    /// The next byte that is not a space, which stays to be read.
+    fn peek(&mut self) -> Option<u8> {
+        loop {
+            let rest = &self.held.as_bytes()[self.at..];
+            match rest.iter().position(|b| !b" \n\r\t".contains(b)) {
+                Some(n) => {
+                    self.at += n;
+                    return Some(rest[n]);
+                }
+                None if self.ended => return None,
+                None => {
+                    self.at = self.held.len();
+                    self.more()?;
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, byte: u8) -> Option<()> {
+        (self.peek()? == byte).then(|| self.at += 1)
+    }
+
+    /// One whole value. `seed` is asked again when the piece ended within it.
+    fn value<T>(&mut self, mut seed: impl FnMut(&mut Json) -> serde_json::Result<T>) -> Option<T> {
+        loop {
+            let mut d = serde_json::Deserializer::from_str(&self.held[self.at..]);
+            let read = seed(&mut d);
+            let end = self.at + d.into_iter::<IgnoredAny>().byte_offset();
+            match read {
+                // At the end of a piece a number may go on, and a cut one is
+                // an error like any other.
+                Ok(value) if end < self.held.len() || self.ended => {
+                    self.at = end;
+                    return Some(value);
+                }
+                Err(_) if self.ended => return None,
+                _ => self.more()?,
+            }
+        }
+    }
+
+    /// `[…]` as [`List`] reads it.
+    fn list<T: Element>(&mut self, pool: &mut Pool) -> Option<Elements<T>> {
+        self.take(b'[')?;
+        let (mut out, mut null) = (Vec::new(), None);
+        if self.peek()? != b']' {
+            loop {
+                match self.value(|d| One(pool, std::marker::PhantomData::<T>).deserialize(d))? {
+                    Some(element) => out.push(element),
+                    None => null = null.or(Some(out.len())),
+                }
+                if self.take(b',').is_none() {
+                    break;
+                }
+            }
+        }
+        self.take(b']')?;
+        out.shrink_to_fit();
+        Some(Some((out, null)))
+    }
+}
+
+type Json<'t> = serde_json::Deserializer<serde_json::de::StrRead<'t>>;
+
+/// The graph of an open file, which is never held whole: that of a large one is
+/// a quarter of a GB of text. Nothing for a file that is not what graphify
+/// writes; [`parse`] says what it is.
+pub(crate) fn stream(file: impl std::io::Read) -> Option<Doc> {
+    stream_by(PIECE, file)
+}
+
+fn stream_by(piece: usize, file: impl std::io::Read) -> Option<Doc> {
+    let mut text = Pieces {
+        from: file,
+        held: String::new(),
+        at: 0,
+        cut: Vec::new(),
+        ended: false,
+        piece,
+    };
+    let mut pool = Pool::default();
+    let (mut nodes, mut links, mut edges) = (None, None, None);
+    text.take(b'{')?;
+    if text.peek()? != b'}' {
+        loop {
+            let key = text.value(|d| String::deserialize(d))?;
+            text.take(b':')?;
+            let a_list = text.peek()? == b'[';
+            match key.as_str() {
+                "nodes" if a_list => nodes = text.list(&mut pool)?,
+                "links" if a_list => links = text.list(&mut pool)?,
+                "edges" if a_list => edges = text.list(&mut pool)?,
+                "nodes" | "links" | "edges" => return None,
+                _ => {
+                    text.value(|d| IgnoredAny::deserialize(d))?;
+                }
+            }
+            if text.take(b',').is_none() {
+                break;
+            }
+        }
+    }
+    text.take(b'}')?;
+    (text.peek().is_none() && text.ended).then(|| Doc::of(nodes, links, edges))
 }
 
 /// `\uD800` without its other half, which this reader cannot hold, as U+FFFD.
@@ -540,4 +688,52 @@ pub fn parse(text: &str) -> Result<Doc, String> {
         }
         read(&without_lone_surrogates(text)).map_err(|_| error.to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &str = r#" {"directed": false, "graph": {"v": [1, -2.5e-3, {"s": "}],"}]}, "nodes":
+        [{"id": "a", "label": "größe()", "community": 12.0, "extra": [true, null]}, null, 7,
+         {"id": "b\n", "label": 3, "source_file": "x/y.rs", "source_location": "L14"}],
+        "links": [{"source": "a", "target": "b", "confidence_score": 1.0, "relation": "calls",
+          "also_seen": [{"source_file": "x", "source_location": "L4"}], "reverse_call": true},
+         {"source": "a", "reverse_call": {"source_file": "z"}}],
+        "hyperedges": [], "built_at_commit": "\u00e9" } "#;
+
+    #[test]
+    fn wherever_a_piece_ends_the_graph_is_the_same() {
+        let whole = format!("{:?}", read(TEXT).expect("doc"));
+        for piece in 1..=TEXT.len() + 1 {
+            let read = stream_by(piece, TEXT.as_bytes()).expect("plain JSON");
+            assert_eq!(format!("{read:?}"), whole, "{piece}");
+        }
+        let edges = TEXT.replace("links", "edges");
+        let read = stream_by(9, edges.as_bytes()).expect("plain JSON");
+        assert!(read.from_edges && read.links.len() == 2);
+        assert_eq!(stream_by(9, &b"{}"[..]).map(|d| d.nodes.len()), Some(0));
+    }
+
+    #[test]
+    fn what_is_not_a_graph_is_left_to_the_whole_text() {
+        for text in [
+            "",
+            "null",
+            "[]",
+            "{",
+            "{} x",
+            r#"{"nodes": null}"#,
+            r#"{"nodes": [1,]}"#,
+            r#"{"nodes": [1 2]}"#,
+            r#"{"nodes": [], }"#,
+            r#"{"nodes" []}"#,
+            r#"{"nodes": [tru]}"#,
+            r#"{"nodes": [{"id": "\ud800"}]}"#,
+        ] {
+            assert!(stream_by(3, text.as_bytes()).is_none(), "{text}");
+        }
+        assert!(stream_by(3, &b"{\"nodes\": [{\"id\": \"\xff\"}]}"[..]).is_none());
+        assert!(stream_by(3, &b"{\"nodes\": []}\xc3"[..]).is_none());
+    }
 }

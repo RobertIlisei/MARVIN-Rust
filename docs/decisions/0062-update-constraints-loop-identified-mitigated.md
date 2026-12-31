@@ -29,7 +29,8 @@ The loops start from many places, and removing one leaves the others. So MARVIN 
 9. **A size is read with `onGeometryChange`,** which adds no view. A `GeometryReader` in the background adds views, and the number of views is what AppKit measures against.
 10. **A value that comes from layout is written on the next turn of the run loop,** and only if it is different.
 11. **No `.textSelection(.enabled)` in a list or a pane.** It is for sheets and for short text outside of them.
-12. **No split view is animated or nested in a pane,** and nothing animates the height of a pane's content.
+12. **No split view is animated or nested in a pane,** and nothing animates the height of a pane's content. A movement without an end belongs to Core Animation: drawn by SwiftUI, each step asks for a layout pass of the whole window (`PulsingDot`).
+13. **What changes with every event of every tab is not part of a state that the whole window reads.** It is kept beside it, published at most twice a second and read only by the view that says it (`SessionActivities`, `WorkingFact`). States that a person reacts to (needs you, failed, finished) are not held back. A write that changes nothing is not made: with `@Observable` it draws every reader again (`SessionRegistry.change`).
 
 **How to look for a fault**
 
@@ -44,7 +45,8 @@ The loops start from many places, and removing one leaves the others. So MARVIN 
 ## Where it is enforced
 
 - `macos/MARVIN/CrashDiagnostics.swift` (`ExceptionLog`, `ConstraintPassBreaker`, `ConstraintStorm`, `SplitViewRebuilds`), `macos/MARVINLogic/ConstraintPassBudget.swift`, `macos/MARVIN/LayoutOscillationProbe.swift`.
-- Rules 8 to 12: `macos/MARVINLogic/ShellLayout.swift`, `macos/MARVIN/LeftPane.swift`, `macos/MARVIN/SplitViewAutosave.swift`, and review. Some views still use `GeometryReader`.
+- `macos/MARVIN/LiveCheckPace.swift` counts the requests of a window with a working tab, and of one with six.
+- Rules 8 to 13: `macos/MARVINLogic/SessionActivities.swift`, `macos/MARVINLogic/ShellLayout.swift`, `macos/MARVIN/LeftPane.swift`, `macos/MARVIN/SplitViewAutosave.swift`, and review. Some views still use `GeometryReader`.
 
 ## Alternatives not taken
 

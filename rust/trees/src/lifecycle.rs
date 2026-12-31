@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::git::nul_fields;
 use crate::integration::{listed, read_merge_tree};
 use crate::paths::{
-    self, KEPT_PREFIX, TRASH_PREFIX, basename, canonical, exists, join, worktrees_dir,
+    self, KEPT_PREFIX, LOOK_PREFIX, TRASH_PREFIX, basename, canonical, exists, join, worktrees_dir,
 };
 use crate::worktrees::Kept;
 use crate::worktrees::{
@@ -824,6 +824,9 @@ impl Trees {
                         "kept — {path} holds a checkout that could not be removed; delete it yourself if it is not needed"
                     ),
                 });
+                continue;
+            }
+            if name.starts_with(LOOK_PREFIX) {
                 continue;
             }
             if name.starts_with(TRASH_PREFIX) {

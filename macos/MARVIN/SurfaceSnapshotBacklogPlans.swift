@@ -19,6 +19,10 @@ enum BacklogPlansFixtures {
     /// What `/api/backlog` answers. Set by a surface's `prepare`, read by the
     /// stand-in sidecar's route. Plain static: the harness is single-run.
     nonisolated(unsafe) static var backlogMode: BacklogMode = .full
+    /// How many items it has, beside the ten that are written out.
+    nonisolated(unsafe) static var backlogSize = 294
+    /// Whether there are more closed items than the ones it sends.
+    nonisolated(unsafe) static var backlogHasMore = false
 
     // MARK: - Backlog
 
@@ -68,7 +72,7 @@ enum BacklogPlansFixtures {
         rows.append(item(
             "fix-body-replay", "Replay a buffered body across attempts", body: "Buffer small bodies, refuse to retry a stream that cannot be replayed.",
             status: "doing", severity: "high", daysAgo: 9, kind: "bug", claimedBy: "1a2b3c4d-1f3a", claimedBranch: "marvin/tab/fix-body-replay"))
-        for i in 0..<294 {
+        for i in 0..<backlogSize {
             let title = "\(verbs[next(verbs.count)]) \(objects[next(objects.count)])"
             let r = next(100)
             let severity = r < 10 ? "high" : (r < 60 ? "med" : "low")
@@ -94,7 +98,7 @@ enum BacklogPlansFixtures {
             rows.append(item("capture-\(n)", t, body: "Noticed while working on the retry client; unrelated to the current task.",
                              status: "provisional", severity: n == 0 ? "med" : "low", daysAgo: 0, kind: ["investigate", "chore", "docs"][n]))
         }
-        return #"{"workDir":"@ROOT@","items":[\#(rows.joined(separator: ","))]}"#
+        return #"{"workDir":"@ROOT@","items":[\#(rows.joined(separator: ","))],"total":88888,"hasMore":\#(backlogHasMore)}"#
     }
 
     private static func item(_ id: String, _ title: String, body: String, status: String, severity: String, daysAgo: Int,
@@ -195,12 +199,13 @@ enum BacklogPlansFixtures {
             SurfaceSnapshot.Surface(id, title, .populated, widths: widths, height: 700,
                                     prepare: {
                                         backlogMode = mode
+                                        PanelRequests.shared.review = startAtReview
                                         // The window reads these through @AppStorage: set (and reset) them per scenario.
                                         UserDefaults.standard.set(statuses, forKey: "marvin.backlog.statuses")
                                         UserDefaults.standard.set(group, forKey: "marvin.backlog.group")
                                     }, interact: interact) {
-                AnyView(BacklogPanel(workDir: SurfaceFixtures.project, startAtReview: startAtReview, initialSelection: select,
-                                     onPromote: { _ in }, onClose: {}, onChanged: {}))
+                AnyView(BacklogPanel(workDir: SurfaceFixtures.project, initialSelection: select,
+                                     onPromote: { _ in }, onChanged: {}))
             }
         }
         let detailItem = BacklogItem(
@@ -209,15 +214,15 @@ enum BacklogPlansFixtures {
             status: "open", severity: "high", created: iso(daysAgo: 27), kind: "feature")
 
         let backlog: [SurfaceSnapshot.Surface] = [
-            window("backlog-window", "Backlog window — 300 items, grouped by severity", widths: [720, 1180]),
-            window("backlog-window-selected", "Backlog window — an item selected, its notes and links", widths: [720, 1180],
+            window("backlog-window", "Backlog window — 300 items, grouped by severity", widths: [480, 720, 1180]),
+            window("backlog-window-selected", "Backlog window — an item selected, its notes and links", widths: [480, 720, 1180],
                    select: "per-attempt-cost-ledger"),
-            window("backlog-window-review", "Backlog window — opened at the auto-captured review", widths: [720, 1180], startAtReview: true),
-            window("backlog-window-filtered", "Backlog window — filtered: In progress + Blocked, with the chips", widths: [720, 1180],
+            window("backlog-window-review", "Backlog window — opened at the auto-captured review", widths: [480, 720, 1180], startAtReview: true),
+            window("backlog-window-filtered", "Backlog window — filtered: In progress + Blocked, with the chips", widths: [480, 720, 1180],
                    statuses: "inProgress,blocked"),
             window("backlog-window-status-groups", "Backlog window — grouped by status", widths: [1180], group: "status"),
-            window("backlog-window-empty", "Backlog window — nothing parked", widths: [720], mode: .empty),
-            window("backlog-window-no-results", "Backlog window — a search with no results", widths: [720],
+            window("backlog-window-empty", "Backlog window — nothing parked", widths: [480], mode: .empty),
+            window("backlog-window-no-results", "Backlog window — a search with no results", widths: [480],
                    interact: { host in typeIntoFirstField(host, "zzzq") }),
             SurfaceSnapshot.Surface("backlog-detail", "Backlog item detail", .fixture, widths: [460, 640], height: 620) {
                 AnyView(BacklogDetailView(workDir: SurfaceFixtures.project, item: detailItem,
@@ -227,18 +232,18 @@ enum BacklogPlansFixtures {
 
         let plans: [SurfaceSnapshot.Surface] = [
             SurfaceSnapshot.Surface("plans-panel", "Plans panel — active 12-step plan, a finished plan, 30 past plans", .fixture,
-                                    widths: [680, 1000], height: 760) {
+                                    widths: [480, 1000], height: 760) {
                 AnyView(PlansPanel(plans: allPlans, activePlanId: "retry-backoff", onSelect: { _ in }, onOpenFile: {},
-                                   onContinue: {}, onRemove: { _ in }, onClose: {}, updatedAt: planDates))
+                                   onContinue: {}, onRemove: { _ in }, updatedAt: planDates))
             },
-            SurfaceSnapshot.Surface("plans-panel-search", "Plans panel — search", .fixture, widths: [680], height: 560,
+            SurfaceSnapshot.Surface("plans-panel-search", "Plans panel — search", .fixture, widths: [480], height: 560,
                                     interact: { host in typeIntoFirstField(host, "cache") }) {
                 AnyView(PlansPanel(plans: allPlans, activePlanId: "retry-backoff", onSelect: { _ in }, onOpenFile: {},
-                                   onContinue: {}, onRemove: { _ in }, onClose: {}, updatedAt: planDates))
+                                   onContinue: {}, onRemove: { _ in }, updatedAt: planDates))
             },
-            SurfaceSnapshot.Surface("plans-panel-empty", "Plans panel — no plans", .fixture, widths: [680], height: 420) {
+            SurfaceSnapshot.Surface("plans-panel-empty", "Plans panel — no plans", .fixture, widths: [480], height: 420) {
                 AnyView(PlansPanel(plans: [], activePlanId: nil, onSelect: { _ in }, onOpenFile: {},
-                                   onContinue: {}, onRemove: { _ in }, onClose: {}))
+                                   onContinue: {}, onRemove: { _ in }))
             },
             SurfaceSnapshot.Surface("plan-strip-12", "Plan checklist strip — 12 steps, sub-steps, one superseded", .fixture, widths: [520, 900]) {
                 AnyView(TodoListStrip(steps: activePlan.steps, planTitle: activePlan.title,

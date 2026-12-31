@@ -19,7 +19,8 @@ use super::{
 };
 use crate::facts::cold_tab_note;
 use crate::inbox::{Draft, build_raw_act, raw_act};
-use crate::mandate::Raw;
+use crate::mandate::{Category, Raw, closing_question};
+use crate::messages::MAX_REPLY_REFS;
 use crate::ordinary::Tree;
 use crate::perform::Act;
 use crate::policy::{
@@ -65,6 +66,20 @@ fn card(session: Option<&str>, kind: &str, outcome: &Outcome) -> Draft {
     draft
 }
 
+/// The card on which the user sends a message of the supervisor.
+pub(crate) fn send_card(tab: &str, title: Value, text: &str, kind: &str, o: &Outcome) -> Draft {
+    let mut draft = card(Some(tab), "scope", o);
+    draft.tab_title = title;
+    draft.raw_act = build_raw_act(
+        "send",
+        &json!({"marvinSessionId": tab, "message": text, "kind": kind}),
+    );
+    draft.recommendation = json!({"actionId": "perform", "text": to_you(&o.reason)});
+    draft.act = json!({"type": "send", "sessionId": tab, "text": text, "kind": kind,
+        "grounds": o.grounds});
+    draft
+}
+
 fn confirm_kind(rule: Option<Rule>, act: Option<&HumanOnlyAct>) -> String {
     if let Some(act) = act {
         return if act.item == "external-mcp" {
@@ -81,7 +96,220 @@ fn confirm_kind(rule: Option<Rule>, act: Option<&HumanOnlyAct>) -> String {
     .into()
 }
 
+/// A card that waits in a tab, with what is known of it.
+struct Waiting<'a> {
+    tab: &'a str,
+    row: &'a Value,
+    turn: &'a str,
+    tool_use: &'a str,
+    pending: &'a super::Pending,
+    act: Option<HumanOnlyAct>,
+}
+
+impl Waiting<'_> {
+    fn linked(&self) -> Value {
+        json!({"sessionId": self.tab, "turnId": self.turn, "toolUseId": self.tool_use,
+            "raisingRule": self.pending.rule.map(Rule::as_str)})
+    }
+
+    /// The user's card for it. `decision` is what the supervisor would do.
+    fn draft(&self, o: &Outcome, message: Option<&str>, decision: Option<&str>) -> Draft {
+        let rule = self.pending.rule;
+        let kind = confirm_kind(rule, self.act.as_ref());
+        let mut draft = card(Some(self.tab), &kind, o);
+        draft.tab_title = self.row["title"].clone();
+        draft.heuristic = Value::Null;
+        match (self.act.as_ref(), rule) {
+            (Some(act), _) => {
+                let rule = format!("§4 {}: {}", act.item, act.label);
+                draft.because["rule"] = head(&rule, 120).into();
+            }
+            (None, Some(rule)) if kind != "confirm" => {
+                draft.because["rule"] = format!("§4 {}", rule.as_str()).into();
+            }
+            _ => {}
+        }
+        let (tool, input) = (&self.pending.tool, &self.pending.input);
+        draft.raw_act = raw_act(tool, input, self.pending.foreign);
+        draft.linked_confirm = self.linked();
+        let text = message.map_or_else(|| to_you(&o.reason), str::to_string);
+        draft.recommendation = json!({"text": head(&redact_secrets(&text), 500)});
+        put(&mut draft.recommendation, "actionId", decision);
+        draft.act = json!({"type": "confirm", "turnId": self.turn, "toolUseId": self.tool_use});
+        draft
+    }
+
+    /// The same for a question.
+    fn question(&self, o: &Outcome) -> Draft {
+        let mut draft = card(Some(self.tab), "question", o);
+        draft.tab_title = self.row["title"].clone();
+        let asked = self.pending.input["questions"].as_array().cloned();
+        draft.question = json!({"questions": asked.unwrap_or_default()});
+        draft.linked_confirm = self.linked();
+        draft.recommendation = json!({"text": to_you(&o.reason)});
+        draft.act = json!({"type": "answer", "turnId": self.turn, "toolUseId": self.tool_use,
+            "answers": {}, "other": {}});
+        draft
+    }
+}
+
 impl Verbs {
+    /// A question or a card the wake was started for and came to no decision
+    /// about: the user's, so that it does not wait unseen.
+    pub(crate) async fn leave_to_user(&self, tab: &str, tool_use: &str) {
+        let keys = ["answer", "confirm"].map(|verb| format!("{verb}:{tool_use}"));
+        let decided = {
+            let wake = crate::util::lock(&self.cx.wake);
+            keys.iter().any(|key| wake.decided.contains(key))
+        };
+        let project = &self.cx.project;
+        if decided || self.state()["mode"] == "off" {
+            return;
+        }
+        let Some(row) = self.row(tab).await else {
+            return;
+        };
+        let turn = str_of(&row["turn"], "turnId").to_string();
+        let s = &self.supervisor;
+        let lines = s.followups.ledger.read(project, Some(500), None);
+        if s.dealt_with(project, tab, &turn, tool_use, &lines) {
+            return;
+        }
+        let Some(pending) = self.cx.deps.pending(&turn, tool_use) else {
+            return;
+        };
+        let waiting = Waiting {
+            tab,
+            row: &row,
+            turn: &turn,
+            tool_use,
+            act: classify_human_only_act(
+                &pending.tool,
+                &pending.input,
+                str_of(&row["tree"], "cwd"),
+                row["tree"]["mode"].as_str(),
+                pending.foreign,
+            ),
+            pending: &pending,
+        };
+        let why = "the supervisor came to no decision about it";
+        let outcome = Outcome::new("escalate", why, Vec::new()).code("ungrounded");
+        let (verb, draft) = if pending.rule == Some(Rule::AskUserQuestion) {
+            ("answer", waiting.question(&outcome))
+        } else {
+            ("confirm", waiting.draft(&outcome, None, None))
+        };
+        let extra = Extra {
+            target: json!({"turnId": turn, "toolUseId": tool_use}),
+            ..Extra::default()
+        };
+        self.settle(verb, tab, "", &outcome, extra, Some(draft));
+    }
+
+    /// What this wake left to the user from a tab whose cards are handed over
+    /// goes into the conversation, once: such a tab does not ask them itself.
+    /// `stopped` are the tabs whose stop started the wake.
+    pub(crate) fn bring_to_user(&self, stopped: &[&str]) {
+        let (s, project) = (&self.supervisor, &self.cx.project);
+        // What was answered while the wake ran is not left to anybody.
+        s.expire_stale(project);
+        let Some(wake) = self.cx.wake_id.as_deref() else {
+            return;
+        };
+        let handed = s.answers_for(project);
+        let opens = s
+            .standing(project, Category::Open, None)
+            .is_ok_and(|m| m.on);
+        let ours = |i: &Value| match str_of(i, "sessionId") {
+            "" => opens && (i["kind"] == "new-tab" || i["queue"]["kind"] == "entries"),
+            tab => handed.contains_key(tab),
+        };
+        let said = s.list_messages(project, Some(50));
+        let told = |id: &Value| {
+            let mut items = said.iter().filter_map(|m| m["items"].as_array()).flatten();
+            items.any(|told| told == id)
+        };
+        let items: Vec<Value> = s
+            .open_inbox(project)
+            .into_iter()
+            .filter(|i| i["wakeId"] == wake && ours(i))
+            .filter(|i| !told(&i["id"]))
+            .take(MAX_REPLY_REFS)
+            .collect();
+        let questions = self.unanswered(stopped);
+        if items.is_empty() && questions.is_empty() {
+            return;
+        }
+        let mut text = String::from("I leave this to you. It waits; the rest goes on.");
+        for i in &items {
+            let because = to_you(str_of(&i["escalatedBecause"], "label"));
+            let asked = str_of(&i["question"]["questions"][0], "question");
+            let act = str_of(&i["rawAct"], "summary");
+            let act = if asked.is_empty() { act } else { asked };
+            let title = str_of(i, "tabTitle");
+            let title = if title.is_empty() { "A new tab" } else { title };
+            let line = format!("{}: {} ({because})", head(title, 80), head(act, 300));
+            text.push_str(&format!("\n\n- {}", redact_secrets(&line)));
+        }
+        for line in &questions {
+            text.push_str(&format!("\n\n- {}", redact_secrets(line)));
+        }
+        let ids: Vec<String> = items.iter().map(|i| str_of(i, "id").into()).collect();
+        let origin = json!({"kind": "event", "trigger": "left-to-you"});
+        let sent = s.add_supervisor_reply(project, &text, Some((wake, &origin)), &ids, &[]);
+        match sent {
+            // The engine wrote it, not the supervisor.
+            Ok(message) => {
+                let reason = format!(
+                    "told the user in the conversation what is left to them: {} card(s), {} question(s)",
+                    items.len(),
+                    questions.len()
+                );
+                self.supervisor.followups.ledger.append(
+                    project,
+                    &json!({"kind": "control", "verb": "left-to-you", "by": "marvin", "tab": null,
+                        "wakeId": wake, "messageId": message["id"], "reason": reason,
+                        "reasonCode": "left-to-you"}),
+                );
+            }
+            Err(why) => {
+                crate::util::warn(&format!("[supervisor] not told in the conversation: {why}"));
+            }
+        }
+    }
+
+    /// The questions these tabs still wait with, which this wake did nothing
+    /// about.
+    fn unanswered(&self, stopped: &[&str]) -> Vec<String> {
+        let (s, project) = (&self.supervisor, &self.cx.project);
+        let lines = s.followups.ledger.read(project, Some(500), None);
+        let dealt_with = |tab: &str| {
+            lines.iter().any(|l| {
+                l["wakeId"] == self.cx.wake_id.as_deref().unwrap_or_default()
+                    && l["tab"] == tab
+                    && l["verb"] == "send"
+                    && ["act", "escalate"].contains(&str_of(l, "decision"))
+            })
+        };
+        let left = stopped
+            .iter()
+            .filter(|tab| s.settles_closing(project, tab) && !dealt_with(tab));
+        left.filter_map(|tab| {
+            let meta = s.meta(project, tab)?;
+            let attention = meta.get("attention")?;
+            (attention["kind"] == "prose-question").then(|| {
+                let title = meta.get("title").and_then(Value::as_str);
+                let asked = str_of(attention, "excerpt");
+                format!(
+                    "{}: {} (I came to no decision; answer it in the tab)",
+                    head(title.unwrap_or("A tab"), 80),
+                    head(asked, 300)
+                )
+            })
+        })
+        .collect()
+    }
+
     /// Writes the line of a `send`, `cancel`, `confirm` or notice, raising the
     /// card first when the outcome is an escalation.
     fn settle(
@@ -94,10 +322,10 @@ impl Verbs {
         item: Option<Draft>,
     ) -> String {
         let state = self.state();
-        let category = if verb == "confirm" {
-            "confirms"
-        } else {
-            "nudges"
+        let category = match verb {
+            "confirm" => "confirms",
+            "answer" => "questions",
+            _ => "nudges",
         };
         let mode = self.mode_of(&state, category);
         let mut link = extra.id.clone();
@@ -146,6 +374,28 @@ impl Verbs {
 
     fn delegation(&self, state: &Value, tab: &str) -> Option<String> {
         state["delegation"][tab].as_str().map(str::to_string)
+    }
+
+    /// What only stays a proposal is a card, once a mandate that is on hands
+    /// such things over in this tab: it does not ask the user itself, and the
+    /// mandate does not cover this one.
+    pub(super) fn or_a_card(
+        &self,
+        outcome: Outcome,
+        tab: &str,
+        category: Option<Category>,
+    ) -> Outcome {
+        let Some(category) = category
+            .filter(|_| outcome.decision == "propose")
+            .filter(|c| self.supervisor.settles(&self.cx.project, tab, *c).is_some())
+        else {
+            return outcome;
+        };
+        let why = format!(
+            "the mandate for \"{}\" does not cover this one",
+            category.label()
+        );
+        decided("escalate", &outcome, "shadow", why)
     }
 
     /// The hold of an act the policy allowed, as an outcome.
@@ -244,7 +494,7 @@ impl Verbs {
             vec![&message]
         };
         let refs = GroundRef::list(args.get("grounds"));
-        let outcome = self.with_ground(Some(&row), |ctx| {
+        let mut outcome = self.with_ground(Some(&row), |ctx| {
             evaluate_send(&policy::SendInput {
                 mode: crate::control::category_mode(&state, "nudges"),
                 delegation: delegation.as_deref(),
@@ -264,6 +514,40 @@ impl Verbs {
                 message_wake: self.message_wake(),
             })
         });
+        // The switch for messages is not on; the mandate for a tab's questions
+        // covers the answer to the one it stopped at.
+        let shadow =
+            outcome.decision == "propose" || outcome.reason_code.as_deref() == Some("shadow");
+        if shadow && kind_of_attention == Some("prose-question") {
+            if let Some(asked) = closing_question(attention) {
+                let shown = json!({"marvinSessionId": tab, "message": message, "kind": kind});
+                let done = self
+                    .under_mandate(Wanted {
+                        verb: "send",
+                        tab: Some(&tab),
+                        raw: Raw::Reply(&[&message, asked]),
+                        grounds: &outcome.grounds,
+                        shown: build_raw_act("send", &shown),
+                        act: Act::Send {
+                            session: tab.clone(),
+                            text: message.clone(),
+                            kind: kind.into(),
+                            grounds: Value::Null,
+                            ledger_id: None,
+                            edited_by_user: false,
+                            reopens_scope: false,
+                        },
+                        extra: json!({"argsDigest": digest}),
+                    })
+                    .await;
+                if let Some(reply) = done {
+                    return reply;
+                }
+            }
+            if self.supervisor.settles_closing(&self.cx.project, &tab) {
+                outcome = self.or_a_card(outcome, &tab, Some(Category::Questions));
+            }
+        }
         let cold = matches!(outcome.decision, "act" | "propose")
             .then(|| self.cx.deps.cold_tab(&tab))
             .and_then(|(idle, bytes)| cold_tab_note(idle, bytes));
@@ -271,18 +555,7 @@ impl Verbs {
             Some(cold) => format!("{reply}\n{cold}"),
             None => reply,
         };
-        let item = |o: &Outcome| {
-            let mut draft = card(Some(&tab), "scope", o);
-            draft.tab_title = row["title"].clone();
-            draft.raw_act = build_raw_act(
-                "send",
-                &json!({"marvinSessionId": tab, "message": message, "kind": kind}),
-            );
-            draft.recommendation = json!({"actionId": "perform", "text": to_you(&o.reason)});
-            draft.act = json!({"type": "send", "sessionId": tab, "text": message, "kind": kind,
-                "grounds": o.grounds});
-            draft
-        };
+        let item = |o: &Outcome| send_card(&tab, row["title"].clone(), &message, kind, o);
         if outcome.decision != "act" {
             let draft = item(&outcome);
             let extra = with_signature(None);
@@ -534,7 +807,9 @@ impl Verbs {
             .filter(|_| !tool_use.is_empty())
             .and_then(|t| self.cx.deps.pending(t, &tool_use));
         let (Some(turn), Some(pending)) = (turn, pending) else {
-            let why = format!("no pending confirm {tool_use} on tab {tab}");
+            let why = format!(
+                "no pending confirm {tool_use} on tab {tab} — already answered, or never raised"
+            );
             return self.plain("confirm", &tab, &digest, &refused("no-pending", why));
         };
         if let Some(drop) = self.limited(&tab, &format!("confirm:{tool_use}")) {
@@ -578,30 +853,15 @@ impl Verbs {
             signature: None,
             target: target.clone(),
         };
-        let item = |o: &Outcome| {
-            let kind = confirm_kind(pending.rule, act.as_ref());
-            let mut draft = card(Some(&tab), &kind, o);
-            draft.tab_title = row["title"].clone();
-            draft.heuristic = Value::Null;
-            match (act.as_ref(), pending.rule) {
-                (Some(act), _) => {
-                    let rule = format!("§4 {}: {}", act.item, act.label);
-                    draft.because["rule"] = head(&rule, 120).into();
-                }
-                (None, Some(rule)) if kind != "confirm" => {
-                    draft.because["rule"] = format!("§4 {}", rule.as_str()).into();
-                }
-                _ => {}
-            }
-            draft.raw_act = raw_act(&pending.tool, &pending.input, pending.foreign);
-            draft.linked_confirm = json!({"sessionId": tab, "turnId": turn, "toolUseId": tool_use,
-                "raisingRule": pending.rule.map(Rule::as_str)});
-            let text = message.map_or_else(|| to_you(&o.reason), str::to_string);
-            draft.recommendation =
-                json!({"actionId": decision, "text": head(&redact_secrets(&text), 500)});
-            draft.act = json!({"type": "confirm", "turnId": turn, "toolUseId": tool_use});
-            draft
+        let waiting = Waiting {
+            tab: &tab,
+            row: &row,
+            turn: &turn,
+            tool_use: &tool_use,
+            pending: &pending,
+            act,
         };
+        let item = |o: &Outcome| waiting.draft(o, message, Some(decision));
         if outcome.decision != "act" {
             let mut lines = target.clone();
             lines["argsDigest"] = digest.clone().into();
@@ -632,6 +892,8 @@ impl Verbs {
             if let Some(reply) = done {
                 return reply;
             }
+            let category = self.supervisor.card_category(&turn, &tool_use);
+            let outcome = self.or_a_card(outcome, &tab, category);
             let draft = item(&outcome);
             return self.settle("confirm", &tab, &digest, &outcome, extra(None), Some(draft));
         }

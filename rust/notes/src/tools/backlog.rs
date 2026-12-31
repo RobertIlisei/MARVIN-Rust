@@ -444,7 +444,15 @@ impl BacklogTools {
         let note = args.text("note");
         let keep = resolution == "keep";
         if let Some(own) = &self.pulled {
-            return self.propose(own, id, resolution, note);
+            let filed = || {
+                let item = backlog::get_backlog_item(&self.cwd, id)?;
+                Some(item.filed_by(self.session()?))
+            };
+            let filed = own != id && filed() == Some(true);
+            // What it noted down itself it may keep, as every tab may.
+            if !(filed && keep) {
+                return self.propose(own, id, filed, resolution, note);
+            }
         }
         let outcome = if keep {
             backlog::set_backlog_status(&self.cwd, id, Status::Open, note, None)
@@ -493,18 +501,26 @@ impl BacklogTools {
         ))
     }
 
-    /// A pulled tab closes nothing, not its own item either.
-    fn propose(&self, own: &str, id: &str, resolution: &str, note: Option<&str>) -> ToolResult {
-        let status = Status::parse(resolution);
-        let (Some(status), Some(session)) = (status.filter(|_| own == id), self.session()) else {
+    /// A pulled tab closes nothing, not its own item either. `filed`: it noted
+    /// this one down itself.
+    fn propose(
+        &self,
+        own: &str,
+        id: &str,
+        filed: bool,
+        resolution: &str,
+        note: Option<&str>,
+    ) -> ToolResult {
+        let status = Status::parse(resolution).filter(|_| filed || own == id);
+        let (Some(status), Some(session)) = (status, self.session()) else {
             return ToolResult::error(format!(
-                "Refused: this tab was started for the backlog item `{own}`; it can only propose that one as done or dismissed (ADR-0139). The user or the supervisor decides about the others."
+                "Refused: this tab was started for the backlog item `{own}`; it can only propose that one, and what it filed itself, as done or dismissed (ADR-0139). The user or the supervisor decides about the others."
             ));
         };
         let now = js::now_iso();
         match backlog::propose_resolution(&self.cwd, id, session, status, note, &now) {
             Ok(()) => ToolResult::text(format!(
-                "Recorded as a proposal: `{id}` {resolution}. The item stays `doing` and closes when a commit with the line `Fixes-Backlog: {id}` is on the project's branch, or when the user or the supervisor resolves it."
+                "Recorded as a proposal: `{id}` {resolution}. The item stays as it is and closes when a commit with the line `Fixes-Backlog: {id}` is on the project's branch, or when the user or the supervisor resolves it."
             )),
             Err(fail) => ToolResult::error(fail.message()),
         }

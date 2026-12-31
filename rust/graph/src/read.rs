@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use marvin_base::{fsx, js, paths};
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use crate::doc::{self, Doc, Link, Node};
 use crate::graphify::var;
 
-pub const INPROC_DEFAULT_MB: u64 = 240;
+pub const INPROC_DEFAULT_MB: u64 = 400;
 const PARSE_MEMO_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,9 +83,17 @@ pub fn too_large_message(
     )
 }
 
+type Stamp = (i64, i64, u64, u64);
+
+/// Changes whenever the file is written.
+fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (meta.mtime(), meta.mtime_nsec(), meta.len(), meta.ino())
+}
+
 struct Parsed {
     path: String,
-    stamp: (i64, i64, u64, u64),
+    stamp: Stamp,
     doc: Arc<Doc>,
     generation: u64,
 }
@@ -100,10 +109,7 @@ impl Memo {
         if let Some(mb) = too_large_mb(env, graph_path) {
             return Err(too_large_message(env, graph_path, mb, None));
         }
-        let stamp = std::fs::metadata(graph_path).ok().map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            (m.mtime(), m.mtime_nsec(), m.len(), m.ino())
-        });
+        let stamp = std::fs::metadata(graph_path).ok().map(|m| stamp_of(&m));
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(parsed), Some(stamp)) = (&held.0, stamp)
             && parsed.path == graph_path
@@ -136,9 +142,41 @@ impl Memo {
     }
 }
 
+impl Memo {
+    /// This graph alone, for one answer that asks for it more than once: a call
+    /// in another tab puts its own graph in the shared place in between.
+    pub(crate) fn for_one_call(&self, env: &[(String, String)], graph_path: &str) -> Memo {
+        // Taken before the read: a file replaced since is read again.
+        let stamp = std::fs::metadata(graph_path).ok().map(|m| stamp_of(&m));
+        let parsed = stamp.zip(self.read(env, graph_path).ok());
+        Memo(Arc::new(Mutex::new((
+            parsed.map(|(stamp, doc)| Parsed {
+                path: graph_path.to_string(),
+                stamp,
+                doc,
+                generation: 0,
+            }),
+            0,
+        ))))
+    }
+}
+
+/// At most two graphs are read at a time, whoever asks: a large one takes
+/// 150 MB, and six tabs that start a turn together would take six times that.
+static READING: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+
+fn reading() -> MutexGuard<'static, ()> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    crate::lock(&READING[NEXT.fetch_add(1, Ordering::Relaxed) % READING.len()])
+}
+
 /// Read and parse, keeping nothing.
 pub fn parse_file(graph_path: &str) -> Result<Doc, String> {
+    let _reading = reading();
     let path = Path::new(graph_path);
+    if let Some(doc) = std::fs::File::open(path).ok().and_then(doc::stream) {
+        return Ok(doc);
+    }
     let text = fsx::read_text(path).map_err(|e| {
         let syscall = if e.kind() == std::io::ErrorKind::IsADirectory {
             "read"
@@ -271,6 +309,13 @@ pub fn god_nodes(doc: &Doc) -> Result<Vec<God>, String> {
         .collect())
 }
 
+/// The last summary of each graph: a few KB that save every turn from reading
+/// the graph again. Its stamp is taken before the read, so a file replaced in
+/// between is read once more.
+static SUMMARIES: Mutex<Vec<(String, Stamp, Summary)>> = Mutex::new(Vec::new());
+const SUMMARIES_KEPT: usize = 32;
+static SUMMARIZING: Mutex<()> = Mutex::new(());
+
 /// `Err` is what the original throws on a graph it cannot walk.
 pub fn summarize(memo: &Memo, env: &[(String, String)], path: &str) -> Result<Summary, String> {
     let empty = |error: String| Summary {
@@ -285,6 +330,23 @@ pub fn summarize(memo: &Memo, env: &[(String, String)], path: &str) -> Result<Su
         Ok(meta) => meta,
         Err(e) => return Ok(empty(fsx::node_error(&e, "stat", Path::new(path)))),
     };
+    let stamp = stamp_of(&meta);
+    let known = || {
+        let held = crate::lock(&SUMMARIES);
+        let found = held.iter().find(|(p, at, _)| p == path && *at == stamp);
+        found.map(|(.., summary)| summary.clone())
+    };
+    let mut _alone = None;
+    if too_large_mb(env, path).is_none() {
+        if let Some(summary) = known() {
+            return Ok(summary);
+        }
+        // Tabs that ask together after a change wait for one read.
+        _alone = Some(crate::lock(&SUMMARIZING));
+        if let Some(summary) = known() {
+            return Ok(summary);
+        }
+    }
     let doc = match memo.read(env, path) {
         Ok(doc) => doc,
         Err(e) => return Ok(empty(e)),
@@ -316,7 +378,7 @@ pub fn summarize(memo: &Memo, env: &[(String, String)], path: &str) -> Result<Su
     let communities_total = communities.len();
     communities.sort_by_key(|c| std::cmp::Reverse(c.size));
     communities.truncate(20);
-    Ok(Summary {
+    let summary = Summary {
         ok: true,
         path: path.to_string(),
         updated_at: Some(js::iso(fsx::mtime_ms(&meta).trunc() as i64)),
@@ -326,7 +388,13 @@ pub fn summarize(memo: &Memo, env: &[(String, String)], path: &str) -> Result<Su
         communities_total,
         god_nodes,
         communities,
-    })
+    };
+    let mut held = crate::lock(&SUMMARIES);
+    held.retain(|(p, ..)| p != path);
+    let over = (held.len() + 1).saturating_sub(SUMMARIES_KEPT);
+    held.drain(..over);
+    held.push((path.to_string(), stamp, summary.clone()));
+    Ok(summary)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -655,9 +723,10 @@ impl Resolver {
     }
 }
 
-/// Resolvers held per graph, by the file's modification time.
+/// The resolver of the graph asked last, by the file's modification time. One:
+/// that of a large graph is not small, and a tab that is closed asks no more.
 #[derive(Default)]
-pub struct Resolvers(Mutex<HashMap<String, (u64, Arc<Resolver>)>>);
+pub struct Resolvers(Mutex<Option<(String, u64, Arc<Resolver>)>>);
 
 impl Resolvers {
     pub fn get(&self, memo: &Memo, env: &[(String, String)], path: &str) -> Arc<Resolver> {
@@ -666,14 +735,175 @@ impl Resolvers {
         };
         let mtime = key(fsx::mtime_ms(&meta));
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, resolver)) = held.get(path)
+        if let Some((of, at, resolver)) = held.as_ref()
+            && of == path
             && *at == mtime
         {
             return resolver.clone();
         }
         let resolver =
             Arc::new(load(memo, env, path).map_or_else(Resolver::default, |d| Resolver::of(&d)));
-        held.insert(path.to_string(), (mtime, resolver.clone()));
+        *held = Some((path.to_string(), mtime, resolver.clone()));
         resolver
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: &str = r#"{"nodes": [{"id": "a", "label": "open()", "community": 1}, {"id": "b"}],
+        "links": [{"source": "a", "target": "b", "relation": "calls", "also_seen": [{"source_location": "L4"}]}]}"#;
+
+    fn written(text: impl AsRef<[u8]>) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("graph.json");
+        std::fs::write(&path, text).expect("graph");
+        let path = path.display().to_string();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_graph_read_in_pieces_is_the_graph_read_whole() {
+        let (_dir, path) = written(SMALL);
+        let file = std::fs::File::open(&path).expect("file");
+        let streamed = format!("{:?}", doc::stream(file).expect("plain JSON"));
+        assert_eq!(streamed, format!("{:?}", doc::parse(SMALL).expect("doc")));
+        // What only the whole text can answer still does.
+        for (text, label) in [
+            (
+                &br#"{"nodes": [{"id": "a", "label": "\ud800"}]}"#[..],
+                "\u{fffd}",
+            ),
+            (
+                &b"{\"nodes\": [{\"id\": \"a\", \"label\": \"\xff\"}]}"[..],
+                "\u{fffd}",
+            ),
+        ] {
+            let (_dir, path) = written(text);
+            let doc = parse_file(&path).expect("doc");
+            assert_eq!(doc.nodes[0].label(), Some(label));
+        }
+        let (_dir, path) = written("{");
+        assert_eq!(parse_file(&path).err(), doc::parse("{").err());
+    }
+
+    #[test]
+    fn a_summary_is_made_once_for_each_state_of_the_file() {
+        let (_dir, path) = written(SMALL);
+        let first = summarize(&Memo::default(), &[], &path).expect("summary");
+        let unused = Memo::default();
+        let again = summarize(&unused, &[], &path).expect("summary");
+        assert!(crate::lock(&unused.0).0.is_none(), "read again");
+        assert_eq!(first.to_json(), again.to_json());
+        std::fs::write(
+            &path,
+            SMALL.replace(r#"{"id": "b"}"#, r#"{"id": "b"}, {"id": "c"}"#),
+        )
+        .expect("graph");
+        let changed = summarize(&unused, &[], &path).expect("summary");
+        assert_eq!((again.nodes, changed.nodes), (2, 3));
+    }
+
+    #[test]
+    fn six_that_ask_together_wait_for_one_read() {
+        let (_dir, path) = written(SMALL);
+        let both = (crate::lock(&READING[0]), crate::lock(&READING[1]));
+        let memos: Vec<Memo> = (0..6).map(|_| Memo::default()).collect();
+        let asked: Vec<_> = memos
+            .iter()
+            .map(|memo| {
+                let (memo, path) = (memo.clone(), path.clone());
+                std::thread::spawn(move || summarize(&memo, &[], &path).expect("summary").nodes)
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(both);
+        for one in asked {
+            assert_eq!(one.join().expect("ended"), 2);
+        }
+        let read = memos.iter().filter(|m| crate::lock(&m.0).0.is_some());
+        assert_eq!(read.count(), 1);
+    }
+
+    #[test]
+    fn a_graph_replaced_during_a_read_and_a_copy_have_summaries_of_their_own() {
+        let ((_a, path), (_b, copy)) = (written(SMALL), written(SMALL));
+        let larger = SMALL.replace(r#"{"id": "b"}"#, r#"{"id": "b"}, {"id": "c"}"#);
+        let count = |path: &str| {
+            let summary = summarize(&Memo::default(), &[], path).expect("summary");
+            summary.nodes
+        };
+        let both = (crate::lock(&READING[0]), crate::lock(&READING[1]));
+        let of = path.clone();
+        let first = std::thread::spawn(move || summarize(&Memo::default(), &[], &of));
+        // It has looked at the file and waits for its turn to read it.
+        std::thread::sleep(Duration::from_millis(200));
+        let new = format!("{path}.new");
+        std::fs::write(&new, &larger).expect("graph");
+        std::fs::rename(&new, &path).expect("replaced");
+        drop(both);
+        let _ = first.join().expect("ended");
+        assert_eq!((count(&path), count(&copy)), (3, 2));
+        // The same size, written in place a moment later.
+        let other = larger.replace("\"c\"", "\"d\"").replace("open()", "shut()");
+        std::fs::write(&path, other).expect("graph");
+        let summary = summarize(&Memo::default(), &[], &path).expect("summary");
+        assert_eq!(summary.communities[0].sample_labels, ["shut()"]);
+    }
+
+    #[test]
+    fn one_call_keeps_its_graph_while_another_tab_reads() {
+        let ((_a, path), (_b, other)) = (written(SMALL), written(SMALL));
+        let shared = Memo::default();
+        let own = shared.for_one_call(&[], &path);
+        let first = own.read(&[], &path).expect("doc");
+        shared.read(&[], &other).expect("doc");
+        assert!(Arc::ptr_eq(&first, &own.read(&[], &path).expect("doc")));
+        // A new graph is seen by the same call.
+        std::fs::write(&path, SMALL.replace("open()", "opened()")).expect("graph");
+        let new = own.read(&[], &path).expect("doc");
+        assert_eq!(new.nodes[0].label(), Some("opened()"));
+    }
+
+    #[test]
+    fn a_turn_goes_on_without_hints_when_no_graph_can_be_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().display().to_string();
+        std::fs::create_dir(dir.path().join("graphify-out")).expect("dir");
+        std::fs::write(graph_path(&root, Scope::Code), SMALL).expect("graph");
+        let graph = crate::Graph::new(Vec::new(), root.clone(), root.clone());
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let taken = READING.each_ref().map(crate::lock);
+        let from = std::time::Instant::now();
+        let found = runtime.block_on(graph.preorient(&root, &root, "open"));
+        assert!(found.is_err_and(|e| e.to_string().contains("timed out")));
+        assert!(from.elapsed() < Duration::from_secs(8));
+        drop(taken);
+    }
+
+    #[test]
+    fn a_third_graph_is_read_when_one_of_two_is_done() {
+        let (_dir, path) = written(SMALL);
+        let (one, two) = (crate::lock(&READING[0]), crate::lock(&READING[1]));
+        let (send, done) = std::sync::mpsc::channel();
+        let third = std::thread::spawn(move || {
+            let read = parse_file(&path).is_ok();
+            let _ = send.send(read);
+        });
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+        drop((one, two));
+        assert_eq!(done.recv_timeout(Duration::from_secs(20)), Ok(true));
+        third.join().expect("ended");
+    }
+
+    #[test]
+    fn only_the_last_graph_keeps_its_resolver() {
+        let ((_a, first), (_b, second)) = (written(SMALL), written(SMALL));
+        let (memo, held) = (Memo::default(), Resolvers::default());
+        let left = Arc::downgrade(&held.get(&memo, &[], &first));
+        assert!(left.upgrade().is_some());
+        assert_eq!(held.get(&memo, &[], &second).label("a"), Some("open()"));
+        assert!(left.upgrade().is_none());
     }
 }

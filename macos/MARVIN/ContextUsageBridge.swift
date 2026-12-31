@@ -28,8 +28,7 @@ extension ContextUsageReader {
     @MainActor
     static func applyTo(bridge: MarvinBridge, cliEventData data: Data, forSession sessionId: String?) {
         guard bridge.acceptsSessionCounters(from: sessionId) else { return }
-        // The SDK's own number, when the event carries it (result events).
-        if let w = reportedContextWindow(cliEventData: data) { bridge.reportedContextWindow = w }
+        bridge.reportedContextWindow = window(after: bridge.reportedContextWindow, cliEventData: data)
         let parsed = read(cliEventData: data)
         if let r = parsed.resident { bridge.residentContextTokens = r }
         if let b = parsed.billable { bridge.billableThisTurn = b }
@@ -64,6 +63,9 @@ extension SubagentLedger {
     @MainActor
     static func applyTo(bridge: MarvinBridge, cliEventData data: Data, forSession sessionId: String?) {
         guard bridge.acceptsSessionCounters(from: sessionId) else { return }
-        bridge.subagents.apply(cliEventData: data)
+        // Written only when it changed: each write draws the status bar again.
+        var next = bridge.subagents
+        next.apply(cliEventData: data)
+        if next != bridge.subagents { bridge.subagents = next }
     }
 }

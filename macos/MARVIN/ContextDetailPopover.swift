@@ -1,7 +1,8 @@
 // ContextDetailPopover — the status-bar "ctx" chip's click target. A
-// /context-style breakdown of the context window.
+// /context-style breakdown of what the tab carries.
 //
-// Headline (EXACT): resident tokens / model window, as a % with a colour bar.
+// Headline (EXACT): resident tokens / where the conversation is summarised, as
+// a % with a colour bar.
 // `resident` is the live SDK figure (cache_read + input) already on the bridge.
 //
 // Breakdown (ESTIMATED): the fixed prompt prefix from GET /api/context —
@@ -17,23 +18,16 @@ import MARVINLogic
     let billable: Int?
     let workDir: String?
     let model: String?
-    /// The SDK's own figure for the running model (ADR-0087). Authoritative;
-    /// the status-bar chip already preferred it and this panel did not.
-    let reportedWindow: Int?
+    /// What the chip divides by (ADR-0087).
+    let window: Int
     let personality: String?
     let graphCalls: Int
     let fileReadCalls: Int
 
-    /// The status bar's own copy, so both divide by the same window.
+    /// The status bar's own copy.
     @Binding var estimate: ContextEstimate?
     @State private var loadFailed = false
 
-    private var window: Int {
-        ContextUsageReader.resolveWindow(
-            reported: reportedWindow,
-            server: estimate?.contextWindow,
-            modelId: model)
-    }
     private var band: ContextBand {
         ContextUsageReader.band(forTokens: resident, window: window)
     }
@@ -43,7 +37,7 @@ import MARVINLogic
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Context window")
+            Text("Context")
                 .font(MarvinFont.headline)
                 .accessibilityAddTraits(.isHeader)
 
@@ -107,7 +101,7 @@ import MARVINLogic
                     .font(MarvinFont.display.monospacedDigit())
                     .foregroundStyle(colour(band) == MarvinTheme.textMuted ? MarvinTheme.textPrimary : colour(band))
                 Spacer()
-                Text("\(fmtK(resident)) of \(fmtK(window)) used")
+                Text("\(fmtK(resident)) of \(fmtK(window))")
                     .font(MarvinFont.label.monospacedDigit())
                     .foregroundStyle(MarvinTheme.textMuted)
             }
@@ -122,9 +116,10 @@ import MARVINLogic
                 }
             }
             .frame(height: 6)
-            Text(band.hint)
+            Text("\(band.hint). \(Compaction.whenFull)")
                 .font(MarvinFont.detail)
                 .foregroundStyle(MarvinTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

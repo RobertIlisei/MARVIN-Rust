@@ -749,8 +749,8 @@ impl Run {
         ))
     }
 
-    /// Writes a branch's record when it says something new.
-    fn note(&self, record: Value) {
+    /// Writes a branch's record when it says something new. False: it did not.
+    fn note(&self, record: Value) -> bool {
         let current = self.s.read_merge(&self.project);
         let same = current["branches"]
             .as_array()
@@ -763,7 +763,7 @@ impl Run {
                         .all(|k| b.get(k) == record.get(k).filter(|v| !v.is_null()))
             });
         if same {
-            return;
+            return false;
         }
         let mut record = record;
         record["at"] = self.s.now_iso().into();
@@ -778,6 +778,7 @@ impl Run {
                 branches.drain(..over);
             }
         });
+        true
     }
 
     /// The same word for each branch of a group.
@@ -810,7 +811,9 @@ impl Run {
         if let (Some(record), Value::Object(extra)) = (record.as_object_mut(), extra) {
             record.extend(extra);
         }
-        self.note(record);
+        if !self.note(record) {
+            return;
+        }
         let mut line = json!({
             "verb": if status == "held" { "merge.held" } else { "merge.skipped" },
             "decision": "refuse", "reason": format!("{branch}: {reason}"), "reasonCode": code,
@@ -836,6 +839,7 @@ impl Run {
                 grounds: json!([]),
                 ledger_id: None,
                 edited_by_user: false,
+                bound: None,
             })
             .await;
         if sent.is_ok() { "sent" } else { "recorded" }

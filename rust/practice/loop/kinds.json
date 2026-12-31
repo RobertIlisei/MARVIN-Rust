@@ -1,5 +1,5 @@
 {
-  "extractorVersion": 11,
+  "extractorVersion": 12,
   "kinds": [
     "user.correction"
   ],
@@ -37,7 +37,7 @@
     "turn.continued": "Turns ended with a question or a clear hand-over.",
     "scope.met.missing": "Work ended without saying whether it was finished.",
     "scope.met.present": "Work ended by saying what was finished.",
-    "cache.recreated": "One turn had to load a very large context again.",
+    "cache.recreated": "After a break of an hour or more, a very large context had to be loaded again.",
     "hook.deny.repeated": "The assistant ran into the same stop several times in one turn.",
     "error.repeated": "The same error ended several turns.",
     "skill.bypassed": "The skill “{name}” was read by hand instead of being run.",
@@ -76,11 +76,22 @@
     "builtin:wording": "It answers briefly and starts with the result.",
     "builtin:project-upkeep": "It points out what a project still lacks, such as decision records or a skill check."
   },
+  "rule": {
+    "ship.unreviewed": "A commit that changes sensitive files waits until a review has run.",
+    "graph.first.skipped": "Before the fifth source file of a turn, the assistant asks the code graph.",
+    "turn.stalled": "While steps of an approved plan remain, the assistant goes on without asking.",
+    "scope.met.missing": "Work that changed files ends by saying whether it is finished, or what is still open.",
+    "hook.deny.repeated": "When MARVIN refuses a step, the assistant does what the refusal names instead of trying the same again.",
+    "skill.bypassed": "The assistant runs the skill “{name}” instead of reading its files.",
+    "review.ignored": "What a review finds is changed, or the assistant says why not.",
+    "plan.stale": "The plan's checklist is updated while files are changed.",
+    "command.retried": "After a command fails, the assistant changes something before it runs it again."
+  },
   "advice": {
     "cache.recreated": "A long break in a long session causes this. Start a new tab for a new task.",
     "error.repeated": "If the error names a login, a limit or the network, check that first. Otherwise report it to MARVIN's developers.",
     "turn.overbudget": "Split large tasks, or choose a lower effort or a smaller model.",
     "skill.named.unused": "Check that the skill is installed, and that it is still the right one for these tasks.",
-    "plan.horizontal": "Nothing shows yet that such plans end worse. If you want it otherwise, ask for a first step that runs from end to end."
+    "plan.horizontal": "They ended worse here: {with} such sessions had trouble later, such as a checklist that stood still or work without an end. Of the sessions with a first step from end to end it was {without}. Ask for a first step that runs from end to end."
   }
 }

@@ -156,6 +156,21 @@ async fn the_page_says_what_the_records_say() {
     );
 }
 
+/// A branch whose tab is done waits for the user when nothing merges it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_branch_that_nothing_merges_waits_for_the_user() {
+    let w = World::new(scripts(json!([])));
+    w.start_supervisor(json!({}));
+    let (branch, _) = finished_tab(&w, "done").await;
+    let waiting = |page: &Value| {
+        let all = page["page"]["sections"].as_array().unwrap();
+        all.iter().find(|s| s["id"] == "waiting").unwrap()["lines"].to_string()
+    };
+    let page = view(&w).await;
+    let line = format!("The finished branch {branch}: merge it or discard it");
+    assert!(waiting(&page).contains(&line), "{page}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_section_shows_the_newest_and_says_how_many_are_left_out() {
     let w = World::new(scripts(json!([])));

@@ -80,6 +80,8 @@ public struct LibraryRow: Decodable, Equatable, Sendable, Identifiable {
     /// Names exactly the content that waits.
     public let tree: String?
     public let attention: [String]
+    /// The same with its places and numbers; empty from an engine that names only kinds.
+    public let points: [LibraryPoint]
     public let local: Local
     public let auto: Bool
     /// When it last updated by itself.
@@ -89,15 +91,15 @@ public struct LibraryRow: Decodable, Equatable, Sendable, Identifiable {
 
     public init(id: String, kind: String = "skill", name: String, state: State, reason: String? = nil, quiet: Bool = false,
                 source: Origin? = nil, proposal: Proposal? = nil, from: LibraryVersion = LibraryVersion(),
-                to: LibraryVersion? = nil, tree: String? = nil, attention: [String] = [], local: Local = .clean,
+                to: LibraryVersion? = nil, tree: String? = nil, attention: [String] = [], points: [LibraryPoint] = [], local: Local = .clean,
                 auto: Bool = false, autoAt: String? = nil, hold: Bool = false, kept: [Kept] = []) {
         self.id = id; self.kind = kind; self.name = name; self.state = state; self.reason = reason; self.quiet = quiet
         self.source = source; self.proposal = proposal; self.from = from; self.to = to; self.tree = tree
-        self.attention = attention; self.local = local; self.auto = auto; self.autoAt = autoAt; self.hold = hold; self.kept = kept
+        self.attention = attention; self.points = points; self.local = local; self.auto = auto; self.autoAt = autoAt; self.hold = hold; self.kept = kept
     }
 
     private enum Key: String, CodingKey {
-        case id, kind, name, state, reason, quiet, source, proposal, from, to, tree, attention, local, auto, autoAt, hold, kept
+        case id, kind, name, state, reason, quiet, source, proposal, from, to, tree, attention, points, local, auto, autoAt, hold, kept
     }
 
     public init(from decoder: Decoder) throws {
@@ -115,6 +117,7 @@ public struct LibraryRow: Decodable, Equatable, Sendable, Identifiable {
         to = try c.decodeIfPresent(LibraryVersion.self, forKey: .to)
         tree = try c.decodeIfPresent(String.self, forKey: .tree)
         attention = try c.decodeIfPresent([String].self, forKey: .attention) ?? []
+        points = try c.decodeIfPresent([LibraryPoint].self, forKey: .points) ?? []
         local = Local(rawValue: try c.decodeIfPresent(String.self, forKey: .local) ?? "") ?? .unknown
         auto = try c.decodeIfPresent(Bool.self, forKey: .auto) ?? false
         autoAt = try c.decodeIfPresent(String.self, forKey: .autoAt)
@@ -135,11 +138,13 @@ public struct LibraryRow: Decodable, Equatable, Sendable, Identifiable {
 
     // MARK: Words
 
-    /// What the row shows. A source that is silent or gone is a quiet line.
+    /// What the row shows. A source that is silent is a quiet line; one that has
+    /// it no more is said until the user has decided.
     public var update: LibraryUpdate {
         switch state {
         case .update: return .waiting(from: from.name, to: to?.name)
-        case .offline, .gone, .refused: return .silent(reason ?? "The source did not answer.")
+        case .gone: return .gone(reason ?? "")
+        case .offline, .refused: return .silent(reason ?? "The source did not answer.")
         default: return .none
         }
     }
@@ -159,13 +164,19 @@ public struct LibraryRow: Decodable, Equatable, Sendable, Identifiable {
         case .update: return to?.name.map { "\($0) is ready" } ?? "A newer version is ready"
         case .current: return quiet ? "Up to date when its source last answered" : "Up to date"
         case .skipped: return "You skipped the newest version"
-        case .held: return "Stays on this version"
+        case .held: return reason.map { "MARVIN stopped asking. \($0)" } ?? "Stays on this version"
         case .unchecked: return "Not looked at yet"
         case .offline: return "Its source did not answer. MARVIN tries again tomorrow"
         case .gone, .refused: return reason ?? "Its source did not answer"
         case .yours: return kind == "plugin" ? "No source" : "Yours, no source"
         case .linked: return "Kept in another folder, so MARVIN leaves it alone"
         }
+    }
+
+    /// What it means that the source has it no more; nil in any other state.
+    /// The engine's reason is in `standing`.
+    public var goneNote: String? {
+        state == .gone ? "Its source no longer has it, so there will be no updates. Your copy on this Mac keeps working." : nil
     }
 
     /// An update nobody clicked is said where the versions are.
@@ -280,12 +291,6 @@ public struct LibraryPreview: Decodable, Equatable, Sendable {
         public var id: String { path }
     }
 
-    public struct Point: Decodable, Equatable, Sendable {
-        public let kind: String
-        public let path: String
-        public let detail: String
-    }
-
     public let id: String
     public let name: String
     public let source: String
@@ -297,10 +302,10 @@ public struct LibraryPreview: Decodable, Equatable, Sendable {
     public let local: String
     public let files: [File]
     public let texts: [Text]
-    public let attention: [Point]
+    public let attention: [LibraryPoint]
 
     /// The points under one heading per kind, in the engine's order.
-    public var groups: [(kind: String, points: [Point])] {
+    public var groups: [(kind: String, points: [LibraryPoint])] {
         var order: [String] = []
         for p in attention where !order.contains(p.kind) { order.append(p.kind) }
         return order.map { kind in (kind, attention.filter { $0.kind == kind }) }
@@ -330,6 +335,8 @@ public struct LibraryBulk: Equatable, Sendable {
     public private(set) var updated = 0
     /// Not installed because they deserve a look, by name.
     public private(set) var left: [String]
+    /// Not installed because they are not what the review showed any more.
+    public private(set) var moved: [String] = []
     public private(set) var failed: [String] = []
 
     /// `rows` in the order of the list; the ones to read first never start.
@@ -342,16 +349,18 @@ public struct LibraryBulk: Equatable, Sendable {
         switch status {
         case "updated": updated += 1
         case "left-out": left.append(name)
+        case "moved": moved.append(name)
         default: failed.append(name)
         }
     }
 
-    public var isClean: Bool { left.isEmpty && failed.isEmpty }
+    public var isClean: Bool { left.isEmpty && moved.isEmpty && failed.isEmpty }
 
     public func outcome(one: String) -> (headline: String, detail: String?) {
         let headline = "Updated \(updated) \(one)\(updated == 1 ? "" : "s")."
         var detail: [String] = []
         if !failed.isEmpty { detail.append("Could not be updated: \(failed.joined(separator: ", ")).") }
+        if !moved.isEmpty { detail.append("Changed since you looked, so not installed: \(moved.joined(separator: ", ")).") }
         if !left.isEmpty { detail.append("Left for you to look at: \(left.joined(separator: ", ")).") }
         return (headline, detail.isEmpty ? nil : detail.joined(separator: " "))
     }

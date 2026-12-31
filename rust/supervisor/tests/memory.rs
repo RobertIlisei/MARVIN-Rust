@@ -11,7 +11,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use engine_world::*;
-use marvin_supervisor::policy::{GroundContext, GroundRef, Messages, resolve_ground};
+use marvin_supervisor::policy::{
+    Asking, GroundContext, GroundRef, Limiter, Messages, resolve_ground,
+};
 use marvin_supervisor::runtime::Runtime;
 use marvin_supervisor::{Loop, Supervisor};
 use marvin_turns::answer::Hand;
@@ -563,6 +565,125 @@ async fn a_restart_empties_no_rate_and_repeats_no_act() {
         .fetch_add(11 * 60_000, std::sync::atomic::Ordering::SeqCst);
     let said = close(&w, "tab-4").await;
     assert!(!said.contains("rate limit"), "{said}");
+}
+
+fn limits(caps: &Value) -> Value {
+    json!({"maxActionsPerWake": 5, "perTabActsPer10Min": caps[0], "globalActsPer10Min": caps[1]})
+}
+
+/// Each kind of act has its own count, in each tab and for the project.
+#[test]
+fn a_kind_of_act_uses_up_no_other() {
+    let mut l = Limiter::default();
+    let caps = limits(&json!([2, 5]));
+    let mut ask = |tab: &str, key: &str, now: i64| {
+        let said = l.check("p", tab, key, Asking::default(), &caps, now);
+        if said.is_ok() {
+            l.record("p", tab, key, now);
+        }
+        said.map_err(|over| (over.why, over.until))
+    };
+    assert_eq!(ask("", "propose_queue:a", 10), Ok(()));
+    assert_eq!(ask("", "propose_queue:b", 20), Ok(()));
+    let (why, until) = ask("", "propose_queue:c", 30).unwrap_err();
+    assert!(why.contains("2 of `propose_queue` in the project"), "{why}");
+    // One more fits when the oldest of the two is ten minutes old.
+    assert_eq!(until, Some(10 + 10 * 60_000));
+    assert_eq!(ask("", "new_session:a", 40), Ok(()));
+    assert_eq!(ask("one", "send:a", 50), Ok(()));
+    let (why, until) = ask("one", "send:a", 60).unwrap_err();
+    assert!(why.starts_with("duplicate"), "{why}");
+    assert_eq!(
+        until, None,
+        "waiting does not make the same act another one"
+    );
+    assert_eq!(ask("two", "send:a", 70), Ok(()));
+    let (why, until) = ask("two", "confirm:a", 80).unwrap_err();
+    assert!(why.contains("5 acts across the project"), "{why}");
+    assert_eq!(until, Some(10 + 10 * 60_000));
+    assert_eq!(ask("two", "confirm:a", 11 + 10 * 60_000), Ok(()));
+}
+
+#[test]
+fn what_the_user_asks_for_now_is_held_only_by_the_limits_of_one_wake() {
+    let mut l = Limiter::default();
+    let caps = limits(&json!([1, 1]));
+    l.record("p", "", "run_command:tests", 10);
+    let mut asking = Asking {
+        by_user: true,
+        ..Asking::default()
+    };
+    let key = "run_command:tests";
+    assert_eq!(l.check("p", "", key, asking, &caps, 20), Ok(()));
+    let own = [(String::new(), key.to_string())];
+    asking.own = &own;
+    let again = l.check("p", "", key, asking, &caps, 20).unwrap_err();
+    assert!(again.why.starts_with("duplicate"));
+    asking.acts = 5;
+    assert!(l.check("p", "", "send:x", asking, &caps, 20).is_err());
+}
+
+/// A try that did nothing uses up nothing and may be made again; endless ones
+/// have a brake of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_try_is_no_act() {
+    let w = World::new(scripts(json!([])));
+    w.tab("tab", "gated");
+    w.start_supervisor(json!({"charter": "Postgres, not SQLite"}));
+    w.state_edit(|s| s["caps"]["perTabActsPer10Min"] = 1.into());
+    let grounds = json!([{"kind": "charter", "ref": "Postgres, not SQLite"}]);
+    let nothing = json!({"name": "nothing", "grounds": grounds, "reason": "it is wanted"});
+    let verbs = w.verbs();
+    for n in 0..8 {
+        let said = verbs.call("run_command", &nothing).await;
+        assert!(said.starts_with("Refused"), "{n}: {said}");
+    }
+    let said = verbs.call("run_command", &nothing).await;
+    assert!(said.contains("tries of this wake were refused"), "{said}");
+    // The next wakes go on until the ten minutes have had enough of it.
+    let mut tries = 0;
+    let said = loop {
+        let said = w.verbs().call("run_command", &nothing).await;
+        if !said.starts_with("Refused") {
+            break said;
+        }
+        tries += 1;
+    };
+    assert_eq!(tries, 16, "{said}");
+    assert!(said.contains("refused in ten minutes"), "{said}");
+    let w = w.restarted();
+    let said = w.verbs().call("run_command", &nothing).await;
+    assert!(said.contains("refused in ten minutes"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_user_sets_the_limits_on_its_acts() {
+    let w = World::new(scripts(json!([])));
+    w.start_supervisor(json!({}));
+    let shown = |w: &World| w.supervisor.state(PROJECT)["caps"].clone();
+    let wider = json!({"action": "limits", "perTabRate": 12, "globalRate": 60});
+    for hand in [Hand::External, Hand::Unkeyed] {
+        assert_eq!(act_by(&w, wider.clone(), hand).unwrap_err().0, 403);
+    }
+    act(&w, wider).unwrap();
+    assert_eq!(shown(&w)["perTabActsPer10Min"], 12);
+    assert_eq!(shown(&w)["globalActsPer10Min"], 60);
+    // Fewer is open to every holder of the token.
+    let fewer = json!({"action": "limits", "maxActionsPerWake": 2});
+    act_by(&w, fewer, Hand::External).unwrap();
+    for wrong in [
+        json!({"action": "limits"}),
+        json!({"action": "limits", "perTabRate": 0}),
+        json!({"action": "limits", "globalRate": 501}),
+        json!({"action": "limits", "globalRate": "20"}),
+    ] {
+        assert_eq!(act(&w, wrong.clone()).unwrap_err().0, 400, "{wrong}");
+    }
+    let w = w.restarted();
+    let caps = shown(&w);
+    assert_eq!(caps["perTabActsPer10Min"], 12);
+    assert_eq!(caps["globalActsPer10Min"], 60);
+    assert_eq!(caps["maxActionsPerWake"], 2);
 }
 
 // ── The whole step ──────────────────────────────────────────────────────────

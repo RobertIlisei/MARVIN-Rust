@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::additive::is_additive;
 use crate::english::not_english;
+use crate::forbids::without_prohibitions;
 use crate::mandate::Category;
 use crate::policy::question_heuristic;
 use crate::util::str_of;
@@ -497,22 +498,45 @@ static KEPT_WORDS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-/// Why a question, a plan or a brief is the user's: a word, a letter or a
-/// piece in another language.
+/// Why a question or a plan is the user's: a word, a letter or a piece in
+/// another language.
 ///
 /// The words are English, so text in other letters or another language is not
 /// read at all.
 pub fn kept_word(texts: &[&str]) -> Option<Why> {
-    let unread = |piece: &str| {
-        let text = format!("\"{piece}\" is not read as English, so it stays the user's");
-        Some(why("language", "not English", text))
-    };
+    other_letter(texts)
+        .or_else(|| kept_term(texts))
+        .or_else(|| other_language(texts))
+}
+
+fn not_read(piece: &str) -> Why {
+    let text = format!("\"{piece}\" is not read as English, so it stays the user's");
+    why("language", "not English", text)
+}
+
+fn other_letter(texts: &[&str]) -> Option<Why> {
     const MARKS: &str = "–—‘’“”…→•·×≤≥✓";
     let foreign = |c: &char| !c.is_ascii() && !MARKS.contains(*c);
-    if let Some(c) = texts.iter().find_map(|t| t.chars().find(foreign)) {
-        return unread(&c.escape_unicode().to_string());
-    }
-    kept_term(texts).or_else(|| not_english(texts).and_then(|piece| unread(&piece)))
+    let letter = texts.iter().find_map(|t| t.chars().find(foreign))?;
+    Some(not_read(&letter.escape_unicode().to_string()))
+}
+
+fn other_language(texts: &[&str]) -> Option<Why> {
+    not_english(texts).map(|piece| not_read(&piece))
+}
+
+/// Why a brief is the user's. Unlike in a question, a sentence that forbids an
+/// act does not count as naming it. Text in another language is not read; that
+/// is no reason in a `gated` tab, where all but a read asks, and stays one in
+/// `auto` and `full`, whose gate lets a payment or a deletion pass.
+///
+/// All of the brief is read, the texts the user approved for it too: a task may
+/// point at them ("do what the last rule names") in ways nobody can list.
+pub fn kept_in_brief(texts: &[&str], gated: bool) -> Option<Why> {
+    let read: Vec<String> = texts.iter().map(|t| without_prohibitions(t)).collect();
+    let read: Vec<&str> = read.iter().map(String::as_str).collect();
+    let language = || other_letter(texts).or_else(|| other_language(texts));
+    kept_term(&read).or_else(|| if gated { None } else { language() })
 }
 
 /// A word that names an act of the user's, in a text that need not be English.

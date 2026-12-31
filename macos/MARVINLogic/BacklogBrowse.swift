@@ -288,6 +288,62 @@ public enum BacklogBrowse {
     }
 }
 
+/// What a click on an item does to the selection: alone it takes the item, with
+/// Command it adds or takes away one, with Shift it takes all from the first one to it.
+public enum BacklogSelectionClick: Sendable {
+    case replace, toggle, extend
+
+    /// `order`: the items as the list shows them, without those in folded groups.
+    public func applied(to selected: Set<String>, _ id: String, in order: [String]) -> Set<String> {
+        switch self {
+        case .replace: return [id]
+        case .toggle: return selected.symmetricDifference([id])
+        case .extend:
+            guard let at = order.firstIndex(of: id), let first = order.firstIndex(where: selected.contains) else { return [id] }
+            let last = order.lastIndex(where: selected.contains) ?? first
+            return Set(at < first ? order[at...last] : order[first...at])
+        }
+    }
+}
+
+/// Keeps the last answer. A window asks again whenever it draws, for a change of
+/// its width too, and thousands of items take long to sort.
+public final class BacklogBrowseCache {
+    private struct Asked: Equatable {
+        let items: [BacklogItem]
+        let filter: BacklogFilter
+        let sort: BacklogSort
+        let group: BacklogGroup
+        /// The groups by age follow the clock.
+        let hour: Int
+    }
+    private var asked: Asked?
+    private var sections: [BacklogSection] = []
+    private var counted: (items: [BacklogItem], filter: BacklogFilter)?
+    private var counts: [BacklogStatusFacet: Int] = [:]
+    public private(set) var sorted = 0
+
+    public init() {}
+
+    public func view(_ items: [BacklogItem], filter: BacklogFilter, sort: BacklogSort, group: BacklogGroup, now: Date = Date()) -> [BacklogSection] {
+        let new = Asked(items: items, filter: filter, sort: sort, group: group, hour: Int(now.timeIntervalSince1970 / 3600))
+        if new != asked {
+            asked = new
+            sorted += 1
+            sections = BacklogBrowse.view(items, filter: filter, sort: sort, group: group, now: now)
+        }
+        return sections
+    }
+
+    public func statusCounts(_ items: [BacklogItem], _ filter: BacklogFilter) -> [BacklogStatusFacet: Int] {
+        if counted?.items != items || counted?.filter != filter {
+            counted = (items, filter)
+            counts = BacklogBrowse.statusCounts(items, filter)
+        }
+        return counts
+    }
+}
+
 // MARK: - Age
 
 public enum BacklogAge {
@@ -301,13 +357,16 @@ public enum BacklogAge {
 
     private static func parse(_ s: String) -> Date? {
         if let d = FriendlyDate.parse(s) { return d }
-        let day = String(s.prefix(10))
+        return day.date(from: String(s.prefix(10)))
+    }
+
+    private static let day: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC")
         f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: day)
-    }
+        return f
+    }()
 
     /// "today", "3d", "2w", "5mo", "2y" — as short as a row's second line needs.
     public static func label(created: String, now: Date = Date()) -> String? {
@@ -611,18 +670,6 @@ public struct BrowseDisclosure: Equatable, Sendable {
     /// Drops choices about groups that no longer exist, so the string cannot grow without bound.
     public mutating func prune(keeping ids: Set<String>) {
         collapsed = collapsed.filter { ids.contains($0.hasPrefix("+") ? String($0.dropFirst()) : $0) }
-    }
-}
-
-/// The remembered size of a window, as one string for `UserDefaults`.
-public enum WindowSizeMemory {
-    public static func encode(width: Double, height: Double) -> String { "\(Int(width.rounded())),\(Int(height.rounded()))" }
-
-    public static func decode(_ raw: String, minWidth: Double, minHeight: Double,
-                              maxWidth: Double = 4000, maxHeight: Double = 3000) -> (width: Double, height: Double)? {
-        let bits = raw.split(separator: ",").compactMap { Double($0) }
-        guard bits.count == 2, bits[0] > 0, bits[1] > 0 else { return nil }
-        return (min(max(bits[0], minWidth), maxWidth), min(max(bits[1], minHeight), maxHeight))
     }
 }
 

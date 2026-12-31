@@ -26,7 +26,7 @@ import SwiftUI
     }
 
     private static func mandateText(shadow: Bool) -> [String] {
-        ["It may answer a question a tab asks, when the question names nothing that stays yours.",
+        ["It may answer a question a tab asks, also one it ends its turn with, when the question names nothing that stays yours.",
          shadow ? "Shadow: it only records what it would have done, so that you can compare. It does nothing." : "On: it does this without asking you.",
          "In every tab it watches, where you set the tab to \"answer-questions\" or higher.", "At most 20 times a day.",
          "Until \(P.iso(ahead: 30 * 1440)). You can take it back at any time; the emergency stop ends it at once.",

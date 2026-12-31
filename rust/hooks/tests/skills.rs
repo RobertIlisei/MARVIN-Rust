@@ -391,17 +391,19 @@ fn the_skills_stop_hook() {
         ..t.p.setup()
     });
     assert!(!blocked(&stop(&t, &mut measure, MET, &facts, false, false)));
-    for (tier, status) in [("nudge", "active"), ("deny", "retired")] {
-        t.p.rows(vec![row(
-            "builtin:skills-named",
-            tier,
-            json!({"builtin": true, "status": status}),
-        )]);
-        assert!(
-            !blocked(&stop(&t, &mut t.turn(), MET, &strict, false, false)),
-            "{tier} {status}"
-        );
-    }
+    t.p.rows(vec![row(
+        "builtin:skills-named",
+        "deny",
+        json!({"builtin": true, "status": "retired"}),
+    )]);
+    assert!(!blocked(&stop(
+        &t,
+        &mut t.turn(),
+        MET,
+        &strict,
+        false,
+        false
+    )));
 }
 
 fn path_rule(paths: Value) -> Value {

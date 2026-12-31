@@ -120,14 +120,20 @@
   "turn.continued": null,
   "scope.met.present": null,
   "skill.bypassed": {
-   "title": "Invoke a skill instead of reading its files",
+   "title": "Run the skill {name} instead of reading its files",
    "tier": "nudge",
    "trigger": {
-    "tool": "^Read$",
-    "field": "file_path",
-    "pattern": "/\\.(claude|marvin)/skills/"
+    "tool": "^(Read|Bash)$",
+    "field": [
+     "file_path",
+     "command"
+    ],
+    "pattern": "^(?:/|\\s*(?:cat|sed\\s+-n|head|tail|awk|less|bat)\\b)[^\\n]*[\\s/]\\.(?:claude|marvin)/skills/{name as a pattern}(?:/|\\s|$)",
+    "requireSkillThisSession": [
+     "{name}"
+    ]
    },
-   "message": "practice rule: you are reading a skill's files by hand. Invoke it instead — `Skill { skill: \"<name>\" }` loads its own instructions. Measured across this project's sessions: the skill was re-derived from its folder instead of being used."
+   "message": "practice rule: you are reading the files of the skill `{name}` by hand. Run it instead: `Skill { skill: \"{name}\" }` loads its own instructions. Measured across this project's sessions: it was read from its folder instead of being used."
   },
   "review.ignored": {
    "title": "Act on a review's findings before moving on",
@@ -272,10 +278,10 @@
   "turn.stalled": "turn.continued",
   "scope.met.missing": "scope.met.present",
   "skill.bypassed": "skill.invoked",
-  "review.ignored": "review.acted",
   "plan.stale": "plan.kept",
   "plan.horizontal": "plan.vertical",
-  "command.retried": "command.adapted"
+  "command.retried": "command.adapted",
+  "skill.named.unused": "skill.invoked"
  },
  "units": {
   "ship.unreviewed": "commits",

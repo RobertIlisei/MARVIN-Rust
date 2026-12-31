@@ -341,3 +341,80 @@ async fn a_state_that_could_not_be_read_is_never_replaced() {
     let kept = state.commit(PROJECT, state.get(PROJECT)).unwrap();
     assert_eq!(kept["delegation"]["s2"], "observe");
 }
+
+/// A day whose wakes each added all that their session had cost so far.
+fn a_day_counted_wrongly(dir: &std::path::Path, clock: &Arc<dyn Clock>, cap: f64) {
+    let project = dir.join("supervisor").join(PROJECT);
+    std::fs::create_dir_all(&project).unwrap();
+    let now = marvin_base::js::iso(clock.now_ms());
+    let day = &now[..10];
+    std::fs::write(
+        project.join("state.json"),
+        json!({"mode": "shadow", "paused": true, "pause": {"reason": "budget", "at": now},
+            "caps": {"dailyBudgetUsd": cap}, "sdkSessionId": "one",
+            "spend": {"day": day, "usd": 5.5, "tabsUsd": 0.5, "ownUsd": 5, "conversationUsd": 4}})
+        .to_string(),
+    )
+    .unwrap();
+    let wake = |id: &str, trigger: &str, cost: f64| {
+        [
+            json!({"at": now, "kind": "wake", "verb": "start", "wakeId": id, "triggers": [trigger]}),
+            json!({"at": now, "kind": "wake", "verb": "end", "wakeId": id, "costUsd": cost}),
+        ]
+    };
+    let mut lines = vec![
+        json!({"at": "2020-01-01T10:00:00.000Z", "kind": "wake", "verb": "end",
+        "wakeId": "old", "costUsd": 9}),
+    ];
+    lines.extend(wake("a", "question", 0.5));
+    lines.extend(wake("b", "message", 1.25));
+    lines.push(json!({"at": now, "kind": "verb", "verb": "look_up", "costUsd": 0.25}));
+    // One the user stopped.
+    lines.extend(wake("c", "message", 0.0));
+    lines.extend(wake("d", "question", 1.5));
+    lines.push(json!({"at": now, "kind": "rotation", "verb": "rotate"}));
+    lines.extend(wake("e", "question", 2.0));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(project.join("ledger.jsonl"), text).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sum_of_running_totals_is_counted_anew_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, clock) = stored(dir.path());
+    a_day_counted_wrongly(dir.path(), &clock, 5.0);
+    let ledger = Ledger::new(data.clone(), clock.clone());
+    let state = SupervisorState::new(data.clone(), clock.clone());
+    state.boot(&ledger).unwrap();
+    let held = state.get(PROJECT);
+    // 0.5, 0.75, nothing, 0.25, then a new session with 2, and the helper.
+    assert_eq!(held["spend"]["ownUsd"], json!(3.75));
+    assert_eq!(held["spend"]["usd"], json!(4.25));
+    assert_eq!(held["spend"]["conversationUsd"], json!(0.75));
+    assert_eq!(held["sdkSessionCostUsd"], json!(2));
+    assert_eq!(held["paused"], false, "a false cap does not hold it");
+    let said = || {
+        let all = ledger.read(PROJECT, None, None);
+        all.iter()
+            .filter(|l| l["verb"] == "spend.corrected")
+            .count()
+    };
+    assert_eq!(said(), 1);
+    let again = SupervisorState::new(data, clock);
+    again.boot(&ledger).unwrap();
+    assert_eq!(again.get(PROJECT)["spend"], held["spend"]);
+    assert_eq!(said(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cap_that_is_reached_still_holds_after_the_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, clock) = stored(dir.path());
+    a_day_counted_wrongly(dir.path(), &clock, 4.0);
+    let ledger = Ledger::new(data.clone(), clock.clone());
+    let state = SupervisorState::new(data, clock);
+    state.boot(&ledger).unwrap();
+    let held = state.get(PROJECT);
+    assert_eq!(held["spend"]["usd"], json!(4.25));
+    assert_eq!(held["pause"]["reason"], "budget");
+}

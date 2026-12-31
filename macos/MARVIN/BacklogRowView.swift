@@ -33,6 +33,9 @@ extension BacklogItem {
     let now: Date
     let findings: [BacklogFinding]
     let selected: Bool
+    /// One column: a click on the item shows its detail. Side by side the list
+    /// selects it.
+    var onOpen: (() -> Void)?
     let onAction: (BacklogAction) -> Void
 
     @State private var hovering = false
@@ -44,10 +47,8 @@ extension BacklogItem {
         prominence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(color)
     }
 
-    private var resolved: Bool { item.status == "done" || item.status == "dismissed" }
-
-    var body: some View {
-        let actions = BacklogRowActions.forStatus(item.status)
+    /// All of the row but its buttons, up to the row's edges.
+    private var content: some View {
         HStack(alignment: .center, spacing: 8) {
             // Severity is a shape and a word on the second line — never colour alone.
             Image(systemName: item.severityGlyph)
@@ -69,8 +70,8 @@ extension BacklogItem {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .help(item.title)
-            Spacer(minLength: 4)
             if item.isBlocked {
                 Image(systemName: "hourglass")
                     .font(.system(size: 10))
@@ -84,6 +85,24 @@ extension BacklogItem {
                     .foregroundStyle(ink(MarvinTheme.warning))
                     .help(findings.map { "\($0.badge): \($0.detail)" }.joined(separator: "\n"))
                     .accessibilityLabel("Flagged by the review: \(findings.map(\.badge).joined(separator: ", "))")
+            }
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+
+    private var resolved: Bool { item.status == "done" || item.status == "dismissed" }
+
+    var body: some View {
+        let actions = BacklogRowActions.forStatus(item.status)
+        HStack(alignment: .center, spacing: 8) {
+            if let onOpen {
+                // Not a tap gesture: until the list has the focus it loses a quick click.
+                Button(action: onOpen) { content }
+                    .buttonStyle(.plain)
+                    .accessibilityAction(named: "Show details", onOpen)
+            } else {
+                content.accessibilityElement(children: .combine)
             }
             if !actions.menu.isEmpty {
                 Menu {
@@ -109,7 +128,6 @@ extension BacklogItem {
                     .accessibilityLabel("\(primary.title): \(item.title)")
             }
         }
-        .padding(.vertical, 3)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .contextMenu {

@@ -16,6 +16,10 @@ pub const SERVER_NAME: &str = "marvin-supervise";
 /// `SUPERVISE_TOOL_NAMES` with each tool's description and input schema.
 const LISTING: &str = include_str!("supervise_tools.json");
 
+/// How a first message names the skills of its work, so that the tab's own
+/// check reads them (ADR-0138).
+const BRIEF: &str = "The first message the tab gets. Skills the work needs stand in one line of their own, each installed name in backticks and nothing else in the line, such as\nSkills: `test-driven-development`, `pr-review`\nLeave the line out when no skill is needed, and do not repeat one that the template already names.";
+
 fn template() -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": 40,
         "description": "A template the user approved, by its name. Your text takes the place of its task."})
@@ -29,6 +33,8 @@ fn listing() -> Vec<Value> {
     };
     for tool in &mut all {
         if tool["name"] == "propose_queue" {
+            tool["inputSchema"]["properties"]["entries"]["items"]["properties"]["brief"]["description"] =
+                BRIEF.into();
             tool["inputSchema"]["properties"]["entries"]["items"]["properties"]["kind"] = json!({
                 "type": "string", "minLength": 1, "maxLength": 40,
                 "description": "The kind of work, only one the user has named a limit for."});
@@ -37,6 +43,7 @@ fn listing() -> Vec<Value> {
         }
         if tool["name"] == "new_session" {
             tool["inputSchema"]["properties"]["template"] = template();
+            tool["inputSchema"]["properties"]["firstMessage"]["description"] = BRIEF.into();
         }
     }
     all.push(crate::verbs::notes::tool());
@@ -202,4 +209,29 @@ pub fn server(verbs: Arc<Verbs>) -> McpServer {
     // leave it unable to act at all.
     server.always_load = true;
     server
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The line as it stands in the tool texts is one the tab's check reads.
+    #[test]
+    fn a_brief_written_as_the_tools_say_names_its_skills() {
+        let all = listing();
+        let properties = |name: &str| {
+            let tool = all.iter().find(|t| t["name"] == name).unwrap();
+            tool["inputSchema"]["properties"].clone()
+        };
+        for text in [
+            &properties("new_session")["firstMessage"],
+            &properties("propose_queue")["entries"]["items"]["properties"]["brief"],
+        ] {
+            assert_eq!(text["type"], "string");
+            let said = text["description"].as_str().unwrap();
+            let read = marvin_runner::brief::parse(said).unwrap();
+            assert_eq!(read.required, ["test-driven-development", "pr-review"]);
+        }
+    }
 }

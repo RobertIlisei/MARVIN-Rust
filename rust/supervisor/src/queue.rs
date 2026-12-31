@@ -115,6 +115,9 @@ fn read_entry(o: &Value) -> Option<Value> {
     out.insert("approvedBy".into(), o["approvedBy"].clone());
     if let Some(id) = mandate {
         out.insert("mandateId".into(), id.into());
+        if o["grounds"].is_array() {
+            out.insert("grounds".into(), o["grounds"].clone());
+        }
     }
     out.insert("status".into(), o["status"].clone());
     if iso(&o["openedAt"]).is_some() {
@@ -225,6 +228,11 @@ pub fn patched_posture(base: &Value, patch: &Patch) -> Value {
     marvin_sessions::posture::patched(base, patch)
 }
 
+/// Whether a tab with this posture asks before all but a read.
+pub(crate) fn is_gated(posture: &Value) -> bool {
+    posture["permissionStrategy"] == "gated"
+}
+
 /// What a mandate reads of queue entries.
 pub fn texts_and_wider(entries: &[Value]) -> (Vec<String>, Vec<String>) {
     let texts = |e: &Value| ["title", "brief"].map(|key| str_of(e, key).to_string());
@@ -313,7 +321,7 @@ impl Supervisor {
         &self,
         project: &str,
         entries: &[Value],
-        mandate: Option<&str>,
+        mandate: Option<(&str, &[Value])>,
     ) -> Result<usize, String> {
         let at = self.now_iso();
         self.update_queue(project, "approved", |q| {
@@ -351,9 +359,10 @@ impl Supervisor {
                     let mut e = e.clone();
                     e["approvedAt"] = at.clone().into();
                     e["approvedBy"] = "user".into();
-                    if let Some(id) = mandate {
+                    if let Some((id, grounds)) = mandate {
                         e["approvedBy"] = "supervisor".into();
                         e["mandateId"] = id.into();
+                        e["grounds"] = grounds.to_vec().into();
                     }
                     e["status"] = "queued".into();
                     all.push(e);
@@ -374,13 +383,22 @@ impl Supervisor {
                 "the cap is a whole number from 0 to {MAX_QUEUE_CAP}"
             ));
         };
-        self.update_queue(project, "cap", |q| {
-            if cap > q["cap"].as_f64().unwrap_or(0.0) {
+        let cap = crate::util::number(cap);
+        let before = self.update_queue(project, "cap", |q| {
+            if cap.as_f64() > q["cap"].as_f64() {
                 hand.own()?;
             }
-            q["cap"] = crate::util::number(cap);
-            Ok(())
-        })
+            Ok(std::mem::replace(&mut q["cap"], cap.clone()))
+        })?;
+        if before != cap {
+            let reason = format!("{}: open tabs at most {cap}, before {before}", hand.name());
+            self.followups.ledger.append(
+                project,
+                &json!({"kind": "control", "verb": "queue.cap", "by": hand.name(), "tab": null,
+                    "wakeId": null, "reason": reason, "reasonCode": "cap"}),
+            );
+        }
+        Ok(())
     }
 
     pub fn set_guard(&self, project: &str, command: &str) -> Result<(), String> {

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use serde_json::{Value, json};
 
-use super::{Door, World, message, scripted, scripted_with, turns_of, until, world};
+use super::{Door, World, git, message, scripted, scripted_with, turns_of, until, world};
 
 fn hello() -> Value {
     json!({"scripts": [{"name": "q", "match": "hello", "steps": [{"result": {}}]}]})
@@ -132,6 +132,16 @@ async fn a_message_that_cannot_be_written_does_not_go_into_the_turn() {
     })
     .await;
     let file = world.home.join(".marvin-rust/sessions/p/s.jsonl");
+    // The turn writes there as well, and ends when it cannot: first it is quiet.
+    let mut before = 0;
+    loop {
+        let now = std::fs::metadata(&file).unwrap().len();
+        if now == before {
+            break;
+        }
+        before = now;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
     let allow = |mode| {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
     };
@@ -377,4 +387,53 @@ fn prompts(world: &World) -> String {
         .filter(|l| l["ev"] == "in" && l["line"]["type"] == "user")
         .map(Value::to_string)
         .collect()
+}
+
+/// The folder a message names is looked at before the message has its session.
+/// A tab that is taken back in between is not started in a folder that is gone.
+#[tokio::test]
+async fn a_folder_that_goes_while_the_message_waits_is_not_used() {
+    let world = world();
+    git(&world, &["init", "-q", "-b", "main"]);
+    git(&world, &["commit", "-q", "--allow-empty", "-m", "start"]);
+    let door = scripted_with(&world, hello(), &[("MARVIN_WORKTREE_MIN_FREE_GB", "0")]).await;
+    let mut other = message(&world, "other", "hello");
+    other["tree"] = "worktree".into();
+    say(&door, &other).await;
+    say(&door, &message(&world, "s", "hello")).await;
+    let folder = world.project.join(".marvin/worktrees");
+    let trees = std::fs::read_dir(folder).unwrap().flatten();
+    let gone = trees
+        .map(|e| e.path())
+        .find(|p| p.join(".git").exists())
+        .unwrap();
+    // While it gets a tree of its own, the tab's session is held.
+    let hook = world.project.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 4\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let moved = async {
+        let body = json!({"projectId": "p", "sessionId": "s", "tree": "worktree"});
+        let request = door.client.put(door.at("/api/sessions/meta"));
+        let request = request
+            .header("x-marvin-client", "1")
+            .body(body.to_string());
+        request.send().await.unwrap().status().as_u16()
+    };
+    let written = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let mut body = message(&world, "s", "hello");
+        body["cwd"] = json!(gone);
+        say(&door, &body).await
+    };
+    let removed = async {
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        git(
+            &world,
+            &["worktree", "remove", "--force", gone.to_str().unwrap()],
+        );
+    };
+    let (moved, said, ()) = tokio::join!(moved, written, removed);
+    assert_eq!(moved, 200);
+    assert!(said.contains("turn.completed"), "{said}");
+    assert_eq!(models(&world).len(), 3, "{said}");
 }

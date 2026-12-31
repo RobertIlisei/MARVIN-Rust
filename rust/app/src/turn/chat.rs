@@ -1,6 +1,7 @@
 //! `POST /api/chat`: one start at a time per tab, then the turn's stream.
 
 use marvin_base::spawn::StartAsync as _;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -89,7 +90,7 @@ async fn place(service: &TurnService, raw: Option<String>) -> Result<SessionCwd,
             }
         }
         Ok(Ok(Err(((status, why), raw)))) => {
-            if std::path::Path::new(&raw).exists() {
+            if Path::new(&raw).exists() {
                 Err(refuse(if status == 409 { 409 } else { 400 }, why.into()))
             } else {
                 Err(refuse(
@@ -100,6 +101,19 @@ async fn place(service: &TurnService, raw: Option<String>) -> Result<SessionCwd,
         }
         Ok(Err(why)) => Err(error(500, why.0)),
         Err(_) => Err(error(500, WENT_WRONG)),
+    }
+}
+
+/// The folder was looked at before this message had the session. The tab may
+/// have been taken back with its tree since: then the message opens it anew.
+fn still_there(place: SessionCwd) -> SessionCwd {
+    if place.worktree.is_none() || Path::new(&place.cwd).exists() {
+        return place;
+    }
+    SessionCwd {
+        cwd: place.work_dir.clone(),
+        worktree: None,
+        ..place
     }
 }
 
@@ -240,6 +254,8 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
         let engine = service.engine.clone();
         let _one = engine.hold_session(&chat.session).await;
         waits.done("session lock");
+        let mut chat = chat;
+        chat.place = still_there(chat.place);
         start(&service, chat, waits).await
     })
     .await

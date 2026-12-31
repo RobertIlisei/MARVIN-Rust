@@ -43,7 +43,9 @@ enum SupervisorCardSheet: Identifiable {
     private var groundsOpen: Bool { model.groundsShown.contains(item.id) }
     private var busy: Bool { model.inFlight.contains(item.id) }
     private var chips: SupervisorActChips { SupervisorActChips(actions: item.actions, expanded: expanded) }
-    private var parts: [SupervisorActPart] { item.rawAct.map { SupervisorCards.parts($0, tab: title) } ?? [] }
+    /// A merge in readable lines; the act itself is then folded under them.
+    private var merge: [SupervisorActPart]? { item.rawAct.flatMap { SupervisorCards.merge($0, item.preview) } }
+    private var parts: [SupervisorActPart] { merge ?? item.rawAct.map { SupervisorCards.parts($0, tab: title) } ?? [] }
     private var inWords: Bool { item.rawAct.map(SupervisorCards.isSaidInWords) ?? false }
     private var said: ActText? {
         item.rawAct.map(SupervisorAct.init).flatMap { $0.isCommand ? nil : ActText($0.words(tab: item.sessionId, title: title)) }
@@ -154,7 +156,7 @@ enum SupervisorCardSheet: Identifiable {
                 if let said { ExactText(text: said, isCode: false, isWhole: fullAct) }
                 if let p = item.preview { previewLine(p) }
                 if fullAct || !inWords {
-                    ExactAct(parts: parts, isOpen: opened)
+                    ExactAct(parts: parts, isOpen: opened, raw: merge == nil ? nil : act.input?.prettyText)
                 } else {
                     Button("Show Exact Act") { reviewAct() }
                         .buttonStyle(.link)
@@ -219,15 +221,8 @@ enum SupervisorCardSheet: Identifiable {
     }
 
     private func previewLine(_ p: SupervisorInboxItem.Preview) -> some View {
-        let text: String
-        switch p.verdict {
-        case "clean": text = "clean · +\(p.added) −\(p.removed)"
-        case "behind": text = "behind by \(p.behind ?? 0) · +\(p.added) −\(p.removed)"
-        case "conflict": text = "conflicts in " + p.conflictFiles.joined(separator: ", ")
-        default: text = "preview unavailable"
-        }
-        return VStack(alignment: .leading, spacing: MarvinSpace.xs) {
-            Label(ActText.visible(text), systemImage: p.verdict == "conflict" ? "exclamationmark.triangle.fill" : "arrow.triangle.merge")
+        VStack(alignment: .leading, spacing: MarvinSpace.xs) {
+            Label(ActText.visible(SupervisorCards.ahead(p)), systemImage: p.verdict == "conflict" ? "exclamationmark.triangle.fill" : "arrow.triangle.merge")
                 .font(MarvinFont.codeSmall)
                 .foregroundStyle(p.verdict == "conflict" ? MarvinTheme.warning : MarvinTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)

@@ -326,12 +326,15 @@ impl Supervisor {
         p: &dyn Perform,
     ) -> Performed {
         let act = &item["act"];
-        let used = self.list_inbox(project).iter().any(|i| {
-            i["id"] != item["id"]
-                && i["state"] == "resolved"
-                && i["act"]["type"] == "new-tab"
-                && i["act"].get("requestId") == act.get("requestId")
-        });
+        // What an earlier card of this request opened was taken back.
+        let anew = act["tookBack"] == true;
+        let used = !anew
+            && self.list_inbox(project).iter().any(|i| {
+                i["id"] != item["id"]
+                    && i["state"] == "resolved"
+                    && i["act"]["type"] == "new-tab"
+                    && i["act"].get("requestId") == act.get("requestId")
+            });
         if used {
             return Err(failed_as(
                 409,
@@ -493,7 +496,7 @@ impl Supervisor {
         if !lock(&self.in_flight).insert(id.to_string()) {
             return Err(busy());
         }
-        let _flight = InFlight {
+        let flight = InFlight {
             supervisor: self,
             id: id.into(),
         };
@@ -501,7 +504,7 @@ impl Supervisor {
         let item = self
             .inbox_item(project, id)
             .filter(|i| i["state"] == "open")
-            .ok_or_else(|| failed(409, "the item was settled a moment ago"))?;
+            .ok_or_else(|| failed(409, "the item was already settled, a moment ago"))?;
         if digest.is_some_and(|d| item["rawAct"]["digest"] != d) {
             let why = "This card changed after the state you answered. Nothing was done. It now shows how it stands.";
             return Err(failed_as(409, "changed", why));
@@ -510,7 +513,7 @@ impl Supervisor {
         if action["role"] == "dismiss" {
             let settled = self
                 .settle_inbox_item(project, id, "dismissed", by)
-                .ok_or_else(|| failed(409, "the item was settled a moment ago"))?;
+                .ok_or_else(|| failed(409, "the item was already settled, a moment ago"))?;
             self.end_follow_for(project, &item, "merge-dismissed");
             self.note_click(project, &item, action, by, None, false);
             if by == "user" {
@@ -526,6 +529,10 @@ impl Supervisor {
             Ok(done) => done,
             Err(why) => {
                 self.renew_card(project, &item).await;
+                // Answered elsewhere while this click was on its way: the card
+                // was left open for the click, and nothing else closes it.
+                drop(flight);
+                self.expire_stale(project);
                 return Err(why);
             }
         };
@@ -550,6 +557,9 @@ impl Supervisor {
         };
         if let Some((event, change)) = waits {
             self.announce(event, json!({"projectId": project, "change": change}));
+        }
+        if item["queue"]["kind"] == "mandate" {
+            self.loops.control(project, "mandate");
         }
         if by == "user" {
             let consent = action["role"] == "consent";

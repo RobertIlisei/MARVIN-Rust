@@ -37,9 +37,11 @@ struct PracticeFinding: Codable, Identifiable, Equatable {
     let dismissReason: String?
     let fixNote: String?
     let ruleId: String?
+    /// The rule that the dismissal switched off.
+    var retiredRuleId: String?
     let sessionsAfter: Int?
     let recurrenceAfter: Int?
-    /// The share of sessions this hit when the fix or rule was accepted.
+    /// The sessions this hit when the fix or rule was accepted.
     /// Nil for one accepted before baselines were kept and since aged out.
     let baseline: PracticeBaseline?
     /// `recurrenceAfter / sessionsAfter`.
@@ -60,6 +62,10 @@ struct PracticeFinding: Codable, Identifiable, Equatable {
     /// both, nobody can accept it (`PracticeConsent.Offer`).
     var ruleText: String?
     var tier: String?
+    /// The same in a sentence for the user.
+    var ruleSay: String?
+    /// The working rule that already takes care of it, as a sentence.
+    var coveredBy: String?
 
     /// The main line: a sentence, or the id when the engine has none.
     var title: String { say ?? id }
@@ -105,6 +111,12 @@ struct PracticeRule: Codable, Identifiable, Equatable {
     var brake: String?
     /// The project file that holds this rule's line.
     var inFile: String?
+    /// The levels at which this rule does something.
+    var levels: [String]?
+    /// What holds in place of a level the user chose and the rule does not have.
+    var note: String?
+    /// What MARVIN's own words ask for, in a sentence for the user.
+    var ruleSay: String?
 
     var isGlobal: Bool { scope.projectId == nil }
     var isBuiltin: Bool { builtin ?? false }
@@ -205,6 +217,14 @@ struct PracticeWorkingRule: Codable, Identifiable, Equatable {
     let message: String?
     let fired: Double
     let bypasses: Double
+    /// False for a rule that MARVIN cannot count.
+    var counted: Bool?
+    /// When its count began.
+    var since: String?
+    /// The levels at which this rule does something.
+    var levels: [String]?
+    /// What holds in place of a level the user chose and the rule does not have.
+    var note: String?
 
     var title: String { say ?? id }
 }
@@ -315,7 +335,7 @@ final class PracticeService {
     private init() {}
 
     private struct RunResponse: Decodable { let run: PracticeRun; let view: PracticeView }
-    private struct MutationResponse: Decodable { let ok: Bool; let error: String?; let view: PracticeView? }
+    private struct MutationResponse: Decodable { let ok: Bool; let error: String?; let view: PracticeView?; let ruleStillRetired: Bool? }
     private struct ConfigResponse: Decodable { let config: PracticeConfig }
 
     func load(projectId: String) async throws -> PracticeView {
@@ -342,11 +362,14 @@ final class PracticeService {
         try await mutate("api/practice/findings", ["projectId": projectId, "id": id, "action": "dismiss", "reason": reason])
     }
 
-    /// Undo a dismissal (2026-09-11). The same transition recurrence makes
-    /// on its own — back to `observed` — asked for by a person instead of
-    /// earned by the finding recurring in twice as many sessions.
-    func undismiss(projectId: String, id: String) async throws -> PracticeView {
-        try await mutate("api/practice/findings", ["projectId": projectId, "id": id, "action": "undismiss"])
+    /// Take a dismissal or "solved" back. True: the rule that the dismissal
+    /// switched off stays off.
+    func undismiss(projectId: String, id: String) async throws -> (view: PracticeView, stillRetired: Bool) {
+        let body = ["projectId": projectId, "id": id, "action": "undismiss"]
+        let data = try await post("api/practice/findings", body)
+        let answer = try JSONDecoder().decode(MutationResponse.self, from: data)
+        guard answer.ok, let view = answer.view else { throw PracticeError.server(answer.error ?? "practice: the change was not made") }
+        return (view, answer.ruleStillRetired == true)
     }
 
     /// Clear findings, watermarks and runs; rules stay (2026-09-09).

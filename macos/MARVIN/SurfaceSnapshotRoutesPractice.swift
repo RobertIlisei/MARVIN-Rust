@@ -75,15 +75,15 @@ extension SurfaceRoutesMore {
       ],
       "rules": [
         { "id": "rule-graph-first", "builtin": false, "fingerprint": "graph.first.skipped", "title": "Graph before the first structural read", "tier": "nudge",
-          "message": "Run a graph_* call before reading source files.", "status": "active", "scope": { "projectId": "tmp-demo-atlas" },
+          "message": "Run a graph_* call before reading source files.", "levels": ["nudge", "prompt"], "status": "active", "scope": { "projectId": "tmp-demo-atlas" },
           "metrics": { "fired": 14, "lastFiredAt": "2026-10-29T16:02:11.000Z", "bypasses": 0 },
           "acceptedAt": "2026-10-24T09:30:00.000Z", "updatedAt": "2026-10-24T09:30:00.000Z" },
         { "id": "rule-turn-stalled", "fingerprint": "turn.stalled", "title": "End a turn with a question or a handoff", "tier": "prompt",
-          "message": "Never end a turn silently: ask, or hand off.", "status": "active", "scope": { "projectId": null },
+          "message": "Never end a turn silently: ask, or hand off.", "levels": ["prompt"], "status": "active", "scope": { "projectId": null },
           "metrics": { "fired": 3, "lastFiredAt": "2026-10-28T17:44:00.000Z", "bypasses": 0 },
           "acceptedAt": "2026-10-12T09:30:00.000Z", "updatedAt": "2026-10-12T09:30:00.000Z" },
-        { "id": "rule-scope-met", "fingerprint": "scope.met.missing", "title": "Close an editing turn with scope-met", "tier": "deny",
-          "message": "Finish with the scope-met handoff line.", "status": "active", "scope": { "projectId": "tmp-demo-atlas" },
+        { "id": "rule-scope-met", "fingerprint": "scope.met.missing", "title": "Close an editing turn with scope-met", "tier": "prompt",
+          "message": "Finish with the scope-met handoff line.", "levels": ["prompt"], "status": "active", "scope": { "projectId": "tmp-demo-atlas" },
           "metrics": { "fired": 22, "lastFiredAt": "2026-10-29T14:00:00.000Z", "bypasses": 2 },
           "acceptedAt": "2026-09-08T09:30:00.000Z", "updatedAt": "2026-10-01T09:30:00.000Z", "suggestGlobal": true, "confirmedIn": 3 },
         { "id": "rule-retry-adapt", "fingerprint": "command.retried", "title": "Change something before re-running a failed command", "tier": "nudge",
@@ -109,11 +109,11 @@ extension SurfaceRoutesMore {
           "metrics": { "fired": 0, "bypasses": 0 }, "acceptedAt": "2026-09-01T00:00:00.000Z", "updatedAt": "2026-10-11T00:00:00.000Z" }
       ],
       "runs": [
-        { "at": "2026-10-30T03:00:09.000Z", "durationMs": 1840, "sessionsRead": 3, "sessionsSkippedLive": 1, "occurrences": 11, "findingsNew": 0, "recurring": 4, "proposed": 1, "confirmed": 0, "regressed": 1, "trigger": "nightly" },
-        { "at": "2026-10-29T10:12:44.000Z", "durationMs": 9210, "sessionsRead": 38, "sessionsSkippedLive": 0, "occurrences": 142, "findingsNew": 6, "recurring": 9, "proposed": 3, "confirmed": 1, "regressed": 0, "trigger": "manual-backtest" },
-        { "at": "2026-10-28T03:00:07.000Z", "durationMs": 1190, "sessionsRead": 2, "sessionsSkippedLive": 0, "occurrences": 5, "findingsNew": 1, "recurring": 3, "proposed": 0, "confirmed": 0, "regressed": 0, "trigger": "nightly" }
+        { "at": "2026-10-30T03:00:09.000Z", "durationMs": 1840, "sessionsRead": 3, "sessionsSkippedLive": 1, "occurrences": 11, "findingsNew": 0, "recurring": 4, "proposed": 1, "confirmed": 0, "regressed": 1, "trigger": "schedule" },
+        { "at": "2026-10-29T10:12:44.000Z", "durationMs": 9210, "sessionsRead": 38, "sessionsSkippedLive": 0, "occurrences": 142, "findingsNew": 6, "recurring": 9, "proposed": 3, "confirmed": 1, "regressed": 0, "trigger": "backtest" },
+        { "at": "2026-10-28T03:00:07.000Z", "durationMs": 1190, "sessionsRead": 2, "sessionsSkippedLive": 0, "occurrences": 5, "findingsNew": 1, "recurring": 3, "proposed": 0, "confirmed": 0, "regressed": 0, "trigger": "schedule" }
       ],
-      "lastRun": { "at": "2026-10-30T03:00:09.000Z", "durationMs": 1840, "sessionsRead": 3, "sessionsSkippedLive": 1, "occurrences": 11, "findingsNew": 0, "recurring": 4, "proposed": 1, "confirmed": 0, "regressed": 1, "trigger": "nightly" }
+      "lastRun": { "at": "2026-10-30T03:00:09.000Z", "durationMs": 1840, "sessionsRead": 3, "sessionsSkippedLive": 1, "occurrences": 11, "findingsNew": 0, "recurring": 4, "proposed": 1, "confirmed": 0, "regressed": 1, "trigger": "schedule" }
     }
     """#
 

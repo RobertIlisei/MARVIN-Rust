@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -599,6 +600,31 @@ async fn the_queue_is_not_drained_past_a_turn_that_took_the_tab() {
 
     assert_eq!(bench.engine.pending.list(PROJECT, "tab").len(), 1);
     assert_eq!(ran(&seen, "waits"), 0);
+}
+
+/// Whether the supervisor's message still holds is read when nothing else can
+/// start in its tab any more. A turn that started all the same goes first.
+#[tokio::test]
+async fn nothing_starts_in_a_tab_while_the_supervisors_message_is_read() {
+    for taken in [false, true] {
+        let (seen, gate) = (Seen::default(), Arc::new(Semaphore::new(1)));
+        let bench = Bench::new(holding(&seen, &gate));
+        bench.tab("tab", &[]);
+        let reading = bench.recorded.reading.lock().await;
+        let (engine, record) = (
+            bench.engine.clone(),
+            bench.wakeup("tab", json!({"author": "supervisor"})),
+        );
+        let message = tokio::spawn(async move { engine.start_scheduled(record).await.is_some() });
+        until(|| bench.recorded.read.load(Ordering::SeqCst) == 1).await;
+        let other = tokio::time::timeout(Duration::ZERO, bench.engine.hold_session("tab")).await;
+        assert!(other.is_err(), "another turn could start");
+        if taken {
+            bench.register("t2", "tab", Kind::Human, false);
+        }
+        drop(reading);
+        assert_eq!(message.await.expect("task"), !taken);
+    }
 }
 
 #[tokio::test]

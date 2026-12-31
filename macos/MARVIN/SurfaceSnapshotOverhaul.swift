@@ -258,7 +258,7 @@ enum OverhaulFixtures {
             fixed("popover-subagents", "Status bar: subagents", [300]) { SubagentStatsPopover(summary: subagents) },
             live("popover-context", "Status bar: context detail", [340]) {
                 ContextDetailPopover(resident: 118_000, billable: 9_400, workDir: SurfaceFixtures.project,
-                                     model: "claude-opus-5", reportedWindow: 200_000, personality: "marvin",
+                                     model: "claude-opus-5", window: 200_000, personality: "marvin",
                                      graphCalls: 31, fileReadCalls: 74, estimate: .constant(nil))
             },
             fixed("popover-file-history", "Editor: file history popover", [360]) {

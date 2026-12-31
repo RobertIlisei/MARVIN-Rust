@@ -72,6 +72,13 @@ A list of work that agents take from by themselves would be a different thing: M
 26. **One set of counts.** The engine watches the folder and sends `backlog.changed` with the counts on the project's announce stream after any change, whoever made it: 300 ms after the last one and at the latest after 1.5 seconds. In the app one store holds the numbers, and every view reads that store.
 27. **Links.** MARVIN writes a block below `<!-- marvin:links -->` with links to the decision records and files that the item names and that exist. It is not part of the description and does not count.
 
+### The window (addendum, 2026-12-31)
+
+28. **A window of its own.** The backlog was a sheet over the main window: it blocked the chat, could not be moved, and its smallest size did not hold, so its content was cut off on both sides. It is now a window like any other: title bar, full screen, Window menu, one per app. Its title is the project's name; the counts stand in the tabs below, once. The Plans window is built the same way (`PanelWindow`).
+29. **The window decides its size, never the content.** The smallest content is 480 x 400 points, and it holds for whoever sets the frame. The edge across from the one that is dragged stays where it is, at the minimum too. The content is laid out in the width it gets and asks for none.
+30. **It adapts, it does not cut.** From 641 points on the list and the detail are side by side, both with a minimum, and a wider window gives its room to the detail. Below that the detail takes the place of the list, with Back; all of a row but its buttons opens the item, and the heading of a group cannot be selected. The toolbar gives up, in this order, the names of its actions, the less used actions (into a menu), and the row of scopes (into a pop-up menu). The search field only gets narrower.
+31. **It remembers its size and place**, comes back onto a screen that exists, and follows the open project. Plan on an item sends it to the chat, brings the main window forward and leaves the backlog open.
+
 ## Consequences
 
 - Work that was noticed survives the session, with the reason why it was noticed, and closes itself when the fix is merged.
@@ -88,6 +95,7 @@ A list of work that agents take from by themselves would be a different thing: M
 - `rust/notes/src/tools/backlog.rs` and `rust/notes/src/tools/backlog.json`: the tools. `rust/app/src/notes.rs`: the routes. `rust/policy/src/policy.rs`: `marvin_tool_refusal`.
 - `rust/context/src/project.rs`: `backlog_block`; `rust/context/src/texts.rs`: `BACKLOG` and the prompt's part on the backlog.
 - `macos/MARVIN/BacklogPanel.swift`, `macos/MARVIN/BacklogLiveStore.swift`, `macos/MARVINLogic/BacklogCountSourceScan.swift`.
+- `macos/MARVIN/PanelWindow.swift`: the window; `macos/MARVINLogic/PanelLayout.swift`: its frame and what it shows at which width. `scripts/panel-window-check.sh` opens it out of sight and checks both.
 - Tests: `rust/notes/tests/backlog.rs`, `backlog_index.rs`, `backlog_derive.rs`, `backlog_live.rs` and `backlog_mcp.rs` in the same folder.
 - `docs/guides/backlog.md` is the user's guide.
 

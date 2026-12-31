@@ -20,6 +20,7 @@ public enum ToolLabel {
         case "Write": return "Write file"
         case "NotebookEdit": return "Edit notebook"
         case "ExitPlanMode": return "Plan"
+        case "AskUserQuestion": return "Question"
         case "WebFetch": return "Fetch web page"
         case "Agent", "Task": return "Subagent"
         default: break

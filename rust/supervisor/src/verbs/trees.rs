@@ -14,6 +14,7 @@ use crate::inbox::{Draft, build_raw_act};
 use crate::mandate::Raw;
 use crate::perform::{Act, NewTab};
 use crate::policy::Said;
+use crate::queue::is_gated;
 use crate::tab_card::tab_card;
 use crate::util::{str_of, too_long};
 
@@ -664,6 +665,10 @@ impl Verbs {
             follow: Some((until.into(), request_id.clone())),
             pull: None,
         };
+        let gated = is_gated(&posture);
+        let own = self
+            .supervisor
+            .own_words(&self.cx.project, &[&title, &first], gated, &grounds);
         let done = self
             .under_mandate(Wanted {
                 verb,
@@ -671,6 +676,8 @@ impl Verbs {
                 raw: Raw::Open {
                     texts: &[&title, &first],
                     wider: &wider,
+                    gated,
+                    own: &own,
                 },
                 grounds: &grounds,
                 shown: raw_act.clone(),

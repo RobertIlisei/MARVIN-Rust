@@ -756,6 +756,8 @@ final class SupervisorModel {
             // Shown at all times once the workspace has read it.
             if workspaceOpen || merge != nil { Task { await refreshMerge() } }
         case .page(let page):
+            // A mandate changes who a tab's cards go to, seen or not.
+            if page == .rights { Task { await refreshStatus() } }
             // Only what has been read, or is on screen.
             if workspaceOpen || wasRead(page) { Task { await refresh(page) } }
         case .reminder(let text):

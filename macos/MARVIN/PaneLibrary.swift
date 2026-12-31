@@ -83,8 +83,8 @@ struct PaneLibraryItem: Identifiable {
     var updateLine: String? = nil
     /// The same as a sentence, in the detail.
     var updateSentence: String? = nil
-    /// Its update is read before it is installed, so "Update All" leaves it out.
-    var wantsALook = false
+    /// Its version as the engine lists it, for the button over what waits.
+    var row: LibraryRow? = nil
     /// Where it seems to come from, while no source is recorded.
     var proposalLine: String? = nil
     var busy = false
@@ -141,6 +141,8 @@ struct PaneLibraryModel {
     var onRefresh: () -> Void = {}
     var onCheck: () -> Void = {}
     var onUpdateAll: ([String]) -> Void = { _ in }
+    /// Open the review of these entries.
+    var onReview: ([String]) -> Void = { _ in }
     /// Look in a repository for what has no source; nil where nothing needs one.
     var onCompare: (() -> Void)? = nil
     var onDismissNotice: () -> Void = {}
@@ -390,7 +392,7 @@ struct PaneLibraryModel {
                     PaneActionButton(title: title, help: extra.actionHelp, action: extra.action)
                 }
             })
-        if let note = extra?.note, isOpen(s, filtering) { PaneNote(text: note) }
+        if let note = extra?.note ?? (s.key == "waiting" ? LibraryReview.why(waiting(s.ids)) : nil), isOpen(s, filtering) { PaneNote(text: note) }
     }
 
     private func title(_ s: LibrarySection) -> String {
@@ -398,20 +400,23 @@ struct PaneLibraryModel {
         return "Updating \(min(bulk.done + 1, bulk.total)) of \(bulk.total)…"
     }
 
-    /// The tab's one accent button. It updates the rows below it, so while a
+    /// The rows behind these entries that have a version to wait for.
+    private func waiting(_ ids: [String]) -> [LibraryRow] { model.items.filter { ids.contains($0.id) }.compactMap(\.row) }
+
+    /// The tab's one accent button. It is about the rows below it, so while a
     /// filter is on it says how many those are.
     @ViewBuilder
     private func updateAll(_ ids: [String], filtering: Bool) -> some View {
         if model.bulk != nil {
             ProgressView().controlSize(.small).scaleEffect(0.7).accessibilityLabel("Updating")
         } else {
-            let going = model.items.filter { ids.contains($0.id) && !$0.wantsALook }.count
+            let button = LibraryReview.button(waiting(ids), filtering: filtering)
             PaneActionButton(
-                title: going == ids.count ? (filtering ? "Update These \(ids.count)" : "Update All") : "Update \(going) of \(ids.count)", role: .filled,
-                help: going == ids.count ? "Install the newest version of each \(words.one) in this group, one after another."
-                    : "The others deserve a look first. Open What's New on each.",
-                disabled: going == 0 || model.checking || model.items.contains(where: \.busy)
-            ) { model.onUpdateAll(ids) }
+                title: button.title, role: .filled,
+                help: button.reviews ? "See what is new in each, and choose what to install."
+                    : "Install the newest version of each \(words.one) in this group, one after another.",
+                disabled: model.checking || model.items.contains(where: \.busy)
+            ) { button.reviews ? model.onReview(ids) : model.onUpdateAll(ids) }
         }
     }
 
@@ -705,6 +710,7 @@ struct PaneLibraryModel {
         if tab == .updates {
             if let why = entry.failure { return (why, MarvinTheme.danger) }
             if let why = entry.silence { return (why, MarvinTheme.textMuted) }
+            if entry.isGone { return ("Your copy keeps working.", MarvinTheme.textMuted) }
             if entry.proposed { return item.proposalLine.map { ($0, MarvinTheme.textMuted) } }
             if entry.update != .done { return item.updateLine.map { ($0, MarvinTheme.textMuted) } }
         }

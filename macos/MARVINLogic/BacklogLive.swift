@@ -148,11 +148,4 @@ public enum BacklogSurface {
 
     /// The strip shows a row only when something is parked; zero behaves as it always did.
     public static func showsChip(active: Int) -> Bool { active > 0 }
-
-    /// The window's header line: "6 open · 2 to review".
-    public static func windowSubtitle(_ c: BacklogCounts) -> String {
-        var parts = ["\(c.open) open"]
-        if c.review > 0 { parts.append("\(c.review) to review") }
-        return parts.joined(separator: " \u{B7} ")
-    }
 }

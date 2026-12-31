@@ -11,9 +11,9 @@ use marvin_sessions::secrets::redact_secrets;
 use marvin_settings::brief::normalise_skill_name;
 use serde_json::{Value, json};
 
+use crate::Store;
 use crate::extract::{self, Session, Staged};
 use crate::run::MAX_TRANSCRIPT_BYTES;
-use crate::{Store, text};
 
 pub const TRY_DAYS: i64 = 30;
 const TRY_FOR: Duration = Duration::from_secs(10);
@@ -83,7 +83,7 @@ fn replay(
                 });
             }
             match call.name.as_str() {
-                "Skill" => {
+                "Skill" if !call.is_error => {
                     let name = normalise_skill_name(extract::str_input(call, "skill"));
                     ran.insert(name, turn.index);
                 }
@@ -189,7 +189,6 @@ impl Store {
     pub fn rule_of_finding(&self, project_id: &str, finding_id: &str) -> Option<Value> {
         let ledger = self.ledger(project_id);
         let f = ledger["findings"].get(finding_id)?;
-        let template = &crate::texts::get().templates[text(f, "kind")];
-        template.is_object().then(|| template.clone())
+        Some(crate::texts::template_of(f)).filter(Value::is_object)
     }
 }

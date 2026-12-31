@@ -301,6 +301,7 @@ impl World {
             wake_id: Some("w-test".into()),
             conversation: None,
             follows: Vec::new(),
+            news: None,
         });
         Verbs {
             supervisor: self.supervisor.clone(),
@@ -311,6 +312,7 @@ impl World {
                 wake: std::sync::Mutex::new(WakeCount::default()),
                 conversation: None,
                 follows: Vec::new(),
+                news: None,
                 deps: live,
             },
         }
@@ -551,6 +553,10 @@ pub fn die_at(step: &str) {
         // Not `abort`, for which the system writes a report each time.
         let me = nix::unistd::Pid::this();
         nix::sys::signal::kill(me, nix::sys::signal::Signal::SIGKILL).unwrap();
+        // The call can return before the end; nothing more may be written.
+        loop {
+            std::thread::park();
+        }
     }
 }
 

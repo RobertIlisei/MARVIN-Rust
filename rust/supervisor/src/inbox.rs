@@ -664,6 +664,17 @@ impl Supervisor {
         self.write_item(project, item, "added")
     }
 
+    /// The same act is the user's to decide once more: the card they clicked
+    /// before does not stand for this one.
+    pub(crate) fn ask_anew(&self, project: &str, mut draft: Draft) -> Result<Value, String> {
+        let items = self.load_inbox(project);
+        draft.dedupe_key = draft.dedupe_key.filter(|key| {
+            let mut same = items.values().filter(|i| i["dedupeKey"] == key.as_str());
+            same.all(|i| i["state"] == "open")
+        });
+        self.add_inbox_item(project, draft)
+    }
+
     pub(crate) fn revise(
         &self,
         project: &str,
@@ -786,6 +797,11 @@ impl Supervisor {
         self.items_where(project, ids, |o| {
             o["kind"] == "follow" && o["followId"] == follow
         })
+    }
+
+    /// The cards a wake about an event raised; they name no message or follow.
+    pub fn items_for_event(&self, project: &str, ids: &[Value]) -> Vec<String> {
+        self.items_where(project, ids, Value::is_null)
     }
 
     /// A card as the window shows it. A long plan is shortened there, which is

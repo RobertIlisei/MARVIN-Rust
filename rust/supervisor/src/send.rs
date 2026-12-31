@@ -2,14 +2,18 @@
 //! why a tab does not take one.
 
 use marvin_base::js;
+use marvin_followups::wakeups::LATE;
 use marvin_sessions::recovery::build_resume_record;
 use marvin_sessions::secrets::contains_secret_shape;
 use marvin_turns::host::WakeupRecord;
 use serde_json::{Value, json};
 
 use crate::Supervisor;
+use crate::perform::MANDATE_CODE;
+use crate::policy::Outcome;
 use crate::stop::STOP_CODE;
-use crate::util::too_long;
+use crate::util::{str_of, too_long, warn};
+use crate::verbs::send_card;
 
 pub const MAX_SUPERVISOR_MESSAGE_CHARS: usize = 16_000;
 
@@ -36,6 +40,9 @@ pub struct Message<'a> {
     pub grounds: Value,
     pub ledger_id: Option<&'a str>,
     pub edited_by_user: bool,
+    /// What must still hold when it starts a turn: `answers`, the question the
+    /// tab ended its turn with, or `plan`, the one it approves.
+    pub bound: Option<(&'static str, Value)>,
 }
 
 /// `replace(/<\/?supervisor-message>/gi, "")`.
@@ -282,6 +289,9 @@ impl Supervisor {
         if pulled {
             mark["origin"] = "pull".into();
         }
+        if let Some((to, what)) = message.bound {
+            mark[to] = what;
+        }
         record.insert("supervisor".into(), mark);
         let id = record.get("id").cloned();
         if let Some(why) = self.stopped(project) {
@@ -297,8 +307,9 @@ impl Supervisor {
     }
 
     /// A queued message is asked about again when its turn could start.
-    pub fn queued_refusal(&self, record: &WakeupRecord) -> Option<SendRefusal> {
+    pub async fn queued_refusal(&self, record: &WakeupRecord) -> Option<SendRefusal> {
         let project = record.text("projectId").unwrap_or_default();
+        let session = record.text("marvinSessionId").unwrap_or_default();
         let state = self.state(project);
         if state["mode"] != "off" && state["paused"] == true {
             return Some(refuse(
@@ -306,12 +317,84 @@ impl Supervisor {
                 "the supervisor was paused after this message was queued",
             ));
         }
-        self.tab_send_refusal(project, record.text("marvinSessionId").unwrap_or_default())
+        let mark = record.0.get("supervisor").unwrap_or(&Value::Null);
+        // The first message of a tab is read again below, and has no other day.
+        if record.0.contains_key(LATE) && !is_first(mark) {
+            return Some(refuse(
+                "expired",
+                "it waited for more than a day while MARVIN was closed",
+            ));
+        }
+        let bound = if mark["answers"].is_object() {
+            self.answer_stands(record, &mark["answers"])
+        } else if mark["plan"].is_object() {
+            self.plan_stands(project, session, &mark["plan"])
+        } else if mark["kind"] == "mandated-brief" {
+            self.first_stands(project, session).await
+        } else {
+            Ok(())
+        };
+        match bound {
+            Err(why) => Some(refuse(MANDATE_CODE, why)),
+            Ok(()) => self.tab_send_refusal(project, session),
+        }
     }
 
-    pub fn ledger_dropped_send(&self, record: &WakeupRecord, why: &str) {
+    /// An answer under a mandate waited: the mandate must still cover it, and
+    /// the tab still wait with that question.
+    fn answer_stands(&self, record: &WakeupRecord, answers: &Value) -> Result<(), String> {
+        let text = |key| record.text(key).unwrap_or_default();
+        let since = self.covers_reply(
+            text("projectId"),
+            text("marvinSessionId"),
+            envelope_body(text("prompt")),
+            str_of(answers, "mandate"),
+        )?;
+        if answers["since"] == since.as_str() {
+            Ok(())
+        } else {
+            Err("the tab does not wait with the question this answers any more".into())
+        }
+    }
+
+    /// It was not sent, and nobody works on what it was about: that is the
+    /// user's at once.
+    pub(crate) async fn message_dropped(&self, record: &WakeupRecord, code: &str, why: &str) {
+        self.ledger_dropped_send(record, code, why);
         let project = record.text("projectId").unwrap_or_default();
-        let code = self.queued_refusal(record).map_or("refused", |r| r.code);
+        let session = record.text("marvinSessionId").unwrap_or_default();
+        let mark = record.0.get("supervisor").unwrap_or(&Value::Null);
+        if is_first(mark) {
+            self.drop_start(project, session, code, why);
+        } else if mark["plan"].is_object() {
+            self.ask_for_plan(project, session, &mark["plan"], why)
+                .await;
+        } else if mark["answers"].is_object() {
+            self.ask_for_answer(project, session, record, why);
+        }
+    }
+
+    /// The card with the answer that was not sent, while the tab still waits
+    /// with that question and does not ask the user itself.
+    fn ask_for_answer(&self, project: &str, session: &str, record: &WakeupRecord, why: &str) {
+        let mark = &record.0["supervisor"];
+        let meta = self.meta(project, session);
+        let since = meta.as_ref().and_then(|m| m.get("attention")?.get("since"));
+        if since != mark["answers"].get("since") || !self.settles_closing(project, session) {
+            return;
+        }
+        let grounds = mark["grounds"].as_array().cloned().unwrap_or_default();
+        let outcome = Outcome::new("escalate", format!("it was not sent: {why}"), grounds);
+        let text = envelope_body(record.text("prompt").unwrap_or_default());
+        let title = self.tab_title(project, session);
+        let card = send_card(session, title, text, str_of(mark, "kind"), &outcome);
+        if let Err(why) = self.add_inbox_item(project, card) {
+            warn(&format!("[supervisor] no card for the answer: {why}"));
+        }
+    }
+
+    fn ledger_dropped_send(&self, record: &WakeupRecord, code: &str, why: &str) {
+        let project = record.text("projectId").unwrap_or_default();
         let grounds = record
             .0
             .get("supervisor")

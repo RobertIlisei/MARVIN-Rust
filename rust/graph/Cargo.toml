@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# MIT/Unlicense: many names in one pass over a text; `regex` brings it already.
+aho-corasick = "1"
 # MIT/Apache-2.0: the units the slices share.
 marvin-base = { path = "../base" }
 # MIT/Apache-2.0: the in-process MCP server the tools are served by.

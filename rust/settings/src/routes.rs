@@ -701,6 +701,16 @@ pub fn library_back(ctx: &Ctx, body: &Value) -> Reply {
     after(ctx, dir.as_deref(), done.map(|()| json!({ "ok": true })))
 }
 
+/// `{ id, workDir? }`
+pub fn library_remove(ctx: &Ctx, body: &Value) -> Reply {
+    let dir = or_reply!(own_dir(ctx, get(body, "workDir")));
+    let Some(id) = trimmed(body, "id") else {
+        return failed(400, "`id` is required");
+    };
+    let done = library::remove(ctx, id);
+    after(ctx, dir.as_deref(), done.map(|()| json!({ "ok": true })))
+}
+
 /// `{ confirm: [ids] | true }`, `{ id, url }` or `{ compare: url }`
 pub fn library_source(ctx: &Ctx, body: &Value) -> Reply {
     let dir = or_reply!(own_dir(ctx, get(body, "workDir")));

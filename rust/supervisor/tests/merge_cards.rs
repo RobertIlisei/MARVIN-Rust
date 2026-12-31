@@ -119,6 +119,8 @@ async fn what_did_not_move_goes_at_the_first_click() {
     let lab = lab();
     let tab = lab.tab("a", &[("a.txt", "a\n")], WIDE).await;
     let asked = merge_card(&lab, "merge", &[&tab]).await;
+    let brings = json!([{"branch": tab.branch, "commits": 1, "filesChanged": 1}]);
+    assert_eq!(asked["preview"]["branches"], brings, "{asked}");
     done(&lab, &asked).await;
     assert!(has(&lab, "a.txt"));
 }

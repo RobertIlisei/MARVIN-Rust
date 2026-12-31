@@ -851,6 +851,24 @@ fn copy_one(tree: &str, src: &str, dest: &str, room: u64) -> std::io::Result<Cop
     Ok(Copied::Done(size))
 }
 
+/// The project's folder has the same at this place: a copy that still equals
+/// its source, or a link to it. Nothing is lost with this one.
+pub(crate) fn is_the_projects(work_dir: &str, tree: &str, rel: &str) -> bool {
+    let (own, source) = (join(tree, rel), join(work_dir, rel));
+    let Ok(meta) = fs::symlink_metadata(&own) else {
+        return false;
+    };
+    if meta.is_symlink() {
+        let ends = (fs::canonicalize(&own), fs::canonicalize(&source));
+        return matches!(ends, (Ok(a), Ok(b)) if a == b);
+    }
+    let len = |m: fs::Metadata| m.is_file().then_some(m.len());
+    meta.is_file()
+        && meta.len() <= MAX_COPY_BYTES
+        && fs::metadata(&source).ok().and_then(len) == Some(meta.len())
+        && matches!((fs::read(&own), fs::read(&source)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn disk_full(e: &std::io::Error) -> Result<(), String> {
     let full = matches!(
         e.kind(),

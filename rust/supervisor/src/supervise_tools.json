@@ -1103,7 +1103,7 @@
  },
  {
   "name": "reply",
-  "description": "Answer the user in your conversation with them (their messages reach you as `message` items), or — in a wake a tab you follow for them started — report on it with `followId`. A reply authorises nothing. The open inbox items this wake raised for their request or that follow are attached for you: each shows under your reply as the card the user clicks. Link tabs, ledger lines and inbox items in `refs`. Ids from another wake, another follow or that do not exist are dropped.",
+  "description": "Answer the user in your conversation with them (their messages reach you as `message` items), or — in a wake a tab you follow for them started — report on it with `followId`, or — in a wake about a command that ended, a merge that failed or a chain that stopped — tell them how it ended. A reply authorises nothing. The open inbox items this wake raised for their request or that follow are attached for you: each shows under your reply as the card the user clicks. Link tabs, ledger lines and inbox items in `refs`. Ids from another wake, another follow or that do not exist are dropped.",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

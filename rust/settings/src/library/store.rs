@@ -52,6 +52,9 @@ pub struct Found {
     pub tree: String,
     pub to: Version,
     pub attention: Vec<String>,
+    /// What deserves a look, as the list says it, and the rules it was found by.
+    pub points: Vec<Value>,
+    pub rules: u32,
     pub files: usize,
     pub trail: Vec<Step>,
     /// The source did not answer this time; the rest is from before.

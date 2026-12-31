@@ -350,6 +350,7 @@ pub async fn send(supervisor: &Supervisor, body: &Map<String, Value>) -> (u16, V
         grounds: grounds.into(),
         ledger_id: None,
         edited_by_user: false,
+        bound: None,
     };
     match supervisor.send_to_tab(message).await {
         Ok(queued) => (202, json!({"ok": true, "queued": queued})),

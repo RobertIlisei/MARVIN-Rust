@@ -18,6 +18,8 @@ pub struct Texts {
     pub extractor_version: u64,
     /// A sentence without internal names for every kind and built-in gate.
     pub say: Value,
+    /// What the rule of a kind asks for, in a sentence for the user.
+    pub rule: Value,
     /// What a user can do about a kind that proposes no rule.
     pub advice: Value,
     /// Kinds that only MARVIN's developers can act on.
@@ -63,6 +65,7 @@ static TEXTS: LazyLock<Texts> = LazyLock::new(|| {
         units: table("units"),
         extractor_version: over["extractorVersion"].as_u64().unwrap_or_default(),
         say: over["say"].clone(),
+        rule: over["rule"].clone(),
         advice: over["advice"].clone(),
         about_marvin: strings(&over["aboutMarvin"]).collect(),
         draft_prompt: string("draftPrompt"),
@@ -80,4 +83,26 @@ pub fn get() -> &'static Texts {
 pub fn kind_of(fingerprint: &str) -> Option<&str> {
     let kind = fingerprint.split(':').next().unwrap_or_default();
     get().kinds.iter().any(|k| k == kind).then_some(kind)
+}
+
+/// What the rule of a finding asks for, in a sentence for the user.
+pub(crate) fn rule_say(fingerprint: &str) -> Option<String> {
+    let (kind, name) = fingerprint.split_once(':').unwrap_or((fingerprint, ""));
+    let say = get().rule[kind].as_str()?;
+    Some(say.replace("{name}", name))
+}
+
+/// The template of the rule a finding becomes, about the finding's own skill.
+pub(crate) fn template_of(finding: &Value) -> Value {
+    let template = &get().templates[crate::text(finding, "kind")];
+    let raw = template.to_string();
+    let name = crate::text(finding, "id").split_once(':');
+    let Some((_, name)) = name.filter(|_| raw.contains("{name")) else {
+        return template.clone();
+    };
+    // A skill's name has no character that JSON would have to escape.
+    let raw = raw
+        .replace("{name as a pattern}", &name.replace('.', "\\\\."))
+        .replace("{name}", name);
+    serde_json::from_str(&raw).unwrap_or(Value::Null)
 }

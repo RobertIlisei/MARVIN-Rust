@@ -208,6 +208,7 @@ fn writes_under_the_claude_folder_are_off() {
         "/api/library/preview",
         "/api/library/apply",
         "/api/library/back",
+        "/api/library/remove",
         "/api/library/source",
         "/api/library/prefs",
     ] {

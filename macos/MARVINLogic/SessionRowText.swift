@@ -37,6 +37,7 @@ public enum SessionRowText {
         case .working: return e.liveSince.map { "Working \(ago($0, now: now))" } ?? "Working"
         case .interrupted: return "Cut off"
         case .failed: return e.lastTurnAt.map { "Failed \(ago($0, now: now)) ago" } ?? "Failed"
+        case .waiting where e.needsYou > 0: return "With the supervisor"
         case .waiting: return e.waitSince.map { "Waiting \(SessionWait.duration(since: $0, now: now))" } ?? "Waiting"
         case .finished: return e.lastTurnAt.map { "Finished \(ago($0, now: now)) ago" } ?? "Finished"
         case .done: return e.lastTurnAt.map { "Done \(ago($0, now: now)) ago" } ?? "Done"

@@ -837,7 +837,10 @@ import SwiftUI
                             VStack(alignment: .leading, spacing: 2) {
                                 secondLine(row, sentence: sentence, fact: nil, long: long, isTab: isTab,
                                            asks: inline != nil)
-                                factText(fact ?? "", state: row.state, long: long)
+                                Group {
+                                    if row.state == .working { WorkingFact(entry: e, tint: factTint(row.state, long: long)) }
+                                    else { factText(fact ?? "", state: row.state, long: long) }
+                                }
                                     .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -904,7 +907,10 @@ import SwiftUI
         let line = HStack(spacing: 6) {
             if compact { stateText(sentence, state: row.state, long: long) }
             if let fact {
-                factText(fact, state: row.state, long: long)
+                Group {
+                    if row.state == .working { WorkingFact(entry: row.entry, tint: factTint(row.state, long: long)) }
+                    else { factText(fact, state: row.state, long: long) }
+                }
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: factFixed, vertical: false)
@@ -947,7 +953,8 @@ import SwiftUI
     /// the tab on screen. Nothing before that.
     @ViewBuilder
     private func contextMark(_ e: SessionEntry) -> some View {
-        if let load = e.context, let text = load.text {
+        let onScreen = e.id == bridge.activeMarvinSessionId
+        if let load = e.context?.with(tokens: onScreen ? bridge.residentContextTokens : nil), let text = load.text {
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.triangle.fill")
                 Text(text).monospacedDigit()
@@ -1179,4 +1186,18 @@ import SwiftUI
     }
 
     private func isLongWait(_ e: SessionEntry) -> Bool { e.isLongWait(now: registry.now) }
+}
+
+/// "using Bash" of a running turn. A view of its own, so that a tool in one tab
+/// draws one line and not the pane.
+private struct WorkingFact: View {
+    let entry: SessionEntry
+    let tint: Color
+
+    var body: some View {
+        let e = SessionRegistry.shared.activities.applied(to: entry)
+        Text(SessionRowText.keyFact(.working, e, now: Date()) ?? "")
+            .font(MarvinFont.detail)
+            .foregroundStyle(tint)
+    }
 }

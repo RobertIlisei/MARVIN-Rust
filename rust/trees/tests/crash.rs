@@ -259,6 +259,123 @@ async fn an_implementers_tree() {
     .await;
 }
 
+/// A closed tab whose folder went, and an engine that died while it checked
+/// the tab's branch out again.
+async fn cut_off(step: &str) -> (Setup, String) {
+    let setup = project(true).await;
+    let repo = &setup.repo;
+    repo.commit(".gitignore", "*.local\n.marvin/\n");
+    let rec = repo.tab("again", Some("again")).await;
+    let path = text(&rec, "path").to_string();
+    commit_in(&path, "work.ts", "mine\n");
+    repo.close("again");
+    fs::remove_dir_all(&path).unwrap();
+    die(&setup, step, "again");
+    assert!(marked(repo) && exists(&path));
+    (setup, path)
+}
+
+fn marked(repo: &Repo) -> bool {
+    let names = fs::read_dir(repo.path(".marvin/worktrees")).unwrap();
+    let mut names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+    names.any(|n| n.starts_with(".creating-"))
+}
+
+/// What the folder of a closed tab holds after it was checked out again is the
+/// user's, also when the engine died before it said that the checkout is done.
+#[tokio::test]
+async fn work_in_a_tab_that_was_checked_out_again_stays() {
+    type Work = (&'static str, fn(&Repo, &str));
+    let all: [Work; 8] = [
+        ("an open tab", |repo, _| {
+            repo.reopen_session_record(&repo.dir, "again").unwrap();
+        }),
+        ("a new file", |_, path| write(path, "draft.ts", "new\n")),
+        ("a changed file", |_, path| write(path, "work.ts", "more\n")),
+        ("a deleted file", |_, path| {
+            fs::remove_file(format!("{path}/work.ts")).unwrap();
+        }),
+        ("an ignored file", |_, path| {
+            write(path, "db.local", "rows\n")
+        }),
+        ("a commit on no branch", |_, path| {
+            git_in(path, &["checkout", "-q", "--detach"]);
+            commit_in(path, "loose.ts", "loose\n");
+        }),
+        ("a git that cannot say", |_, path| {
+            let git = read(path, ".git").replace("gitdir: ", "");
+            fs::write(format!("{}/index", git.trim()), "no index").unwrap();
+        }),
+        ("a file in a half-made checkout", |_, path| {
+            half_made(path);
+            write(path, "draft.ts", "new\n");
+        }),
+    ];
+    for (what, work) in all {
+        let (setup, path) = cut_off("after-record").await;
+        let repo = &setup.repo;
+        work(repo, &path);
+        let before = seen_in(&path);
+        repo.sweep(&repo.dir, js_now()).await.unwrap();
+        assert!(exists(&path), "{what}");
+        assert_eq!(seen_in(&path), before, "{what}");
+        assert!(!marked(repo), "{what}");
+    }
+}
+
+fn seen_in(path: &str) -> Vec<(String, String)> {
+    let files = fs::read_dir(path).unwrap().map(|e| e.unwrap().path());
+    let files = files.filter(|p| p.is_file());
+    let mut all: Vec<_> = files
+        .map(|p| {
+            let text = fs::read_to_string(&p).unwrap();
+            (p.display().to_string(), text)
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// As git leaves it when it is killed while it writes the files: no index, its
+/// own lock on the tree, and not every file.
+fn half_made(path: &str) {
+    let admin = read(path, ".git").replace("gitdir: ", "");
+    let admin = admin.trim();
+    fs::rename(format!("{admin}/index"), format!("{admin}/index.lock")).unwrap();
+    fs::write(format!("{admin}/locked"), "initializing").unwrap();
+    fs::remove_file(format!("{path}/work.ts")).unwrap();
+}
+
+/// One that nobody worked in goes, and the tab can be opened again.
+#[tokio::test]
+async fn a_half_made_checkout_nobody_used_goes() {
+    for bare in [false, true] {
+        let (setup, path) = cut_off("after-record").await;
+        let repo = &setup.repo;
+        half_made(&path);
+        if bare {
+            for entry in fs::read_dir(&path).unwrap() {
+                let file = entry.unwrap().path();
+                if file.is_dir() {
+                    fs::remove_dir_all(file).unwrap();
+                } else if !file.ends_with(".git") {
+                    fs::remove_file(file).unwrap();
+                }
+            }
+        }
+        repo.sweep(&repo.dir, js_now()).await.unwrap();
+        assert!(!exists(&path) && !marked(repo), "{bare}");
+        assert!(!repo.git(&["worktree", "list"]).contains(&path), "{bare}");
+        let rec = list_worktrees(&repo.dir);
+        let rec = rec.iter().find(|w| text(w, "path") == path).unwrap();
+        let tree = serde_json::Value::Object(rec.clone());
+        repo.check_out_prepared_again(&repo.dir, "again", &tree)
+            .await
+            .unwrap();
+        assert_eq!(read(&path, "work.ts"), "mine\n", "{bare}");
+    }
+}
+
 /// A half-made checkout would be taken for the tab's own: it goes, and the
 /// branch with the tab's work stays.
 #[tokio::test]

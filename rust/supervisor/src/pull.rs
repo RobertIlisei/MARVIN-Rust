@@ -456,6 +456,14 @@ impl Supervisor {
         Ok(mark)
     }
 
+    /// `who` marked it, and it still says what they looked at.
+    pub(crate) fn marked_by(&self, project: &str, slug: &str, who: &str, digest: &str) -> bool {
+        self.pulls(project).is_ok_and(|p| {
+            let mark = &p["marks"][slug];
+            mark["by"] == who && mark["digest"] == digest
+        })
+    }
+
     /// The item's file shows what is decided here; it decides nothing.
     fn show(&self, work_dir: &str, slug: &str, is_ready: bool, reason: &str) {
         if let Err(why) = backlog::show_ready(Path::new(work_dir), slug, is_ready, reason) {

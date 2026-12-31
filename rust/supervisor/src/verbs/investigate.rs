@@ -13,6 +13,7 @@ use crate::Supervisor;
 use crate::inbox::{Draft, build_raw_act};
 use crate::mandate::Raw;
 use crate::perform::{Act, NewTab};
+use crate::queue::is_gated;
 use crate::tab_card::tab_card;
 use crate::util::{str_of, too_long};
 
@@ -165,6 +166,10 @@ impl Verbs {
         );
         let extra = json!({"argsDigest": digest, "requestId": request, "grounds": grounds,
             "argSummary": raw_act["summary"]});
+        let gated = is_gated(&tab.posture);
+        let own = self
+            .supervisor
+            .own_words(&self.cx.project, &[&title, &first], gated, &grounds);
         let done = self
             .under_mandate(Wanted {
                 verb: VERB,
@@ -172,6 +177,8 @@ impl Verbs {
                 raw: Raw::Open {
                     texts: &[&title, &first],
                     wider: &[],
+                    gated,
+                    own: &own,
                 },
                 grounds: &grounds,
                 shown: raw_act.clone(),
@@ -202,14 +209,14 @@ impl Verbs {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::ordinary::kept_word;
+    use crate::ordinary::kept_in_brief;
 
     /// What the engine adds never makes a question the user's.
     #[test]
     fn the_envelope_alone_keeps_nothing_from_a_mandate() {
         let plain = first_message("Why does the nightly test fail since this morning?");
-        assert_eq!(kept_word(&[&plain]).map(|why| why.text), None);
+        assert_eq!(kept_in_brief(&[&plain], false).map(|why| why.text), None);
         let kept = first_message("Why does the push fail?");
-        assert!(kept_word(&[&kept]).is_some());
+        assert!(kept_in_brief(&[&kept], true).is_some());
     }
 }

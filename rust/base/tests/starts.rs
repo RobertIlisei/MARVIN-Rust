@@ -43,25 +43,35 @@ fn listed(times: usize) -> Vec<String> {
 #[test]
 fn no_program_is_given_another_ones_pipe() {
     let alone = given(list().start_output());
+    // The engine makes its runtime before it starts a program. One that is made
+    // meanwhile opens files of its own in two steps, outside of `Start`.
+    let ready = std::sync::Barrier::new(8);
     let one_thread = || {
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
+            .unwrap();
+        runtime.block_on(listed_async(1));
+        ready.wait();
+        runtime
     };
     let seen: Vec<String> = std::thread::scope(|scope| {
         let all: Vec<_> = (0..4)
             .flat_map(|_| {
                 [
-                    scope.spawn(|| listed(75)),
+                    scope.spawn(|| {
+                        ready.wait();
+                        listed(75)
+                    }),
                     scope.spawn(|| one_thread().block_on(listed_async(150))),
                 ]
             })
             .collect();
         all.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
-    let strangers = seen.iter().filter(|s| **s != alone).count();
-    assert_eq!((seen.len(), strangers), (1200, 0), "more than {alone:?}");
+    let strangers: Vec<&String> = seen.iter().filter(|s| **s != alone).collect();
+    assert_eq!(seen.len(), 1200);
+    assert!(strangers.is_empty(), "{strangers:?}, not {alone:?}");
 }
 
 /// Before a git starts, others are started to ask what its repository names.

@@ -15,7 +15,7 @@ import SwiftUI
             guard !asks || said("Open this page?", LinkTarget.hint(url), "Open", "Cancel") else { return }
             NSWorkspace.shared.open(url)
         case .file(let path, let line):
-            MarvinBridge.shared.openFileFromChat(path: path, line: line)
+            openFile(path, line)
         case .here:
             break
         case .refused(let why):
@@ -51,7 +51,13 @@ import SwiftUI
             )
             return
         }
+        openFile(path, line)
+    }
+
+    /// Files open in the main window; a link in a window of its own brings it forward.
+    private static func openFile(_ path: String, _ line: Int?) {
         MarvinBridge.shared.openFileFromChat(path: path, line: line)
+        if let key = NSApp.keyWindow, PanelWindow.isPanel(key) { MainWindowFocus.bringForward() }
     }
 }
 

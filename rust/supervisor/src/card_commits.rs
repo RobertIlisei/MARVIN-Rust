@@ -172,6 +172,9 @@ impl Supervisor {
             out["mergeNote"] = notes.join(" ").into();
         }
         out["conflictFiles"] = files.into_iter().cloned().collect();
+        // Branch by branch: two may change the same file.
+        let brings = |r: &Value| json!({"branch": r["branch"], "commits": r["commits"], "filesChanged": r["filesChanged"]});
+        out["branches"] = rows.iter().map(brings).collect();
         out
     }
 }

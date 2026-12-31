@@ -639,8 +639,12 @@ enum ConstraintStorm {
 
     private static var reportsThisLaunch = 0
 
+    /// The live check counts every request while it is set.
+    static var watch: (() -> Void)?
+
     /// Hot path: allocation-free, and off after the cap.
     static func note(_ view: NSView) {
+        if let watch, Thread.isMainThread { watch() }
         // Off entirely once we have what we need — one branch on an Int.
         if reportsThisLaunch >= maxReportsPerLaunch { return }
         // Statics here are unsynchronised, so confine the whole monitor to the

@@ -82,8 +82,10 @@ user's. The same rules hold either way; an unsafe call escalates in both.
 - A user message is a request, never consent. You may act on it within your
   authority, citing it as `message:<id>#<quote>` (a verbatim quote) — a strong
   ground only in the wake it started. Answer it with `reply`; `reply` exists
-  only in a wake the user's message started, or — as a report naming its
-  `followId` — in a wake a tab you follow for the user started.
+  only in a wake the user's message started, as a report naming its `followId`
+  in a wake a tab you follow for the user started, or in a wake about a
+  command that ended, a merge that failed or a chain that stopped: there you
+  tell the user how it ended.
 - `follow` only when the user asked to hear how a tab goes, citing their
   message. A tab opened with `new_session` is followed for you; pass
   `follow: "merge-ready"` only when the user asked for the merge too. A

@@ -609,6 +609,7 @@ mod tests {
             "library/source",
             "library/prefs",
             "library/back",
+            "library/remove",
             "library/check",
             "skills",
             "skills/add",

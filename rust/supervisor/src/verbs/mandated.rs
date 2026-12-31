@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 
 use super::{Verbs, head, new_id, text_arg, trimmed_arg};
 use crate::inbox::{Draft, build_raw_act};
-use crate::mandate::{Raw, plan_digest};
+use crate::mandate::{Category, Raw, plan_digest};
 use crate::opener::NOTHING_OPENED;
 use crate::ordinary::{Why, why};
+use crate::own_words::COPIED;
 use crate::perform::{Act, Under};
 use crate::util::str_of;
 
@@ -67,12 +68,21 @@ impl Verbs {
         let mandate = match s.covering(project, w.tab, &w.raw, None) {
             Ok(mandate) => mandate,
             Err(why) => {
+                if matches!(w.raw, Raw::Open { .. }) && s.briefs_in_own_words(project) {
+                    if let Some(again) = self.copied_first(&line, &why) {
+                        return Some(again);
+                    }
+                    crate::util::lock(&self.cx.wake).asks_because =
+                        Some((w.verb.into(), why.text.clone()));
+                }
                 miss(line, &why);
                 return None;
             }
         };
         let label = mandate.category.label();
-        if !grounded(w.grounds) {
+        // Its own words need a reason of the user's, which was looked for.
+        let own = mandate.own_words && w.grounds.iter().all(|g| g["provenance"] != "unresolved");
+        if !own && !grounded(w.grounds) {
             let text = "every ground must stand, and one must be other than the tab's own words";
             miss(line, &why("grounds", "no strong ground", text));
             return None;
@@ -134,6 +144,39 @@ impl Verbs {
         }
     }
 
+    /// The first time a brief copies such a passage the supervisor is told
+    /// which one, and may ask the tab, leave it out or cite the user. The same
+    /// passage once more is the user's to decide.
+    fn copied_first(&self, line: &Value, why: &Why) -> Option<String> {
+        const CODE: &str = "copied-passage";
+        let (s, project) = (&self.supervisor, &self.cx.project);
+        let on = s
+            .standing(project, Category::Open, None)
+            .is_ok_and(|m| m.on);
+        if why.code != COPIED || !on {
+            return None;
+        }
+        let digest = digest_args(&json!({"passage": why.text}));
+        let told = s.followups.ledger.read(project, None, None);
+        if told
+            .iter()
+            .any(|l| l["reasonCode"] == CODE && l["passageDigest"] == digest.as_str())
+        {
+            return None;
+        }
+        let mut line = line.clone();
+        line["kind"] = "verb".into();
+        line["decision"] = "refuse".into();
+        line["reason"] = why.text.clone().into();
+        line["reasonCode"] = CODE.into();
+        line["passageDigest"] = digest.into();
+        self.append(&line);
+        Some(format!(
+            "Refused: {}. Ask the tab what it means, leave the passage out, or cite the user's own words for it. The same passage again goes to the user.",
+            why.text
+        ))
+    }
+
     /// Approves the plan a tab in plan mode waits with. Without a mandate the
     /// user reads it on a card.
     pub(super) async fn approve_plan(&self, args: &Value) -> String {
@@ -187,23 +230,31 @@ impl Verbs {
         if let Some(reply) = done {
             return reply;
         }
-        let because = json!({"code": "human-only", "label": "Approving a plan is the user's act", "rule": "§4.6 scope"});
-        let mut draft = Draft::new(Some(&tab), "scope", because, "shadow");
-        draft.tab_title = row["title"].clone();
-        draft.raw_act = shown;
         let text = head(&text_arg(args, "recommendation"), 500);
         let text = if text.is_empty() {
             "Approve this plan; the tab starts on it".into()
         } else {
             text
         };
-        draft.recommendation = json!({"actionId": "approve", "text": text});
+        let mut draft = plan_card(&tab, row["title"].clone(), &plan, &text);
         draft.grounds = grounds.clone();
-        draft.act = json!({"type": "plan", "sessionId": tab, "digest": plan_digest(&plan)});
-        draft.dedupe_key = Some(format!("plan:{tab}:{digest}"));
         let reason = "approving a plan is the user's act (ADR-0127 §4) — it is in their inbox";
         let extra =
             json!({"argsDigest": digest, "grounds": grounds, "argSummary": "approve the plan"});
         self.carded(verb, Some(&tab), draft, reason, extra).0
     }
+}
+
+/// The card on which the user approves the plan a tab waits with.
+pub(crate) fn plan_card(tab: &str, title: Value, plan: &str, text: &str) -> Draft {
+    let because = json!({"code": "human-only", "label": "Approving a plan is the user's act", "rule": "§4.6 scope"});
+    let mut draft = Draft::new(Some(tab), "scope", because, "shadow");
+    draft.tab_title = title;
+    let shown = json!({"marvinSessionId": tab, "plan": plan});
+    draft.raw_act = build_raw_act("approve_plan", &shown);
+    draft.recommendation = json!({"actionId": "approve", "text": text});
+    draft.act = json!({"type": "plan", "sessionId": tab, "digest": plan_digest(plan)});
+    let digest = digest_args(&json!({"plan": plan}));
+    draft.dedupe_key = Some(format!("plan:{tab}:{digest}"));
+    draft
 }

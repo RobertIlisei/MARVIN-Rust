@@ -66,6 +66,16 @@ public struct SessionContextLoad: Decodable, Equatable, Sendable {
         compacting = (try? c.decode(Bool.self, forKey: .compacting)) ?? false
     }
 
+    /// The engine tells of a change of band, not of each answer: the tab on screen has the newer count.
+    public func with(tokens: Int?) -> Self {
+        guard let tokens else { return self }
+        return Self(tokens: tokens, window: window, band: ContextUsageReader.band(forTokens: tokens, window: window), compacting: compacting)
+    }
+
+    private init(tokens: Int, window: Int, band: ContextBand, compacting: Bool) {
+        self.tokens = tokens; self.window = window; self.band = band; self.compacting = compacting
+    }
+
     /// For a tab that is not on screen: nothing until it matters, then the
     /// words of the status bar.
     public var text: String? {
@@ -113,16 +123,30 @@ public enum ContextUsageReader {
 
     /// The window to divide by, in order of authority.
     ///
-    /// `reported` is what the model that just ran actually said (ADR-0087) and
-    /// always wins. `server` is `/api/context`'s figure. The model-id guess is
+    /// `engine` is where the tab's conversation is summarised, as the engine
+    /// tells every view. `reported` is what this tab's own events said last
+    /// (`window(after:cliEventData:)`, ADR-0087). `server` is `/api/context`'s figure. The model-id guess is
     /// the last resort, and it is a GUESS: a model of no family it knows is
     /// taken for 200K. A guess that is too low tells the user to throw away a
     /// session that is fine, so there is one resolver for every surface that
     /// shows a window.
-    public static func resolveWindow(reported: Int?, server: Int?, modelId: String?) -> Int {
+    public static func resolveWindow(engine: Int? = nil, reported: Int?, server: Int?, modelId: String?) -> Int {
+        if let engine, engine > 0 { return engine }
         if let reported, reported > 0 { return reported }
         if let server, server > 0 { return server }
         return contextWindow(forModelId: modelId)
+    }
+
+    /// What there is to fill, once this event is counted in: where the
+    /// conversation is summarised, as a turn's first event says, and never more
+    /// than the model's own window from its last one.
+    public static func window(after known: Int?, cliEventData data: Data) -> Int? {
+        struct Baseline: Decodable { let type: String; let subtype: String?; let autoCompactThreshold: Int? }
+        if let m = try? JSONDecoder().decode(Baseline.self, from: data), m.type == "system", m.subtype == "marvin.context.baseline" {
+            return m.autoCompactThreshold.flatMap { $0 > 0 ? $0 : nil }
+        }
+        guard let model = reportedContextWindow(cliEventData: data) else { return known }
+        return min(known ?? model, model)
     }
 
     /// The context window the SDK ITSELF reported for this turn.

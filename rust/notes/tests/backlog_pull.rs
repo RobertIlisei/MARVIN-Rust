@@ -168,6 +168,29 @@ fn a_pulled_tab_takes_no_other_item_and_closes_none() {
     assert_eq!(item(&p, &own).status, Status::Doing);
     assert_eq!(item(&p, &other).status, Status::Open);
 
+    // What it noted down itself: kept, or proposed when it repaired it.
+    let notes = |title: &str| {
+        let (_, said) = call(
+            &t,
+            "backlog_add",
+            json!({"title": title, "body": "beside the counter", "kind": "bug", "provisional": true}),
+        );
+        said.split('`').nth(1).unwrap().to_string()
+    };
+    let (kept, mended) = (notes("The bell rings twice"), notes("The lamp stays on"));
+    for (id, resolution, status) in [
+        (&kept, "keep", Status::Open),
+        (&mended, "done", Status::Provisional),
+    ] {
+        let args = json!({"id": id, "resolution": resolution, "note": "seen beside the work"});
+        let (refused, said) = call(&t, "backlog_resolve", args);
+        assert!(!refused, "{said}");
+        assert_eq!(item(&p, id).status, status, "{said}");
+    }
+    assert!(item(&p, &mended).proposed.starts_with("done "));
+    let args = json!({"id": kept, "resolution": "dismissed"});
+    assert!(call(&t, "backlog_resolve", args).0, "it is decided about");
+
     // The user's or the supervisor's word closes it.
     backlog::resolve_backlog_item(p.dir(), &own, Status::Done, None).unwrap();
     assert!(item(&p, &own).proposed.is_empty());

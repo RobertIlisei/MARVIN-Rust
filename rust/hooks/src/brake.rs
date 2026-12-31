@@ -135,10 +135,9 @@ pub(crate) fn lifts(id: &str) -> &'static str {
     }
 }
 
+pub(crate) const EVERY_TIME: &str = "This rule stops every time: trying again does not lift it.";
+
 /// The end of a refusal that stops every time.
 pub(crate) fn every_time(lifts: &str) -> String {
-    format!(
-        "\n\nThis rule stops every time: trying again does not lift it. {lifts} If that is \
-         not possible, stop and tell the user."
-    )
+    format!("\n\n{EVERY_TIME} {lifts} If that is not possible, stop and tell the user.")
 }

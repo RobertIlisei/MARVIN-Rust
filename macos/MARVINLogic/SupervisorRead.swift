@@ -132,9 +132,9 @@ public enum SupervisorProblem: Equatable, Sendable {
     case refused(String)
     case silent
 
-    /// A known route always says why it refuses; an unknown one has no words of its own.
-    public static func of(status: Int, message: String) -> SupervisorProblem {
-        status == 405 || status == 501 || (status == 404 && message == "HTTP 404") ? .tooOld : .refused(message)
+    /// The engine names an address it does not have; a known one says why it refuses.
+    public static func of(status: Int, message: String, code: String? = nil) -> SupervisorProblem {
+        status == 405 || code == "no-such-address" || (status == 404 && message == "HTTP 404") ? .tooOld : .refused(message)
     }
 
     public var headline: String {

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::Supervisor;
 use crate::command_starts::When;
 use crate::facts::{age_text, status_lines};
+use crate::merge::target_for;
 use crate::runtime::{starter, told_run};
 use crate::util::{lock, since_today, str_of, to_you, warn, write_private};
 
@@ -261,7 +262,11 @@ impl Supervisor {
         let mut sections = Vec::new();
         for (id, title) in &shape.sections {
             let lines = match *id {
-                "waiting" => self.waiting_lines(project),
+                "waiting" => {
+                    let mut all = self.waiting_lines(project);
+                    all.extend(self.unmerged_lines(project, &work_dir).await);
+                    all
+                }
                 "wrong" => self.wrong_lines(project, &new, &from),
                 "merged" => said(&new, |l| l["verb"] == "merge.merged"),
                 "tabs" => self.tab_lines(project, &work_dir).await,
@@ -311,9 +316,19 @@ impl Supervisor {
         } else {
             "The supervisor works."
         };
+        let handed = self.handed_over(project);
+        let works = state["mode"] != "off" && state["paused"] != true;
+        let word = if handed.is_empty() || !works || self.stopped(project).is_some() {
+            word.to_string()
+        } else {
+            format!(
+                "The supervisor does on its own what you handed over: {}. The rest it proposes.",
+                handed.join(", ")
+            )
+        };
         match self.followups.machine.hold() {
             Some(why) => format!("{word} Nothing new starts now: {}.", plain(&why, MAX_LINE)),
-            None => word.into(),
+            None => word,
         }
     }
 
@@ -331,6 +346,43 @@ impl Supervisor {
                     act.to_string()
                 };
                 format!("{what} (for {})", age_text(now - since))
+            })
+            .collect()
+    }
+
+    /// Finished branches that nothing merges by itself.
+    async fn unmerged_lines(&self, project: &str, work_dir: &str) -> Vec<String> {
+        let trees = &self.followups.trees;
+        let Ok(rows) = trees.reconcile(work_dir, self.now_ms()).await else {
+            return vec!["The list of branches cannot be read.".into()];
+        };
+        let merge = self.read_merge(project);
+        let in_force = self.in_force(project, &merge);
+        let records = merge["branches"].as_array().into_iter().flatten();
+        let records: Vec<&Value> = records.collect();
+        rows.into_iter()
+            .map(Value::Object)
+            .filter(|r| r["kind"] == "session" && r["commits"].as_u64() > Some(0))
+            // The tab may still be open: its work is finished all the same.
+            .filter(|r| r["state"] == "ready" || r["state"] == "session")
+            .filter(|r| {
+                let meta = self.meta(project, str_of(r, "sessionId"));
+                meta.is_some_and(|m| truthy(m.get("scopeMetAt")))
+            })
+            .filter_map(|r| {
+                let branch = str_of(&r, "branch");
+                let base = str_of(&r, "baseRef");
+                let Some(target) = target_for(&in_force, &merge["past"], base) else {
+                    return Some(format!(
+                        "The finished branch {branch}: merge it or discard it"
+                    ));
+                };
+                let last = records.iter().find(|b| b["branch"] == branch)?;
+                let stuck = matches!(str_of(last, "status"), "failed" | "held" | "skipped");
+                stuck.then(|| {
+                    let why = str_of(last, "reason");
+                    format!("The finished branch {branch} is not in {target}: {why}")
+                })
             })
             .collect()
     }
