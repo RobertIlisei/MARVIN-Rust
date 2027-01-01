@@ -11,8 +11,8 @@ From the source to a first chat turn. There is no release to download yet, and `
 ## 2. Build and open MARVIN
 
 ```bash
-git clone https://github.com/RobertIlisei/MARVIN.git
-cd MARVIN
+git clone https://github.com/RobertIlisei/MARVIN-Rust.git
+cd MARVIN-Rust
 
 scripts/fetch-claude.sh             # the claude program, about 340 MB unpacked
 scripts/build-rust-app.sh --replace

@@ -7,7 +7,7 @@ This project adopts the [Contributor Covenant, version 2.1](https://www.contribu
 Report unacceptable behaviour privately to the maintainer, [@RobertIlisei](https://github.com/RobertIlisei), through GitHub:
 
 - to report a comment, issue or pull request, use **Report content** in its menu and choose the option that sends it to the repository's maintainers, where GitHub offers it;
-- for anything else, use the [private report form](https://github.com/RobertIlisei/MARVIN/security/advisories/new) and start the title with `Conduct:`.
+- for anything else, use the [private report form](https://github.com/RobertIlisei/MARVIN-Rust/security/advisories/new) and start the title with `Conduct:`.
 
 To report to GitHub itself, see [reporting abuse or spam](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam).
 

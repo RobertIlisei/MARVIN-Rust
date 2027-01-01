@@ -115,7 +115,7 @@ See [Cost tracking](../operations/cost-tracking.md).
 
 ## Something else
 
-Open an issue at <https://github.com/RobertIlisei/MARVIN/issues> with:
+Open an issue at <https://github.com/RobertIlisei/MARVIN-Rust/issues> with:
 
 - `/api/health` output (remove the credential hint).
 - The last lines of the engine's log.

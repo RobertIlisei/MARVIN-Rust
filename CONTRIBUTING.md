@@ -6,7 +6,7 @@ By taking part you agree to the [code of conduct](./CODE_OF_CONDUCT.md). Report 
 
 ## Before you write code
 
-1. For anything larger than a small fix, open an [issue](https://github.com/RobertIlisei/MARVIN/issues) first and say what you want to change and why.
+1. For anything larger than a small fix, open an [issue](https://github.com/RobertIlisei/MARVIN-Rust/issues) first and say what you want to change and why.
 2. Read [`AGENTS.md`](./AGENTS.md). It holds the project rules, for people and for coding assistants.
 3. Check the [roadmap](./docs/roadmap.md) and the [decision records](./docs/decisions/README.md).
 
@@ -15,8 +15,8 @@ By taking part you agree to the [code of conduct](./CODE_OF_CONDUCT.md). Report 
 You need an Apple Silicon Mac, `git`, a stable Rust toolchain from [rustup](https://rustup.rs), and Xcode or its command line tools.
 
 ```bash
-git clone https://github.com/RobertIlisei/MARVIN.git
-cd MARVIN
+git clone https://github.com/RobertIlisei/MARVIN-Rust.git
+cd MARVIN-Rust
 git config core.hooksPath .githooks   # commit message check
 cd rust && cargo build
 cd ../macos && swift build

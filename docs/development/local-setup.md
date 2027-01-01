@@ -15,8 +15,8 @@ For work on MARVIN itself. To use MARVIN, see the
 ## Clone
 
 ```bash
-git clone https://github.com/RobertIlisei/MARVIN.git
-cd MARVIN
+git clone https://github.com/RobertIlisei/MARVIN-Rust.git
+cd MARVIN-Rust
 git config core.hooksPath .githooks   # refuses commit messages with session links
 ```
 
