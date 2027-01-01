@@ -544,7 +544,7 @@ fn tests_of_file(s: &Sources, file: &str, limit: usize) -> String {
     let tests = tests_of(s, &HashSet::from([file]), None, &[], &[]).1;
     if tests.found.is_empty() {
         return format!(
-            "No test found that imports, renders or calls something of {file}, directly or one step further. That is no proof: a test can reach it by a name made at run time, or from outside this project."
+            "No test found that imports, renders or calls something of {file}, directly or one step further. That is no proof: a test can reach it through a helper, by a name made at run time, or from outside this project."
         );
     }
     let mut out = vec![format!(
@@ -837,6 +837,20 @@ impl<'a> Above<'a> {
     }
 }
 
+/// Tests beside those that call it in the graph.
+#[derive(Default)]
+struct Further {
+    /// They use its file or class, and a call of the name stands in them.
+    calling: Vec<reach::Test>,
+    rest: reach::Tests,
+}
+
+impl Further {
+    fn len(&self) -> usize {
+        self.calling.len() + self.rest.found.len()
+    }
+}
+
 /// Calls of the method that another stands for.
 #[derive(Default)]
 struct Through {
@@ -985,6 +999,7 @@ impl Answer<'_, '_> {
         // With several definitions a line belongs to this one only when the
         // class or module before the name says so.
         let mut undecided: Vec<&Hit> = Vec::new();
+        let mut in_tests: Vec<&Hit> = Vec::new();
         if !alone {
             for other in self
                 .found
@@ -1003,13 +1018,26 @@ impl Answer<'_, '_> {
                     if !own && !sure.contains(&*h.file) {
                         undecided.push(h);
                     }
+                    if !own && h.test && how == How::Call {
+                        in_tests.push(h);
+                    }
                     own
                 });
             }
             hits
         };
         let (mut calls, mut named) = (pick(How::Call), pick(How::Named));
-        let further = self.beside(&calling, &calls, &named);
+        in_tests.extend(calls.iter().filter(|h| h.test));
+        if !self.told_by_calls(group) {
+            in_tests.clear();
+        }
+        let further = if !self.q.tests {
+            Further::default()
+        } else if self.told_by_calls(group) {
+            self.beside(&calling, &in_tests, &named)
+        } else {
+            self.beside(&calling, &[], &[calls.as_slice(), &named].concat())
+        };
         for hits in [&mut calls, &mut named] {
             hits.retain(|h| !sure.contains(&*h.file));
         }
@@ -1029,8 +1057,8 @@ impl Answer<'_, '_> {
         if self.q.tests && graphed.rows.is_empty() {
             let what = format!("'{label}' ({place})");
             let unsure = calls.iter().chain(&named).chain(&undecided).chain(&abroad);
-            out.extend(self.without_callers(&what, further.found.len(), unsure.copied()));
-            out.extend(further.render(Size::Rows(self.q.limit), &self.meant(group), more_tests));
+            out.extend(self.without_callers(&what, further.len(), unsure.copied()));
+            out.extend(self.further(&further, &self.meant(group)));
         } else if graphed.rows.is_empty() {
             if calls.is_empty()
                 && named.is_empty()
@@ -1061,17 +1089,10 @@ impl Answer<'_, '_> {
             list(&rows, self.q.limit, false, &mut out);
             let shown = rows.into_iter().take(self.q.limit);
             listed.extend(shown.filter(|r| r.test).map(|r| r.file));
-            if self.q.tests && !further.found.is_empty() {
-                out.push(format!(
-                    "Further tests to run: {} file(s).",
-                    further.found.len()
-                ));
-                out.extend(further.render(
-                    Size::Rows(self.q.limit),
-                    &self.meant(group),
-                    more_tests,
-                ));
+            if further.len() > 0 {
+                out.push(format!("Further tests to run: {} file(s).", further.len()));
             }
+            out.extend(self.further(&further, &self.meant(group)));
         }
         out.extend(through.lines);
         let heirs = implementers(self.s.graph_root, self.heirs);
@@ -1082,7 +1103,7 @@ impl Answer<'_, '_> {
         out.extend(self.passed_over());
         if !self.q.tests {
             let unsure = through.tested || calls.iter().chain(&named).any(|h| h.test);
-            self.tests_to_run(group, &listed, unsure, &mut out);
+            self.tests_to_run(group, &listed, unsure, &in_tests, &mut out);
         }
         self.mentions(&calls, &named, group, &mut out);
         if !undecided.is_empty() {
@@ -1127,35 +1148,85 @@ impl Answer<'_, '_> {
         files.chain(calling.iter().copied()).collect()
     }
 
-    /// The confirmed tests that do not call it in the graph, with the lines
-    /// where the text names it.
-    fn beside(&self, calling: &HashSet<&str>, calls: &[&Hit], named: &[&Hit]) -> reach::Tests {
-        let mut out = reach::Tests::default();
-        if !self.q.tests {
-            return out;
-        }
+    /// The confirmed tests other than `listed`: first those that use what is
+    /// asked about and have one of the lines in `calls`, with these lines, then
+    /// the others, with the lines where the text has the name of a type.
+    fn beside(&self, listed: &HashSet<&str>, calls: &[&Hit], types: &[&Hit]) -> Further {
         let tests = self.tests.found.iter();
-        out.found = tests
-            .filter(|t| !calling.contains(t.file.as_str()))
-            .cloned()
-            .collect();
-        let sure = out.found.iter().map(|t| t.file.as_str());
-        let sure: HashSet<&str> = sure.collect();
-        let hits = calls.iter().chain(named).copied();
-        let hits: Vec<&Hit> = hits.filter(|h| sure.contains(&*h.file)).collect();
-        if hits.is_empty() {
-            return out;
-        }
-        for row in self.rows_of(&hits) {
-            for test in out.found.iter_mut().filter(|t| t.file == row.file) {
+        let tests = tests.filter(|t| !listed.contains(t.file.as_str()));
+        let mut rest: Vec<reach::Test> = tests.cloned().collect();
+        let sure: HashSet<&str> = rest.iter().map(|t| t.file.as_str()).collect();
+        let here = |hits: &[&Hit]| -> Vec<Row> {
+            let hits = hits.iter().filter(|h| sure.contains(&*h.file)).copied();
+            let hits: Vec<&Hit> = hits.collect();
+            match hits.is_empty() {
+                true => Vec::new(),
+                false => self.rows_of(&hits),
+            }
+        };
+        let (calls, types) = (here(calls), here(types));
+        let calling: HashSet<&str> = calls.iter().map(|r| r.file.as_str()).collect();
+        for test in &mut rest {
+            // Nothing was changed: one of the definitions stands in it.
+            if test.why == Why::Changed {
+                test.why = Why::Direct;
+            }
+            if calling.contains(test.file.as_str()) && test.why == Why::Direct {
+                test.lines.clear();
+            }
+            for row in calls.iter().chain(&types).filter(|r| r.file == test.file) {
                 test.lines.extend(&row.lines);
-                test.lines.sort_unstable();
-                test.lines.dedup();
                 if !row.label.is_empty() {
                     test.near.push(row.label.clone());
                 }
             }
+            test.lines.sort_unstable();
+            test.lines.dedup();
         }
+        rest.sort_by_key(|t| !calling.contains(t.file.as_str()));
+        let (calling, found) = rest
+            .into_iter()
+            .partition(|t| t.why == Why::Direct && calling.contains(t.file.as_str()));
+        Further {
+            calling,
+            rest: reach::Tests {
+                found,
+                helpers: self.tests.helpers.clone(),
+                ..reach::Tests::default()
+            },
+        }
+    }
+
+    /// Whether a call of the name says more than that the test is one of `group`.
+    fn told_by_calls(&self, group: &Group) -> bool {
+        let function = group.label().ends_with("()");
+        function && (self.family != Some(SCRIPT) || group.class.is_some())
+    }
+
+    /// `the name 'x'`, and that it alone does not say which one is meant.
+    fn shared_name(&self) -> String {
+        match self.found.all.len() {
+            0 | 1 => format!("the name '{}'", self.name),
+            n => format!("the name '{}', which {n} definitions share", self.name),
+        }
+    }
+
+    /// The rows of `further`; `of` is what these tests use.
+    fn further(&self, further: &Further, of: &str) -> Vec<String> {
+        let (mut out, size) = (Vec::new(), Size::Rows(self.q.limit));
+        if !further.calling.is_empty() {
+            let used = of.split(", not always").next().unwrap_or(of);
+            out.push(format!(
+                "  they use {used} and call {} ({}):",
+                self.shared_name(),
+                further.calling.len()
+            ));
+            let rows = further.calling.iter().map(reach::Test::row).collect();
+            size.add(&mut out, rows, 0, |left, all| {
+                format!("  {}", more_tests(left, all))
+            });
+        }
+        out.extend(further.rest.render(size, of, more_tests));
         out
     }
 
@@ -1185,7 +1256,7 @@ impl Answer<'_, '_> {
         };
         vec![
             format!("No test found for {what}: {text}."),
-            "That is no proof: a test can reach it by a name made at run time, or from outside this project.".into(),
+            "That is no proof: a test can reach it through a helper, by a name made at run time, or from outside this project.".into(),
         ]
     }
 
@@ -1298,21 +1369,36 @@ impl Answer<'_, '_> {
         group: &Group,
         listed: &HashSet<String>,
         unsure: bool,
+        calls: &[&Hit],
         out: &mut Vec<String>,
     ) {
-        let tests = self.tests.found.iter();
-        let more: Vec<&reach::Test> = tests.filter(|t| !listed.contains(&t.file)).collect();
+        let files = listed.iter().map(String::as_str).collect();
+        let further = self.beside(&files, calls, &[]);
+        let more: Vec<&reach::Test> = further.calling.iter().chain(&further.rest.found).collect();
         let above = format!("the {} test file(s) listed above", listed.len());
         if more.is_empty() {
             out.push(match (listed.is_empty(), unsure) {
+                (false, _) if !further.rest.helpers.is_empty() => {
+                    format!("Tests to run: {above}, and those that use one of them:")
+                }
                 (false, _) => format!("Tests to run: {above}; no other found."),
                 (true, true) => {
                     "Tests to run: none confirmed; a test named here may reach it.".into()
                 }
+                (true, false) if !calls.is_empty() => {
+                    let files: HashSet<&str> = calls.iter().map(|h| &*h.file).collect();
+                    format!(
+                        "Tests to run: none confirmed; {} test file(s) call the name '{}': graph_lookup kind 'tests' names them.",
+                        files.len(),
+                        self.name
+                    )
+                }
                 (true, false) => {
-                    "Tests to run: none found. That is no proof that no test reaches it.".into()
+                    "Tests to run: none found. That is no proof: a test can reach it through a helper."
+                        .into()
                 }
             });
+            out.extend(further.rest.through_helpers());
             return;
         }
         let count = if listed.is_empty() {
@@ -1332,7 +1418,11 @@ impl Answer<'_, '_> {
                 group.label()
             ),
         };
-        out.push(format!("Tests to run: {count} that {of}:"));
+        let first = match further.calling.len() {
+            0 => String::new(),
+            n => format!("; first {n} with a call of {}", self.shared_name()),
+        };
+        out.push(format!("Tests to run: {count} that {of}{first}:"));
         let rows = more.iter().take(TESTS_NAMED);
         out.extend(rows.map(|t| format!("  {}", t.row().trim_start())));
         if more.len() > TESTS_NAMED {
@@ -1341,6 +1431,7 @@ impl Answer<'_, '_> {
                 more.len() - TESTS_NAMED
             ));
         }
+        out.extend(further.rest.through_helpers());
     }
 
     fn mentions(&self, calls: &[&Hit], named: &[&Hit], group: &Group, out: &mut Vec<String>) {
@@ -1449,7 +1540,9 @@ impl Answer<'_, '_> {
             if !listed {
                 calling.clear();
             }
-            let beside = self.beside(&calling, &[], &[]);
+            let named = groups.iter().any(|g| self.told_by_calls(g));
+            let told: &[&Hit] = if named { &calls } else { &[] };
+            let further = self.beside(&calling, told, &[]);
             calls.retain(|h| !sure.contains(&*h.file));
             let named = self.left(&used, How::Named);
             let named = named.iter().filter(|h| !sure.contains(&*h.file));
@@ -1462,7 +1555,7 @@ impl Answer<'_, '_> {
             } else {
                 "the file or class of one of them"
             };
-            out.extend(beside.render(Size::Rows(self.q.limit), of, more_tests));
+            out.extend(self.further(&further, of));
             out.extend(self.passed_over());
         }
         for (group, graphed) in found.iter().take(GROUPS_SHOWN) {

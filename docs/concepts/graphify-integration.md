@@ -80,9 +80,13 @@ that bring most of them, and first the tests of files that few tests use. The
 tests one step further are then a number; ask with one of the files to see them.
 
 For a function or method, kind `tests` starts with the tests that call it, by
-function and line. A test of a class that implements an interface counts for the
-interface as one step further. Outside scripts an import names a file, not
-always the symbol asked about, and the answer says so.
+function and line. Next come tests that use its file or class and have a call of
+that name on a line; when other definitions share the name, the answer says how
+many. A test of a class that implements an interface counts for the interface as
+one step further, and so does a test that uses a fixture or a helper of the
+tests. When more than 25 tests use one helper, they are a number, with the file
+to ask for. Outside scripts an import names a file, not always the symbol asked
+about, and the answer says so.
 
 A file counts as a test by the usual names and folders (`*.test.tsx`,
 `test_*.py`, `*_test.go`, `src/test/java`, `tests/`). The list is no proof that

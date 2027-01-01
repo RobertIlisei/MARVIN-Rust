@@ -14,10 +14,12 @@ use crate::imports::{self, Import, Modules, SCRIPT, Taken, folder};
 use crate::rows::Size;
 use crate::text::{self, How, Lang, Named, Scan, is_test_path, lang_of};
 
-/// A name that stands in more test files than this tells nothing.
+/// A name that stands in more test files than this tells nothing, and a helper
+/// that more of them use is named with their number.
 const COMMON: usize = 25;
-/// Lines given for one file.
+/// Lines and functions given for one file.
 const LINES: usize = 4;
+const NEAR: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Why {
@@ -50,6 +52,8 @@ pub struct Tests {
     pub files: Vec<String>,
     /// Names that stand in too many tests to mean anything.
     pub common: Vec<String>,
+    /// Files of the tests that very many others use, and how many.
+    pub helpers: Vec<(String, usize)>,
 }
 
 /// What a file that is not a script says about where it belongs.
@@ -612,7 +616,7 @@ impl<'a> Reach<'a> {
         let files = self.change.text_files;
         let listed: HashSet<&str> = files.iter().map(String::as_str).collect();
         let mut all: HashMap<String, Test> = HashMap::new();
-        let mut add = |test: Test| match all.get_mut(&test.file) {
+        let add = |all: &mut HashMap<String, Test>, test: Test| match all.get_mut(&test.file) {
             Some(held) if held.why == test.why => {
                 held.lines.extend(test.lines);
                 held.of.extend(test.of);
@@ -623,11 +627,11 @@ impl<'a> Reach<'a> {
             }
         };
         for test in crate::lock(&self.direct).drain(..) {
-            add(test);
+            add(&mut all, test);
         }
         for test in graph.tests(self.change) {
             if listed.contains(test.file.as_str()) {
-                add(test);
+                add(&mut all, test);
             }
         }
 
@@ -644,7 +648,10 @@ impl<'a> Reach<'a> {
         };
         for file in self.change.files.iter().filter(|f| is_test_path(f)) {
             if lang_of(file).is_some() && !read(file).is_empty() {
-                add(Test::new(file.to_string(), Vec::new(), Why::Changed));
+                add(
+                    &mut all,
+                    Test::new(file.to_string(), Vec::new(), Why::Changed),
+                );
             }
         }
         let own = |file: &str| imports::exports(&read(file)).map_or(Meant::All, Meant::Names);
@@ -679,10 +686,13 @@ impl<'a> Reach<'a> {
         for (user, (imports, of)) in &users {
             let file = files[*user as usize].as_str();
             if is_test_path(file) {
-                add(Test {
-                    of: of.clone(),
-                    ..Test::new(file.into(), places(&read(file), imports), Why::Direct)
-                });
+                add(
+                    &mut all,
+                    Test {
+                        of: of.clone(),
+                        ..Test::new(file.into(), places(&read(file), imports), Why::Direct)
+                    },
+                );
             }
             for (next, imports) in self.users(&edges, vec![(*user, own(file))]) {
                 let test = files[next as usize].as_str();
@@ -694,7 +704,30 @@ impl<'a> Reach<'a> {
             }
         }
         for test in through.into_values().flatten() {
-            add(test);
+            add(&mut all, test);
+        }
+
+        // What a listed test file gives to other tests. Of scripts, the imports
+        // have said it.
+        let helps = |t: &&Test| {
+            t.why == Why::Direct && lang_of(&t.file).is_some_and(|l| l.family != SCRIPT)
+        };
+        let helpers = all.values().filter(helps).map(|t| t.file.clone());
+        let helpers: HashSet<String> = helpers.collect();
+        let (helped, names) = graph.helped(&helpers, self.change);
+        let mut usable: HashMap<(String, String), bool> = HashMap::new();
+        for test in helped {
+            let Why::Through(helper) = &test.why else {
+                continue;
+            };
+            let pair = (test.file.clone(), helper.clone());
+            let usable = *usable.entry(pair).or_insert_with_key(|(file, helper)| {
+                let names = names.get(helper).map_or(&[][..], Vec::as_slice);
+                listed.contains(file.as_str()) && can_use(file, &read(file), helper, names)
+            });
+            if usable {
+                add(&mut all, test);
+            }
         }
 
         // Names: only those with one definition were looked for.
@@ -705,9 +738,19 @@ impl<'a> Reach<'a> {
                 continue;
             }
             for (file, lines) in files {
-                add(Test::new(file, lines, Why::Named(name.clone())));
+                add(&mut all, Test::new(file, lines, Why::Named(name.clone())));
             }
         }
+        let mut helped: BTreeMap<String, usize> = BTreeMap::new();
+        for test in all.values() {
+            if let Why::Through(file) = &test.why
+                && helpers.contains(file)
+            {
+                *helped.entry(file.clone()).or_default() += 1;
+            }
+        }
+        helped.retain(|_, n| *n > COMMON);
+        all.retain(|_, t| !matches!(&t.why, Why::Through(f) if helped.contains_key(f)));
         let mut found: Vec<Test> = all.into_values().collect();
         for test in &mut found {
             test.lines.sort_unstable();
@@ -719,6 +762,7 @@ impl<'a> Reach<'a> {
             found,
             files: asked.iter().map(|f| f.to_string()).collect(),
             common,
+            helpers: helped.into_iter().collect(),
         };
         let brought = out.brought();
         let rank = |why: &Why| match why {
@@ -885,6 +929,74 @@ impl Graphed<'_> {
     }
 }
 
+impl<'a> Graphed<'a> {
+    /// The tests that the graph links to a file of `helpers`, which are tests
+    /// themselves, and the names that each helper defines outside of a type.
+    fn helped(
+        &self,
+        helpers: &HashSet<String>,
+        change: &Change<'_>,
+    ) -> (Vec<Test>, HashMap<String, Vec<&'a str>>) {
+        let (mut out, mut names) = (Vec::new(), HashMap::new());
+        if helpers.is_empty() {
+            return (out, names);
+        }
+        let mut of: HashMap<&str, &str> = HashMap::new();
+        for node in self.nodes {
+            if let (Some(file), Some(id)) = (node.file(), node.id.as_deref())
+                && let Some(helper) = helpers.get(&rel(self.root, file))
+            {
+                of.insert(id, helper);
+                let member = node.name().starts_with('.') || self.index.class_of.contains_key(id);
+                if is_definition(node) && !member {
+                    let held: &mut Vec<&str> = names.entry(helper.clone()).or_default();
+                    held.push(simple_name(node));
+                }
+            }
+        }
+        for link in self.links {
+            let relation = link.relation.as_deref().unwrap_or_default();
+            if matches!(relation, "contains" | "method" | "re_exports") {
+                continue;
+            }
+            let ends = [link.target.as_deref(), link.source.as_deref()];
+            let Some(helper) = ends.into_iter().flatten().find_map(|id| of.get(id)) else {
+                continue;
+            };
+            let file = rel(self.root, link.source_file.as_deref().unwrap_or_default());
+            if file == **helper || change.files.contains(file.as_str()) || !is_test_path(&file) {
+                continue;
+            }
+            let line = link.source_location.as_deref().and_then(line_of);
+            let through = Why::Through(helper.to_string());
+            out.push(Test::new(file, line.into_iter().collect(), through));
+        }
+        (out, names)
+    }
+}
+
+/// Whether the test `file` can mean `helper`, a file of the tests that defines
+/// `names`. The graph links a method by its name, also where neither the type
+/// nor the module is named, and in Rust into another crate.
+fn can_use(file: &str, text: &[u8], helper: &str, names: &[&str]) -> bool {
+    let path = helper.rsplit_once('.').map_or(helper, |(path, _)| path);
+    let module = stem(path.strip_suffix("/mod").unwrap_or(path));
+    if helper.ends_with(".rs") {
+        let (file, helper) = (format!("/{file}"), format!("/{helper}"));
+        let in_tests = helper.split_once("/tests/");
+        let krate = in_tests.or_else(|| helper.split_once("/src/"));
+        let same = krate.is_none_or(|(dir, _)| file.starts_with(&format!("{dir}/")));
+        // Cargo builds each file of `tests/` as a crate of its own.
+        let alone = in_tests.is_some_and(|(_, inner)| !inner.contains('/'));
+        let declared = || word_in(text, &format!("mod {module}")).is_some();
+        if !same || alone && !declared() {
+            return false;
+        }
+    }
+    let mut named = names.iter().copied().chain([module]);
+    named.any(|name| word_in(text, name).is_some())
+}
+
 impl Test {
     fn new(file: String, lines: Vec<u32>, why: Why) -> Test {
         Test {
@@ -910,7 +1022,7 @@ impl Test {
             Why::Direct => {}
         }
         if !self.near.is_empty() {
-            row.push_str(&format!("  (near {})", self.near.join(", ")));
+            row.push_str(&format!("  (near {})", Size::Short.names(&self.near, NEAR)));
         }
         row
     }
@@ -924,6 +1036,15 @@ impl Tests {
             out[*at] += 1;
         }
         out
+    }
+
+    /// The tests that are not listed because very many use one helper.
+    pub(crate) fn through_helpers(&self) -> impl Iterator<Item = String> {
+        self.helpers.iter().map(|(file, n)| {
+            format!(
+                "  {n} more test file(s) use {file}: ask graph_lookup kind 'tests' for that file."
+            )
+        })
     }
 
     /// The block of an answer; `it` is what they use, and `rest` makes the line
@@ -961,6 +1082,7 @@ impl Tests {
                 format!("  {}", rest(left, all))
             });
         }
+        out.extend(self.through_helpers());
         if !self.common.is_empty() {
             let shown: Vec<&str> = self.common.iter().take(8).map(String::as_str).collect();
             let more = self.common.len() - shown.len();

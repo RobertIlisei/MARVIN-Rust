@@ -1200,7 +1200,7 @@ async fn the_tests_to_run_stand_beside_the_callers() {
     let none = affected(&p, "Front.open").await;
     has(
         &none,
-        &["Tests to run: none found. That is no proof that no test reaches it."],
+        &["Tests to run: none found. That is no proof: a test can reach it through a helper."],
     );
 }
 
@@ -1724,4 +1724,351 @@ async fn the_tests_of_too_many_implementations_are_not_listed_without_a_word() {
         &tests_for(&p, "Port").await,
         &["Tests to run for 'Port' (src/a/Port.java:L2): 20 file(s).\n  one step further"],
     );
+}
+
+const BINS: &str = "src/main/java/depot/Bins.java";
+
+/// Three things have a `tag()`. Seven tests only open the bins, one gets them
+/// from a container and tags, and one tags through a local of a typed helper,
+/// with a stub that has the same method.
+fn bins(linked: bool) -> Project {
+    let p = project();
+    p.git_init();
+    p.write(".gitignore", "graphify-out/\n");
+    let log = "src/main/java/depot/BinLog.java";
+    p.write(BINS, "package depot;\npublic class Bins {\n  private final BinLog log;\n  public Bins(BinLog log) { this.log = log; }\n  public int tag(int n) { return log.tag(n); }\n  public int open(int n) { return n; }\n}\n");
+    p.write(
+        log,
+        "package depot;\npublic interface BinLog { int tag(int n); }\n",
+    );
+    for n in 0..7 {
+        p.write(
+            &format!("src/test/java/yard/Opens{n}IT.java"),
+            &format!("package yard;\nimport depot.Bins;\nclass Opens{n}IT {{\n  private Bins bins;\n  @Test void opens() {{ bins.open({n}); }}\n}}\n"),
+        );
+    }
+    let (acts, notes) = (
+        "src/test/java/yard/TagActsIT.java",
+        "src/test/java/depot/TagNotesTest.java",
+    );
+    p.write(acts, "package yard;\nimport depot.Bins;\nclass TagActsIT {\n  @Test void audited() {\n    ctx.getBean(Bins.class).tag(7);\n  }\n}\n");
+    p.write(notes, "package depot;\nclass TagNotesTest {\n  @Test void keeps() {\n    Bins bins = bins();\n    bins.tag(7);\n  }\n  private Bins bins() { return new Bins(new LogStub()); }\n  private static class LogStub implements BinLog {\n    @Override public int tag(int n) { return n; }\n  }\n}\n");
+    let mut links = members(&[("bins", "bins_tag"), ("bins", "open")], BINS);
+    links.extend(members(&[("log", "log_tag")], log));
+    links.extend(members(&[("acts", "audited")], acts));
+    links.extend(members(&[("notes", "keeps"), ("stub", "stub_tag")], notes));
+    links.extend([
+        calls("bins_tag", "log_tag", BINS, "L5"),
+        link("acts", "bins", "imports", acts, "L2"),
+        link("notes", "bins", "references", notes, "L7"),
+    ]);
+    if linked {
+        links.push(calls("keeps", "bins_tag", notes, "L5"));
+    }
+    graph(
+        &p,
+        &[
+            at("bins", "Bins", BINS, 2),
+            at("bins_tag", ".tag()", BINS, 5),
+            at("open", ".open()", BINS, 6),
+            at("log", "BinLog", log, 2),
+            at("log_tag", ".tag()", log, 2),
+            at("acts", "TagActsIT", acts, 3),
+            at("audited", ".audited()", acts, 4),
+            at("notes", "TagNotesTest", notes, 2),
+            at("keeps", ".keeps()", notes, 3),
+            at("stub", "LogStub", notes, 8),
+            at("stub_tag", ".tag()", notes, 9),
+        ],
+        &links,
+    );
+    p
+}
+
+#[tokio::test]
+async fn a_test_with_a_call_of_that_name_comes_before_one_that_only_uses_the_class() {
+    let p = bins(true);
+    let text = tests_for(&p, "Bins.tag").await;
+    has(
+        &text,
+        &[
+            "- TagNotesTest.keeps() — src/test/java/depot/TagNotesTest.java:L5\n\
+             Further tests to run: 8 file(s).\n  \
+             they use its file or class and call the name 'tag', which 3 definitions share (1):\n    \
+             - src/test/java/yard/TagActsIT.java:L5  (near TagActsIT.audited())\n  \
+             they import, render or call its file or class, not always 'Bins.tag()' itself (7):\n    \
+             - src/test/java/yard/Opens0IT.java:L2\n",
+        ],
+    );
+    assert_eq!(text.matches("TagActsIT.java").count(), 1, "{text}");
+    // The cut of the short list does not hide it.
+    has(
+        &affected(&p, "Bins.tag").await,
+        &[
+            "Tests to run: the 1 test file(s) listed above and 8 more that use its file or class (not always 'Bins.tag()' itself), or a caller of it; \
+             first 1 with a call of the name 'tag', which 3 definitions share:\n  \
+             - src/test/java/yard/TagActsIT.java:L5  (near TagActsIT.audited())\n  \
+             - src/test/java/yard/Opens0IT.java:L2\n",
+            "  … 3 more: graph_lookup kind 'tests'\n",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_call_that_the_graph_does_not_link_is_not_lost() {
+    let p = bins(false);
+    let text = tests_for(&p, "Bins.tag").await;
+    starts(
+        &text,
+        "Tests to run for 'Bins.tag()' (src/main/java/depot/Bins.java:L5): 9 file(s).\n  \
+         they use its file or class and call the name 'tag', which 3 definitions share (2):\n    \
+         - src/test/java/depot/TagNotesTest.java:L5  (near TagNotesTest.keeps())\n    \
+         - src/test/java/yard/TagActsIT.java:L5  (near TagActsIT.audited())\n  \
+         they import, render or call its file or class, not always 'Bins.tag()' itself (7):\n",
+        &["TagActsIT.java:", "TagNotesTest.java:"],
+    );
+    has(
+        &affected(&p, "Bins.tag").await,
+        &[
+            "first 2 with a call of the name 'tag', which 3 definitions share:\n  \
+           - src/test/java/depot/TagNotesTest.java:L5  (near TagNotesTest.keeps())\n  \
+           - src/test/java/yard/TagActsIT.java:L5",
+        ],
+    );
+    let all = tests_for(&p, "tag").await;
+    starts(
+        &all,
+        "Tests to run for 'tag', which has 3 definitions: 9 file(s).\n",
+        &["TagActsIT.java:", "TagNotesTest.java:L5"],
+    );
+    has(
+        &all,
+        &[
+            "they use the file or class of one of them and call the name 'tag', which 3 definitions share (2):\n    \
+           - src/test/java/depot/TagNotesTest.java:L5",
+        ],
+    );
+    // One definition: nothing else can be meant by the name.
+    let open = tests_for(&p, "Bins.open").await;
+    has(
+        &open,
+        &[
+            "they use its file or class and call the name 'open' (7):\n    - src/test/java/yard/Opens0IT.java:L5\n",
+        ],
+    );
+}
+
+/// What is used by other tests stands between them and the code.
+#[tokio::test]
+async fn a_test_that_reaches_it_through_a_helper_of_the_tests_is_named() {
+    let p = bins(true);
+    let (file, base) = (
+        "src/test/java/depot/BinFixture.java",
+        "src/test/java/yard/BaseIT.java",
+    );
+    p.write(file, "package depot;\nclass BinFixture {\n  final Bins bins = new Bins(null);\n  int tagged(int n) { return bins.tag(n); }\n}\n");
+    p.write(
+        base,
+        "package yard;\nimport depot.Bins;\nabstract class BaseIT {\n  Bins bins;\n}\n",
+    );
+    let mut nodes = vec![
+        at("bins", "Bins", BINS, 2),
+        at("tag", ".tag()", BINS, 5),
+        at("fix", "BinFixture", file, 2),
+        at("tagged", ".tagged()", file, 4),
+        at("base", "BaseIT", base, 3),
+    ];
+    let mut links = members(&[("bins", "tag")], BINS);
+    links.extend(members(&[("fix", "tagged")], file));
+    links.push(calls("tagged", "tag", file, "L4"));
+    links.push(link("base", "bins", "references", base, "L4"));
+    let mut child = |n: usize, links: &mut Vec<Value>| {
+        let (test, id) = (
+            format!("src/test/java/yard/Kid{n}IT.java"),
+            format!("kid{n}"),
+        );
+        p.write(
+            &test,
+            &format!("package yard;\nclass Kid{n}IT extends BaseIT {{\n}}\n"),
+        );
+        nodes.push(at(&id, &format!("Kid{n}IT"), &test, 2));
+        links.push(link(&id, "base", "inherits", &test, "L2"));
+    };
+    for n in 0..25 {
+        child(n, &mut links);
+    }
+    child(25, &mut links);
+    let only = "src/test/java/depot/OnlyFixtureTest.java";
+    p.write(only, "package depot;\nclass OnlyFixtureTest {\n  BinFixture f = new BinFixture();\n  @Test void tags() { f.tagged(1); }\n}\n");
+    links.push(link("only", "fix", "references", only, "L3"));
+    links.push(calls("tags", "tagged", only, "L4"));
+    nodes.push(at("only", "OnlyFixtureTest", only, 2));
+    nodes.push(at("tags", ".tags()", only, 4));
+    graph(&p, &nodes, &links);
+    let all = json!({"kind": "tests", "target": "Bins.tag", "limit": 100});
+    let text = p.call("graph_lookup", all.clone()).await.text;
+    has(
+        &text,
+        &[
+            "- BinFixture.tagged() — src/test/java/depot/BinFixture.java:L4\n",
+            "one step further: they use code that uses it (1):\n    \
+             - src/test/java/depot/OnlyFixtureTest.java:L3,L4 (through src/test/java/depot/BinFixture.java)\n",
+            // One that very many use is a number, and a way to ask.
+            "  26 more test file(s) use src/test/java/yard/BaseIT.java: ask graph_lookup kind 'tests' for that file.\n",
+        ],
+    );
+    lacks(&text, &["Kid3IT"]);
+    has(
+        &affected(&p, "Bins.tag").await,
+        &[
+            "  26 more test file(s) use src/test/java/yard/BaseIT.java: ask graph_lookup kind 'tests' for that file.\n",
+        ],
+    );
+    let of_base = tests_for(&p, base).await;
+    has(&of_base, &["Kid3IT"]);
+    // Also when the helper is the one test there is, and calls it itself.
+    let called = calls("kids", "tag", base, "L4");
+    let kids = [&nodes[..], &[at("kids", ".kids()", base, 4)]].concat();
+    let linked = [&links[..], &[called]].concat();
+    graph(&p, &kids, &linked);
+    for file in [file, only] {
+        std::fs::remove_file(p.path(file)).expect("it works");
+    }
+    for n in 0..7 {
+        std::fs::remove_file(p.path(&format!("src/test/java/yard/Opens{n}IT.java")))
+            .expect("it works");
+    }
+    for file in ["yard/TagActsIT", "depot/TagNotesTest"] {
+        std::fs::remove_file(p.path(&format!("src/test/java/{file}.java"))).expect("it works");
+    }
+    let text = affected(&p, "Bins.tag").await;
+    has(
+        &text,
+        &[
+            "  26 more test file(s) use src/test/java/yard/BaseIT.java: ask graph_lookup kind 'tests' for that file.\n",
+        ],
+    );
+    // At the limit they are listed.
+    links.retain(|l| l["source"] != "kid25");
+    graph(&p, &nodes, &links);
+    let text = p.call("graph_lookup", all).await.text;
+    has(
+        &text,
+        &["- src/test/java/yard/Kid3IT.java:L2 (through src/test/java/yard/BaseIT.java)\n"],
+    );
+    lacks(&text, &["more test file(s) use"]);
+}
+
+#[tokio::test]
+async fn no_test_found_says_what_was_not_seen() {
+    let p = bins(false);
+    for file in ["depot/TagNotesTest", "yard/TagActsIT"] {
+        std::fs::remove_file(p.path(&format!("src/test/java/{file}.java"))).expect("it works");
+    }
+    for n in 0..7 {
+        std::fs::remove_file(p.path(&format!("src/test/java/yard/Opens{n}IT.java")))
+            .expect("it works");
+    }
+    let proof = "That is no proof: a test can reach it through a helper, by a name made at run time, or from outside this project.";
+    for target in ["Bins.tag", BINS] {
+        let text = tests_for(&p, target).await;
+        has(&text, &["No test found", proof]);
+    }
+    has(
+        &affected(&p, "Bins.tag").await,
+        &["Tests to run: none found. That is no proof: a test can reach it through a helper."],
+    );
+    // A test that has the name and not the class is not passed over.
+    p.write(
+        "src/test/java/yard/WordTest.java",
+        "package yard;\nclass WordTest {\n  @Test void a() { it.tag(1); }\n}\n",
+    );
+    let text = tests_for(&p, "Bins.tag").await;
+    assert!(
+        text.starts_with("No test of 'Bins.tag()' (src/main/java/depot/Bins.java:L5) is confirmed; the name stands in 1 test file(s): src/test/java/yard/WordTest.java.\n"),
+        "{text}"
+    );
+    has(
+        &affected(&p, "Bins.tag").await,
+        &[
+            "Tests to run: none confirmed; 1 test file(s) call the name 'tag': graph_lookup kind 'tests' names them.",
+        ],
+    );
+}
+
+/// The graph links by the name of a method: such a link may lead into a file
+/// that the test cannot use, or that it does not name.
+#[tokio::test]
+async fn a_helper_that_a_test_cannot_use_leads_to_no_test() {
+    let p = project();
+    p.git_init();
+    p.write(".gitignore", "graphify-out/\n");
+    let lib = "kiln/src/lib.rs";
+    let (shared, root) = ("kiln/tests/common/mod.rs", "kiln/tests/heat.rs");
+    p.write("kiln/Cargo.toml", "[package]\nname = \"kiln\"\n");
+    p.write("kiln-old/Cargo.toml", "[package]\nname = \"kiln-old\"\n");
+    p.write(lib, "pub fn fire() {}\n");
+    p.write(
+        shared,
+        "use kiln::fire;\npub struct Oven;\nimpl Oven {\n    pub fn warm(&self) { fire() }\n}\n",
+    );
+    p.write(
+        root,
+        "use kiln::fire;\npub struct Pan;\nimpl Pan {\n    fn stir(&self) { fire() }\n}\n",
+    );
+    let mut nodes = vec![
+        at("fire", "fire()", lib, 1),
+        at("oven", "Oven", shared, 2),
+        at("warm", ".warm()", shared, 4),
+        at("pan", "Pan", root, 2),
+        at("stir", ".stir()", root, 4),
+    ];
+    let mut links = members(&[("oven", "warm")], shared);
+    links.extend(members(&[("pan", "stir")], root));
+    for (id, file, text, target) in [
+        (
+            "bakes",
+            "kiln/tests/bakes.rs",
+            "mod common;\nfn bakes() { common::Oven.warm(); }\n",
+            "warm",
+        ),
+        (
+            "other",
+            "kiln/tests/other.rs",
+            "\nfn other() { coat.warm(); }\n",
+            "warm",
+        ),
+        (
+            "weave",
+            "kiln-old/tests/weave.rs",
+            "struct Oven;\nfn weave() { Oven.warm(); }\n",
+            "warm",
+        ),
+        (
+            "stew",
+            "kiln/tests/stew.rs",
+            "struct Pan;\nfn stew() { Pan.stir(); }\n",
+            "stir",
+        ),
+        (
+            "roast",
+            "kiln/tests/roast.rs",
+            "mod heat;\nfn roast() { heat::Pan.stir(); }\n",
+            "stir",
+        ),
+    ] {
+        p.write(file, text);
+        nodes.push(at(id, &format!("{id}()"), file, 2));
+        links.push(calls(id, target, file, "L2"));
+    }
+    graph(&p, &nodes, &links);
+    let text = tests_for(&p, "fire").await;
+    has(
+        &text,
+        &[
+            "- kiln/tests/bakes.rs:L2 (through kiln/tests/common/mod.rs)\n",
+            "- kiln/tests/roast.rs:L2 (through kiln/tests/heat.rs)\n",
+        ],
+    );
+    lacks(&text, &["other.rs", "weave.rs", "stew.rs"]);
 }
