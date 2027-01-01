@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use marvin_graph::cross::{Report, cross_layer_references, render, route_segments};
+use marvin_graph::rows::Size;
 
 const ENUM: &str =
     "public enum DocumentType {\n  INVOICE_FINAL,\n  REPORT_SUMMARY,\n  CERTIFICATE_ORIGIN,\n}\n";
@@ -55,7 +56,7 @@ async fn finds_the_spec_that_lists_the_siblings_but_not_the_value() {
         gaps,
         [("PROOF_OF_SUBMISSION", "spec/document.openapi.yaml")]
     );
-    assert!(render(&r).contains("missing from spec/document.openapi.yaml"));
+    assert!(render(&r, Size::Rows(40)).contains("missing from spec/document.openapi.yaml"));
 }
 
 #[tokio::test]
@@ -314,6 +315,8 @@ fn an_answer_that_ran_out_of_time_says_so() {
         left_out: 12,
         ..Report::default()
     };
-    assert!(render(&late).contains("NOT COMPLETE: the time ran out before 12 file(s)"));
-    assert!(!render(&Report::default()).contains("NOT COMPLETE"));
+    assert!(
+        render(&late, Size::Rows(40)).contains("NOT COMPLETE: the time ran out before 12 file(s)")
+    );
+    assert!(!render(&Report::default(), Size::Rows(40)).contains("NOT COMPLETE"));
 }

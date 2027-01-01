@@ -12,6 +12,7 @@ use regex::Regex;
 
 use crate::impact::git_raw;
 use crate::path::{basename, extname, join};
+use crate::rows::{Size, ask_again};
 use crate::steps;
 use crate::tracked::{self, Asked, Places, Seen};
 
@@ -52,7 +53,11 @@ pub struct Gap {
 pub struct Report {
     pub refs: Vec<Ref>,
     pub gaps: Vec<Gap>,
+    /// There are more of them than these; how many was not counted.
+    pub more_gaps: bool,
     pub too_common: Vec<String>,
+    /// Names of the change that were not looked for: there were too many.
+    pub over: usize,
     /// Files that were not read in time.
     pub left_out: usize,
 }
@@ -150,6 +155,9 @@ const MAX_LOCATIONS: usize = 8;
 const TOO_COMMON_LINES: usize = 150;
 const MAX_GAPS: usize = 40;
 const SIBLINGS_SHOWN: usize = 4;
+/// Characters of a short answer.
+const REFS_SHARE: usize = 1500;
+const GAPS_SHARE: usize = 600;
 
 macro_rules! regex {
     ($name:ident, $pattern:expr) => {
@@ -298,12 +306,19 @@ pub struct Plan {
     pub tokens: Vec<(String, RefKind)>,
     /// Added constants and the sibling constants around them.
     pub siblings: Vec<(String, Vec<String>)>,
+    /// Further tokens, over the number that is looked for.
+    pub over: HashSet<String>,
 }
 
 impl Plan {
     fn put(&mut self, token: &str, kind: RefKind) {
-        if self.tokens.len() < MAX_TOKENS && !self.tokens.iter().any(|(t, _)| t == token) {
+        if self.tokens.iter().any(|(t, _)| t == token) {
+            return;
+        }
+        if self.tokens.len() < MAX_TOKENS {
             self.tokens.push((token.to_string(), kind));
+        } else {
+            self.over.insert(token.to_string());
         }
     }
 }
@@ -470,6 +485,7 @@ fn build_report(plan: &Plan, names: &[String], files: &[String], seen: &Seen) ->
     let places = |name: &str| at.get(name).map_or(&none, |i| &seen.places[*i]);
     let mut report = Report {
         left_out: seen.left_out,
+        over: plan.over.len(),
         ..Report::default()
     };
     for (token, kind) in &plan.tokens {
@@ -512,6 +528,7 @@ fn build_report(plan: &Plan, names: &[String], files: &[String], seen: &Seen) ->
         if report.gaps.len() >= MAX_GAPS
             && before.is_some_and(|(before, _)| collate::compare(before, token).is_ne())
         {
+            report.more_gaps = true;
             break;
         }
         let has: HashSet<usize> = places(token).files.iter().copied().collect();
@@ -543,6 +560,7 @@ fn build_report(plan: &Plan, names: &[String], files: &[String], seen: &Seen) ->
             .then_with(|| collate::compare(&a.file, &b.file))
             .then_with(|| a.file.cmp(&b.file))
     });
+    report.more_gaps |= report.gaps.len() > MAX_GAPS;
     report.gaps.truncate(MAX_GAPS);
     report
 }
@@ -675,48 +693,72 @@ fn plan_of(work_dir: &str, diff: &str, changed_files: &[String]) -> Plan {
 }
 
 /// The section appended to `graph_change_impact`'s output.
-pub fn render(r: &Report) -> String {
+pub fn render(r: &Report, size: Size) -> String {
     let mut lines = vec![
         String::new(),
         "Cross-layer references (TEXT matches, not calls — files OUTSIDE the branch that name something it changed:".to_string(),
         "a file name, a constant or key, a path segment). A contract change must update these or say why not:".to_string(),
     ];
+    let mut refs: Vec<&Ref> = r.refs.iter().collect();
+    let places = match size {
+        Size::Rows(_) => MAX_LOCATIONS,
+        Size::Short => {
+            // What stands in few places is more likely the one that is meant.
+            refs.sort_by_key(|f| f.total);
+            3
+        }
+    };
+    let rows = refs.iter().map(|f| {
+        let shown = &f.locations[..f.locations.len().min(places)];
+        let more = match f.total - shown.len() {
+            0 => String::new(),
+            left => format!(" … +{left}"),
+        };
+        format!(
+            "  - `{}` ({}) — {}{more}",
+            f.token,
+            f.kind.name(),
+            shown.join(", ")
+        )
+    });
+    let whole = match size {
+        Size::Rows(n) => Size::Rows(n.max(MAX_TOKENS)),
+        Size::Short => size,
+    };
     if r.refs.is_empty() {
         lines.push("  (none found)".into());
-    } else {
-        for f in &r.refs {
-            let more = if f.total > f.locations.len() {
-                format!(" … +{}", f.total - f.locations.len())
-            } else {
-                String::new()
-            };
-            lines.push(format!(
-                "  - `{}` ({}) — {}{more}",
-                f.token,
-                f.kind.name(),
-                f.locations.join(", ")
-            ));
-        }
+    }
+    whole.add(&mut lines, rows.collect(), REFS_SHARE, ask_again);
+    if r.over > 0 {
+        lines.push(format!(
+            "  {} more name(s) of the change were not looked for (at most {MAX_TOKENS} are): pass `files` for one part of it.",
+            r.over
+        ));
     }
     if !r.gaps.is_empty() {
         lines.push(String::new());
         lines.push("Possible missing values (a file outside the branch lists the new value's siblings but NOT the new value —".into());
         lines.push("an enum, spec or label table that was not updated):".into());
-        for g in &r.gaps {
-            lines.push(format!(
+        let rows = r.gaps.iter().map(|g| {
+            format!(
                 "  - `{}` missing from {} (it lists {})",
                 g.token,
                 g.file,
                 g.siblings.join(", ")
+            )
+        });
+        whole.add(&mut lines, rows.collect(), GAPS_SHARE, ask_again);
+        if r.more_gaps {
+            lines.push(format!(
+                "  There are more than {MAX_GAPS}; the others were not counted: pass `files` for one part of the change."
             ));
         }
     }
     if !r.too_common.is_empty() {
         lines.push(String::new());
-        let shown: Vec<&str> = r.too_common.iter().take(12).map(String::as_str).collect();
         lines.push(format!(
             "Not traced (too widespread to mean one thing): {}",
-            shown.join(", ")
+            size.names(&r.too_common, 12)
         ));
     }
     if r.left_out > 0 {

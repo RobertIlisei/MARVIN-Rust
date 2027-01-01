@@ -476,3 +476,59 @@ async fn an_accepted_nudge_reaches_the_model_and_is_counted() {
     let fired = |e: &Effect| matches!(e, Effect::RuleFired { id, bypass: false } if id == "hook-r");
     assert!(said.effects.iter().any(fired));
 }
+
+#[tokio::test]
+async fn a_long_document_read_whole_gets_one_note() {
+    let p = project();
+    let long = "# Guide\n\ntext\n".repeat(150);
+    for file in ["docs/guide.md", "docs/plan.md", "docs/new.md"] {
+        p.write(file, &long);
+    }
+    p.write(".marvin/notes.md", &long);
+    p.write("docs/short.md", "# Short\n");
+    let known = [
+        "docs/guide.md",
+        "docs/plan.md",
+        "docs/short.md",
+        ".marvin/notes.md",
+    ]
+    .map(|f| json!({"id": f, "label": f, "source_file": f}));
+    p.write(
+        "graphify-out/knowledge/graph.json",
+        &json!({"nodes": known, "links": []}).to_string(),
+    );
+    // Never a refusal, whatever the tier of the rule.
+    p.rows(vec![row(
+        "builtin:graph-pointer",
+        "deny",
+        json!({"builtin": true, "message": ""}),
+    )]);
+    let mut ctx = p.ctx();
+    let whole = |file: &str| json!({"file_path": p.path(file)});
+    let part = json!({"file_path": p.path("docs/guide.md"), "limit": 40});
+    let silent = [
+        part,
+        whole("docs/short.md"),
+        whole("docs/new.md"),
+        whole(".marvin/notes.md"),
+    ];
+    for input in silent {
+        let said = p.pre(&mut ctx, "Read", input.clone()).await;
+        assert_eq!((said.deny, said.context), (None, None), "{input}");
+    }
+    let first = p.pre(&mut ctx, "Read", whole("docs/guide.md")).await;
+    assert_eq!(first.deny, None);
+    let note = first.context.expect("a note");
+    assert!(
+        note.contains("'outline'") && note.contains("docs/guide.md"),
+        "{note}"
+    );
+    // Once per session, not per turn.
+    let mut later = p.ctx();
+    let again = p.pre(&mut later, "Read", whole("docs/guide.md")).await;
+    assert_eq!((again.deny, again.context), (None, None));
+    let shell = p.bash(&mut later, "cat docs/plan.md").await;
+    assert!(shell.context.expect("a note").contains("docs/plan.md"));
+    let cut = p.bash(&mut later, "cat docs/plan.md | head -5").await;
+    assert_eq!((cut.deny, cut.context), (None, None));
+}

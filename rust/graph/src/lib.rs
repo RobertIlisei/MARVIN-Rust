@@ -9,18 +9,23 @@ pub mod areas;
 pub mod callers;
 pub mod calls;
 pub mod cross;
+mod cycles;
 pub mod doc;
 pub mod exec;
 pub mod gate;
 pub mod graphify;
 pub mod impact;
+mod imports;
 pub mod mcp;
 pub mod names;
 pub mod path;
+mod reach;
 pub mod read;
 pub mod refresh;
 pub mod routes;
+pub mod rows;
 pub mod search;
+mod sections;
 pub mod slice;
 pub mod stale;
 pub mod steps;
@@ -38,6 +43,7 @@ use tokio::sync::Semaphore;
 pub use mcp::graph_server;
 pub use read::{Scope, SearchHit, Summary};
 pub use refresh::Refresh;
+pub use sections::is_document;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -93,6 +99,8 @@ pub struct Graph {
     pub(crate) seeding: tokio::sync::Mutex<()>,
     stale_notes: Mutex<HashMap<String, &'static str>>,
     warned: Mutex<HashSet<String>>,
+    /// The folders a page is being drawn into.
+    pub(crate) drawing: Mutex<HashSet<String>>,
     /// Versions read for the lookup and cycles gates, per binary.
     versions: Mutex<HashMap<String, graphify::Version>>,
 }
@@ -130,6 +138,7 @@ impl Graph {
             seeding: tokio::sync::Mutex::default(),
             stale_notes: Mutex::default(),
             warned: Mutex::default(),
+            drawing: Mutex::default(),
             versions: Mutex::default(),
         }
     }

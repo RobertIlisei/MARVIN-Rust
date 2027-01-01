@@ -644,6 +644,15 @@ fn statements(text: &[u8], code: &[bool], lang: &Lang) -> (Vec<(usize, usize)>, 
     (imports, tests)
 }
 
+/// `<Name …>` makes the component; the `<` of `Array<Name>` stands behind a
+/// word.
+fn renders(text: &[u8], from: usize) -> bool {
+    let Some(before) = text[..from].strip_suffix(b"<") else {
+        return false;
+    };
+    text[from].is_ascii_uppercase() && !before.last().is_some_and(|b| ident(*b) || *b == b'.')
+}
+
 /// The names looked for. Most words of a file are told apart from them by their
 /// first letter and their length.
 struct Wanted<'n> {
@@ -739,6 +748,10 @@ fn read_hits<'n>(
             && !matches!(from.checked_sub(1).map(|i| text[i]), Some(b'$' | b'{')))
             || next == Some(b'(')
             || macro_call
+            || (lang.family == "JavaScript/TypeScript"
+                // Without JSX, `<Name>` changes the type of a value.
+                && !file.ends_with("ts")
+                && renders(text, from))
             || (next == Some(b'{')
                 && lang.family == "Swift"
                 && text.get(from.wrapping_sub(1)) == Some(&b'.'))
@@ -911,7 +924,7 @@ pub fn place(root: &Path, file: &str) -> Place {
     }
 }
 
-const MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const TIME: Duration = Duration::from_secs(8);
 const THREADS: usize = 4;
 
@@ -919,22 +932,24 @@ const THREADS: usize = 4;
 /// `names`. With `family`, only files of that family of languages; files
 /// without a known language count as one text without comments.
 pub fn search(root: &str, files: &[String], names: &[&str], family: Option<&str>) -> Scan {
-    search_keeping(root, files, names, family, |_, _, _| {})
+    if names.is_empty() {
+        return Scan::default();
+    }
+    search_each(root, files, names, family, |_, _, _| {}, |_, _, _| {})
 }
 
-/// [`search`], and `keep` drops from the places of one name in one file those
-/// that are not needed: a common name stands in some million of them.
-pub(crate) fn search_keeping(
+/// [`search`], and every file it reads is shown to `each`, also without names.
+/// `keep` drops from the places of one name in one file those that are not
+/// needed: a common name stands in some million of them.
+pub(crate) fn search_each(
     root: &str,
     files: &[String],
     names: &[&str],
     family: Option<&str>,
+    each: impl Fn(&str, &[u8], &Lang) + Sync,
     keep: impl Fn(&str, &str, &mut Named) + Sync,
 ) -> Scan {
     let wanted = Wanted::of(names);
-    if wanted.names.is_empty() {
-        return Scan::default();
-    }
     let Ok(real_root) = std::fs::canonicalize(root) else {
         return Scan::default();
     };
@@ -971,6 +986,7 @@ pub(crate) fn search_keeping(
                 continue;
             };
             read.fetch_add(1, Ordering::Relaxed);
+            each(file, &text, lang);
             if one.as_ref().is_some_and(|f| f.find(&text).is_none()) {
                 continue;
             }

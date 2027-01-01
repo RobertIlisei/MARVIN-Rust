@@ -697,6 +697,8 @@ impl Graph {
             shared_names: Vec::new(),
             searched: 0,
             unread: 0,
+            tests: Default::default(),
+            cycles: Vec::new(),
             fallback: Some((
                 format!(
                     "graph.json is {mb} MB, over the {} MB in-process limit; answered from graphify outline / callers / god-nodes",

@@ -22,9 +22,9 @@ Loaded in turn 1:
 | Tool | Arguments | What it does |
 |---|---|---|
 | `graph_search` | `query`, `limit?`, `scope?` | Finds symbols, files and headings by the words in their names, with file and line. |
-| `graph_lookup` | `kind`, `target`, `target2?`, `depth?`, `limit?`, `scope?` | One fact about a symbol or file: `def`, `callers`, `callees`, `chain`, `importers`, `tests`, `outline`, `implements`, `depends_on` or `neighbors`. |
+| `graph_lookup` | `kind`, `target`, `target2?`, `depth?`, `limit?`, `scope?` | One fact about a symbol or file: `def`, `callers`, `callees`, `chain`, `importers`, `tests`, `outline`, `section`, `implements`, `depends_on` or `neighbors`. Of a Markdown file, `outline` gives the headings and `section` one part, by the heading or line in `target2`. |
 | `graph_affected` | `symbol`, `depth?`, `limit?` | Who calls a symbol, with file and line. Lines that only a text search finds are listed apart, as not confirmed. |
-| `graph_change_impact` | `files?`, `base?`, `limit?` | Blast radius of a branch or diff. |
+| `graph_change_impact` | `files?`, `base?`, `limit?` | Blast radius of a branch or diff: the tests to run, outside callers, references in text, import circles. A long answer shows the most important entries of each list with its full number; `limit` gives more. |
 | `graph_query` | `question`, `budget?`, `dfs?`, `context?`, `seed?`, `scope?` | What lies around the symbols of a question, through the graphify command. |
 
 Deferred:

@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use common::*;
 use marvin_graph::Graph;
-use marvin_graph::impact::{Change, Impact, change_impact, changed_files_on_branch, render};
+use marvin_graph::cross::{Ref, RefKind, Report};
+use marvin_graph::impact::{
+    Change, ExternalCaller, Impact, change_impact, changed_files_on_branch, render,
+};
 use marvin_graph::read::{Resolver, god_nodes, parse_file};
 use serde_json::{Value, json};
 
@@ -62,6 +65,7 @@ fn impact(p: &Project, files: &[&str]) -> Impact {
     change_impact(Change {
         work_dir: &p.dir(),
         nodes: doc.nodes().expect("nodes"),
+        links: &doc.links,
         resolver: &Resolver::of(&doc),
         index: &index,
         files: &files,
@@ -119,7 +123,12 @@ fn a_placeholder_community_name_is_unnamed() {
 #[test]
 fn renders_callers_grouped_by_callee() {
     let p = seed();
-    let text = render(&impact(&p, &["src/billing.ts"]), Some("origin/main"), 30);
+    let text = render(
+        &impact(&p, &["src/billing.ts"]),
+        &Default::default(),
+        Some("origin/main"),
+        Some(30),
+    );
     assert!(text.contains(
         "Branch vs origin/main: 1 file(s), 2 code symbol(s), 3 external caller(s), 1 internal call site(s)."
     ));
@@ -127,6 +136,64 @@ fn renders_callers_grouped_by_callee() {
         "  charge:\n    - POST() — src/api.ts:L12\n    - nightlyReconcile() — src/jobs.ts:L40"
     ));
     assert!(text.contains("  - Billing — 2 symbol(s)"));
+}
+
+#[test]
+fn a_long_answer_has_the_first_of_each_list_and_every_number() {
+    let caller = |callee: &str, file: String| ExternalCaller {
+        callee: callee.into(),
+        label: "someone()".into(),
+        file,
+        lines: vec!["L7".into()],
+    };
+    let mut external = vec![caller("alone", "src/one.ts".into())];
+    external.extend((0..150).map(|i| caller("busy", format!("src/area{i}/screen{i}.ts"))));
+    external.extend((0..90).map(|i| caller("tried", format!("src/area{i}/screen{i}.test.ts"))));
+    let r = Impact {
+        changed_files: vec!["src/core.ts".into()],
+        changed_symbols: 3,
+        external,
+        mentioned: (0..60)
+            .map(|i| caller("busy", format!("lib/part{i}.ts")))
+            .collect(),
+        god_nodes: (0..40).map(|i| format!("Hub{i}")).collect(),
+        searched: 500,
+        ..Impact::default()
+    };
+    let layers = Report {
+        refs: (0..70)
+            .map(|i| Ref {
+                token: format!("SETTING_{i}"),
+                kind: RefKind::Identifier,
+                locations: (0..8).map(|n| format!("deploy/site{n}.yaml:{i}")).collect(),
+                total: 90 - i,
+            })
+            .collect(),
+        over: 12,
+        ..Report::default()
+    };
+    let short = render(&r, &layers, None, None);
+    assert!(short.len() < 8_600, "{}", short.len());
+    let places: Vec<usize> = [
+        "Shortened:",
+        "Tests to run",
+        "  busy:\n    - someone() — src/area0/screen0.ts:L7",
+        " more of 241: ask again with `limit`: 200, or `files` for one part of the change",
+        " in ",
+        "`SETTING_69` (identifier) — deploy/site0.yaml:69, deploy/site1.yaml:69, deploy/site2.yaml:69 … +18",
+        " more of 70: ask again with `limit`: 70",
+        "12 more name(s) of the change were not looked for",
+        "GOD NODES TOUCHED",
+        " and 25 more",
+    ]
+    .iter()
+    .map(|want| short.find(want).unwrap_or_else(|| panic!("{want}: {short}")))
+    .collect();
+    assert!(places.is_sorted(), "{places:?} {short}");
+    let whole = render(&r, &layers, None, Some(200));
+    assert!(!whole.contains("Shortened"));
+    assert!(whole.contains("  … 41 more of 241") && whole.contains("SETTING_0"));
+    assert!(whole.contains("lib/part59.ts") && whole.contains("Hub39"));
 }
 
 #[test]

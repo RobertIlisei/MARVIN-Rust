@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::Graph;
 use crate::callers::{self, Question, Sources};
 use crate::cross;
-use crate::doc::{self, Node};
+use crate::doc::{self, Link, Node};
 use crate::exec::{self, Failure, Output, Run};
 use crate::graphify::{self, MISSING_HINT, extras_hint, var};
 use crate::impact;
@@ -22,6 +22,7 @@ use crate::names::FORMER;
 use crate::read::{self, Scope};
 use crate::refresh::{GraphRoot, resolve_graph_root};
 use crate::search;
+use crate::sections;
 use crate::slice::SliceError;
 use crate::stale;
 use crate::steps;
@@ -330,6 +331,14 @@ fn fields(tool: &str) -> Vec<Field> {
             },
         )],
         _ => Vec::new(),
+    }
+}
+
+async fn document(read: impl FnOnce() -> Result<String, String> + Send + 'static) -> Answer {
+    match steps::aside(read).await {
+        Ok(Ok(said)) => text(said),
+        Ok(Err(why)) => error(why),
+        Err(e) => error(e.to_string()),
     }
 }
 
@@ -838,6 +847,24 @@ impl Session {
             "neighbors" => {
                 return self.aside(args, Session::neighbors).await;
             }
+            "section" => {
+                let Some(what) = string(args, "target2").filter(|w| !js::trim(w).is_empty()) else {
+                    return error(
+                        "graph_lookup section needs `target2`: a heading of the document, or a line.",
+                    );
+                };
+                if !sections::is_document(js::trim(target)) {
+                    return error("graph_lookup section reads Markdown files only.");
+                }
+                let (root, file) = (self.text_root(), js::trim(target).to_string());
+                let what = what.to_string();
+                return document(move || sections::section(&root, &file, &what)).await;
+            }
+            "outline" if sections::is_document(js::trim(target)) => {
+                let (root, file) = (self.text_root(), js::trim(target).to_string());
+                let limit = limit.unwrap_or(100).max(1) as usize;
+                return document(move || sections::headings(&root, &file, limit)).await;
+            }
             "implements" | "depends_on" => {
                 let path = self.path_for(Scope::Code);
                 if let Some(mb) = self.too_large(&path) {
@@ -1148,11 +1175,10 @@ impl Session {
         };
         report.out_of = out_of;
         note.push_str(&how);
-        let layers = cross::render(&layers);
-        let limit = int(args, "limit").unwrap_or(40).max(0) as usize;
+        let limit = int(args, "limit").map(|n| n.max(0) as usize);
         text(format!(
-            "{note}{}{layers}",
-            impact::render(&report, base.as_deref(), limit)
+            "{note}{}",
+            impact::render(&report, &layers, base.as_deref(), limit)
         ))
     }
 
@@ -1222,12 +1248,12 @@ impl Session {
         );
         steps::aside(move || {
             let doc = read::load(&memo, &graph.env, &path);
-            let nodes: &[Node] = match &doc {
+            let (nodes, links): (&[Node], &[Link]) = match &doc {
                 Some(doc) if doc.null_node => {
                     return Err(doc::null_property("source_file"));
                 }
-                Some(doc) => &doc.nodes,
-                None => &[],
+                Some(doc) => (&doc.nodes, &doc.links),
+                None => (&[], &[]),
             };
             let step = steps::time("labels");
             let resolver = graph.resolvers.get(&memo, &graph.env, &path);
@@ -1245,6 +1271,7 @@ impl Session {
             Ok(impact::change_impact(impact::Change {
                 work_dir: &root,
                 nodes,
+                links,
                 resolver: &resolver,
                 index: &index,
                 files: &files,

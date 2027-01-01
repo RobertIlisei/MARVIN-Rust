@@ -8,7 +8,9 @@ use std::sync::Arc;
 use crate::calls::{CallIndex, Site, symbol_of};
 use crate::doc::{Doc, Node, line_of};
 use crate::path::{basename, relative};
+use crate::reach;
 use crate::read::Resolver;
+use crate::rows::Size;
 use crate::text::{self, Hit, How, Named, Place, REACH, Scan, is_test_path, lang_of};
 
 /// Definitions whose callers are listed when a name has several.
@@ -495,7 +497,54 @@ fn looked_at(scan: &Scan, family: Option<&str>, named: &Named) -> String {
     )
 }
 
+/// The tests that import or render `names` of `files`, or use code that does.
+fn tests_of(s: &Sources, files: &HashSet<&str>, names: Option<&HashSet<String>>) -> reach::Tests {
+    let change = reach::Change {
+        root: s.text_root,
+        text_files: s.files,
+        files,
+        names,
+    };
+    let graphed = reach::Graphed {
+        root: s.graph_root,
+        nodes: &s.doc.nodes,
+        links: &s.doc.links,
+        index: s.index,
+    };
+    let mut family = files.iter().map(|f| lang_of(f).map(|l| l.family));
+    let first = family.next().flatten();
+    let family = first.filter(|f| family.all(|other| other == Some(*f)));
+    reach::search(&change, s.files, &[], family, &graphed, |_, _, _| {}).1
+}
+
+fn more_tests(left: usize, all: usize) -> String {
+    format!("  … {left} more of {all}: raise `limit`")
+}
+
+/// The tests of a whole file.
+fn tests_of_file(s: &Sources, file: &str, limit: usize) -> String {
+    let tests = tests_of(s, &HashSet::from([file]), None);
+    if tests.found.is_empty() {
+        return format!(
+            "No test found that imports, renders or calls something of {file}, directly or one step further. That is no proof: a test can reach it by a name made at run time, or from outside this project."
+        );
+    }
+    let mut out = vec![format!(
+        "Tests to run for {file}: {} file(s).",
+        tests.found.len()
+    )];
+    out.extend(tests.render(Size::Rows(limit), more_tests));
+    out.join("\n")
+}
+
 pub fn answer(s: &Sources, q: &Question) -> String {
+    if q.tests {
+        let file = q.symbol.trim();
+        let file = file.strip_prefix("./").unwrap_or(file);
+        if s.files.iter().any(|f| f == file) {
+            return tests_of_file(s, file, q.limit);
+        }
+    }
     let want = asked(q.symbol);
     let found = resolve(s.doc, s.index, s.graph_root, &want, q.symbol);
     let name = found
@@ -603,6 +652,23 @@ pub fn answer(s: &Sources, q: &Question) -> String {
             0,
             format!("The graph has no '{name}' of its own, only '{in_graph}', and may hold both in one node. The text was searched for '{name}'."),
         );
+    }
+    if q.tests && !found.groups.is_empty() {
+        let files: HashSet<&str> = found.groups.iter().map(|g| g.file.as_str()).collect();
+        let mut tests = tests_of(s, &files, Some(&HashSet::from([in_graph.to_string()])));
+        // What calls it by its name stands below, by function.
+        tests
+            .found
+            .retain(|t| !out.iter().any(|l| l.contains(&t.file)));
+        if !tests.found.is_empty() {
+            let mut first = vec![format!(
+                "Tests that reach '{name}' without calling it by this name: {} file(s).",
+                tests.found.len()
+            )];
+            first.extend(tests.render(Size::Rows(q.limit), more_tests));
+            first.append(&mut out);
+            out = first;
+        }
     }
     out.join("\n")
 }

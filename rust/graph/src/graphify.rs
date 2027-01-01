@@ -219,6 +219,9 @@ fn set(env: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
+/// graphify's largest `graph.html`, in nodes; `0` makes none.
+pub(crate) const VIZ_LIMIT: &str = "GRAPHIFY_VIZ_NODE_LIMIT";
+
 /// The environment of every graphify MARVIN starts: no refresh of its skill
 /// files, no model behind the user's back, no advice printed, and a cap on its
 /// workers unless one is already set. MARVIN never runs `graphify label`, the
@@ -247,6 +250,7 @@ pub const LOOKUP_KINDS: &[&str] = &[
     "importers",
     "tests",
     "outline",
+    "section",
     "implements",
     "depends_on",
     "neighbors",

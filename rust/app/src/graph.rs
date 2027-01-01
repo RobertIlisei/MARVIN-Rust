@@ -40,8 +40,9 @@ pub fn query_post(app: Arc<App>, parts: request::Parts, body: Bytes) -> Answer {
 }
 
 pub fn html(app: Arc<App>, parts: request::Parts, _: Bytes) -> Answer {
-    answer(move || {
+    Box::pin(async move {
         let ctx = files::context(&app.config);
-        routes::html(&ctx, parts.uri.query().unwrap_or_default())
+        let query = parts.uri.query().unwrap_or_default();
+        files::response(routes::html(&app.graph, &ctx, query).await)
     })
 }

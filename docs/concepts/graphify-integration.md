@@ -38,9 +38,9 @@ has eight:
 | Tool | For |
 |---|---|
 | `graph_search` | Words in, files and symbols out, best match first |
-| `graph_lookup` | One fact about a symbol or file: definition, callers, callees, tests, implementers, outline, importers, package dependencies, neighbours |
+| `graph_lookup` | One fact about a symbol or file: definition, callers, callees, tests, implementers, outline, importers, package dependencies, neighbours; of a Markdown file, its headings or one section |
 | `graph_affected` | Who calls a symbol: from the graph, and beside it from the text |
-| `graph_change_impact` | What a whole branch or diff touches |
+| `graph_change_impact` | What a whole branch or diff touches, and the tests to run |
 | `graph_query` | What lies around the symbols of a question |
 | `graph_path` | The path between two things |
 | `graph_summary` | Overview: hubs, communities, import cycles |
@@ -63,6 +63,27 @@ See [MCP servers](../reference/mcp-servers.md) for the catalog.
 - A name with several definitions is answered for each of them. Name one as
   `Class.name`, `module::name` or `path/to/File.ext:name`.
 - When source files changed after the graph was built, the answer names them.
+
+## Which tests to run
+
+`graph_change_impact` names them for a change, and `graph_lookup` with kind
+`tests` for a symbol or a file. They come in three groups:
+
+- **they import, render or call it**: shown by an import, a mock of the file, a
+  package or a call, also through an index file or under another name;
+- **one step further**: they use code that uses it, and the answer says which;
+- **not confirmed**: only the name stands there.
+
+A file counts as a test by the usual names and folders (`*.test.tsx`,
+`test_*.py`, `*_test.go`, `src/test/java`, `tests/`). The list is no proof that
+nothing else breaks: a test that starts the whole program reaches everything.
+
+## Reading one section of a document
+
+`graph_lookup` with kind `outline` lists the headings of a Markdown file with
+their lines and sizes, and kind `section` gives the text under one of them. Both
+read the file as it is now, so they are right when the graph is older. A heading
+that occurs twice is answered with the lines of both.
 
 ## Enforcement
 

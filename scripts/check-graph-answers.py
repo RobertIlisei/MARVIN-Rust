@@ -8,9 +8,11 @@ Works on a copy of this repository in a temporary folder, without a network
 and without a model. For each graphify it builds the code graph and asks:
 
   forms      a small invented project: constructor, several calls on one link,
-             mutual calls, a call only the text shows
+             mutual calls, a call only the text shows, the tests of a
+             component that stand in another folder
   questions  fixed questions about this repository, with the right answers
-  documents  the line of a heading in the document graph
+  documents  the line of a heading in the document graph, and one section read
+             from the file after it changed
   callers    functions picked at random: every line that calls them, against a
              text search made here and now
 
@@ -51,6 +53,19 @@ FORMS = {
         "def even(n):\n    return n == 0 or odd(n - 1)\n\n\n"
         "def odd(n):\n    return n != 0 and even(n - 1)\n"
     ),
+    "web/profile/Dialog.tsx": "export function Dialog({ open }: { open: boolean }) {\n  return open ? <div /> : null;\n}\n",
+    "web/profile/index.ts": 'export { Dialog } from "./Dialog";\n',
+    "web/account/flows.test.tsx": (
+        'import { render } from "@testing-library/react";\n'
+        'import { Dialog } from "../profile";\n\n'
+        "const wrap = (ui: JSX.Element) => render(<div>{ui}</div>);\n\n"
+        'it("shows it", () => {\n  wrap(<Dialog open />);\n});\n'
+    ),
+    "web/pages/Page.tsx": (
+        'import { Dialog } from "../profile/Dialog";\n\n'
+        "export default function Page() {\n  return <Dialog open />;\n}\n"
+    ),
+    "web/pages/Page.test.tsx": 'import Start from "./Page";\n\nit("starts", () => {\n  render(<Start />);\n});\n',
     "src/lib.rs": (
         "pub fn stored(n: u8) -> u8 {\n    n\n}\n\n"
         "pub fn twice() -> u8 {\n    let a = stored(1);\n    let b = stored(2);\n    a + b\n}\n\n"
@@ -64,6 +79,15 @@ FORM_QUESTIONS = [
     ("mutual calls, one way", "odd", ["even() — turns.py:L2"]),
     ("mutual calls, the other way", "even", ["odd() — turns.py:L6"]),
     ("every place on one link, and one in a macro", "stored", ["src/lib.rs:L6", "L7", "L12"]),
+]
+
+# (what is asked, the tool, its arguments, what the answer must hold)
+TEST_QUESTIONS = [
+    ("a change names the tests that render it", "graph_change_impact", {"files": ["web/profile/Dialog.tsx"]},
+     ["Tests to run: 2 file(s)", "web/account/flows.test.tsx:L2,L7",
+      "web/pages/Page.test.tsx:L1 (through web/pages/Page.tsx)"]),
+    ("the tests of a component", "graph_lookup", {"kind": "tests", "target": "Dialog"},
+     ["web/account/flows.test.tsx", "web/pages/Page.test.tsx"]),
 ]
 
 # --- Fixed questions about this repository -----------------------------------
@@ -251,9 +275,10 @@ def missing(text: str, wanted: list[str]) -> list[str]:
 
 
 def forms(ask: Asker) -> int:
-    answers = ask([{"tool": "graph_affected", "args": {"symbol": s}} for _, s, _ in FORM_QUESTIONS])
+    asked = [(what, "graph_affected", {"symbol": s}, wanted) for what, s, wanted in FORM_QUESTIONS] + TEST_QUESTIONS
+    answers = ask([{"tool": t, "args": a} for _, t, a, _ in asked])
     wrong = 0
-    for (what, _, wanted), answer in zip(FORM_QUESTIONS, answers):
+    for (what, _, _, wanted), answer in zip(asked, answers):
         lost = missing(answer["text"], wanted)
         wrong += bool(lost)
         print(f"  {'WRONG' if lost else 'right'}  {what}" + (f": no {', '.join(lost)}" if lost else ""))
@@ -287,10 +312,16 @@ def documents(graphify: str, root: Path, env: dict[str, str], ask: Asker) -> int
     (root / "docs/notes.md").write_text("# Notes\n\nWords.\n\n## Why sessions are kept\n", encoding="utf-8")
     run = subprocess.run([python, str(REPO / "scripts/build-knowledge-graph.py"), str(root)],
                          env=env, capture_output=True, text=True, check=False)
-    answer = ask([{"tool": "graph_search", "args": {"query": "sessions kept", "scope": "knowledge"}}])[0]
+    (root / "docs/notes.md").write_text(
+        "# Notes\n\nWords.\n\nMore.\n\n## Why sessions are kept\n\n```\n## No heading\n```\n\n## Next\n", encoding="utf-8")
+    part = {"kind": "section", "target": "docs/notes.md", "target2": "why sessions are kept"}
+    answer, section = ask([{"tool": "graph_search", "args": {"query": "sessions kept", "scope": "knowledge"}},
+                           {"tool": "graph_lookup", "args": part}])
     right = "docs/notes.md:L5" in answer["text"]
     print("  right  a heading has its line" if right else f"  WRONG  a heading has no line: {answer['text']}\n{run.stderr[-800:]}")
-    return 0 if right else 1
+    whole = section["text"].startswith("docs/notes.md:L7-12\n") and "## Next" not in section["text"]
+    print("  right  a section is read from the file as it is" if whole else f"  WRONG  a section: {section['text']}")
+    return (not right) + (not whole)
 
 
 def callers(ask: Asker, files: dict[Path, list[str]], sample: list[tuple[str, str, Path]]) -> int:

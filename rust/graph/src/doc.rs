@@ -95,6 +95,10 @@ pub struct Link {
     /// The two ends call each other: the place of the call the other way.
     /// An empty one when graphify says that much and no more.
     pub reverse_call: Option<Place>,
+    /// An import that runs later or only carries types: no part of a circle.
+    pub no_cycle: bool,
+    /// The other file imports this one, too.
+    pub reverse_import: bool,
 }
 
 #[derive(Debug, Default)]
@@ -302,6 +306,9 @@ impl Element for Link {
         "source_location",
         "also_seen",
         "reverse_call",
+        "deferred",
+        "type_only",
+        "reverse_import",
     ];
     fn set(&mut self, key: &str, value: Field) {
         match key {
@@ -315,6 +322,10 @@ impl Element for Link {
                 if let Field::Places(places) = value {
                     self.also_seen = places;
                 }
+            }
+            "deferred" | "type_only" => self.no_cycle |= matches!(value, Field::True),
+            "reverse_import" => {
+                self.reverse_import = matches!(value, Field::True | Field::Place(_));
             }
             _ => {
                 self.reverse_call = match value {

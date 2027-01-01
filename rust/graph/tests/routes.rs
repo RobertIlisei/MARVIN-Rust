@@ -66,18 +66,70 @@ fn a_query_answers_the_summary_and_the_hits() {
     assert_eq!(answer["hits"][0]["id"], "a");
 }
 
-#[test]
-fn the_page_is_served_only_from_a_known_project() {
+#[tokio::test]
+async fn the_page_is_served_only_from_a_known_project() {
     let p = graphed();
-    let ctx = ctx(&p);
-    assert_eq!(html(&ctx, "").status, 400);
-    assert_eq!(
-        html(&ctx, &format!("cwd={}", p.base().display())).status,
-        400
-    );
-    assert_eq!(html(&ctx, &format!("cwd={}", p.dir())).status, 404);
+    let (graph, ctx) = (p.engine(), ctx(&p));
+    assert_eq!(html(&graph, &ctx, "").await.status, 400);
+    let outside = format!("cwd={}", p.base().display());
+    assert_eq!(html(&graph, &ctx, &outside).await.status, 400);
+    let here = format!("cwd={}", p.dir());
+    assert_eq!(html(&graph, &ctx, &here).await.status, 404);
     p.write("graphify-out/graph.html", "<html>é</html>");
-    let reply = html(&ctx, &format!("cwd={}", p.dir()));
+    let reply = html(&graph, &ctx, &here).await;
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body, "<html>é</html>".as_bytes());
+}
+
+fn aged(path: &str, seconds: u64) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+    let file = std::fs::File::options()
+        .append(true)
+        .open(path)
+        .expect("it works");
+    file.set_modified(then).expect("it works");
+}
+
+#[tokio::test]
+async fn a_page_older_than_the_graph_is_made_again_outside_the_project() {
+    let mut p = graphed();
+    let log = p.versioned_graphify(
+        "0.9.139",
+        "dir=$(dirname \"$4\"); grep -q OrdersService \"$4\" && echo drawn > \"$dir/graph.html\"",
+    );
+    let (graph, ctx) = (p.engine(), ctx(&p));
+    let here = format!("cwd={}", p.dir());
+    let body = |reply: Reply| String::from_utf8(reply.body.to_vec()).expect("it works");
+    aged(&p.graph_file(), 60);
+    assert_eq!(body(html(&graph, &ctx, &here).await), "drawn\n");
+    assert_eq!(body(html(&graph, &ctx, &here).await), "drawn\n");
+    let drawn = || {
+        std::fs::read_to_string(&log)
+            .expect("it works")
+            .lines()
+            .count()
+    };
+    assert_eq!(drawn(), 1, "the graph is the same");
+    // graphify's next update would be a full one if a file came or went there.
+    let out = std::fs::read_dir(p.path("graphify-out"))
+        .expect("it works")
+        .count();
+    assert_eq!(out, 1);
+
+    // The project's own page counts while it is the newer one.
+    let own = p.write("graphify-out/graph.html", "own");
+    assert_eq!(body(html(&graph, &ctx, &here).await), "own");
+    aged(&own, 90);
+    assert_eq!(body(html(&graph, &ctx, &here).await), "drawn\n");
+
+    // It cannot be drawn: the last picture stays.
+    p.graph(&json!({"nodes": [node("b", "Other", "b.ts")], "links": []}));
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let file = std::fs::File::options()
+        .append(true)
+        .open(p.graph_file())
+        .expect("it works");
+    file.set_modified(later).expect("it works");
+    assert_eq!(body(html(&graph, &ctx, &here).await), "drawn\n");
+    assert_eq!(drawn(), 2);
 }

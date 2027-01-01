@@ -11,6 +11,7 @@ pub(crate) const DRIFT_DENY: &str = "graphify-drift: \u{1} previously unseen sou
 pub(crate) const RETRY_NUDGE: &str = "[command retry — advisory] This exact command already failed \u{1} this turn. Re-running it unchanged will fail the same way. Read the error, change the command or the state it depends on, then run.";
 pub(crate) const SEARCH_STDIN: &str = "search-stdin gate (ADR-0120): `\u{1}` here has a pattern but no path, so it reads standard input — and this shell's stdin never closes, so the command hangs until the turn is force-ended. Give it a path (`.`, a directory or a file), or feed stdin explicitly (`… | rg PATTERN`, `rg PATTERN < file`). If you meant a file list, use `rg --files`.";
 pub(crate) const PRACTICE_DENY: &str = "\u{1}\n\n(Practice rule \u{1}, \u{1}. \u{1})";
+pub(crate) const GP_DOCUMENT: &str = "\u{1} has \u{1} lines. `graph_lookup` with kind 'outline' and target '\u{1}' lists its headings with lines and sizes; kind 'section' with target '\u{1}' and target2 a heading or a line gives one part.";
 pub(crate) const GATE_ADVISORY: &str = "[\u{1} — advisory] \u{1}";
 pub(crate) const PRACTICE_OWN: &str = "written by the user";
 pub(crate) const PRACTICE_FOUND: &str =

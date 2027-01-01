@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::exec::{self, Run};
 use crate::gate::Running;
-use crate::graphify::MISSING_HINT;
+use crate::graphify::{MISSING_HINT, VIZ_LIMIT};
 use crate::path::join;
 use crate::steps;
 use crate::text::{self, Place};
@@ -285,6 +285,10 @@ impl Graph {
         force: bool,
     ) -> Result<impl Future<Output = Ran> + Send + use<>, NotStarted> {
         let mut env = self.graphify_env();
+        // graph.html takes time and is read by nobody until the app's pane asks
+        // for it: `routes::html` has it made then.
+        env.retain(|(k, _)| k != VIZ_LIMIT);
+        env.push((VIZ_LIMIT.into(), "0".into()));
         if force {
             env.retain(|(k, _)| k != "GRAPHIFY_FORCE");
             env.push(("GRAPHIFY_FORCE".into(), "1".into()));

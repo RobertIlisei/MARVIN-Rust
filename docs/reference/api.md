@@ -742,7 +742,7 @@ Other git failures answer `502` with `error` set to `non-zero-exit`, `timeout`, 
 
 ### `GET /api/graph/html?cwd=…`
 
-The project's `graphify-out/graph.html` for the graph view, with a `sandbox allow-scripts` CSP, because the file lives in the user's repository. 32 MB cap; `404 graph-html-missing` when it was never generated.
+A picture of the project's graph for the graph view, with a `sandbox allow-scripts` CSP, because it is made of text from the user's repository. The project's own `graphify-out/graph.html` is sent when it is newer than the graph; otherwise graphify draws one into MARVIN's data folder (`graph-pages/`). While that takes longer than 20 seconds, the last picture is sent, or a page that asks again by itself. 32 MB cap; `404 graph-html-missing` when there is no graph or it cannot be drawn.
 
 ## Skills and plugins
 

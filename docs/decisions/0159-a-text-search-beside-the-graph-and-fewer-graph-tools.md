@@ -46,12 +46,24 @@ Eighteen tools have a cost of their own. Their descriptions are part of every se
 16. **A run that MARVIN starts never uses a model and prints no advice** (`GRAPHIFY_BACKEND=none`, `GRAPHIFY_NO_TIPS=1`). The names of communities are made by hand.
 17. **One command checks the answers:** `scripts/check-graph-answers.py`. It builds a graph of this repository, asks a fixed list of questions, and compares the callers of functions picked at random with a text search made at that moment. It is run for every new version of `graphify`.
 
+### Tests and documents (added 2027-01-01)
+
+18. **An impact answer begins with the tests to run.** The graph has no call for a component that a test takes through an index file, and a search for the name does not show which file is meant. So the engine reads the import statements of the files it searches anyway, and follows them to the changed file: relative paths, the aliases of `tsconfig.json` and `jsconfig.json`, packages of the repository, index files, renamed and default exports, `import()`, `require` and mocks by path. Java, Kotlin, Python, Go, Rust and C are followed by package, module or include. What a test is comes from the usual names and folders.
+19. **Three groups, never mixed:** tests that import, render or call the change; tests one step further, with the file between; tests in which only the name stands. Each group gives its total. The same holds for `graph_lookup` kind `tests`, which also takes a file.
+20. **`<Name` is a use like a call,** in files that can hold JSX.
+21. **Import circles are named when a changed file is in one,** at most three, from the graph in memory. None found is not mentioned. For a graph over the read limit they are not looked for.
+22. **A document can be read by section.** The headings are read from the file and not from the graph, which can be older. When a session reads a whole Markdown file of over 300 lines that the knowledge graph knows, a note names this way, once per file and session. It never refuses.
+23. **A refresh writes no `graph.html`** (`GRAPHIFY_VIZ_NODE_LIMIT=0`). The picture is drawn when the graph view asks for it and the graph is newer, into MARVIN's data folder: a file that comes or goes in `graphify-out/` would make graphify's next update a full one.
+24. **An impact answer over 8,000 characters is made short:** the tests, then the callers outside the change, then the references in text, then the rest. Of each list the most important entries are shown, with the whole number and the call that gives more (`limit`, or `files` for one part). First come callers that are not tests, by the name with the most callers, and references that stand in few places. Nothing is left out without a number, except possible missing values above 40, which are not counted; the answer says so.
+
 ## Consequences
 
 - A caller that the graph does not know is seen, at the price of lines that may belong to another symbol of the same name.
 - A call that does not contain the name is still not found: reflection, a name put together at run time, a method that a framework calls, a caller outside the project.
 - An answer about callers reads the source files each time. In this repository that takes well under a second.
 - For a name with many definitions the unconfirmed lines are not listed per definition, only counted.
+- graphify removes a `graphify-out/graph.html` that stood there at the first refresh.
+- Swift and C# tests are not confirmed by an import: a file there sees its whole module.
 - Languages without an entry in the table of `text.rs` are searched with the rules of C-like languages or not at all, and the answer names how many files it read.
 - What sessions wrote as lessons is no longer added to.
 
@@ -59,6 +71,10 @@ Eighteen tools have a cost of their own. Their descriptions are part of every se
 
 - `rust/graph/src/callers.rs`, `rust/graph/src/calls.rs`, `rust/graph/src/text.rs`; tests in `rust/graph/tests/callers.rs` and `rust/graph/tests/text.rs`.
 - `rust/graph/src/impact.rs`: `a_change_lists_the_calls_only_the_text_knows`.
+- `rust/graph/src/reach.rs`, `rust/graph/src/imports.rs`, `rust/graph/src/cycles.rs`, `rust/graph/src/sections.rs`; tests in `rust/graph/tests/tests_to_run.rs`.
+- `rust/graph/src/impact.rs`, `rust/graph/src/rows.rs`: `a_long_answer_has_the_first_of_each_list_and_every_number`.
+- `rust/graph/src/stale.rs`, `rust/graph/src/routes.rs`; `a_page_older_than_the_graph_is_made_again_outside_the_project`.
+- `rust/hooks/src/design.rs`: `a_long_document_read_whole_gets_one_note`.
 - `rust/graph/src/search.rs`, `rust/runner/src/orient.rs`; tests in `rust/graph/tests/search.rs`, and `an_answer_the_engine_gave_counts_as_a_pointer` in `rust/hooks/tests/gates.rs`.
 - `rust/graph/src/mcp.rs`, `rust/graph/src/tools.json`; `offers_eight_tools_and_defers_all_but_five`, `a_name_from_before_answers_under_the_new_one`.
 - `rust/graph/src/names.rs`, `rust/practice/src/lib.rs`; `a_stored_text_that_names_a_former_tool_says_the_new_one`, `a_trigger_on_a_former_tool_matches_the_call_that_took_its_place`.
@@ -71,4 +87,5 @@ Eighteen tools have a cost of their own. Their descriptions are part of every se
 - Only the graph, with a warning: a warning that stands under every answer is not read.
 - `rg` or the text check of `graphify callers`: a program that may be missing, one more process per question, and nothing that tells code from a comment.
 - Language servers for every question: they are exact, but one has to be installed and running for each language. They stay the tool for a symbol whose callers must be complete ([ADR-0147](./0147-code-navigation-for-the-assistant.md)).
+- Ask `graphify tests`: it knows only the links of the graph, which are missing where the question matters.
 - Run `graph_reflect` after each saved outcome: nothing makes a session save one.

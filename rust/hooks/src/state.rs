@@ -243,6 +243,8 @@ pub(crate) struct SpineCommits {
 pub struct Marks {
     trees: Mutex<HashMap<String, Arc<AsyncMutex<Tree>>>>,
     spine: Mutex<HashMap<String, SpineCommits>>,
+    /// Session and document: it was told how to read a part of it.
+    documents: Mutex<HashSet<(String, String)>>,
     clock: AtomicU64,
     pub(crate) git: Semaphore,
     pub(crate) areas: marvin_graph::areas::Cache,
@@ -254,6 +256,7 @@ impl Default for Marks {
         Marks {
             trees: Mutex::default(),
             spine: Mutex::default(),
+            documents: Mutex::default(),
             clock: AtomicU64::new(0),
             git: Semaphore::new(git::PARALLEL),
             areas: Default::default(),
@@ -296,6 +299,18 @@ impl Marks {
                 .entry(format!("{}/{}", session.0, session.1))
                 .or_default(),
         )
+    }
+
+    /// Whether this session has not been told about the document yet.
+    pub(crate) fn first_note(&self, session: &str, file: &str) -> bool {
+        let mut told = self
+            .documents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if told.len() > 10_000 {
+            told.clear();
+        }
+        told.insert((session.to_string(), file.to_string()))
     }
 
     /// A rewind of the conversation forgets the skills its checkout ran.

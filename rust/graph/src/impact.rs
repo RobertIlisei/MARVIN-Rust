@@ -11,10 +11,14 @@ use marvin_files::collate;
 
 use crate::callers::{is_definition, simple_name};
 use crate::calls::{CallIndex, Site, callers_of, is_constructor};
-use crate::doc::{Node, line_of};
+use crate::cross;
+use crate::cycles;
+use crate::doc::{Link, Node, line_of};
 use crate::exec::{self, Run};
 use crate::path::{basename, relative};
+use crate::reach::{self, Graphed, Tests};
 use crate::read::Resolver;
+use crate::rows::{self, Size};
 use crate::steps;
 use crate::text::{self, lang_of};
 
@@ -53,12 +57,20 @@ pub struct Impact {
     pub searched: usize,
     /// Files it left out: too large, unreadable, or not reached in time.
     pub unread: usize,
+    /// The tests the change can break.
+    pub tests: Tests,
+    /// Import circles with a changed file.
+    pub cycles: Vec<Vec<String>>,
     /// Why and what was cut, when the graphify CLI answered.
     pub fallback: Option<(String, Vec<String>)>,
 }
 
 const CALLERS_PER_SYMBOL: usize = 40;
+const CYCLES_SHOWN: usize = 3;
 const MENTIONS_SHOWN: usize = 25;
+/// Rows of each list while the answer is not long.
+const CALLERS_SHOWN: usize = 40;
+const NAMES_SHOWN: usize = 15;
 
 fn to_rel(work_dir: &str, file: &str) -> String {
     if file.starts_with('/') {
@@ -88,6 +100,7 @@ pub(crate) fn sorted_files(work_dir: &str, files: &[String]) -> Vec<String> {
 pub struct Change<'a> {
     pub work_dir: &'a str,
     pub nodes: &'a [Node],
+    pub links: &'a [Link],
     pub resolver: &'a Resolver,
     pub index: &'a CallIndex,
     pub files: &'a [String],
@@ -152,10 +165,25 @@ fn mentions(args: &Change<'_>, changed: &[&Node], own: &HashSet<&str>, out: &mut
         .cloned()
         .collect();
     let asked: Vec<&str> = names.keys().copied().collect();
-    if files.is_empty() || asked.is_empty() {
+    if files.is_empty() || own.iter().all(|f| lang_of(f).is_none()) {
         return;
     }
     let step = steps::time("search-text");
+    // A deleted file is listed no more, and its tests still name it.
+    let mut listed = files.clone();
+    listed.extend(own.iter().map(|f| f.to_string()));
+    let change = reach::Change {
+        root: args.text_root,
+        text_files: &listed,
+        files: own,
+        names: None,
+    };
+    let graphed = Graphed {
+        root: args.work_dir,
+        nodes: args.nodes,
+        links: args.links,
+        index: args.index,
+    };
     // The lines the graph has, by name and file.
     let known: HashMap<&str, HashMap<String, Vec<u32>>> = names
         .iter()
@@ -170,7 +198,7 @@ fn mentions(args: &Change<'_>, changed: &[&Node], own: &HashSet<&str>, out: &mut
             (*name, lines)
         })
         .collect();
-    let scan = text::search_keeping(args.text_root, &files, &asked, None, |name, file, named| {
+    let keep = |name: &str, file: &str, named: &mut text::Named| {
         let family = |f: &str| lang_of(f).map(|l| l.family);
         let defined = names.get(name).and_then(|n| n.file()).and_then(family);
         if family(file) != defined {
@@ -179,7 +207,9 @@ fn mentions(args: &Change<'_>, changed: &[&Node], own: &HashSet<&str>, out: &mut
         }
         let lines = known.get(name).and_then(|files| files.get(file));
         named.keep_unknown_calls(lines.into_iter().flatten().copied());
-    });
+    };
+    let scan;
+    (scan, out.tests) = reach::search(&change, &files, &asked, None, &graphed, keep);
     drop(step);
     steps::count("searched", scan.files);
     steps::count("symbols", changed.len());
@@ -353,6 +383,8 @@ pub fn change_impact(args: Change<'_>) -> Impact {
         ..Impact::default()
     };
     mentions(&args, &changed, &changed_set, &mut out);
+    // A part of a large graph has no import links.
+    out.cycles = cycles::through(args.nodes, args.links, args.work_dir, &changed_set);
     out.changed_files = changed_files;
     out
 }
@@ -628,8 +660,25 @@ pub(crate) fn lines_in_order<S: AsRef<str>>(lines: &[S]) -> String {
     ordered.join(",")
 }
 
-/// One block, in a reviewer's reading order.
-pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
+/// One block: the tests, what reaches the change from outside, and then what it
+/// touches. Without `limit` a long answer shows the first rows of each list.
+pub fn render(
+    r: &Impact,
+    layers: &cross::Report,
+    base: Option<&str>,
+    limit: Option<usize>,
+) -> String {
+    if let Some(rows) = limit {
+        return written(r, layers, base, Size::Rows(rows));
+    }
+    let whole = written(r, layers, base, Size::Rows(CALLERS_SHOWN));
+    if whole.len() <= rows::LONGEST {
+        return whole;
+    }
+    written(r, layers, base, Size::Short)
+}
+
+fn written(r: &Impact, layers: &cross::Report, base: Option<&str>, size: Size) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some((reason, notes)) = &r.fallback {
         lines.push(format!(
@@ -650,24 +699,49 @@ pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
         r.external.len(),
         r.internal_sites
     ));
-    if !r.god_nodes.is_empty() {
-        lines.push(String::new());
-        lines.push(format!(
-            "GOD NODES TOUCHED (structural spine — widest coupling in the repo): {}",
-            r.god_nodes.join(", ")
-        ));
+    if size == Size::Short {
+        lines.push(
+            "Shortened: each list starts with its most important entries and gives its full number."
+                .into(),
+        );
     }
-    if !r.communities.is_empty() {
-        lines.push(String::new());
-        lines.push("Communities touched:".into());
-        for c in r.communities.iter().take(12) {
-            let name = c
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("community {}", js::number_to_string(c.id)));
-            lines.push(format!("  - {name} — {} symbol(s)", c.symbols));
+    lines.push(String::new());
+    if !r.tests.found.is_empty() {
+        lines.push(format!("Tests to run: {} file(s).", r.tests.found.len()));
+        lines.extend(r.tests.render(size, rows::ask_again));
+    } else if r.searched > 0 {
+        lines.push("Tests to run: none found that imports, calls or names what changed.".into());
+    } else {
+        lines.push("Tests to run: not looked for, the text was not searched.".into());
+    }
+    callers(r, size, &mut lines);
+    lines.push(cross::render(layers, size));
+    touched(r, size, &mut lines);
+    lines.join("\n")
+}
+
+/// The calls from outside: those of the graph, and those only the text has.
+fn callers(r: &Impact, size: Size, lines: &mut Vec<String>) {
+    let in_order = |all: &[ExternalCaller]| -> Vec<ExternalCaller> {
+        let mut all = all.to_vec();
+        if size == Size::Short {
+            // Tests have their own list, and the name with the most callers
+            // can break the most.
+            let mut callers: HashMap<String, usize> = HashMap::new();
+            for c in &all {
+                *callers.entry(c.callee.clone()).or_default() += 1;
+            }
+            all.sort_by_key(|c| {
+                let many = callers.get(&c.callee).copied().unwrap_or_default();
+                (
+                    text::is_test_path(&c.file),
+                    std::cmp::Reverse(many),
+                    c.callee.clone(),
+                )
+            });
         }
-    }
+        all
+    };
     lines.push(String::new());
     lines.push(
         "External callers (code OUTSIDE the branch that reaches into it — review these first):"
@@ -675,24 +749,21 @@ pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
     );
     if r.external.is_empty() {
         lines.push("  (the graph has none)".into());
-    } else {
-        let mut current = "";
-        for c in r.external.iter().take(limit) {
-            if c.callee != current {
-                current = &c.callee;
-                lines.push(format!("  {}:", c.callee));
-            }
-            let ordered = lines_in_order(&c.lines);
-            let colon = if c.lines.is_empty() { "" } else { ":" };
-            lines.push(format!("    - {} — {}{colon}{ordered}", c.label, c.file));
-        }
-        if r.external.len() > limit {
-            lines.push(format!(
-                "  … {} more (raise `limit`)",
-                r.external.len() - limit
-            ));
-        }
     }
+    let mut current = String::new();
+    let mut rows = Vec::new();
+    for c in in_order(&r.external) {
+        let mut row = String::new();
+        if c.callee != current {
+            row = format!("  {}:\n", c.callee);
+            current = c.callee;
+        }
+        let ordered = lines_in_order(&c.lines);
+        let colon = if c.lines.is_empty() { "" } else { ":" };
+        row.push_str(&format!("    - {} — {}{colon}{ordered}", c.label, c.file));
+        rows.push(row);
+    }
+    size.add(lines, rows, 2000, rows::ask_again);
     lines.push(String::new());
     if r.searched == 0 {
         lines.push("The text was not searched: calls the graph has no link for are not shown. graph_affected searches it for one symbol.".into());
@@ -707,24 +778,20 @@ pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
             "Also mentioned here — {total} call line(s) from the text search of {} other file(s), not confirmed by the graph:",
             r.searched
         ));
-        for m in r.mentioned.iter().take(MENTIONS_SHOWN) {
-            lines.push(format!(
-                "  - {} — {}:{}",
-                m.callee,
-                m.file,
-                lines_in_order(&m.lines)
-            ));
-        }
-        if r.mentioned.len() > MENTIONS_SHOWN {
-            let left: usize = r.mentioned[MENTIONS_SHOWN..]
-                .iter()
-                .map(|m| m.lines.len())
-                .sum();
-            lines.push(format!(
-                "  … {left} more line(s) in {} place(s): ask graph_affected for one symbol",
-                r.mentioned.len() - MENTIONS_SHOWN
-            ));
-        }
+        let found = in_order(&r.mentioned);
+        let rows = found.iter().map(|m| {
+            let places = lines_in_order(&m.lines);
+            format!("  - {} — {}:{places}", m.callee, m.file)
+        });
+        let size = match size {
+            Size::Rows(n) => Size::Rows(n.max(MENTIONS_SHOWN)),
+            Size::Short => size,
+        };
+        size.add(lines, rows.collect(), 700, |left, _| {
+            let hidden = &found[found.len() - left..];
+            let left_lines: usize = hidden.iter().map(|m| m.lines.len()).sum();
+            format!("  … {left_lines} more line(s) in {left} place(s): ask graph_affected for one symbol")
+        });
     }
     if r.unread > 0 {
         lines.push(format!(
@@ -733,30 +800,62 @@ pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
         ));
     }
     if !r.shared_names.is_empty() {
-        let shown: Vec<&str> = r.shared_names.iter().take(15).map(String::as_str).collect();
         lines.push(format!(
-            "The text was not checked for {} changed name(s) that have more than one definition: {}{}.",
+            "The text was not checked for {} changed name(s) that have more than one definition: {}.",
             r.shared_names.len(),
-            shown.join(", "),
-            if r.shared_names.len() > 15 { ", …" } else { "" }
+            size.names(&r.shared_names, NAMES_SHOWN)
         ));
+    }
+}
+
+/// What the change is part of, and what could not be told.
+fn touched(r: &Impact, size: Size, lines: &mut Vec<String>) {
+    if !r.cycles.is_empty() {
+        lines.push(String::new());
+        lines.push("Import circles with a changed file:".into());
+        for circle in r.cycles.iter().take(CYCLES_SHOWN) {
+            lines.push(format!("  - {} -> {}", circle.join(" -> "), circle[0]));
+        }
+        if r.cycles.len() > CYCLES_SHOWN {
+            lines.push(format!("  … {} more", r.cycles.len() - CYCLES_SHOWN));
+        }
+    }
+    if !r.god_nodes.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "GOD NODES TOUCHED (structural spine — widest coupling in the repo): {}",
+            size.names(&r.god_nodes, NAMES_SHOWN)
+        ));
+    }
+    if !r.communities.is_empty() {
+        lines.push(String::new());
+        lines.push("Communities touched:".into());
+        let rows = r.communities.iter().map(|c| {
+            let name = c
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("community {}", js::number_to_string(c.id)));
+            format!("  - {name} — {} symbol(s)", c.symbols)
+        });
+        size.add(lines, rows.collect(), 300, rows::ask_again);
     }
     if !r.ambiguous.is_empty() {
         lines.push(String::new());
         lines.push(format!(
             "Not traced (the call data has names only, and these are too common): {} — ask graph_affected with `path/to/File.ext:name` if one of these matters.",
-            r.ambiguous.join(", ")
+            size.names(&r.ambiguous, NAMES_SHOWN)
         ));
     }
     if !r.unindexed.is_empty() {
         lines.push(String::new());
-        let shown: Vec<&str> = r.unindexed.iter().take(15).map(String::as_str).collect();
+        let shown = match size {
+            Size::Rows(_) => NAMES_SHOWN,
+            Size::Short => 5,
+        };
         lines.push(format!(
-            "Changed but not in the graph ({}): {}{} — docs/config, or code the graph has not indexed yet (`/graphify . --update`).",
+            "Changed but not in the graph ({}): {} — docs/config, or code the graph has not indexed yet (`/graphify . --update`).",
             r.unindexed.len(),
-            shown.join(", "),
-            if r.unindexed.len() > 15 { ", …" } else { "" }
+            size.names(&r.unindexed, shown)
         ));
     }
-    lines.join("\n")
 }

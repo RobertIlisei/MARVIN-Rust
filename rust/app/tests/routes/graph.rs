@@ -66,6 +66,14 @@ async fn answer(response: reqwest::Response) -> (u16, Value) {
 #[tokio::test]
 async fn the_graph_routes_are_answered_here() {
     let p = project(&[]).await;
+    let page = format!("/api/graph/html?cwd={}", p.cwd());
+    // With a graph the engine has the page drawn; without one there is none.
+    let (status, missing) = answer(p.get(&page).await).await;
+    assert_eq!(
+        (status, &missing["error"]),
+        (404, &json!("graph-html-missing"))
+    );
+
     p.write("graph.json", GRAPH);
     let get = format!("/api/graph/query?cwd={}&q=orders", p.cwd());
     let (status, found) = answer(p.get(&get).await).await;
@@ -84,12 +92,7 @@ async fn the_graph_routes_are_answered_here() {
     assert_eq!(p.post("{".into(), true).await.status(), 400);
     assert_eq!(p.post("{}".into(), true).await.status(), 400);
 
-    let page = format!("/api/graph/html?cwd={}", p.cwd());
-    let (status, missing) = answer(p.get(&page).await).await;
-    assert_eq!(
-        (status, &missing["error"]),
-        (404, &json!("graph-html-missing"))
-    );
+    // Newer than the graph, so the project's own page is the one shown.
     p.write("graph.html", "<html></html>");
     let shown = p.get(&page).await;
     assert_eq!(shown.status(), 200);

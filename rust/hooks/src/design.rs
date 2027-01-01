@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use marvin_base::{js, projects::slugify_work_dir};
 use marvin_files::nodefs::basename;
+use marvin_graph::read;
 use marvin_policy::policy::is_subagent_dispatch;
 use marvin_practice::{BuiltinGate, RuleCtx};
 use marvin_settings::profiles::{self, At, Item, State};
@@ -567,6 +568,70 @@ fn check_graph_pointer(ctx: &DesignCtx, tool: &str, input: &Value) -> Option<Str
         ),
         texts::GP_TAIL
     ))
+}
+
+const LONG_DOCUMENT: usize = 300;
+
+/// The Markdown files a call reads from the first line to the last.
+fn whole_documents(ctx: &DesignCtx, tool: &str, input: &Value) -> Vec<String> {
+    let absolute = |f: &str| {
+        if f.starts_with('/') {
+            f.to_string()
+        } else {
+            posix::join(&ctx.session_cwd, f)
+        }
+    };
+    let part = |key| input.get(key).is_some_and(|v| !v.is_null());
+    match tool {
+        "Read" if !part("offset") && !part("limit") => Some(string(input, "file_path"))
+            .filter(|f| marvin_graph::is_document(f))
+            .map(absolute)
+            .into_iter()
+            .collect(),
+        "Bash" => string(input, "command")
+            .split(['\n', ';', '&'])
+            // What goes on into another program may be cut there.
+            .filter(|c| !c.contains(['|', '>', '<', '$', '*']))
+            .filter_map(|c| c.trim().strip_prefix("cat "))
+            .flat_map(str::split_whitespace)
+            .map(|w| w.trim_matches(['"', '\'']))
+            .filter(|w| !w.starts_with('-') && marvin_graph::is_document(w))
+            .map(absolute)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A long document the knowledge graph has, read whole: once per session.
+fn check_document_read(
+    ctx: &DesignCtx,
+    marks: &Marks,
+    tool: &str,
+    input: &Value,
+) -> Option<String> {
+    let session = ctx.session_id.as_deref().unwrap_or(&ctx.session_cwd);
+    for path in whole_documents(ctx, tool, input) {
+        let rel = repo_relative(&ctx.cwd, &path);
+        if rel.starts_with(['.', '/']) || ctx.created_files.contains(&path) {
+            continue;
+        }
+        let Some(Some(lines)) = line_count(&path).filter(|n| n.is_none_or(|n| n > LONG_DOCUMENT))
+        else {
+            continue;
+        };
+        let graph = read::graph_path(&ctx.cwd, read::Scope::Knowledge);
+        let known = read::load(&marks.graphs, &[], &graph).is_some_and(|doc| {
+            let named = |f: &str| f == rel || f == path || repo_relative(&ctx.cwd, f) == rel;
+            doc.nodes.iter().filter_map(|n| n.file()).any(named)
+        });
+        if known && marks.first_note(session, &rel) {
+            return Some(fill(
+                texts::GP_DOCUMENT,
+                &[&rel, &lines.to_string(), &rel, &rel],
+            ));
+        }
+    }
+    None
 }
 
 fn check_graph_drift(ctx: &mut DesignCtx, tool: &str, input: &Value) -> Option<String> {
@@ -1379,6 +1444,24 @@ async fn run_design_hooks(
                     return out;
                 }
             }
+        }
+    }
+
+    // Only ever a note, whatever the tier of the rule.
+    if !pointer_gate.off
+        && pointer_gate.tier != "prompt"
+        && let Some(note) = check_document_read(ctx, marks, tool, input)
+    {
+        telemetry(
+            effects,
+            json!({"kind": "graph.document.note", "turnId": turn_id, "tool": tool}),
+        );
+        if !measure {
+            let note = fill(texts::GATE_ADVISORY, &["builtin:graph-pointer", &note]);
+            ctx.pending_practice_nudge = Some(match ctx.pending_practice_nudge.take() {
+                Some(other) => format!("{other}\n\n{note}"),
+                None => note,
+            });
         }
     }
 
