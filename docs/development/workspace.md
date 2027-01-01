@@ -14,8 +14,9 @@ A Cargo workspace for the engine and a Swift package for the app.
 │   ├── app/                  the marvin-engine program and its routes
 │   ├── <crate>/              one folder per part
 │   └── guard/                what tests run under
-├── scripts/                  build, install and maintenance scripts
-├── bin/marvin                helper commands, for example the knowledge graph
+├── scripts/                  build, check and maintenance scripts
+├── packaging/                a draft of the Homebrew cask; nothing uses it yet
+├── bin/marvin                helper commands; `knowledge-graph` builds the document graph
 ├── .claude/                  commands, hooks and skills for coding agents
 ├── .github/                  issue forms, checks, Dependabot
 ├── docs/

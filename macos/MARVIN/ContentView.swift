@@ -97,6 +97,7 @@ import SwiftUI
                 )
             }
         }
+        .modifier(ClaudeProgramQuestion())
         .task { updateService.start() }
         .background(WindowAccessor { window in
             window.setFrameAutosaveName("MARVINMainWindow")

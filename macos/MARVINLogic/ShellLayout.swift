@@ -101,6 +101,7 @@ public enum MenuPlacement {
 
     public static let table: [Item] = [
         Item(id: "help.checkUpdates", menu: "MARVIN", shortcut: nil, previousMenu: "Window"),
+        Item(id: "app.claudeProgram", menu: "MARVIN", shortcut: nil, previousMenu: nil),
         Item(id: "help.shortcuts", menu: "Help", shortcut: "⌘/", previousMenu: "Window"),
         Item(id: "help.copyDiagnostics", menu: "Help", shortcut: nil, previousMenu: "Window"),
         Item(id: "file.previousSession", menu: "Window", shortcut: "⇧⌘[", previousMenu: "File"),

@@ -22,8 +22,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="${1:-arm64}"
 
 # Pinned Node version. Bump when a security release lands; keep on
-# active LTS or current stable. v22.x is the LTS line in use; keep the
-# version in step with .github/workflows/{test,release}.yml.
+# active LTS or current stable. v22.x is the LTS line in use.
 NODE_VERSION="22.24.0"
 
 case "$ARCH" in
@@ -77,20 +76,21 @@ echo "fetch-node: extracting"
 tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$TMP_DIR"
 extracted_dir="$TMP_DIR/node-v${NODE_VERSION}-${TRIPLE}"
 
-# Lay down a minimal vendor tree — just bin/node. The full Node
+# Lay down a minimal vendor tree: bin/node and the licence that has to go
+# with it. The full Node
 # distribution carries npm, headers, and docs we don't need at runtime;
 # excluding them shaves ~50% off the bundled size.
 rm -rf "$VENDOR_DIR/bin"
 mkdir -p "$VENDOR_DIR/bin"
 cp "$extracted_dir/bin/node" "$VENDOR_DIR/bin/node"
 chmod +x "$VENDOR_DIR/bin/node"
+cp "$extracted_dir/LICENSE" "$VENDOR_DIR/LICENSE"
 
 # Strip + ad-hoc re-sign. Stripping shaves ~30 MB of debug symbols off
 # the binary; the upstream Node carries the hardened-runtime flag for
 # Apple notarization (which we don't do — see ADR-0023), and stripping
 # invalidates that signature. Replacing it with ad-hoc lets the binary
-# run on the build machine and inside the .app once codesigned-deep at
-# install time. Brew strips the quarantine xattr at install.
+# run on the build machine and inside the .app.
 echo "fetch-node: stripping debug symbols + ad-hoc re-signing"
 strip -x "$VENDOR_DIR/bin/node"
 codesign --force --sign - "$VENDOR_DIR/bin/node" >/dev/null

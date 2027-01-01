@@ -10,6 +10,8 @@ What MARVIN writes, and where.
 
 Logs go to `~/Library/Logs/MARVIN/`: the engine's log and `exceptions.log`.
 
+A MARVIN that you downloaded keeps Anthropic's `claude` program in `~/Library/Application Support/MARVIN/claude/<version>/` (about 340 MB). You can delete the folder; MARVIN then asks again ([ADR-0023](../decisions/0023-engine-bundled-in-the-app.md)).
+
 ## Data directory
 
 ```
@@ -45,6 +47,9 @@ Logs go to `~/Library/Logs/MARVIN/`: the engine's log and `exceptions.log`.
 ├── practice/                            practice: config, rules, rule sets, counts, per-project ledgers
 ├── supervisor/token                     the token of the supervisor's routes
 ├── supervisor/<projectId>/              state, ledger, inbox, messages, queue, standing merge, notes, mandates, named commands and their runs, reminders, sites for a web helper, daily reports
+├── graph-pages/                         pictures of project graphs for the graph view
+├── code-nav/                            what offers the language servers to a turn
+├── attachments/                         images pasted into the composer
 ├── web-helper/                          the empty folder a web helper runs in (ADR-0155)
 └── merge-scratch/<projectId>/           temporary worktrees for supervisor merges
 ```
@@ -97,6 +102,8 @@ Transcripts are not deleted or rotated automatically. See [Sessions](../operatio
 ├── session-notes.md       notes saved from the scope-met chip
 ├── advisor-caveats.md     advisor conditions
 ├── notices.json           project notices
+├── commands.json          optional: commands the project suggests; they run only when you approve them (ADR-0152)
+├── recordings/            recordings of browser checks
 ├── status-page.json       optional: the sections of the status page (ADR-0155)
 ├── skills.json            skill settings for this project
 ├── skills/                project skills
@@ -116,7 +123,7 @@ Transcripts are not deleted or rotated automatically. See [Sessions](../operatio
 
 Facts are written through the `remember` tool only. See [Memory and ADRs](../concepts/memory-and-adrs.md). ADRs live in the project's own documentation folder, not in `.marvin/`.
 
-MARVIN does not edit your `.gitignore`. It adds `.marvin/worktrees/`, the closed-backlog index and symlinked dependency folders to `.git/info/exclude`. Decide for yourself what else to commit. Committing `memory.md` and `memory/` shares them with your team. Do not commit `honeycomb.json`. See the [isolation contract](../concepts/isolation-contract.md) and [Graphify integration](../concepts/graphify-integration.md).
+MARVIN does not edit your `.gitignore`. It adds `.marvin/worktrees/`, the closed-backlog index, symlinked dependency folders and, when git neither tracks nor ignores it, `graphify-out/` to `.git/info/exclude`. Decide for yourself what else to commit. Committing `memory.md` and `memory/` shares them with your team. Do not commit `honeycomb.json`. See the [isolation contract](../concepts/isolation-contract.md) and [Graphify integration](../concepts/graphify-integration.md).
 
 ## App preferences (`UserDefaults`)
 

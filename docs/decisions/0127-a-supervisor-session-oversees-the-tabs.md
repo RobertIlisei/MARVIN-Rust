@@ -119,7 +119,6 @@ The Supervisor workspace (ADR-0128) holds the conversation, the queue and the me
 - A wrong answer can steer a tab for hours before anybody looks. Grounds, shadow, the stricter gate and the auditor make it rarer, not impossible.
 - Every wake costs money, bounded by the daily cap.
 - The supervisor reads text written by tools and web pages, so its authority rests on code and not on its judgement.
-- The emergency stop, the default for new tabs, the notes, the mandates, one-time permissions and the list of what was decided for the user are routes of the engine. The app has no screens for them yet.
 
 ## Where it is enforced
 

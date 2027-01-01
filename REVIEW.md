@@ -68,7 +68,9 @@ important signal.
   patterns for secrets) live exclusively in
   [`rust/policy/src/fs_constants.rs`](./rust/policy/src/fs_constants.rs).
   A second list somewhere else will drift: what the assistant writes and what
-  the user writes must share one source. See
+  the user writes must share one source. The one list beside it is in
+  `rust/policy/src/read_only_shell.rs`: names that a shell command does not read
+  without asking. See
   [ADR-0008](./docs/decisions/0008-user-initiated-write-channel.md).
 - **New `/api/files/write/*` routes** must pair the path check
   (`rust/files/src/fs_sandbox.rs`) with the write policy
@@ -85,8 +87,8 @@ important signal.
   any of these is a 🔴 Important finding. See
   [ADR-0012](./docs/decisions/0012-source-control-mutation-channel.md).
 - **Programs start through `marvin_base::spawn` only**, with an argument list,
-  never a command string built from user input. Git goes through
-  [`rust/policy/src/exec.rs`](./rust/policy/src/exec.rs). A shell string or a
+  never a command string built from user input. A git command of a
+  route goes through [`rust/policy/src/exec.rs`](./rust/policy/src/exec.rs). A shell string or a
   direct `Command` in a git path is a 🔴 Important finding.
 - **Remote-op routes inherit credentials, never handle them.**
   `/api/git/push`, `/pull`, `/fetch` must not write to `child.stdin`,

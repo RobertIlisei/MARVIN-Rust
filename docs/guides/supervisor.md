@@ -66,7 +66,7 @@ The routes for these are in the [API reference](../reference/api.md#supervisor).
 | Charter, daily cap and spend, model, personality, Disable | The right column's **Settings** |
 | **What needs you** | The Sessions pane's *Needs you*, as before — the one inbox. The workspace header's "N for you" takes you there (⌥⌘J). A card a reply raised also shows under that reply; settling either settles both. |
 | Stop everything, Pause, Resume | The workspace header, and the one-line **Supervisor** status at the top of the Sessions pane. ⌃⌥⌘. stops everything and ⌃⌥⌘P pauses, from anywhere. While everything is stopped, a panel under the header says what was stopped and has **Release…**. *Kill This Wake* (⌃⌥⌘K) is in the header's ⋯ menu. |
-| Set up | The rail button or the pane's *Set up…* line, while it is off: the workspace opens on the set-up form. It has no default button — Return does nothing there. |
+| Set up | The rail button or the pane's *Set Up…* line, while it is off: the workspace opens on the set-up form. It has no default button — Return does nothing there. |
 
 Opening the workspace selects the Sessions pane, so *Needs you* is beside you. Choosing a file in Files or Search, selecting a tab in the Sessions pane, or a card's ⋯ › *Open tab* closes it; a file you open from inside it (a ground's `file:line`) opens under it, with a **Show** link. Disabling the supervisor closes it.
 
@@ -170,7 +170,7 @@ it, each only after your gate command exits 0 in a scratch worktree.
 - The supervisor can only hold or release a branch.
 - A branch is called bad only when the target passes without it and the branch
   fails alone, twice. Its tab is told once. The branch is tested again after a new
-  commit, when the test changes, or when you choose **Retry**.
+  commit, when the test changes, or when you choose **Try Again**.
 - When the target fails its own test without any branch, the record says so and
   no tab is told. Each branch still gets one test, because the repair is a branch too.
 - A branch that fails once and then passes is merged, and the ledger names the
@@ -240,7 +240,7 @@ The workspace's centre is a conversation with the supervisor. Ask it how a tab i
 
 **Images and files.** Paste a screenshot (⌘V), drop an image or a file on the composer, type `@` or click the paperclip to pick a project file. Images appear as chips, are scaled to 1568 px on their long edge and sent as images the supervisor can see: up to four per message, PNG or JPEG. They are stored under MARVIN's data directory (never your repository) while one of the last 100 messages shows them. Before sending, MARVIN reads any text in the images on your Mac and refuses the message if it looks like a key or token. Other files go as their project path, which the supervisor can read only if it is inside the project. The supervisor's replies render as Markdown, with code blocks you can copy and **Copy Message** on right-click.
 
-**Follow.** Ask for a tab to be opened "and merged when it's done", and the new-tab card opens it at the posture and delegation you confirm, then **follows** it. While it follows, the supervisor reports in the chat when the tab hits its scope-met handoff, with links to the tab and the card, and for a merge, raises the merge card when the tab is ready. Nothing merges before your click. A chip above the composer lists each open follow with **Stop following**. At most five run at once, and a follow ends when its merge is settled or dismissed, its tab closes, or you stop it.
+**Follow.** Ask for a tab to be opened "and merged when it's done", and the new-tab card opens it at the posture and delegation you confirm, then **follows** it. While it follows, the supervisor reports in the chat when the tab hits its scope-met handoff, with links to the tab and the card, and for a merge, raises the merge card when the tab is ready. Nothing merges before your click. A chip above the composer lists each open follow with **Stop Following**. At most five run at once, and a follow ends when its merge is settled or dismissed, its tab closes, or you stop it.
 
 **What ended or failed.** When a named command it started is over, a merge fails or a chain of a tab's turns reaches its limit, the supervisor tells you in the conversation. A row of commands that stops at its limit raises a card.
 
@@ -252,7 +252,7 @@ The workspace's centre is a conversation with the supervisor. Ask it how a tab i
 - a recommendation on a card;
 - a link in a reply. A reply's own text carries no links: a URL in it is inert text, and only the links the server resolved (a tab, a log line, a card) are clickable.
 
-Everything the conversation starts counts against the same daily cap. At the cap the supervisor pauses, and the budget card with **Raise cap…** appears at the bottom of the conversation.
+Everything the conversation starts counts against the same daily cap. At the cap the supervisor pauses, and the budget card with **Raise Cap…** appears at the bottom of the conversation.
 
 ## The ledger and the audit
 

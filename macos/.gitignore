@@ -24,3 +24,4 @@ build-spm/
 .DS_Store
 build-rust/
 build-replace/
+build-release/

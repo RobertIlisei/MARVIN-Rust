@@ -53,6 +53,7 @@ There is no release yet. This part lists what MARVIN can do today.
 - A window of its own for the backlog and one for the plans: list and detail side by side, or one after the other when the window is narrow.
 - A code graph and a document graph, if graphify is installed.
 - The tests a change can break, by file and line, before the callers outside the change: found by what each test imports or renders, and apart from it by name only.
+- The tests of one method: first those that call it, then those that use its class and call the name, then those that reach it through a helper of the tests.
 - One section of a long document, or its headings, read from the file as it is now.
 - Skills and Claude Code plugins, switched on per project.
 - Working rules: MARVIN's, your own in plain words, or none. A rule can be tried on past sessions before it counts.
@@ -62,9 +63,18 @@ There is no release yet. This part lists what MARVIN can do today.
 
 - An optional session that watches tabs, answers questions, nudges, and brings the rest to an inbox.
 - A list of briefs approved once and opened one by one, and a standing merge behind a test command.
-- In the engine, without a screen yet: mandates with an end date, one-time permissions, a list of what was decided for you, notes, and an emergency stop.
+- Mandates with an end date, one-time permissions, and a list of what was decided for you.
+- An emergency stop for everything it runs, a default for new tabs, and notes of its own that you can read.
+- Backlog items you marked ready, started one by one within limits you set.
+- A standing merge into several branches, in groups behind one test.
+- Commands you approve once, started by name, time or event, and limits for memory, swap, disk and load that hold new work.
+- A tab that investigates a failure, a helper that reads the web sites you allow, and a daily report.
 
 **Costs**
 
 - Cost and tokens per turn, day and model, with a label that says whether the figure is a bill or an estimate.
 - How full the context is, and what fills it.
+
+**Download**
+
+- A build for others to download. It does not contain Anthropic's `claude` program: on the first start MARVIN says what it would fetch, from whom, which version and how big, and gets it from Anthropic's own package when you choose Download. The checksum and Anthropic's signature are checked before it is used, and again at each start.

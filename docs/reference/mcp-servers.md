@@ -9,7 +9,7 @@ The engine serves its own MCP servers to the `claude` program. Tool calls appear
 | `marvin-memory` | 2 | none | [`rust/notes/`](../../rust/notes/src/tools/memory.rs) |
 | `marvin-backlog` | 6 | none | [`rust/notes/`](../../rust/notes/src/tools/backlog.rs) |
 | `marvin-obsidian` | 2 | none | [`rust/context/`](../../rust/context/src/obsidian.rs) |
-| `marvin-supervise` | 25 | all, supervisor session only | [`rust/supervisor/`](../../rust/supervisor/src/program.rs) |
+| `marvin-supervise` | 30 | all, supervisor session only | [`rust/supervisor/`](../../rust/supervisor/src/program.rs) |
 
 A deferred tool is listed by name and fetched with `ToolSearch` when needed. Calls to the first five servers run without a confirm, except `obsidian_init`. See [Tool policy](../security/tool-policy.md).
 
@@ -125,6 +125,9 @@ Most verbs take `grounds`: a quote from the charter or a message of the user, a 
 | `propose_guard` | Proposes a command that runs before each queued tab opens; a non-zero exit holds the queue. Only the user's click sets it. |
 | `lower_cap`, `restore_cap` | Lowers the project's limit of open tabs and restores it. It can never raise it. |
 | `hold_queue_entry` | Holds one queue entry. Only the user releases it. |
+| `mark_ready` | Marks a backlog item ready for [the pull](../decisions/0139-supervisor-pull-from-ready-backlog.md), or takes the mark back. |
+| `resolve_item` | Closes an item that a pulled tab finished, with the commit that did it. |
+| `run_command` | Starts one of the project's [named commands](../decisions/0152-named-commands-the-user-approves-once.md) by name. It can add nothing to the text the user approved. |
 | `hold_merge`, `release_merge` | Holds a branch out of the standing merge, or ends the supervisor's own hold. |
 
 **Talking and remembering**
@@ -136,6 +139,13 @@ Most verbs take `grounds`: a quote from the charter or a message of the user, a 
 | `post_notice` | Posts a short project notice that tabs read in their next turns. |
 | `notes` | Keeps the supervisor's own notes. A note is never a ground. |
 | `mandate` | Asks the user for a mandate, or gives one back. |
+
+**Finding something out** ([ADR-0155](../decisions/0155-an-investigation-tab-a-web-helper-and-a-daily-report.md))
+
+| Tool | What it does |
+|---|---|
+| `investigate` | Asks for one tab that answers one question, such as the cause of a failure. A card for the user without a mandate for opening tabs. |
+| `look_up` | Asks a helper one question about public web pages. The helper knows only the question and reads only the sites the user named. |
 
 ## Browser automation
 

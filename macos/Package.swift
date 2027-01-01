@@ -42,8 +42,9 @@ let package = Package(
         // Phase 5b — STTextView is the AppKit text view we use for the
         // native file viewer. TextKit 2 backed; ships line numbers,
         // soft wrap, and the attribute APIs the tree-sitter highlighter
-        // writes through. MIT licensed; krzyzanowskim is a long-time
-        // Apple-platform OSS maintainer (CryptoSwift, etc.).
+        // writes through. Its licence is GPLv3 or a commercial one, NOT
+        // MIT: no app that contains it goes out while that is open
+        // (docs/roadmap.md).
         //
         // Pin to a known-good minor — we don't auto-take majors because
         // STTextView's API surface is still settling and a major bump

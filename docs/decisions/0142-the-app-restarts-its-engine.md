@@ -36,4 +36,4 @@ When the engine dies, every tab stops, and the window alone does not show why. A
 
 - Rules 1 to 6: `macos/MARVINLogic/RespawnPolicy.swift`, `macos/MARVINLogic/EngineSupervisor.swift`, `macos/MARVINLogic/SidecarLaunch.swift`, `macos/MARVINLogic/StartupScreenText.swift`, `macos/MARVIN/SidecarManager.swift`, `macos/MARVIN/ContentView.swift`, `macos/MARVIN/AppStatusBar.swift`.
 - Rules 7 to 11: `rust/turns/src/reaper.rs`, `rust/app/src/turn/mod.rs`, `rust/app/src/lib.rs` (`watchdog`, `orphaned`), `rust/sessions/src/recovery.rs`.
-- `strip -S`: `bin/marvin`, `.github/workflows/release.yml`, `scripts/build-rust-app.sh`.
+- `strip -S`: `bin/marvin`, `scripts/build-rust-app.sh`.

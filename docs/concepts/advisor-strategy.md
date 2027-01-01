@@ -57,8 +57,9 @@ work it exists to gate. The gate refuses a background one.
 
 The reply ends in a verdict. Caveats in a `go-with-caveats` verdict are
 conditions on the current work, addressed or explicitly deferred in that turn.
-One consult gets one answer; after a reject, the next write to that area is
-refused once so that MARVIN states why it is overriding.
+One consult gets one answer; after a reject, the next write to a
+sensitive path, such as sign-in, a migration or CI, is refused once so that MARVIN
+states why it is overriding.
 
 ### When MARVIN consults
 

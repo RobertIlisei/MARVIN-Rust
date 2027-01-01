@@ -64,14 +64,14 @@ Numbers are not consecutive.
 - [0128](./0128-the-user-talks-to-the-supervisor.md): The user talks to it, and consent is a click.
 - [0129](./0129-images-in-the-supervisor-conversation.md): Images in that conversation.
 - [0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md): A mandate lets it act for the user, by category.
-- [0152](./0152-named-commands-the-user-approves-once.md): A command the user approved once, started by name, by time or by event. In build.
-- [0155](./0155-an-investigation-tab-a-web-helper-and-a-daily-report.md): How it finds things out: a tab with one question, a web helper that knows only the question, a report made by code. In build.
+- [0152](./0152-named-commands-the-user-approves-once.md): A command the user approved once, started by name, by time or by event.
+- [0155](./0155-an-investigation-tab-a-web-helper-and-a-daily-report.md): How it finds things out: a tab with one question, a web helper that knows only the question, a report made by code.
 - [0130](./0130-a-session-says-what-it-is-waiting-on.md): A session says what it is waiting on.
 - [0131](./0131-a-project-notice-reaches-running-tabs.md): A project notice reaches running tabs.
 - [0132](./0132-the-supervisor-may-say-go-ahead-inside-the-seeded-spine.md): A plan that the user already gave needs no go-ahead.
 - [0133](./0133-an-approved-queue-the-user-approves-a-list-once.md): The user approves a list of tabs to open once.
 - [0134](./0134-a-standing-merge-authorisation-behind-the-gate.md): A standing permission to merge, behind the project's test.
-- [0153](./0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md): That merge with several targets, groups behind one test, and no culprit without proof. In build.
+- [0153](./0153-the-standing-merge-takes-several-targets-and-tests-in-groups.md): That merge with several targets, groups behind one test, and no culprit without proof.
 - [0139](./0139-supervisor-pull-from-ready-backlog.md): The engine opens a tab for the next backlog item marked ready.
 - [0059](./0059-session-auditor-runtime-dispatched-read-only.md): The session auditor reads a session and reports to the user.
 

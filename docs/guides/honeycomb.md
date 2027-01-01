@@ -3,7 +3,7 @@
 MARVIN can send a turn's metrics and logs to Honeycomb. It takes the first of:
 
 1. `HONEYCOMB_API_KEY` and `HONEYCOMB_ENVIRONMENT` in the environment,
-2. `<project>/.marvin/honeycomb.json` (what Settings saves),
+2. `<project>/.marvin/honeycomb.json` (written by you, or through [the API](../reference/api.md#honeycomb-telemetry); the app has no screen for it),
 3. `~/.marvin/honeycomb.json`.
 
 Each turn reads the config of its own project. Nothing is written to the

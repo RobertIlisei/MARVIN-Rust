@@ -31,9 +31,9 @@ deleted on their own. To prune, delete old `.jsonl` files (and their
 | `turn.supervisor-touched` | The supervisor acted inside this turn |
 | `cli.event` | A message of the `claude` program, stored as received |
 | `confirm.request` / `confirm.decision` | A permission card and its answer |
-| `turn.completed` / `turn.error` / `turn.cancelled` | How the turn ended |
+| `turn.completed` / `turn.error` | How the turn ended. A stopped turn is a `turn.error`. |
 | `turn.rewound` / `turn.rewind-undone` | The conversation was taken back to a message, or that was undone |
-| `worktree.finished` | The tab's worktree was merged, kept or discarded |
+| `worktree.finished` | An implementer's worktree is finished |
 
 `sessionId` inside `turn.completed` is the `claude` program's own session id. It is not the
 MARVIN session id in the file name.

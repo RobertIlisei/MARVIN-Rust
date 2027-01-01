@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build one of the two apps with the Rust engine inside. Nothing is installed.
+# Build one of the apps with the Rust engine inside. Nothing is installed.
 #
 #   scripts/build-rust-app.sh            "MARVIN Rust", beside MARVIN: its own
 #       name, id, icon, port and data folder. No Node. In macos/build-rust/.
@@ -7,16 +7,23 @@
 #       the Node one was: MARVIN's name, id, icon, port, data folder, logs and
 #       settings. It carries the same pinned node as the normal bundle, for code
 #       navigation, plugins and the programs of a turn. In macos/build-replace/.
+#   scripts/build-rust-app.sh --release  the MARVIN that others may download: like
+#       --replace, for Apple silicon, WITHOUT the claude program, which is
+#       Anthropic's and may not be passed on. The app gets it from Anthropic's npm
+#       package when the user says so (ADR-0023). Its version has no suffix. In
+#       macos/build-release/. scripts/package-release.sh makes the zip.
 #
 # MARVIN_BUILD_LOCK=<file> runs the two compilers one at a time under `lockf`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MACOS="$REPO_ROOT/macos"
+release=""
 case "${1:-}" in
   "") replace=""; condition=MARVIN_RUST; DERIVED="$MACOS/build-rust"; APP="$DERIVED/MARVIN Rust.app" ;;
   --replace) replace=1; condition=MARVIN_RUST_REPLACES; DERIVED="$MACOS/build-replace"; APP="$DERIVED/MARVIN.app" ;;
-  *) echo "usage: build-rust-app.sh [--replace]" >&2; exit 2 ;;
+  --release) replace=1; release=1; condition=MARVIN_RUST_REPLACES; DERIVED="$MACOS/build-release"; APP="$DERIVED/MARVIN.app" ;;
+  *) echo "usage: build-rust-app.sh [--replace | --release]" >&2; exit 2 ;;
 esac
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -37,6 +44,14 @@ arch="$(uname -m)"; [ "$arch" = x86_64 ] && arch=x64
 name="claude-agent-sdk-darwin-$arch"
 modules="$REPO_ROOT/node_modules" # the pnpm workspace is at the root
 CLAUDE_PACKAGE="${MARVIN_CLAUDE_PACKAGE:-}"
+if [ -n "$release" ]; then
+  # What the app will ask for comes from the package that was checked here.
+  [ "$arch" = arm64 ] || fail "--release is built on Apple silicon"
+  CLAUDE_PACKAGE="$REPO_ROOT/vendor/claude/package"
+  { read -r package_name; read -r package_version; read -r package_sha; } < <("$REPO_ROOT/scripts/fetch-claude.sh" --package)
+  [ "$(cat "$CLAUDE_PACKAGE/.fetched" 2>/dev/null || true)" = "${package_sha:-none}" ] && [ -s "$CLAUDE_PACKAGE/.bytes" ] ||
+    fail "--release needs the package as it was downloaded: run scripts/fetch-claude.sh"
+fi
 if [ -z "$CLAUDE_PACKAGE" ]; then
   for dir in "$REPO_ROOT/vendor/claude/package" \
              "$modules/.pnpm/@anthropic-ai+$name@$sdk/node_modules/@anthropic-ai/$name" \
@@ -57,8 +72,29 @@ case "$says" in
   *) fail "the claude program says '$says', expected 2.1.${sdk##*.}" ;;
 esac
 
+if [ -n "$release" ]; then
+  # Anthropic's identifier and team, and the very program of this package.
+  hash="$(codesign -dvvv "$CLAUDE_PACKAGE/claude" 2>&1 | sed -n 's/^CDHash=//p')"
+  requirement="identifier \"com.anthropic.claude-code\" and anchor apple generic and certificate leaf[subject.OU] = Q6L2SF6YDW and cdhash H\"$hash\""
+  codesign --verify --strict -R="$requirement" "$CLAUDE_PACKAGE/claude" ||
+    fail "the claude program is not signed by Anthropic as the app will ask for"
+fi
+
+xcode_flags=()
+if [ -n "$release" ]; then
+  xcode_flags=(ARCHS=arm64 ONLY_ACTIVE_ARCH=NO)
+  # No folder of this Mac in the program: the last mapping that fits is used.
+  cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  sep=$'\x1f'
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/home${sep}--remap-path-prefix=$cargo_home/registry/src=/crates${sep}--remap-path-prefix=$REPO_ROOT=/marvin"
+  export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=/home"
+fi
+
 if [ -n "$replace" ]; then
   node_arch="$(uname -m)"; [ "$node_arch" = x86_64 ] && node_arch=x64
+  # One that was fetched without its licence text is fetched again.
+  [ -z "$release" ] || [ -s "$REPO_ROOT/vendor/node/darwin-$node_arch/LICENSE" ] ||
+    rm -rf "$REPO_ROOT/vendor/node/darwin-$node_arch"
   "$REPO_ROOT/scripts/fetch-node.sh" "$node_arch"
   NODE="$REPO_ROOT/vendor/node/darwin-$node_arch/bin/node"
   [ -x "$NODE" ] || fail "no node at $NODE"
@@ -70,13 +106,15 @@ ENGINE="${CARGO_TARGET_DIR:-$REPO_ROOT/rust/target}/release/marvin-engine"
 ( cd "$MACOS" && xcodegen generate --quiet )
 ( cd "$MACOS" && heavy xcodebuild -project MARVIN.xcodeproj -scheme MARVIN \
     -configuration Release -derivedDataPath "$DERIVED" -jobs 2 -quiet \
-    SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) $condition" build )
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) $condition" ${xcode_flags[@]+"${xcode_flags[@]}"} build )
 
 rm -rf "$APP"
 cp -R "$DERIVED/Build/Products/Release/MARVIN.app" "$APP"
 PLIST="$APP/Contents/Info.plist"
 
-version="$(plutil -extract CFBundleShortVersionString raw "$MACOS/MARVIN/Info.plist")+rust.$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
+version="$(plutil -extract CFBundleShortVersionString raw "$MACOS/MARVIN/Info.plist")"
+commit="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
+[ -n "$release" ] || version="$version+rust.$commit"
 set_key() { plutil -replace "$1" -string "$2" "$PLIST"; }
 if [ -z "$replace" ]; then
   mv "$APP/Contents/MacOS/MARVIN" "$APP/Contents/MacOS/MARVIN Rust"
@@ -99,6 +137,10 @@ if [ -z "$replace" ]; then
   plutil -remove CFBundleIconName "$PLIST" 2>/dev/null || true
 else
   cp "$NODE" "$RESOURCES/node"
+  if [ -n "$release" ]; then
+    mkdir -p "$RESOURCES/licenses"
+    cp "$(dirname "$NODE")/../LICENSE" "$RESOURCES/licenses/node.txt"
+  fi
 fi
 
 # The engine, and what it looks for beside it. The skills are those of ADOPTED in
@@ -111,6 +153,19 @@ for skill in pr-review security-audit systematic-debugging test-driven-developme
 done
 
 strip -S "$APP/Contents/MacOS/$executable" "$RESOURCES/marvin-engine"
+if [ -n "$release" ]; then
+  set_key MarvinCommit "$commit"
+  set_key MarvinClaudePackage "$package_name"
+  set_key MarvinClaudeVersion "$package_version"
+  set_key MarvinClaudeSHA512 "$package_sha"
+  set_key MarvinClaudeDownloadBytes "$(cat "$CLAUDE_PACKAGE/.bytes")"
+  set_key MarvinClaudeBytes "$(stat -f %z "$CLAUDE_PACKAGE/claude")"
+  set_key MarvinClaudeProgramVersion "${says%% *}"
+  set_key MarvinClaudeRequirement "$requirement"
+  codesign --force --deep --sign - "$APP"
+  echo "built $APP ($version, $commit, without the claude program)"
+  exit 0
+fi
 # Signed on its own, and its size recorded: the app runs no other one.
 cp "$CLAUDE_PACKAGE/claude" "$RESOURCES/claude"
 codesign --force --sign - --preserve-metadata=entitlements "$RESOURCES/claude"

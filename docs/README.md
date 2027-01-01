@@ -60,6 +60,7 @@ Find a page by what you want to do.
 
 - [Contributing](../CONTRIBUTING.md)
 - [Local setup](./development/local-setup.md)
+- [Building the app](../macos/BUILD.md) and the [map of the engine](../rust/MAP.md)
 - [Workspace layout](./development/workspace.md)
 - [Testing](./development/testing.md)
 - [Definition of done](./development/definition-of-done.md)

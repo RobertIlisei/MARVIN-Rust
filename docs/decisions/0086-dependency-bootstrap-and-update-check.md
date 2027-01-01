@@ -21,7 +21,7 @@ A second thing belongs here because it is about messages that nobody needs: many
 
 ## Consequences
 
-- Without a published release there is nothing to find. MARVIN's own check stays silent, and one that the user starts says so.
+- Without a published release there is nothing to find. MARVIN's own check stays silent, and one that the user starts says so. There is no cask yet either, only a draft in `packaging/homebrew/`, so the command in rule 4 works only once both are published.
 - The request shows GitHub that an app at this address asked.
 - A check that the user starts always answers, also when the server could not be reached or its answer not be read. The answer stands in the list of notifications.
 - Nothing in the engine or the app installs or checks the command line tools that MARVIN uses, such as graphify; each feature says itself what is missing.

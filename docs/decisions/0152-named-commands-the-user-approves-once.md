@@ -1,6 +1,6 @@
 # ADR-0152 — A named command: text the user approved once, which the supervisor, a time or an event may start
 
-**Status:** Proposed; built in the engine, not yet in the app · **Date:** 2026-12-29
+**Status:** Proposed; built and tested in the engine and the app · **Date:** 2026-12-29
 
 Belongs to [ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md). Plan: [supervisor-mandate](../plans/supervisor-mandate.md), step 5.
 

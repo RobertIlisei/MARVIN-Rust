@@ -35,7 +35,7 @@ An API key is the way Anthropic's documentation names for tools like this one. T
 | 5 | Nothing: `mode: "none"`, `/api/health` reports `ok: false` | |
 
 `MARVIN_USE_HOST_CREDENTIALS=0` turns row 4 off: the login is not detected, its
-Keychain token is not read, and without an API key turns are refused. Choosing
+Keychain token is not read, and without an API key or `CLAUDE_CODE_OAUTH_TOKEN` turns are refused. Choosing
 Claude CLI in Settings overrides it. The raw key is never returned by
 [`GET /api/auth/config`](../reference/api.md), only a short hint.
 
@@ -56,9 +56,9 @@ curl -s http://127.0.0.1:3030/api/health | jq .auth
 
 ## What MARVIN never does with credentials
 
-- **Never logs them.** The raw key appears in no session transcript, cost-tracker entry, or persisted file.
+- **Never logs them.** The raw key appears in no log, session transcript or cost-tracker entry. The only file that holds it is `auth-config.json`, when you save a key in Settings.
 - **Never sends them elsewhere.** An Anthropic key goes only to Anthropic; an OpenRouter key goes only to OpenRouter.
-- **Never caches them across turns.** Each turn looks again; rotate a key between turn N and N+1 and turn N+1 uses the new one.
+- **Never caches them across turns.** Each turn looks again; rotate a key between turn N and N+1 and turn N+1 uses the new one. Only the login token that lists the models is kept, in memory, for at most five minutes.
 
 MARVIN passes the key to the `claude` program in that process's environment, so
 a command it runs for you may be able to read it. Any process running as
@@ -68,7 +68,7 @@ you can also read the saved file.
 
 If the key comes from the environment it stays in the engine's environment for as long as the engine runs. Standard guidance applies:
 
-- Don't commit `.env` files with keys. The repo's `.gitignore` blocks `.env*`.
+- Don't commit `.env` files with keys. The repo's `.gitignore` blocks `.env` and `.env.local`.
 - Rotate keys on machine compromise.
 - Prefer Settings → Authentication (a `0600` file) or a shell-scoped secret manager (`pass`, `envchain`, 1Password CLI) over `~/.zshrc`.
 

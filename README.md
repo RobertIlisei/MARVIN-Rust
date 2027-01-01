@@ -14,7 +14,7 @@ It is for developers who want several tasks running at once and still decide wha
 <img src="https://img.shields.io/badge/status-in%20development-orange" alt="Status: in development"> <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-lightgrey" alt="Platform: macOS 14 or later on Apple Silicon"> <a href="./LICENSE"><img src="https://img.shields.io/badge/licence-MIT-blue" alt="Licence: MIT"></a>
 
 > [!IMPORTANT]
-> MARVIN is in development and has no release. To use it, [build it from source](#get-started). Behaviour and file formats can change.
+> MARVIN is in development and has no release. To use it, [build it from source](#get-started); `brew install` does not work yet. Behaviour and file formats can change.
 
 <br clear="both"><br>
 
@@ -129,7 +129,7 @@ An editor with syntax highlighting, project-wide search and replace, a terminal,
 
 ### The code graph
 
-With [graphify](https://github.com/Graphify-Labs/graphify) installed, MARVIN asks a graph of your code and documents before it reads files: who calls this function, what breaks if it changes. For exact answers it also asks the language servers already on your Mac. Building the graph uses no model.
+With [graphify](https://github.com/Graphify-Labs/graphify) installed, MARVIN asks a graph of your code and documents before it reads files: who calls this function, what breaks if it changes. When you ask who tests a method, the tests that call it come first, then tests that use its class and call the name, then tests that reach it through a helper. For exact answers it also asks the language servers already on your Mac. Building the graph uses no model.
 
 <p align="center">
   <picture>
@@ -213,7 +213,7 @@ flowchart TD
   reads -->|yes| run(["Runs"])
   posture -->|"auto-approve or full auto"| logged(["Runs, and is logged"])
   ask -->|allow| run
-  ask -->|"deny, or no answer in 5 minutes"| deny
+  ask -->|"deny, or in asks first no answer in 5 minutes"| deny
   classDef yes fill:#1e6e38,stroke:#6bd18f,color:#ffffff
   classDef wait fill:#865000,stroke:#f0a94e,color:#ffffff
   classDef no fill:#b0301e,stroke:#ff8d80,color:#ffffff
@@ -318,7 +318,7 @@ Most choices are in Settings and belong to the app or to one tab. The engine als
 | `MARVIN_DATA_DIR` | `~/.marvin/` | Sessions, settings and costs |
 | `ANTHROPIC_API_KEY` | none | An API key, if none is set in Settings |
 | `MARVIN_MODEL` | newest Opus | The model when a tab names none |
-| `MARVIN_CONFIRM_TIMEOUT_MS` | `300000` | How long a permission card waits |
+| `MARVIN_CONFIRM_TIMEOUT_MS` | `300000` | How long a permission card waits in **asks first** |
 | `MARVIN_WORKTREE_MIN_FREE_GB` | `10` | Free disk space needed for a new tab's worktree |
 | `MARVIN_GRAPH_REFRESH_MAX` | `1` | Graph refreshes at the same time |
 | `MARVIN_CODE_NAV` | on | `off` stops MARVIN from using language servers |
@@ -407,3 +407,5 @@ MARVIN runs shell commands and edits files as your user. Report a vulnerability 
 ## Licence
 
 [MIT](./LICENSE) © 2026 Robert Ilisei
+
+The editor's text view, [STTextView](https://github.com/krzyzanowskim/STTextView), has its own licence: GPLv3 or a commercial one.

@@ -12,7 +12,7 @@ entry per turn to `~/.marvin/cost-tracker.json`. The main fields:
 |---|---|
 | `at`, `projectId`, `marvinSessionId` | When and where |
 | `costUsd`, `costKind` | The figure and what it is: `billed`, `api-equivalent`, `estimate` or `unknown` |
-| `authMode` | Who pays: `anthropic-api`, `openrouter`, `subscription`, `gateway`, `cloud-provider`, `other` |
+| `authMode` | Who pays: `anthropic-api`, `openrouter`, `subscription`, `gateway`, `cloud-provider`, `other`. `/api/cost` also answers `unknown` for entries without one. |
 | `model`, `advisorModel`, `models[]` | The models used, with per-model tokens and cost |
 | `inputTokens`, `outputTokens`, `cacheCreationTokens`, `cacheReadTokens` | Token counts |
 

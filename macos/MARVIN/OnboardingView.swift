@@ -14,8 +14,10 @@
 //   3. How do I start? (a "Pick a project" button that drops them at
 //      the existing WelcomeView once dismissed.)
 //
-// Two-step flow:
+// The steps:
 //   Welcome  → identity + one-paragraph product framing + Continue
+//   Program  → only in the build that carries no claude program (ADR-0023):
+//              ask before it is downloaded
 //   Setup    → credential status + Open Settings, or Get Started once there is one
 //
 // "Get started" flips `hasCompletedOnboarding` and the underlying
@@ -29,11 +31,21 @@ import SwiftUI
     @State private var credentialStatus: CredentialStatus = .checking
     @Environment(\.openSettings) private var openSettings
 
-    private enum Step { case welcome, setup }
+    private enum Step { case welcome, program, setup }
 
-    /// `startAtKey` opens on the second step (snapshot harness).
-    init(startAtKey: Bool = false) {
-        _step = State(initialValue: startAtKey ? .setup : .welcome)
+    /// The steps of this launch. One that has the program does not ask for it.
+    @State private var steps: [Step]
+    private let service = ClaudeProgramService.shared
+    /// Instead of the service's, in the snapshot harness.
+    private let shown: (package: ClaudePackage, phase: ClaudeProgramPhase)?
+
+    /// `startAtKey` opens on the last step, `program` on the question about the
+    /// claude program (snapshot harness).
+    init(startAtKey: Bool = false, program: (package: ClaudePackage, phase: ClaudeProgramPhase)? = nil) {
+        shown = program
+        let asks = program != nil || ClaudeProgramService.shared.phase != .ready
+        _steps = State(initialValue: asks ? [.welcome, .program, .setup] : [.welcome, .setup])
+        _step = State(initialValue: startAtKey ? .setup : program != nil ? .program : .welcome)
     }
 
     private enum CredentialStatus: Equatable {
@@ -92,16 +104,15 @@ import SwiftUI
             // Stepper dots under the wordmark — gentle visual cue
             // that there's more than one screen.
             HStack(spacing: 8) {
-                Circle()
-                    .fill(step == .welcome ? Color.accentColor : MarvinTheme.controlBorder)
-                    .frame(width: 8, height: 8)
-                Circle()
-                    .fill(step == .setup ? Color.accentColor : MarvinTheme.controlBorder)
-                    .frame(width: 8, height: 8)
+                ForEach(steps, id: \.self) { one in
+                    Circle()
+                        .fill(step == one ? Color.accentColor : MarvinTheme.controlBorder)
+                        .frame(width: 8, height: 8)
+                }
             }
             .padding(.top, 8)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(step == .welcome ? "Step 1 of 2" : "Step 2 of 2")
+            .accessibilityLabel("Step \((steps.firstIndex(of: step) ?? 0) + 1) of \(steps.count)")
 
             Spacer()
         }
@@ -114,11 +125,12 @@ import SwiftUI
     private var stepContent: some View {
         switch step {
         case .welcome: welcomeStep
+        case .program: programStep
         case .setup:   setupStep
         }
     }
 
-    // MARK: - Step 1: welcome
+    // MARK: - Welcome
 
     private var welcomeStep: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -146,21 +158,66 @@ import SwiftUI
             MarvinDivider()
             HStack {
                 Spacer()
-                Button {
-                    step = .setup
-                    Task { await refreshCredentialStatus() }
-                } label: {
-                    Text("Continue").frame(minWidth: 100)
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                primary("Continue") { go(1) }
             }
             .padding(20)
         }
     }
 
-    // MARK: - Step 2: the credential
+    // MARK: - The claude program
+
+    @ViewBuilder
+    private var programStep: some View {
+        if let package = shown?.package ?? service.package {
+            let phase = shown?.phase ?? service.phase
+            VStack(alignment: .leading, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(ClaudeProgramText.title)
+                            .font(MarvinFont.display.weight(.semibold))
+
+                        Text(ClaudeProgramText.why)
+                            .font(MarvinFont.body)
+                            .foregroundStyle(MarvinTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        ClaudeProgramDetails(package: package, phase: phase)
+                    }
+                    .padding(40)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                MarvinDivider()
+                HStack(spacing: MarvinSpace.m) {
+                    Button("Back") { go(-1) }
+                        .buttonStyle(.bordered)
+                        .disabled(phase.isFetching)
+
+                    Spacer()
+
+                    switch phase {
+                    case .ready:
+                        primary("Continue") { go(1) }
+                    case .downloading, .checking:
+                        Button("Cancel") { service.cancel() }
+                            .controlSize(.large)
+                    case .missing, .failed:
+                        Button("Not Now") { service.later(); go(1) }
+                            .controlSize(.large)
+                        primary(phase == .missing ? "Download" : "Retry") { service.download() }
+                    }
+                }
+                .padding(20)
+            }
+        }
+    }
+
+    private func go(_ by: Int) {
+        guard let now = steps.firstIndex(of: step), steps.indices.contains(now + by) else { return }
+        step = steps[now + by]
+        if step == .setup { Task { await refreshCredentialStatus() } }
+    }
+
+    // MARK: - The credential
 
     private var setupStep: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -180,7 +237,7 @@ import SwiftUI
             Spacer()
             MarvinDivider()
             HStack(spacing: MarvinSpace.m) {
-                Button("Back") { step = .welcome }
+                Button("Back") { go(-1) }
                     .buttonStyle(.bordered)
 
                 Spacer()

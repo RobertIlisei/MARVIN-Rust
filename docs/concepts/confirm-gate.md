@@ -45,7 +45,8 @@ After a call has run, a second check compares it with what the gate allowed. A
 call that did not pass the gate stops the turn.
 
 The turn waits for your answer. Closing the window does not drop it; the card is
-replayed when you reconnect. A card nobody answers is denied after 5 minutes. A
+replayed when you reconnect. An ordinary card in `gated` is
+denied after 5 minutes without an answer; cards that `auto` raises too wait. A
 denial can carry a note that goes back to the model.
 
 ## When to use `gated`

@@ -66,7 +66,7 @@ picture for both themes, in the dark theme, like the brain itself.
 | **State** | Shadow, idle, three delegated tabs, a budget with $1.20 of $10 spent |
 | **Must show** | The user's question "How is the export coming along?", a short reply, and under it one card that shows the raw act first ("Merge add-csv-export into main") and the recommendation beside it. The tabs with three levels: observe, answer questions, answer confirms. |
 | **Size** | 1180 × 760 |
-| **Note** | Take it again when the screens for mandates and the emergency stop exist. |
+| **Note** | Take it again: the workspace now has screens for mandates and the emergency stop. |
 
 ## 4. `skills-library`
 

@@ -24,7 +24,7 @@ in `/Applications`, move it there.
 The engine is a separate program, `marvin-engine`. If it stops on its own, the app starts it again
 with growing delays, up to 8 attempts. A process that stays up for a minute
 resets the count. The status pip shows the attempt. When the attempts are used
-up, the offline screen offers **Restart engine**.
+up, the offline screen offers **Restart Engine**.
 
 - A turn that was running when the engine stopped is marked interrupted. It is
   not resumed for you.
@@ -54,7 +54,7 @@ curl -s http://127.0.0.1:3030/api/health | jq .
 lsof -iTCP:3030 -sTCP:LISTEN
 ```
 
-It is usually another copy of MARVIN. Quit it, then press **Restart engine**.
+It is usually another copy of MARVIN. Quit it, then press **Restart Engine**.
 
 ## The model list shows a fallback
 

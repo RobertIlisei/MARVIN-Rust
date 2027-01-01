@@ -30,7 +30,7 @@ A finding a rule could detect belongs in a rule, not in the auditor.
 - An audit costs money only when the user asks for one, and nothing is audited unless they do.
 - The auditor can be wrong. Its findings are prompts to look, which is why nothing acts on them by itself.
 - It sees the end of a long session, not all of it.
-- The review of the supervisor has a route and no button in the app.
+- The review of the supervisor is started in its workspace, with **Check These Decisions…**.
 - The prompt defines `shipped-red`, but the list of classes in its output format leaves it out.
 
 ## Where it is enforced

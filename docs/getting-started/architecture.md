@@ -137,5 +137,5 @@ The engine listens on localhost. Outbound calls are listed in [Data flow](../sec
 ## Limits worth knowing
 
 - The permission gate reads tool calls. It is not an operating system sandbox. An optional [sandbox](../security/command-sandbox.md) limits what shell commands may write.
-- Localhost is not authentication. Any program running as your user can call the engine. The supervisor's routes need a token; see [Supervisor](../guides/supervisor.md#the-token-and-what-it-does-not-protect-against).
+- Localhost is not authentication. Any program running as your user can call the engine. The supervisor's routes need a token, and some settings accept only the app itself; see [Supervisor](../guides/supervisor.md#the-token-and-what-it-does-not-protect-against).
 - One user, one machine.

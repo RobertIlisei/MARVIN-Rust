@@ -31,12 +31,13 @@ MARVIN does spawn subagents, for bounded side tasks of the one main session:
 | `advisor` | Second opinion on a hard decision | [0007](../decisions/0007-advisor-as-subagent-pattern.md) |
 | `scout` | Breadth-first read-only research | [0014](../decisions/0014-scout-subagents-read-only.md) |
 | Dynamic workflows | Opt-in read-only fan-out at `xhigh` effort | [0030](../decisions/0030-dynamic-workflows-read-only-fan-out.md) |
-| Plugin agents | Analyse and report, dispatch confirmed | [0054](../decisions/0054-plugin-agents-read-only-hooks-stay-stripped.md) |
+| Plugin agents | Analyse and report; starting one asks in `gated` | [0054](../decisions/0054-plugin-agents-read-only-hooks-stay-stripped.md) |
 | `implementer` | One bounded task in its own git worktree; you merge | [0081](../decisions/0081-implementer-subagents-on-isolated-worktrees.md) |
 
 The rule that holds is enforced at the permission gate: **a subagent cannot
-change the main working tree.** Only the implementer may write, and only inside
-the worktree MARVIN created for it.
+change the main working tree.** Only the implementer may write code, and only
+inside the worktree MARVIN created for it. Graph output under `graphify-out/` is
+the other thing a subagent may write.
 
 What MARVIN will not do: let a subagent make an architectural decision that the
 main thread then builds on unreviewed, run parallel writers on shared state, or
@@ -49,7 +50,7 @@ not an agent team. See [Chat tabs](../guides/tabs-and-sessions.md).
 
 A project can have a **supervisor**: a session you start that watches your other tabs and answers what is already decided ([ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md)). It is not a lead that splits work across agents, and it is not a second writer. What keeps the rule above intact is enforced in code, not in its prompt:
 
-- **It writes no project file.** Its only tools are the policy-checked `marvin-supervise` verbs and the read-only graph. It answers grounded questions, nudges a tab inside its approved plan, narrows a posture and answers ordinary permission cards, and only in the categories you switched from shadow to autonomous.
+- **It writes no project file.** Its tools are the policy-checked `marvin-supervise` verbs, the read-only graph, and reading and searching files of the project, without secret files. It answers grounded questions, nudges a tab inside its approved plan, narrows a posture and answers ordinary permission cards, and only in the categories you switched from shadow to autonomous.
 - **It never stands in for your consent.** Merging, pushing, requests, CI, discarding work, boundary paths, widening a posture, approving a plan, changing scope and opening a tab become items in an inbox. Each shows the raw act, and your click performs it as you. Two things you grant beforehand are the exceptions: a standing merge authorisation, and a [mandate](../guides/supervisor.md#who-decides-what) with a scope, a limit and an end date.
 - **Some things no grant covers:** production, deploys, the main line, release tags, deleting data, throwing work away, money, credentials, and its own rights.
 - **One request is one tab**, in a fresh worktree and at no more than the posture you confirmed. It never splits a task among tabs.

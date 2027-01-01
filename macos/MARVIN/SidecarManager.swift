@@ -42,7 +42,10 @@ final class SidecarManager {
         log: { [unowned self] line in self.note(line) },
         onState: { [unowned self] state in
             self.engineState = state
-            if state == .running { self.recordEngine() }
+            if state == .running {
+                self.recordEngine()
+                ClaudeProgramService.shared.engineRuns()
+            }
         }
     )
 
@@ -202,7 +205,9 @@ final class SidecarManager {
         let claude = RustEngine.claudeProgram(
             resources: resources,
             bytes: (Bundle.main.infoDictionary?["MarvinClaudeBytes"] as? String).flatMap { Int($0) },
-            override: ProcessInfo.processInfo.environment["MARVIN_RUST_CLAUDE"])
+            override: ProcessInfo.processInfo.environment["MARVIN_RUST_CLAUDE"],
+            store: ClaudeProgramService.shared.store)
+        ClaudeProgramService.shared.engineStarts(with: claude)
         if claude == nil { reportMissingClaude() }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
 #if MARVIN_RUST
@@ -229,6 +234,9 @@ final class SidecarManager {
     private var reportedMissingClaude = false
 
     private func reportMissingClaude() {
+        guard ClaudeProgramService.shared.store == nil else {
+            return note("the claude program is not there yet; no turn runs until the user gets it")
+        }
         note(Self.claudeMissing)
         guard !reportedMissingClaude else { return }
         reportedMissingClaude = true
@@ -241,6 +249,14 @@ final class SidecarManager {
         }
     }
 #endif
+
+    /// The engine reads where its `claude` is when it starts. This one started
+    /// without it, so it has no turn that could be cut off.
+    func startAgain() {
+        guard supervisor.state != .stopped else { return }
+        supervisor.stop(grace: 20)
+        supervisor.start()
+    }
 
     /// "Restart engine", offered once the automatic attempts are spent.
     func restart() {

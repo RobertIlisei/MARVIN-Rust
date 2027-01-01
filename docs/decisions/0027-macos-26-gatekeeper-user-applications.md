@@ -8,8 +8,8 @@ macOS 26 ends an app that is signed ad hoc as soon as it starts from `/Applicati
 
 ## Decision
 
-1. **MARVIN is installed in `~/Applications/MARVIN.app`,** by `bin/marvin install-macos-app` and by `scripts/install.sh`. The release notes say the same for an install by hand.
-2. **The install command removes a MARVIN in `/Applications`,** after it has quit it. With two copies it would be a matter of chance which one opens.
+1. **MARVIN is installed in `~/Applications/MARVIN.app`.** The build script installs nothing; the user moves the app there. The draft of the Homebrew cask names the same folder.
+2. **Only one MARVIN is installed.** A copy in `/Applications` is removed by the user. With two copies it would be a matter of chance which one opens.
 3. **`/Applications` becomes possible again only with a notarized build.**
 
 ## Consequences
@@ -19,4 +19,4 @@ macOS 26 ends an app that is signed ad hoc as soon as it starts from `/Applicati
 
 ## Where it is enforced
 
-- `bin/marvin` (`MACOS_APP_BUNDLE_DIR`, `MACOS_LEGACY_APP_BUNDLE_DIR`), `scripts/install.sh`, `scripts/uninstall.sh`, `.github/workflows/release.yml` (the notes).
+- Nothing checks it while building. `docs/getting-started/quickstart.md` and `macos/BUILD.md` say it, and `packaging/homebrew/marvin-ai.rb` has it as `target`.

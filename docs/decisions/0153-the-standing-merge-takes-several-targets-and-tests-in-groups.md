@@ -1,6 +1,6 @@
 # ADR-0153 — The standing merge takes several targets, tests in groups and names no culprit it cannot prove
 
-**Status:** Proposed; built in the engine, not yet in the app · **Date:** 2026-12-29
+**Status:** Proposed; built and tested in the engine and the app · **Date:** 2026-12-29
 
 Changes rules 1, 2 and 4 of [ADR-0134](./0134-a-standing-merge-authorisation-behind-the-gate.md); everything else in it holds. Belongs to [ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md). Plan: [supervisor-mandate](../plans/supervisor-mandate.md), step 6.
 

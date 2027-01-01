@@ -7,7 +7,7 @@ its turns run. Several tabs can work at once. You steer each one.
 
 | Command | Shortcut | Where its turns run |
 |---|---|---|
-| New Session | ⇧⌘N | Your default. Settings ▸ Sessions ▸ "New tabs start on their own branch" (on by default). |
+| New Session | ⇧⌘N | Your default. Settings ▸ General ▸ "New tabs start on their own branch" (on by default). |
 | New Isolated Tab (Own Branch) | ^⌘N | Its own git worktree and branch. |
 | New Chat (Shared Checkout) | ⌥⌘N | Your checkout. |
 
@@ -60,7 +60,7 @@ turn that goes on with the open work, and the count begins again. It approves
 nothing. A message of yours does the same.
 
 "Ready to integrate" rows offer a dry-run verdict, **Sync**, **Merge**,
-**Merge all** and **Prepare MR…**. See
+**Merge All** and **Prepare MR…**. See
 [Worktrees](./worktrees.md#integrating-what-the-tabs-produced).
 
 ## Closing a tab

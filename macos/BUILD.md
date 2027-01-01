@@ -1,184 +1,93 @@
-# Building the MARVIN macOS app
+# Building the app
 
-Dev loop for the SwiftUI native target at `macos/`. The app is fully
-native (no WebView) and talks to the Next.js sidecar at `sidecar/` over
-HTTP/SSE on `127.0.0.1:3030`. See
-[ADR-0016](../docs/decisions/0016-native-app-and-local-engine.md) for the migration
-rationale and [ADR-0021](../docs/decisions/0021-no-web-view.md)
-for the WebView-retirement decision.
+For people who change MARVIN. To use it, follow the
+[quickstart](../docs/getting-started/quickstart.md).
 
-> **For end users.** The canonical install is the Homebrew cask:
->
-> ```bash
-> brew tap RobertIlisei/marvin && brew install --cask marvin-ai
-> ```
->
-> The cask token is `marvin-ai` (not `marvin`, which collides with the
-> existing "Amazing Marvin" cask). The cask drops MARVIN.app into
-> `/Applications/` with the sidecar bundled inside
-> `MARVIN.app/Contents/Resources/`. This file is for developers
-> building MARVIN from a working clone; `bin/marvin install-macos-app`
-> is the developer alternative.
+## What you need
 
-## Prerequisites
+- A Mac with Apple Silicon and macOS 14 or later.
+- Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), to build the app.
+- A stable Rust toolchain from [rustup](https://rustup.rs), for the engine.
+- For the Swift tests alone, Xcode's command line tools are enough.
 
-Two viable build paths — pick whichever matches what's on your machine.
+## Build
 
-### Path A — full Xcode (preferred for shipping)
+All commands run in the repository's top folder.
 
-| Tool | Why | Install |
-|---|---|---|
-| **Xcode 16+** | Builds a real `.app` with full warnings, scheme support, and the eventual signing/notarization wiring. macOS 14 Sonoma minimum is set in `project.yml`. | App Store → Xcode |
-| **xcodegen** | Regenerates `MARVIN.xcodeproj` from `project.yml`. The generated project is gitignored — every contributor produces their own copy. | `brew install xcodegen` |
+```bash
+scripts/fetch-claude.sh              # once per version of the claude program
+scripts/build-rust-app.sh --replace
+```
 
-### Path B — Command Line Tools only (fallback, no Xcode)
+`build-rust-app.sh` compiles the engine and the app, puts the engine and what it
+needs into the bundle, and signs it ad hoc. It installs nothing.
 
-| Tool | Why | Install |
-|---|---|---|
-| **Command Line Tools** | Provides `swift` for the SPM build path. `bin/marvin install-macos-app` falls back to this when Xcode isn't installed; produces an ad-hoc-signed `.app` good enough for daily local use, just no Xcode-side IDE features. | `xcode-select --install` |
+| Command | Result |
+|---|---|
+| `scripts/build-rust-app.sh --replace` | `macos/build-replace/MARVIN.app`: MARVIN, with port 3030 and the data folder `~/.marvin/` |
+| `scripts/build-rust-app.sh` | `macos/build-rust/MARVIN Rust.app`: the [development app](../docs/development/local-setup.md#the-development-app), with a port, a data folder and an icon of its own. It runs beside MARVIN |
+| `scripts/build-rust-app.sh --release` | `macos/build-release/MARVIN.app`: for a download. It does not contain Anthropic's `claude` program; the app fetches it when the user says so ([ADR-0023](../docs/decisions/0023-engine-bundled-in-the-app.md)) |
 
-## First-time setup on a fresh clone
+- `--replace` and `--release` also download a pinned Node (`scripts/fetch-node.sh`) and put it into the bundle. The engine does not need it; language servers, plugins and commands of a turn can.
+- To use the result, quit MARVIN and move the app to `~/Applications`. On macOS 26 an app that is signed ad hoc does not start from `/Applications` ([ADR-0027](../docs/decisions/0027-macos-26-gatekeeper-user-applications.md)).
+- `MARVIN_BUILD_LOCK=<file>` makes builds in several checkouts take turns. `MARVIN_CLAUDE_PACKAGE=<folder>` names another copy of the `claude` package; `--release` does not take it.
+
+There is no release. `scripts/package-release.sh` makes a zip from the
+`--release` build and prints its SHA-256, and `packaging/homebrew/` holds a draft
+of the cask, which installs nothing yet. What is open is in the
+[roadmap](../docs/roadmap.md#in-flight).
+
+## In Xcode
 
 ```bash
 cd macos
-xcodegen generate         # produces MARVIN.xcodeproj from project.yml
-open MARVIN.xcodeproj     # opens in Xcode — Build/Run from there (⌘R)
+xcodegen generate
+open MARVIN.xcodeproj
 ```
 
-The generated `MARVIN.xcodeproj` is `.gitignore`-d. Re-run
-`xcodegen generate` whenever `project.yml` changes (file added /
-removed / settings tweaked); Xcode picks up the new project on next
-open.
+The project file is made from `project.yml` and is not in git. Run `xcodegen
+generate` again after files were added or removed.
 
-## Day-to-day
+An app started from Xcode or with `swift run MARVIN` has no engine in its bundle
+and starts none. It uses the one that answers on `MARVIN_PORT`, by default 3030.
+[Local setup](../docs/development/local-setup.md#the-engine-alone) says how to
+run an engine by hand.
 
-### Smoke compile (no Xcode required)
+## Tests
 
 ```bash
 cd macos
-swift build               # ~2 s clean, much faster incremental
+swift build && swift run MARVINTests
 ```
 
-Uses `Package.swift` and only verifies the Swift compiles; it does NOT
-produce a runnable `.app`. Useful when you've only got Command Line
-Tools, or as a CI gate.
-
-### Run the unit tests
+`MARVINTests` is an ordinary program, so the tests need no Xcode; `swift test`
+finds nothing. Two suites are compiled only for one kind of build:
 
 ```bash
-cd macos
-swift test                # MARVINLogic + MARVINTests targets
+swift run -Xswiftc -DMARVIN_RUST MARVINTests            # the development app
+swift run -Xswiftc -DMARVIN_RUST_REPLACES MARVINTests   # MARVIN with its engine
 ```
 
-### Run the actual app from Xcode
+## Checks of the screens
 
-```bash
-cd macos
-xcodegen generate         # if project.yml changed since last time
-xcodebuild \
-  -project MARVIN.xcodeproj \
-  -scheme MARVIN \
-  -configuration Debug \
-  -derivedDataPath build \
-  build
-open build/Build/Products/Debug/MARVIN.app
-```
+These build the app and run it with a home folder of its own and invented data.
+No window appears on a display, and no login is needed.
 
-Or just open `MARVIN.xcodeproj` in Xcode and hit ⌘R. Xcode is faster on
-incremental builds and gives you live SwiftUI previews.
+| Script | What it checks |
+|---|---|
+| `scripts/live-check.sh` | The app's services against a real engine, with a stand-in for Claude |
+| `scripts/source-control-check.sh [folder]` | The Source Control pane while plain git changes the repository |
+| `scripts/panel-window-check.sh [folder]` | The sizes and edges of the Project Backlog and Plans windows |
+| `scripts/app-for-checks.sh` | Builds the app that the checks and the [pictures of screens](../docs/development/testing.md#screens) use |
 
-`bin/marvin install-macos-app` (from the repo root) automates xcodegen +
-xcodebuild + install for end users; see below.
+The folder receives pictures. More in [Testing](../docs/development/testing.md).
 
-### Install as a real Application
+## When something fails
 
-```bash
-# 1) Build + install the .app (Release, ad-hoc signed).
-bin/marvin install-macos-app
-
-# 2) Start the Node sidecar — the .app polls /api/health and won't
-#    leave the "connecting…" screen until the sidecar is up.
-bin/marvin start
-
-# 3) Launch the .app.
-open /Applications/MARVIN.app
-```
-
-After step 3 you should see:
-
-- A **Brain Circuit icon** on the Dock and in `/Applications/`
-  (`AppIcon.icns`, indigo gradient on rounded corners).
-- A **menu-bar status item** with the same Brain Circuit shape (in
-  template form — black on light bars, white on dark). Left-click
-  brings the window forward; right-click opens Show / About /
-  Settings… / Quit.
-
-> **Can't see the menu-bar icon?** On MacBooks with the notch the OS
-> sometimes places new status items in the (invisible) overflow
-> region to the right of the notch. ⌘-drag the icon along the menu
-> bar to a permanent slot and it'll stick — `autosaveName` persists
-> the position across launches. If you use Bartender, Hidden Bar, or
-> similar, check that MARVIN isn't in the hidden tray.
-
-The script picks its build path automatically:
-
-- If `xcodebuild` and `xcodegen` are both available → xcodegen +
-  xcodebuild + copy to `/Applications`.
-- Otherwise → `swift build -c release`, manual bundle assembly
-  (executable + substituted `Info.plist` + ad-hoc `codesign`).
-
-Ad-hoc signing means Gatekeeper warns on first open (right-click →
-Open). Real Developer ID + notarization is a separate body of work; not
-required for daily local use.
-
-## Architecture
-
-The Swift app is the entire UI. The Node sidecar (`sidecar/`) is the
-backend, accessed via HTTP/SSE on `127.0.0.1:3030`. The `.app` never
-reads Anthropic credentials, never spawns the Claude CLI, never persists
-session transcripts — all of that stays in Node. See ADR-0016 for the
-rationale.
-
-```
-MARVIN.app  ──HTTP/SSE──▶  127.0.0.1:3030  (sidecar/, bundled inside MARVIN.app and spawned on launch — ADR-0023)
-```
-
-## File layout
-
-```
-macos/
-├── BUILD.md                 # this file
-├── README.md                # high-level overview + status
-├── Package.swift            # SPM manifest (smoke compile + swift test)
-├── project.yml              # xcodegen — source of truth for .xcodeproj
-├── MARVIN/                  # main app target (SwiftUI / AppKit views,
-│                            # services, native bridges)
-├── MARVINLogic/             # pure-logic library (no UIKit, no AppKit)
-└── MARVINTests/             # swift test target
-```
-
-`MARVIN.xcodeproj/` (when generated) is `.gitignore`-d.
-
-## Troubleshooting
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `swift build` fails with "PreviewsMacros not found" | You're running outside Xcode and added a `#Preview` block | Wrap the preview in a comment block (or run via Xcode); see `ContentView.swift` note. |
-| Window stays in "connecting…" forever | `bin/marvin start` isn't running, or it's bound to a different port | `curl http://127.0.0.1:3030/api/health` should return JSON. If not, run `bin/marvin start` from the repo root. |
-| Gatekeeper "MARVIN is damaged" on first open | Ad-hoc-signed app; macOS doesn't trust it | Right-click → Open → confirm. One-time per build. |
-| `xcodebuild` complains "no such file: MARVIN.xcodeproj" | You haven't run `xcodegen generate` yet | Run it from `macos/`. |
-
-## "MARVIN Rust", the separate app (RUST-013)
-
-```bash
-scripts/build-rust-app.sh      # -> macos/build-rust/MARVIN Rust.app
-scripts/build-rust-app.sh --replace  # -> macos/build-replace/MARVIN.app (rust/REPLACE.md)
-```
-
-Needs Xcode, `xcodegen`, `cargo` and the pinned SDK's platform package
-(`pnpm install`, or `MARVIN_CLAUDE_PACKAGE`). Nothing is installed. It runs beside the
-normal MARVIN: bundle id `net.marvin.macos.rust`, port 3130, data
-`~/.marvin-rust`, logs `~/Library/Logs/MARVIN Rust`. Turns use the
-`claude` inside the bundle, of the version the engine speaks to; an installed
-one is never used. The Swift differences are behind `MARVIN_RUST`; the Swift tests for
-them run with `swift run -Xswiftc -DMARVIN_RUST MARVINTests`.
+| Message | What to do |
+|---|---|
+| `the claude program of SDK … is not there` | Run `scripts/fetch-claude.sh`. The version changes with the engine. |
+| `xcodegen: command not found` | `brew install xcodegen` |
+| `swift build` does not find a package module | `swift package resolve` in `macos/` |
+| MARVIN says that its port is in use | Another MARVIN or another program has port 3030. Quit it, then open MARVIN again. |
+| macOS refuses to open the app | See [Troubleshooting](../docs/guides/troubleshooting.md#macos-refuses-to-open-the-app) |

@@ -2,9 +2,11 @@
 
 use regex::Regex;
 
-/// The program is a part of the app, so the app is what has to be repaired.
+/// The program comes with the app, or the app gets it from Anthropic and has a
+/// menu item for that.
 pub const NO_PROGRAM: &str = "The claude program that belongs to MARVIN is missing, so nothing was sent. \
-    Quit MARVIN and install it again. A claude that you installed yourself is not used in its place. \
+    Choose MARVIN > Get the Claude Program. If the menu does not have it, quit MARVIN and install it again. \
+    A claude that you installed yourself is not used in its place. \
     (An engine that was started by hand takes the program from MARVIN_RUST_CLAUDE.)";
 
 fn matches(pattern: &str, raw: &str) -> bool {

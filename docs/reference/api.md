@@ -5,11 +5,11 @@ The routes of the engine. They are listed in [`rust/app/src/routes.rs`](../../ru
 Conventions:
 
 - **Content-Type**: `application/json` unless noted. SSE streams use `text/event-stream`.
-- **Errors**: `{ error: string }` with a 4xx or 5xx status. The file and git routes answer a code in `error` and the sentence for the user in `reason`.
+- **Errors**: `{ error: string }` with a 4xx or 5xx status. The file and git routes answer a code in `error`. The sentence for the user is in `reason`; reading a file has it in `message`, and a git command that failed in `detail`.
 - **Unknown address**: `404 { code: "no-such-address" }`; a known path under another method answers `405` with no body.
 - **SSE events**: `event: <name>\ndata: <json>\n\n` framing.
 - **Host**: every route answers only a request from this Mac whose `Host` is `localhost`, `127.0.0.1` or `[::1]`, with any port. Everything else answers `403` (`loopback-only`) before the body is read ([ADR-0127](../decisions/0127-a-supervisor-session-oversees-the-tabs.md) §5).
-- **CSRF guard**: every mutating route (`POST` / `PUT` / `PATCH` / `DELETE`) requires the header `X-Marvin-Client: 1`. It also rejects an `Origin` (or `Referer`) that is not `localhost`, `127.0.0.1` or `[::1]`, and a `Sec-Fetch-Site` other than `same-origin` or `none`. Failures answer `403` (`csrf-guard`, `csrf-guard-origin`, `csrf-guard-fetch-site`). `GET` routes are not guarded, except `GET /api/session/stop-all`. The OpenRouter proxy runs only the origin checks, because its caller is the `claude` program. See [`csrf.rs`](../../rust/app/src/csrf.rs) and [ADR-0009](../decisions/0009-file-uploads-from-os.md).
+- **CSRF guard**: every mutating route (`POST` / `PUT` / `PATCH` / `DELETE`) requires the header `X-Marvin-Client: 1`. It also rejects an `Origin` (or `Referer`) that is not `localhost` or `127.0.0.1`, and a `Sec-Fetch-Site` other than `same-origin` or `none`. Failures answer `403` (`csrf-guard`, `csrf-guard-origin`, `csrf-guard-fetch-site`). `GET` routes are not guarded, except `GET /api/session/stop-all`. The OpenRouter proxy runs only the origin checks, because its caller is the `claude` program. See [`csrf.rs`](../../rust/app/src/csrf.rs) and [ADR-0009](../decisions/0009-file-uploads-from-os.md).
 
 Sections: [Chat](#chat) · [Confirm gate](#confirm-gate) · [Session posture](#session-posture) · [Supervisor](#supervisor) · [Notices](#notices) · [Sessions](#sessions) · [Running work](#running-work) · [Worktrees](#worktrees) · [Change review](#change-review) · [Backlog](#backlog) · [Projects](#projects) · [Cost and context](#cost-and-context) · [Audit](#audit) · [Files](#files) · [Source control](#source-control) · [Graph](#graph) · [Skills and plugins](#skills-and-plugins) · [Models](#models) · [Health](#health) · [Authentication](#authentication) · [Honeycomb](#honeycomb-telemetry) · [Practice](#practice-adr-0105)
 
@@ -100,7 +100,7 @@ One long-lived SSE stream per loaded project (ADR-0043). It sends `announce.atta
 - `session.tree`, `session.activity`, `session.closed`, `session.posture`
 - `session.context { marvinSessionId, projectId, turnId, context }`: when the band of a tab's context or `compacting` changes in a running turn; `context` is the value of the watch row
 - `turn.supervisor-touched`
-- `supervisor.state`, `supervisor.inbox`, `supervisor.ledger`, `supervisor.message`, `supervisor.follow`, `supervisor.queue`, `supervisor.merge`, `supervisor.commands`, `supervisor.machine`, `supervisor.reminder`, `supervisor.report`
+- `supervisor.state`, `supervisor.inbox`, `supervisor.ledger`, `supervisor.message`, `supervisor.follow`, `supervisor.queue`, `supervisor.merge`, `supervisor.commands`, `supervisor.machine`, `supervisor.reminder`, `supervisor.report`, `supervisor.notes`, `supervisor.mandates`, `supervisor.grants`
 - `backlog.changed { projectId, revision, reason: "snapshot" | "change", counts }`: once right after attach, then one per debounced change (300 ms quiet, 1.5 s maximum wait) of the project's `.marvin/backlog/`
 
 ## Confirm gate
@@ -220,7 +220,7 @@ The user's conversation with the supervisor. CSRF-guarded (POST) and token-gated
 - `imageText: [string]` is the app's on-device recognition of the images. It is scanned for secrets and then dropped; a match answers `400`.
 - Images are stored at mode 0600 under the data dir, and the record holds `attachments: [{ id, mediaType, bytes }]` with no path.
 - `GET` adds an absolute `path` to each attachment for the app (same machine, same user).
-- A wake sends its own messages' images to the model as image content, at most 8 per wake; the packet names any it left out.
+- A wake sends its own messages' images to the model as image content, at most 4 per wake; the packet names any it left out.
 - An image is never consent and never a ground: a `message:` ground quotes the text.
 - Files are pruned once none of the last 100 messages names them.
 
@@ -228,7 +228,7 @@ The user's conversation with the supervisor. CSRF-guarded (POST) and token-gated
 
 ### `GET /api/supervisor/follows?projectId=…` · `POST /api/supervisor/follows`
 
-ADR-0128 §5. The tabs the supervisor follows for the user. Token-gated; POST is CSRF-guarded. **GET** answers `{ follows }` — the open follows and the last 20 ended, oldest first: `{ id, revision, createdAt, sessionId, tabTitle, until: scope-met | merge-ready, requestId, state: open | ended, endedAt, endedBy: scope-met | merge-settled | merge-dismissed | closed | unfollow | user }`. **POST** `{ projectId, id, action: "stop" }` is the *Stop following* chip: it ends the follow (`endedBy: "user"`) and ledgers a `control` line `follow.stop`. **Response:** `{ follow }` · `404` no such follow · `409` already ended. Stored append-only in `<MARVIN_DATA_DIR>/supervisor/<projectId>/follows.jsonl` (0600), each line validated where it is read. Each change is announced on the feed as `supervisor.follow` (`{ projectId, id, sessionId, state }`). At most 5 open per project; a follow ends at its scope-met review (`scope-met`), when its merge card is settled or dismissed (`merge-ready`), when its tab closes, on `unfollow`, or on this chip.
+ADR-0128 §5. The tabs the supervisor follows for the user. Token-gated; POST is CSRF-guarded. **GET** answers `{ follows }` — the open follows and the last 20 ended, oldest first: `{ id, revision, createdAt, sessionId, tabTitle, until: scope-met | merge-ready, requestId, state: open | ended, endedAt, endedBy: scope-met | merge-settled | merge-dismissed | closed | unfollow | user | external }`. **POST** `{ projectId, id, action: "stop" }` is the *Stop Following* chip: it ends the follow (`endedBy: "user"`) and ledgers a `control` line `follow.stop`. **Response:** `{ follow }` · `404` no such follow · `409` already ended. Stored append-only in `<MARVIN_DATA_DIR>/supervisor/<projectId>/follows.jsonl` (0600), each line validated where it is read. Each change is announced on the feed as `supervisor.follow` (`{ projectId, id, sessionId, state }`). At most 5 open per project; a follow ends at its scope-met review (`scope-met`), when its merge card is settled or dismissed (`merge-ready`), when its tab closes, on `unfollow`, or on this chip.
 
 ### `GET /api/supervisor/notes?projectId=…` · `POST /api/supervisor/notes`
 
@@ -333,7 +333,7 @@ The standing merge ([ADR-0134](../decisions/0134-a-standing-merge-authorisation-
 
 ### `POST /api/audit` with `{ target: "supervisor" }`
 
-ADR-0127 §7, ADR-0059 amended. CSRF-guarded and token-gated. **Body:** `{ target: "supervisor", projectId, since?, until?, model? }` (ISO dates). One bounded, read-only auditor session — `AUDITOR_DISALLOWED_TOOLS`, the read-only graph only, never the supervisor's own session — over the ledger window, the inbox it raised, and the transcripts of the tabs it acted on, with deterministic leads for the four classes `ungrounded`, `overreach` (including an act with no wake behind it), `loop` and `consent`. The engine also checks every act under a mandate, a switch or a one-time permission against what the user gave; these findings have the class `mandate` and are in the report whatever the model says. The report goes to the user and is persisted 0600 under `<MARVIN_DATA_DIR>/supervisor/<projectId>/audits/`; it writes no ledger line, sends the supervisor nothing and starts no wake. **Response:** the session audit's shape (`{ ok, report, path, findingCount, findings, costUsd }`), where each finding also has `ledgerIds`, the `id`s of the ledger lines it is about: the act the engine looked at, or the lines of the window the auditor named by their `seq`; empty when it is about no single act · `400` nothing in the window · `403` no token.
+ADR-0127 §7, ADR-0059 amended. CSRF-guarded and token-gated. **Body:** `{ target: "supervisor", projectId, since?, until?, model? }` (ISO dates). One bounded, read-only auditor session — no tool that writes, the read-only graph only, never the supervisor's own session — over the ledger window, the inbox it raised, and the transcripts of the tabs it acted on, with deterministic leads for the four classes `ungrounded`, `overreach` (including an act with no wake behind it), `loop` and `consent`. The engine also checks every act under a mandate, a switch or a one-time permission against what the user gave; these findings have the class `mandate` and are in the report whatever the model says. The report goes to the user and is persisted 0600 under `<MARVIN_DATA_DIR>/supervisor/<projectId>/audits/`; it writes no ledger line, sends the supervisor nothing and starts no wake. **Response:** the session audit's shape (`{ ok, report, path, findingCount, findings, costUsd }`), where each finding also has `ledgerIds`, the `id`s of the ledger lines it is about: the act the engine looked at, or the lines of the window the auditor named by their `seq`; empty when it is about no single act · `400` nothing in the window · `403` no token.
 
 **Watch rows** (`GET /api/sessions/watch`) carry `supervisor.openEscalations` (open inbox items about the tab) and `supervisor.lastActAt` and, on each pending confirm, `supervisorProposal` (`{ ledgerId, actionId, answer?, other?, grounds }` — `answer`, `other` and `grounds` only once revealed) and `proposalRevealed`. `answer` is the labels per question in question order, with the free text behind them, each cut at 200 characters; `other` is the free text alone, whole, by question, and absent when there is none. The project feed's `confirm.resolved` carries `answeredBy` (`user` | `supervisor`), `ledgerId` for a supervisor answer, and a question's `answerValues`; `turn.ended` carries `kind` (`human` | `machine`) and `author`. The feed also carries `supervisor.inbox` (`{ change: added | updated | resolved, id, revision, sessionId, kind, state, resolvedBy }`), `supervisor.ledger` (`{ seq, id, sessionId, verb, decision, inboxItemId }`) and `supervisor.state` (`{ revision, mode, paused }`), and `supervisor.message` (`{ projectId, id, from: user | supervisor }`) — ids and states only: the feed holds no token, so a client fetches the body from the routes above.
 
@@ -346,7 +346,7 @@ ADR-0127 §7, ADR-0059 amended. CSRF-guarded and token-gated. **Body:** `{ targe
 - `since` — this wait's own start (the job's start, or the wakeup's creation). It restarts whenever the tab re-arms.
 - `waitingSince` — when the session began to wait: `since`, or the end of its last turn (`lastTurn.endedAt`) when that came later. Neither a restart of the engine nor one of the app moves it.
 - `jobs` — how many background jobs plus own (non-supervisor) wakeups the session waits on now; at least 1 on this row.
-- `cause` — `"restart"` when boot recovery re-queued the wait (`recoverInterruptedJobs`); it stays on the session (`waitStretch` on its meta), so a job the model starts after that wakeup carries it too, until a turn ends with nothing pending or calls `Edit`, `Write`, `NotebookEdit` or `MultiEdit`, or a person or the supervisor starts a turn with nothing pending. Clients switch on this field and never on the `reason` text. More causes may be added; ignore unknown values.
+- `cause` — `"restart"` when boot recovery re-queued the wait (`recover_interrupted`); it stays on the session (`waitStretch` on its meta), so a job the model starts after that wakeup carries it too, until a turn ends with nothing pending or calls `Edit`, `Write`, `NotebookEdit` or `MultiEdit`, or a person or the supervisor starts a turn with nothing pending. Clients switch on this field and never on the `reason` text. More causes may be added; ignore unknown values.
 
 All four are optional: a client treats a missing `waitingSince` as `since`.
 
@@ -380,7 +380,7 @@ The snapshot behind the Sessions pane (ADR-0107): one row per session with live 
 
 `context` says how full the tab's context is ([ADR-0022](../decisions/0022-context-pressure-observability-and-session-hygiene.md)): `{ tokens, window, band, compacting }`, or `null` before the first answer. `tokens` is what the model walked for its latest answer, `window` is where the conversation is compacted, as the `claude` program reports it, or the model's own window where that is smaller (before the first report, `MARVIN_AUTO_COMPACT_WINDOW` or a guess from the model's name), and `band` is `healthy` (below 20 % of the window), `climbing` (below 40 %), `high` (below 70 %) or `critical`. `compacting` is `true` while the program summarises the conversation, and never without a running turn.
 
-`attention` is why a tab that stands still needs the user (ADR-0130): `{ kind, excerpt, turnId, since, reason? }` or `null`. `kind` is `prose-question` or `chain-cap`; a `chain-cap` has a `reason`: `refused`, `limit` or `dropped`.
+`attention` is why a tab that stands still needs the user (ADR-0130): `{ kind, excerpt, since, reason? }` or `null`. `kind` is `prose-question` or `chain-cap`; a `chain-cap` has a `reason`: `refused`, `limit` or `dropped`.
 
 `closedAt` is there when the session is closed: a row that was asked for by id, or whose worktree still holds work. A closed session waits for nobody, so without a running turn its `attention` and `waitingOn` are `null`. The record keeps the question, and a reopened session shows it again.
 
@@ -658,12 +658,12 @@ ripgrep search. It honours `.gitignore`. `include` is a comma-separated glob lis
 
 ## Files: write channel
 
-User-initiated writes under `/api/files/write/*`. Paths go through the sandbox and `fsWritePolicy`; a `confirm`-class operation needs an `X-Marvin-Confirmed: <token>` header minted by `/api/files/write/confirm` (ADR-0008).
+User-initiated writes under `/api/files/write/*`. Paths go through the sandbox and `fs_write_policy`; a `confirm`-class operation needs an `X-Marvin-Confirmed: <token>` header minted by `/api/files/write/confirm` (ADR-0008).
 
 | Status | Body | Meaning |
 |---|---|---|
 | `400` | `{ error }` | Bad request or sandbox rejection |
-| `403` | `{ error: "policy-deny", reason }` | `fsWritePolicy` denied |
+| `403` | `{ error: "policy-deny", reason }` | `fs_write_policy` denied |
 | `404` | `{ error: "not-found" \| "parent-not-found" }` | Required path missing |
 | `409` | `{ error: "needs-confirm", reason, severity }` | Confirmation needed |
 | `409` | `{ error: "exists" }` | Target already exists |
@@ -679,7 +679,7 @@ User-initiated writes under `/api/files/write/*`. Paths go through the sandbox a
 | `POST /api/files/write/rename` | `{ cwd, from, to }` | `{ ok, from, to }`. A case-only rename needs confirmation |
 | `POST /api/files/write/move` | `{ cwd, from: string[], to }` | `{ ok, moved }`. All or nothing on collisions |
 | `POST /api/files/write/delete` | `{ cwd, paths, mode: "trash" \| "permanent" }` | `{ ok, deleted, mode }`. `permanent` always needs a token |
-| `POST /api/files/write/upload` | multipart: `cwd`, `destDir`, `file`… | `{ ok, uploaded, skipped, destDir }`. 50 files, 10 MB each, 50 MB total. Secret-bearing files are skipped. See [ADR-0009](../decisions/0009-file-uploads-from-os.md) |
+| `POST /api/files/write/upload` | multipart: `cwd`, `destDir`, `file`… | `{ ok, uploaded, skipped, destDir }`. 50 files, 50 MB total. A file over 5 MB is skipped, and so are secret-bearing files. See [ADR-0009](../decisions/0009-file-uploads-from-os.md) |
 
 ## Source control
 
@@ -699,7 +699,7 @@ Git is the third mutation channel, next to the model's tools and the file write 
 
 ### Mutations
 
-`gitWritePolicy` classes each operation as auto, confirm or deny. A confirm answers `409 { error: "needs-confirm", severity, reason, op }`. The client mints a token at `/api/git/confirm` and retries with `X-Marvin-Confirmed: <token>`. Tokens are single-use and tied to the operation; a mismatch or expiry answers `409 { error: "token-rejected", reason }`. A deny answers `403 { error: "policy-deny", reason }`.
+`git_write_policy` classes each operation as auto, confirm or deny. A confirm answers `409 { error: "needs-confirm", severity, reason, op }`. The client mints a token at `/api/git/confirm` and retries with `X-Marvin-Confirmed: <token>`. Tokens are single-use and tied to the operation; a mismatch or expiry answers `409 { error: "token-rejected", reason }`. A deny answers `403 { error: "policy-deny", reason }`.
 
 | Route | Body | Policy and result |
 |---|---|---|
@@ -707,15 +707,15 @@ Git is the third mutation channel, next to the model's tools and the file write 
 | `POST /api/git/stage` | `{ cwd, paths }` | auto; `{ ok, staged }` |
 | `POST /api/git/unstage` | `{ cwd, paths }` | auto; `{ ok, unstaged }` |
 | `POST /api/git/discard` | `{ cwd, paths, mode: "staged" \| "working" \| "untracked" }` | staged auto, working warn, untracked danger (`git clean -f -d`); `{ ok, discarded, mode }` |
-| `POST /api/git/commit` | `{ cwd, message, amend?, expected? }` | `expected` is the `commitState` the user was shown: another state now gets `409 state-changed` and nothing is committed, and a commit into an open merge, rebase, cherry-pick or revert needs a confirm (warn). Without `expected`, neither is checked. Amending a pushed commit is danger; `{ ok, amend, hasPushedHead }`; `409 nothing-to-commit`; message at most 16 KB |
+| `POST /api/git/commit` | `{ cwd, message, amend?, expected? }` | `expected` is the `commitState` the user was shown: another state now gets `409 state-changed` and nothing is committed, and a commit into an open merge, rebase, cherry-pick, revert or `git am` needs a confirm (warn). Without `expected`, neither is checked. Amending a pushed commit is danger; `{ ok, amend, hasPushedHead }`; `409 nothing-to-commit`; message at most 16 KB |
 | `POST /api/git/commit-message` | `{ cwd, amend? }` | Drafts a message from the staged diff with the `commitMessage` model, with no tools. `{ ok, message, truncated, model, costUsd }`; `409 nothing-staged` |
 | `POST /api/git/stash` | `{ cwd, action: "push" \| "pop" \| "apply" \| "drop", message?, index?, includeUntracked? }` | `drop` is danger; `{ ok, action, note }`; `409 nothing-to-stash` |
 | `POST /api/git/branch/create` | `{ cwd, name, from? }` | auto; `{ ok, name, from }`; `409 branch-exists` |
 | `POST /api/git/branch/switch` | `{ cwd, name, detach? }` | warn on a dirty tree or a detach; `{ ok, name, detached }`; `404 branch-not-found`; `409 local-changes-would-be-overwritten` |
-| `POST /api/git/branch/delete` | `{ cwd, name, force? }` | current branch denied, unmerged danger; `{ ok, name, merged, forced }` |
+| `POST /api/git/branch/delete` | `{ cwd, name, force? }` | current branch denied, unmerged danger; `{ ok, name, merged, forced }`; `409 branch-in-other-worktree` |
 | `POST /api/git/fetch` | `{ cwd, remote? }` | auto; `{ ok, remote, note }` |
 | `POST /api/git/pull` | `{ cwd, strategy: "ff-only" \| "rebase" \| "merge" }` | ff-only auto, others warn; `409 dirty-working-tree`; `{ ok, strategy, note }` |
-| `POST /api/git/push` | `{ cwd, remote?, branch?, forceWithLease?, setUpstream? }` | force-with-lease danger, upstream ahead warn, plain `--force` never; `{ ok, remote, branch, forced, setUpstream, note }` |
+| `POST /api/git/push` | `{ cwd, remote?, branch?, forceWithLease?, setUpstream? }` | force-with-lease danger, upstream ahead warn, plain `--force` never; `{ ok, remote, branch, forced, setUpstream, note }`; `409 detached-head` |
 
 Remote defaults to `origin`. Credentials come from the user's git configuration and `GIT_TERMINAL_PROMPT=0` turns any prompt into an error ([ADR-0013](../decisions/0013-git-remote-ops-and-credentials.md)).
 
@@ -732,7 +732,7 @@ Remote defaults to `origin`. Credentials come from the user's git configuration 
 | 502 | `no-remote` | Remote URL is not a repository |
 | 502 | `git-failed` | Unclassified |
 
-Other git failures answer `502` with `error` set to `non-zero-exit`, `timeout`, `buffer-overflow`, `spawn-failed` or `forbidden-flag`. `runGit` defaults to a 10 s timeout and caps it at 60 s.
+Other git failures answer `502` with `error` set to `non-zero-exit`, `timeout`, `buffer-overflow`, `spawn-failed` or `forbidden-flag`. `run_git` defaults to a 10 s timeout and caps it at 60 s.
 
 ## Graph
 
@@ -742,7 +742,7 @@ Other git failures answer `502` with `error` set to `non-zero-exit`, `timeout`, 
 
 ### `GET /api/graph/html?cwd=…`
 
-A picture of the project's graph for the graph view, with a `sandbox allow-scripts` CSP, because it is made of text from the user's repository. The project's own `graphify-out/graph.html` is sent when it is newer than the graph; otherwise graphify draws one into MARVIN's data folder (`graph-pages/`). While that takes longer than 20 seconds, the last picture is sent, or a page that asks again by itself. 32 MB cap; `404 graph-html-missing` when there is no graph or it cannot be drawn.
+A picture of the project's graph for the graph view, with a `sandbox allow-scripts` CSP, because it is made of text from the user's repository. The project's own `graphify-out/graph.html` is sent when it is newer than the graph; otherwise graphify draws one into MARVIN's data folder (`graph-pages/`). While that takes longer than 5 seconds, the last picture is sent, or a page that asks again by itself. 32 MB cap; `404 graph-html-missing` when there is no graph or it cannot be drawn.
 
 ## Skills and plugins
 
@@ -857,7 +857,7 @@ Removes the file. Answers the `GET` shape plus `removed: boolean`.
 
 ## Honeycomb (telemetry)
 
-Per-project OpenTelemetry export settings, stored with mode `0600` in `<cwd>/.marvin/honeycomb.json`. Precedence: `HONEYCOMB_*` environment variables, the project file, then `honeycomb.json` in the data folder. See [`honeycomb.rs`](../../rust/settings/src/honeycomb.rs). No `GET` returns the key.
+Per-project OpenTelemetry export settings, stored with mode `0600` in `<cwd>/.marvin/honeycomb.json`. Precedence: `HONEYCOMB_*` environment variables, the project file, then `honeycomb.json` in the data folder. A project file that git tracks, or that is a link, is not used. See [`honeycomb.rs`](../../rust/settings/src/honeycomb.rs). No `GET` returns the key.
 
 | Route | Notes |
 |---|---|

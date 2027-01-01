@@ -60,8 +60,8 @@ flowchart TD
 ```
 
 Subagents exist for bounded side tasks: a second opinion, read-only research, a
-read-only audit. They cannot change the main working tree. One kind may write, an
-implementer, and only in a git worktree made for it, which the user merges.
+read-only audit. They cannot change the main working tree. One kind may write code,
+an implementer, and only in a git worktree made for it, which the user merges.
 
 A user can run several tabs at once. Each is its own loop with its own worktree,
 branch and settings. That is one person steering several assistants, not

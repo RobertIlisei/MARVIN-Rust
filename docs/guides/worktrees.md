@@ -68,7 +68,7 @@ The Sessions pane has a **Ready to integrate** section: every closed tab whose b
 
 - **Sync** appears on a row that is behind or would conflict. It asks the tab that owns the branch to merge your current branch into its own worktree, resolve every conflict, run the relevant tests, and commit. That session knows what its changes were for; you, in the main checkout, do not. After a sync the row reads clean.
 - **Merge** folds one branch into your current branch, locally. Never pushes.
-- **Merge all** folds every ready branch, oldest first, and stops at the first conflict, with everything before it already in.
+- **Merge All**, there when more than one branch is ready, folds them, oldest first, and stops at the first conflict, with everything before it already in.
 - **Prepare MR…** squashes the branches you tick into one commit on a new `mr/…` branch, pushes it, and opens one merge request — one pipeline for the day's work instead of one per branch ([ADR-0109](../decisions/0109-batch-integration-and-metered-ci.md)). The sheet shows the same conflict chips, so a branch that needs a Sync is visible before anything is squashed.
 
 Branches are named by their first commit, not by the first message: `marvin/tab/add-webhook-retry` rather than `marvin/tab/users-me-project-attachments-6b`. The rename happens once, on the first turn that leaves a commit; the worktree directory keeps its original name.
@@ -80,9 +80,9 @@ Sending a message to a closed tab whose branch was already integrated starts it 
 Every tab reads and writes the same backlog: the one under the project root, through `backlog_list`, `backlog_add`, `backlog_claim` and `backlog_resolve` ([ADR-0113](../decisions/0113-the-backlog-is-the-shared-task-list.md)). The `.marvin/backlog/` folder inside a tab's worktree is whatever was committed when the branch was cut. It is never the answer, and MARVIN refuses a `Read`, `Grep`, `Glob` or shell command aimed at it, in every permission mode, pointing the model back to the tools.
 
 - **Claiming.** A tab that starts on an item claims it: the item moves to *doing* with the tab's branch as holder, and every other tab sees `[doing · tab: fix-the-thing]` in its listing. A second `backlog_claim` is refused and told who holds it. Resolving releases the claim.
-- **From the panel.** *Plan* on a backlog item claims it for the tab you plan in. *Plan* on an item another tab holds offers **Switch to that tab** or *Plan here anyway*; the badge reads `in progress · tab: <branch>` and the Sessions pane row shows what its tab is on.
+- **From the panel.** *Plan* on a backlog item claims it for the tab you plan in. *Plan* on an item another tab holds offers **Switch to That Tab** when that tab is open, and **Plan Here Anyway (Take It Over)**; the badge reads `In progress · tab: <name>` and the Sessions pane row shows what its tab is on.
 - **Duplicates name the holder.** Adding a near-duplicate of an item that is being worked answers with the holding tab instead of creating a twin.
-- **When an item is resolved.** Every other live tab whose branch touches a path the item names gets one short notice, injected into a running turn or queued for the next one. It is marked as coming from another tab, so the model treats it as information, not as an instruction from you.
+- **When an item is resolved.** Every other live tab whose branch touches a path the item names, or every other live tab when it names none, gets one short notice, injected into a running turn or queued for the next one. It is marked as coming from another tab, so the model treats it as information, not as an instruction from you.
 
 ## What a fresh worktree does not have
 
@@ -173,8 +173,7 @@ Set both lists to `[]` for a strictly clean worktree.
 
 A tab that wants its own worktree **gets it or is refused**
 ([ADR-0122](../decisions/0122-a-tab-gets-its-worktree-or-is-refused.md)).
-If `git worktree add` fails (a full disk, a locked repository, a submodule
-layout), or the setup pass runs out of space, the first message is answered with
+If `git worktree add` fails (a full disk, a locked repository), or the setup pass runs out of space, the first message is answered with
 
 > worktree could not be created: *reason*
 
@@ -306,12 +305,12 @@ program is not already using one.
   dependency experiment, remove the directory from `symlinkDirectories` first.
 - **Tools that resolve symlinks** (some bundlers, `pnpm` with strict
   `node-linker`) may see the real path under the main checkout. If a build
-  complains about files "outside the project", copy instead of symlink for that
-  directory (`copyIgnored` on a directory pattern) or run that build on the
-  main checkout after merging.
-- **Nested `.git` and submodules** are not handled: creating the worktree
-  fails, and the tab is **refused** (see above) — it is never quietly run in the
-  shared checkout.
+  complains about files "outside the project", take that directory out of
+  `symlinkDirectories` and install in the worktree, or run that build on the main
+  checkout after merging. `copyIgnored` is no way out: it stops at 500 files or
+  50 MB and leaves out links.
+- **Submodules** are not set up. The tab gets its worktree, and the submodule's
+  folder in it is empty until you run `git submodule update --init` there.
 - **Ignored data you did not list** (databases, caches, uploaded fixtures) is
   simply absent in the worktree. Add a pattern or a symlink for it.
 
@@ -320,4 +319,4 @@ program is not already using one.
 - Chip popover on the tab: mode, branch, path, and this note.
 - **Sessions** pane (left rail): every tab's state, what it is doing now
   (thinking / writing / using a tool), diff size, plan progress, cost.
-- Source Control → Worktrees: every session worktree with its lifecycle state.
+- Source Control ▸ **Project**: every session worktree with its lifecycle state.

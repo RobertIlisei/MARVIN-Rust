@@ -8,7 +8,7 @@ The approved queue ([ADR-0133](./0133-an-approved-queue-the-user-approves-a-list
 
 ## Decision
 
-The pull is in the engine and off by default. The app has no view of it yet.
+The pull is off by default.
 
 1. **Ready.** An item can be marked `ready` by the user or by the supervisor with grounds, never by a tab. It must be open and not provisional, carry a brief, wait on nothing, have a release and a priority, fit one tab, and touch no boundary path unless the user's policy allows it. It is checked again when it is pulled; an item that fails is unmarked with the reason and not started. The user can unmark any item.
 2. **The pull is code.** When a slot frees, the engine ranks the items by the user's policy and starts one tab for the first. The model neither chooses nor writes the brief. The tab opens like any other of the supervisor's: a fresh worktree, no wider than the policy's posture, supervisor-touched.

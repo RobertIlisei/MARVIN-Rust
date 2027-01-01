@@ -221,7 +221,6 @@ What follows from it:
 - A hook that throws is fail-open. Every error and panic in a hook must become an
   explicit `deny`.
 - A hook that rewrites input must not say `allow` while another hook says `ask`.
-  The project-skill name rewrite of the 1.4.2 `design-hooks.ts` does.
 - Ending the program's process group does not end its running shell commands.
 
 ### Offline probes: the real program without a model
@@ -251,8 +250,7 @@ A `Stop` hook that answers `{decision: "block", reason}` makes the program write
 again with `stop_hook_active: true`; it did so twice in a row (`ts-stop`).
 
 So a constant `ask` hook keeps the gate in the way whatever another hook does,
-including throwing. Without it (1.4.1) a throwing hook leaves a rule-covered call
-ungated.
+including throwing. Without it a throwing hook leaves a rule-covered call ungated.
 
 A shell command of the program inherits `MARVIN_ENGINE_CHILD` and
 `MARVIN_SESSION_ID` from the program's environment (`ts-env`).
@@ -320,33 +318,31 @@ closes; the SDK reports `Claude Code process exited with code 1`. **O**
   `Claude Code returned an error result: <text>`, unless other messages came
   after that result. **R**
 
-## 7. What MARVIN uses, and where
+## 7. What MARVIN uses
 
-Paths under `sidecar/packages/`.
-
-| Feature | MARVIN | Wire | Crate |
-|---|---|---|---|
-| Main turn `query()`, streamed prompt | `runtime/src/sdk-runner.ts:3025`, `turn-input.ts:29` | §3 | `Query`, `Prompt::Stream`, `Handle::send` / `end_input` |
-| model, cwd, effort | `sdk-runner.ts:2671-2672, 2876` | argv | `Options` |
-| env per turn | `sdk-runner.ts:2370-2430, 2679` | §1 | `Options::env` |
-| `settingSources: ["user"]`, inline settings, `autoCompactWindow`, `enabledPlugins`, `skillOverrides`, `advisorModel` | `sdk-runner.ts:2687-2716` | `--setting-sources`, `--settings` | `setting_sources`, `settings` |
-| command sandbox | `command-sandbox.ts:178`, `sdk-runner.ts:2717` | inside `--settings` | `sandbox` |
-| permission mode, `disallowedTools` | `sdk-runner.ts:2721-2750` | argv | same names |
-| `canUseTool` | `sdk-runner.ts:2724`; `supervisor-dispatch.ts:253` | `can_use_tool` | `can_use_tool` |
-| hooks PreToolUse / PostToolUse / PostToolUseFailure / Stop | `sdk-runner.ts:2756-2795`; `side-door-hook.ts:14`; `turn-close-hook.ts:347`; `output-governor.ts:169` (`updatedToolOutput`); `advisor-verdict.ts:318`; `nested-instructions.ts:96` | `hook_callback` | `hooks` (outputs pass through as JSON) |
-| system prompt append + snapshot | `sdk-runner.ts:1409, 2796` | `initialize` | `SystemPrompt::ClaudeCode` |
-| system prompt string | `session-auditor.ts:662`, `supervisor-*.ts`, `practice-draft.ts:122` | `initialize` | `SystemPrompt::Text` |
-| in-process MCP servers, `alwaysLoad` per server and tool | `graphify-bridge/src/mcp-server.ts:197-229`; `memory-mcp.ts:263`; `backlog-mcp.ts:474`; `obsidian-mcp.ts:185`; `wakeup-tools.ts:299`; `supervisor-mcp.ts:1953` | §4 | `McpServer`, `Tool` |
-| external and plugin MCP servers (external stdio observed; a plugin's own servers not) | `sdk-runner.ts:2807-2825` | `initialize.mcpServers` | `mcp_servers` |
-| plugins | `sdk-runner.ts:2836-2841` | `--plugin-dir` | `plugins` |
-| agents | `sdk-runner.ts:578-860, 2850-2869` | `initialize.agents` | `agents` |
-| resume | `sdk-runner.ts:2881`; `supervisor-dispatch.ts:246` | `--resume` | `resume` |
-| one-shot queries, `maxTurns`, `tools: []`, `bypassPermissions` | `project-skill-discoverer.ts:214-241`, `session-auditor.ts:662-690`, `supervisor-audit.ts:206`, `practice-draft.ts:122` | argv | `Prompt::Text` |
-| abort | `sdk-runner.ts:2432-2436, 2944` | §6 | `Handle::abort` |
-| `accountInfo()`, `supportedCommands()` | `sdk-runner.ts:3189, 3246` | `initialize` answer | `account_info`, `supported_commands` |
-| `getContextUsage()` | `sdk-runner.ts:3230` | `get_context_usage` | `context_usage` |
-| `getSessionMessages()`, `forkSession()` | `runtime/src/rewind.ts:367-370, 549` | none: the files themselves (§8) | `get_session_messages`, `fork_session` |
-| orphaned program clean-up | `orphan-cli.ts:145-171` | none (process list) | engine's job |
+| Feature | Wire | Crate |
+|---|---|---|
+| Main turn, streamed prompt | §3 | `Query`, `Prompt::Stream`, `Handle::send` / `end_input` |
+| model, cwd, effort | argv | `Options` |
+| env per turn | §1 | `Options::env` |
+| `settingSources: ["user"]`, inline settings, `autoCompactWindow`, `enabledPlugins`, `skillOverrides`, `advisorModel` | `--setting-sources`, `--settings` | `setting_sources`, `settings` |
+| command sandbox | inside `--settings` | `sandbox` |
+| permission mode, `disallowedTools` | argv | same names |
+| `canUseTool` | `can_use_tool` | `can_use_tool` |
+| hooks PreToolUse / PostToolUse / PostToolUseFailure / Stop, `updatedToolOutput` included | `hook_callback` | `hooks` (outputs pass through as JSON) |
+| system prompt append + snapshot | `initialize` | `SystemPrompt::ClaudeCode` |
+| system prompt string | `initialize` | `SystemPrompt::Text` |
+| in-process MCP servers, `alwaysLoad` per server and tool | §4 | `McpServer`, `Tool` |
+| external and plugin MCP servers (external stdio observed; a plugin's own servers not) | `initialize.mcpServers` | `mcp_servers` |
+| plugins | `--plugin-dir` | `plugins` |
+| agents | `initialize.agents` | `agents` |
+| resume | `--resume` | `resume` |
+| one-shot queries, `maxTurns`, `tools: []`, `bypassPermissions` | argv | `Prompt::Text` |
+| abort | §6 | `Handle::abort` |
+| `accountInfo()`, `supportedCommands()` | `initialize` answer | `account_info`, `supported_commands` |
+| `getContextUsage()` | `get_context_usage` | `context_usage` |
+| `getSessionMessages()`, `forkSession()` | none: the files themselves (§8) | `get_session_messages`, `fork_session` |
+| orphaned program clean-up | none (process list) | engine's job |
 
 MARVIN does not call `interrupt()`, `setModel()`, `setPermissionMode()` or
 `rewindFiles()` (a turn is stopped by abort; rewind uses its own checkpoints
@@ -386,9 +382,8 @@ worktrees of `dir`'s repository, `getSubagentMessages`, `parent_agent_id`
 - A cancelled or closing request **drops the callback's future**; there is no
   `AbortSignal`. Code that must clean up (the confirm registry) holds a
   `CancelGuard`.
-- Tool arguments are handed over unchecked; the TypeScript side validates them
-  with zod and answers with zod's error text. Each ported tool needs its schema
-  (same key order as zod's output) and its checks.
+- Tool arguments are handed over unchecked; the SDK validates them with zod and
+  answers with zod's error text. Each tool brings its own schema and checks.
 - `request_id`s are `marvin_N` instead of random strings.
 - `sandbox` together with a `sandbox` key inside `settings` is refused (the SDK
   merges them).

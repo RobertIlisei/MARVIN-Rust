@@ -155,6 +155,17 @@ enum OverhaulFixtures {
         startup + sheets + popovers + paneSheets + chatStrips + chrome + supervisorSheets
     }
 
+    private static let claudePackage = ClaudePackage(
+        name: "@anthropic-ai/claude-agent-sdk-darwin-arm64", version: "0.3.999",
+        address: URL(string: "https://registry.npmjs.org/x.tgz")!, sha512: "", downloadBytes: 160_000_000,
+        programBytes: 340_000_000, programVersion: "2.1.999", requirement: nil)
+
+    private static func claudeProgram(_ id: String, _ phase: ClaudeProgramPhase) -> SurfaceSnapshot.Surface {
+        fixed("claude-program-\(id)", "The claude program: \(id)", [480]) {
+            ClaudeProgramSheet(package: claudePackage, phase: phase, onDownload: {}, onCancel: {}, onClose: {})
+        }
+    }
+
     private static var startup: [SurfaceSnapshot.Surface] {
         let offlineText = StartupScreenText.offline(isBundled: false, logPath: "~/Library/Logs/MARVIN/sidecar.log")
         let bundledText = StartupScreenText.offline(isBundled: true, logPath: "~/Library/Logs/MARVIN/sidecar.log")
@@ -173,6 +184,13 @@ enum OverhaulFixtures {
             },
             fixed("work-empty", "Editor column with no file open", [600], height: 480) { WorkPaneEmptyHint() },
             live("onboarding", "Onboarding: first launch", [900], height: 720) { OnboardingView() },
+            fixed("onboarding-program", "Onboarding: the claude program, downloading", [900], height: 640) {
+                OnboardingView(program: (claudePackage, .downloading(64_000_000)))
+            },
+            claudeProgram("asks", .missing),
+            claudeProgram("downloads", .downloading(64_000_000)),
+            claudeProgram("failed", .failed(.noNetwork)),
+            claudeProgram("ready", .ready),
             live("onboarding-key", "Onboarding: the API key, found", [900], height: 640) { OnboardingView(startAtKey: true) },
             fixed("onboarding-key-missing", "Onboarding: the API key, none yet", [900], height: 640) { OnboardingView(startAtKey: true) },
             live("welcome", "Welcome: project picker", [900], height: 640) { WelcomeView() },

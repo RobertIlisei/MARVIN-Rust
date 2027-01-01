@@ -22,11 +22,13 @@ for you runs as your user, unless you turn on the
 - a shell command in a worktree tab may write into the main checkout or another
   tab's tree, with `cp`, `tee`, `sed -i`, `rsync` or any other program that is
   known to write (an edit there is refused, not asked);
-- a shell command writes to a start-up file of your account, such as `~/.zshrc`,
-  `~/.ssh` or a launch agent;
+- a shell command in a worktree tab writes to a start-up file of your account,
+  such as `~/.zshrc`, `~/.ssh` or a launch agent;
 - a shared tab writes outside its lane;
 - a command moves `HEAD` or rewrites history while another live session shares
   the checkout;
+- a command in a worktree tab moves, renames or deletes the branch the tab was cut
+  from;
 - a worktree is removed by force;
 - a command spends CI minutes;
 - `worktree_merge` is called for a branch that the tab's own implementers did not
@@ -35,7 +37,8 @@ for you runs as your user, unless you turn on the
   branch (ADR-0081). Your own branches are merged without a card;
 - a tool that MARVIN does not know is called (see [Unknown tools](#unknown-tools)).
 
-`full` waives all of these except the last three. In every strategy,
+`full` waives all of these except the last three and the one about the branch the
+tab was cut from. In every strategy,
 `AskUserQuestion` and plan approval reach you.
 
 A turn the [supervisor](../guides/supervisor.md) started or answered into runs
@@ -44,8 +47,9 @@ A turn the [supervisor](../guides/supervisor.md) started or answered into runs
 Ask and Plan modes are read-only: mutating calls are refused whatever the
 strategy.
 
-A confirm card that nobody answers is denied after 5 minutes
-(`MARVIN_CONFIRM_TIMEOUT_MS`). Questions from the model have no timer.
+A card that only `gated` raises is denied after 5 minutes without an answer
+(`MARVIN_CONFIRM_TIMEOUT_MS`). The cards in the list above, and questions from the
+model, have no timer.
 
 ## Base classes
 
@@ -174,6 +178,7 @@ a page is auto, acting on it confirms, and running arbitrary code is refused.
 A call made by a subagent cannot change the main working tree: writes and unsafe
 Bash from a subagent are denied. The exception is an **implementer** bound to a
 git worktree MARVIN created; it may write there, and you merge its branch.
+Outside Ask mode a subagent may also write the graph's output under `graphify-out/`.
 Plugin agents are read-only.
 
 ## Direct user actions

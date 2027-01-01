@@ -80,7 +80,7 @@ Both gates are rows in the Practice pane ([ADR-0105](./0105-practice-loop.md)) a
 
 ## Where it is enforced
 
-- `rust/runner/src/brief.rs`: `parse`, `record`, `reminder`. `rust/runner/src/design.rs`: `seed_skills`. Tests: `rust/runner/tests/skill_brief.rs`.
+- `rust/runner/src/brief.rs`: `parse`, `record`, `reminder`. `rust/runner/src/design.rs`: `read_brief`. Tests: `rust/runner/tests/skill_brief.rs`.
 - `rust/settings/src/brief.rs`: `close_facts`, `unavailable` and the keys of the file. `rust/settings/src/profiles.rs`: `read_project`, `evaluate`, `check`, `close_facts`, `note_edited`, `note_waivers`, `watch`. `rust/settings/src/skills.rs`: the save that keeps the keys. `rust/base/src/path_glob.rs`: the globs. Tests: `rust/settings/tests/brief_profiles.rs`.
 - `rust/hooks/src/design.rs`: `check_skills_first`. `rust/hooks/src/turn_close.rs`: `decide_skill_close`, `parse_skill_waivers`, `locked_waiver_requests`. `rust/hooks/src/facts.rs`: `apply`. Tests: `rust/hooks/tests/skills.rs`.
 - `rust/followups/src/watch.rs`: `watch_skills`. `rust/sessions/src/watch.rs`: `skill_progress`. `rust/supervisor/src/facts.rs`.

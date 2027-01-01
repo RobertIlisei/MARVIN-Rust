@@ -12,7 +12,8 @@ Ask MARVIN to set up the vault. It is never done on its own.
   settings.
 - `MARVIN.md`, an index note.
 - Links between notes, so the graph view is connected.
-- Code-graph notes under `graphify-out/obsidian/`, if a graph exists.
+- The code graph as one canvas, `graphify-out/obsidian/graph.canvas`, if a graph
+  exists. It makes no note for each symbol.
 
 It does not edit notes you wrote. The setup tool asks for a confirm.
 

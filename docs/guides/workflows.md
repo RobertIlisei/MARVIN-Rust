@@ -140,7 +140,7 @@ MARVIN: Applied. ✓ 2/5
         Scope met: login route rate-limited at 5 rpm, returns 429 +
         Retry-After, covered by a functional test, typecheck + tests green.
         Anything else, or should I stop?
-        [Save session note]  [Start fresh next turn]
+        [Save Session Note]  [Start Fresh Next Turn]
 ```
 
 Two things worth noticing: the **task list** made the plan-of-attack
@@ -160,7 +160,7 @@ as a plan card** that opens with `# Plan — <title>`, then **stops**. The
 planning turn runs on your chosen **advisor/planner** model, or on the
 executor if no advisor is picked.
 
-Approving is a distinct, explicit act: an **`[Approve & execute]`** chip
+Approving is a distinct, explicit act: an **`[Approve & Execute]`** chip
 switches into **Agent mode** and runs the plan in a *separate* turn on your
 **executor** model. Because execution isn't planning, MARVIN can't silently
 re-plan mid-flight. The approved plan becomes a **tier-2 checklist** — a
@@ -191,9 +191,9 @@ MARVIN: [Plan — Cost tracker → SQLite]      ← read-only, presented inline
         Blast radius: 3 read sites (status bar, /api/cost, weekly rollup).
         Milestone 5 is deferred to a follow-up release, not this change.
 
-        [Approve & execute]   [Ask a question]
+        [Open Plan]   [Revise]   [Approve & Execute]
 
-You:  [Approve & execute]
+You:  [Approve & Execute]
 
 MARVIN: [Plan — Cost tracker → SQLite]  ← now ticking off, on the executor
         ✓ 1  schema + migration added

@@ -8,7 +8,7 @@ This is a contract, not just a default.
 
 - **The user picks a `workDir`** (File ▸ Open Project…). MARVIN's project context comes only from it. This is not a sandbox: a command you approve can read elsewhere.
 - **Per-project state lives inside the project's own `workDir`** — knowledge graph, ADRs, memory log. It travels with the code, survives `git clone`, is visible in code review.
-- **MARVIN's user-scoped data dir** (default `~/.marvin/`) holds only cross-project plumbing — session transcripts, cost ledger, registered-projects list, user config. Never project content.
+- **MARVIN's user-scoped data dir** (default `~/.marvin/`) holds only cross-project plumbing — session transcripts, cost ledger, registered-projects list, user config. Transcripts can quote your code; nothing of one project is read into another.
 
 ## Why
 
@@ -59,7 +59,6 @@ whole session until it is compacted.
   its tools.
 - **Graph header and lessons**, if a graph exists.
 - **Reminders** for missing ADRs or memory, and a pending skill audit.
-- **Infra probes:** off unless the project configures them.
 
 Claude Code's own auto memory is off. Claude Code plugins are off unless
 [enabled per project](../guides/plugins-and-skills.md#plugins). Your skills in

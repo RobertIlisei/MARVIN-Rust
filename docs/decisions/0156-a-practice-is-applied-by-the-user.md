@@ -1,6 +1,6 @@
 # ADR-0156 — A practice can be applied by a user who cannot change MARVIN
 
-**Status:** Proposed; the engine is built and tested, the pane is written and not compiled here · **Date:** 2026-12-29
+**Status:** Proposed; built and tested in the engine and the app · **Date:** 2026-12-29
 
 ## Context
 

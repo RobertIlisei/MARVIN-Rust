@@ -197,6 +197,7 @@ same labels for the case that only the id is known.
 | `job-ended` | A background job ended |
 | `command-ended` | A command ended |
 | `question-lost` | A restart ended a tab's question |
+| `limit-over` | A limit on its acts is over |
 | `idle` | A tab stopped before its plan was finished |
 
 The reasons of one wake make one sentence, in the order they came: "A tab asked
@@ -251,7 +252,7 @@ The whole table is `SupervisorLabels`. An unknown code reads as words:
 | `merge-refused` | A standing merge no longer counts |
 | `guard-refused` | The check before a tab no longer counts |
 | `program` | A program takes too much memory |
-| `entries`, `guard`, `hold`, `merge` | Approve this queue? / this check? / Queue entry on hold / Approve this standing merge? |
+| `entries`, `guard`, `hold`, `merge` | Approve this queue? / this check? / A queue entry is on hold / Approve this standing merge? |
 | `new-tab` | Open a tab? |
 | `scope` | By its act: Approve this plan? / Close this tab? |
 
@@ -288,8 +289,7 @@ meets most:
 
 States are the same everywhere: **loading** (first time only; later the old
 content stays), **empty** (one line on what would be here), **error** (the
-engine's words and *Retry*), **off** ("Start the supervisor to use this", only
-where it is true), **too old** (the engine has no such route: "This needs a
+engine's words and *Retry*), **too old** (the engine has no such route: "This needs a
 newer engine"), **normal**. ↑ ↓ do not move between rows: Tab does, as in every
 pane; Return never consents.
 

@@ -43,7 +43,7 @@ The GitHub workflow runs the same checks, but only when a maintainer starts it. 
 - Add a test with every fix.
 - Tests use temporary folders, invented data and a stand-in for Claude. They never read your own MARVIN data and never start the real Claude.
 - Our own code uses no `unsafe`.
-- A new dependency needs a permissive licence (no GPL) and a reason.
+- A new dependency needs a permissive licence (no GPL) and a reason. Read its licence file, not its description. The editor's STTextView breaks this rule (GPLv3 or commercial) and is an [open point](./docs/roadmap.md).
 - Attach screenshots for visible changes, without personal paths or other projects in them.
 
 See [testing](./docs/development/testing.md).
@@ -64,7 +64,7 @@ Add `docs/decisions/NNNN-short-name.md`, numbered after the highest existing one
 - adds a `marvin-*` tool server or a new kind of subagent;
 - replaces or contradicts an accepted decision.
 
-Copy the shape of a recent record, including its "Scope of Done" section.
+Use the [template](./docs/decisions/README.md#how-a-record-is-written).
 
 ## Pull requests
 

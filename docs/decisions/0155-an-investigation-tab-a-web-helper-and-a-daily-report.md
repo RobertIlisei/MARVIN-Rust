@@ -1,6 +1,6 @@
 # ADR-0155 — The supervisor finds things out through a tab, a web helper and a report made by code
 
-**Status:** Proposed; built in the engine, not yet in the app · **Date:** 2026-12-29
+**Status:** Proposed; built and tested in the engine and the app · **Date:** 2026-12-29
 
 Belongs to [ADR-0151](./0151-a-mandate-lets-the-supervisor-act-for-the-user.md). Plan: [supervisor-mandate](../plans/supervisor-mandate.md), step 7.
 

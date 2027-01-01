@@ -1,69 +1,46 @@
-# macos — SwiftUI native macOS target
+# The MARVIN app
 
-Native SwiftUI/AppKit macOS app. The Node sidecar at `sidecar/` (Next.js
-+ Agent SDK + all `/api/*` routes) is accessed via HTTP/SSE on
-`127.0.0.1:3030`. This is the "shell migrates, brain stays" shape from
-[ADR-0016](../docs/decisions/0016-native-app-and-local-engine.md); the WebView
-removal that completed it is captured in
-[ADR-0021](../docs/decisions/0021-no-web-view.md).
-
-**Status:** fully native. Chat, file tree, source-control, embedded
-preview surfaces (Monaco, xterm, graph), and the brain visualisation
-all run in Swift. There is no `WKWebView` and no `apps/web` shell —
-every UI surface is AppKit / SwiftUI / MetalKit.
-
-For the dev loop, prerequisites, and `bin/marvin install-macos-app`, see
-[BUILD.md](./BUILD.md). End users install via Homebrew:
-`brew tap RobertIlisei/marvin && brew install --cask marvin-ai`.
-
-## What this is
-
-A real `.app` written in Swift. The Node sidecar is the trust boundary —
-credentials, the Claude CLI spawn, session transcripts, the confirm
-gate, all stay in Node. The Swift process owns the entire UI.
-
-## What this is NOT
-
-- **Not cross-platform.** SwiftUI + AppKit means macOS only. There is
-  no Windows or Linux build path — the project deliberately retired its
-  Tauri target.
-- **Not a from-scratch rewrite of the Anthropic agent loop.** That
-  stays in `sidecar/packages/runtime/`.
-- **Not a WebView shell.** Earlier phases of the migration ran a
-  `WKWebView` against the sidecar's UI; ADR-0021 retired that island.
-
-## File layout
+The window of MARVIN: a native macOS app in SwiftUI and AppKit, with Metal for
+the brain. It shows and asks. Turns, permissions, git, files and sessions are
+the work of the engine in [`rust/`](../rust), a program of its own called
+`marvin-engine`. The two talk over HTTP and server-sent events on
+`127.0.0.1:3030` ([ADR-0016](../docs/decisions/0016-native-app-and-local-engine.md)).
 
 ```
-macos/
-├── README.md                # this file
-├── BUILD.md                 # dev loop + prereqs + xcodebuild commands
-├── Package.swift            # SPM manifest — `swift build` / `swift test`
-├── project.yml              # xcodegen — source of truth for .xcodeproj
-├── .gitignore               # ignores generated .xcodeproj + build dirs
-├── MARVIN/                  # main app target — views, services, bridges
-├── MARVINLogic/             # pure-logic library (testable, no AppKit)
-└── MARVINTests/             # swift test target
+MARVIN.app  ── HTTP, server-sent events ──▶  marvin-engine  ── JSON lines ──▶  claude
 ```
 
-`MARVIN.xcodeproj/` is `.gitignore`-d — regenerated cleanly from
-`project.yml` via `xcodegen generate` (run once after clone). See
-BUILD.md for the rationale.
+The app starts the engine from its own bundle, restarts it when it stops, and
+ends it when you quit ([ADR-0023](../docs/decisions/0023-engine-bundled-in-the-app.md),
+[ADR-0142](../docs/decisions/0142-the-app-restarts-its-engine.md)). It shares no
+code with it.
 
-## Architecture in one diagram
+How to build it, run its tests and check its screens is in [BUILD.md](./BUILD.md).
 
-```
-MARVIN.app  ──HTTP/SSE──▶  127.0.0.1:3030  (sidecar/, spawned by the SwiftUI process)
-        │                         │
-        │                         └── packages/runtime  (Claude CLI, sessions, cost,
-        │                                                project context, personality)
-        │
-        └── MARVINLogic         (pure-logic, swift-test-able)
-            MARVIN/             (views, services, NativePrefs, bridges)
-```
+## What is where
 
-The sidecar is bundled inside `MARVIN.app/Contents/Resources/` (Node 22.24.0
-darwin-arm64 + the Next standalone tree) and spawned by the SwiftUI process on
-launch — see [ADR-0023](../docs/decisions/0023-engine-bundled-in-the-app.md).
-A launchd user agent is still available as an opt-in path via
-`bin/marvin install-macos-app --launchd`.
+| Path | Content |
+|---|---|
+| `MARVIN/` | The app: views, services that call the engine, resources |
+| `MARVINLogic/` | Decisions that need no window, so that tests can reach them |
+| `MARVINTests/` | The test program. It tests `MARVINLogic` and scans the sources of the views for the design rules |
+| `Vendored/` | Three syntax grammars that cannot be used as packages (Markdown, Python, YAML) |
+| `Package.swift` | The package for `swift build` and the tests |
+| `project.yml` | The project for Xcode, made by XcodeGen. Both files name the same packages; change them together |
+
+In names, "sidecar" means the engine: `SidecarManager.swift` starts it, and its
+log is `~/Library/Logs/MARVIN/sidecar.log`.
+
+## Libraries
+
+The editor's text view is [STTextView](https://github.com/krzyzanowskim/STTextView).
+Its licence is GPLv3 or a commercial one, not MARVIN's MIT licence. The syntax
+colours come from tree-sitter, the terminal's drawing from
+[SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
+
+## Rules for a change
+
+- A decision that needs no window goes into `MARVINLogic`, with a test.
+- Text sizes, colours and the structure of panes follow [DESIGN.md](../DESIGN.md) and the [pane standard](../docs/design/pane-standard.md). Scans in the tests hold them.
+- Every view is listed in the [screen inventory](../docs/design/screen-inventory.md).
+- Layout problems are measured, not guessed ([AGENTS.md](../AGENTS.md#measure-before-theorising)).

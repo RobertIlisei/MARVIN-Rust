@@ -12,9 +12,9 @@ The user may also have a `claude` of their own on the machine, in another versio
 
 **Which program runs**
 
-1. **A turn runs only the program inside the app,** `Contents/Resources/claude`. The app passes its path in `MARVIN_RUST_CLAUDE`. An installed one is never used in its place, because the engine speaks the protocol of one version.
+1. **A turn runs only the program inside the app,** `Contents/Resources/claude`, or, in the build for download, the one that the app got from Anthropic's package ([ADR-0023](./0023-engine-bundled-in-the-app.md) rules 8 to 11). The app passes its path in `MARVIN_RUST_CLAUDE`. An installed one is never used in its place, because the engine speaks the protocol of one version.
 2. **The version is pinned in the source** (`SDK_VERSION` in `rust/claude-cli/src/lib.rs`). The build takes exactly that package and stops when the program names another version. It writes the program's size into the app, and the app refuses a program of another size.
-3. **Without it no turn runs,** and the app and the engine say so. There is no fallback. The message says what helps: install MARVIN again.
+3. **Without it no turn runs,** and the app and the engine say so. There is no fallback. The message says what helps: get the program from the app menu, or install MARVIN again.
 4. **The program's folder comes first on the `PATH` of the turn,** before the usual tool folders (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) and what was inherited. A `claude` called by a tool is therefore the same one.
 5. **`MARVIN_CLAUDE_BIN` never decides what a turn runs.** It only names the program that the health check looks at when no bundled one is there ([ADR-0087](./0087-newest-claude-cli-and-reported-context-window.md)).
 
@@ -50,7 +50,7 @@ The user may also have a `claude` of their own on the machine, in another versio
 - A new model can need a newer program. The answer is a new build with a new pin, never the installed program.
 - A change of the pin is checked against real messages of the program, not only against the list it prints at the start: that list can use another name for a tool than the calls do ([ADR-0079](./0079-subagent-tool-rename-and-rails.md)).
 - The app is larger by one program.
-- The app has no button for rule 22 yet; the field of the route is there.
+- The notice that shows the error has the button for rule 22.
 
 ## Where it is enforced
 

@@ -13,7 +13,7 @@ The Settings pane ("Authentication") writes a choice to `<MARVIN_DATA_DIR>/auth-
 | `CLAUDE_CODE_OAUTH_TOKEN` | — | A Claude CLI OAuth token. |
 | `MARVIN_MODEL` | newest Opus | Default model when a request names none. |
 | `MARVIN_COMMIT_MESSAGE_MODEL` | the `commitMessage` role, then the newest Haiku | Model for the "generate commit message" button. |
-| `MARVIN_CLAUDE_BIN` | newest installed `claude` | Path of a `claude` program, for an engine started without the app. The app always uses the one it ships. |
+| `MARVIN_CLAUDE_BIN` | newest installed `claude` | The `claude` program that `/api/health` reports in an engine started without the app. It never decides what a turn runs. |
 
 ## Paths and server
 
@@ -22,7 +22,10 @@ The Settings pane ("Authentication") writes a choice to `<MARVIN_DATA_DIR>/auth-
 | `MARVIN_DATA_DIR` | `~/.marvin/` | Sessions, costs, project list and other per-user state. Must be a full path. |
 | `MARVIN_PORT` | `3030` | The port. The installed app accepts only `3030`; another value stops the engine at the start with a message. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where MARVIN reads the Claude Code settings, to switch user plugins off. |
+| `MARVIN_NODE` | the Node in the app, else `node` | Node that starts language servers for turns. |
 | `SHELL` | `/bin/zsh` | Shell for the app's terminal tabs. |
+
+The engine's own requests to the internet use the proxy variables (`HTTPS_PROXY` and the like) only with `NODE_USE_ENV_PROXY=1`. `NODE_EXTRA_CA_CERTS` names a file with more certificates to trust, for example a company's.
 
 The app's terminal strips MARVIN's credentials (`ANTHROPIC_*` keys, `CLAUDE_CODE_OAUTH_TOKEN`, `HONEYCOMB_API_KEY`, `OTEL_EXPORTER_OTLP_HEADERS`, `MARVIN_DATA_DIR`, `MARVIN_APP_VERSION`) from the shell it starts. `MARVIN_APP_VERSION` is set by the app for the engine and reported by `/api/health`; do not set it yourself.
 
@@ -33,7 +36,7 @@ The app's terminal strips MARVIN's credentials (`ANTHROPIC_*` keys, `CLAUDE_CODE
 | `MARVIN_TIMEOUT_MS` | `600000` | Timeout for one-shot calls of the `claude` program (for example commit messages). Capped at `900000`. |
 | `MARVIN_RESULT_WATCHDOG_MS` | `5000` | How long after its result a `claude` program may take to end before the turn is closed without it. |
 | `MARVIN_BACKGROUND_DRAIN_MAX_MS` | `900000` | How long a turn waits for its background subagents to finish. |
-| `MARVIN_CONFIRM_TIMEOUT_MS` | `300000` | Auto-deny window for a confirm card. `0` or negative disables it. AskUserQuestion cards have no timer. |
+| `MARVIN_CONFIRM_TIMEOUT_MS` | `300000` | How long a card that only `gated` raises waits before it is denied. `0` or negative disables it. Cards that `auto` raises too, and questions, have no timer. |
 | `MARVIN_AUTO_COMPACT_WINDOW` | `400000` | Token window for automatic compaction, `200000` to `1000000`. |
 | `MARVIN_DESIGN_HOOKS` | `enforce` | Design and practice gates: `enforce` (deny), `measure` (log only) or `off`. |
 | `MARVIN_OUTPUT_GOVERNOR` | `enforce` | `off` disables the output governor. |
@@ -49,7 +52,7 @@ The app's terminal strips MARVIN's credentials (`ANTHROPIC_*` keys, `CLAUDE_CODE
 | `RG_PATH` | `rg` | ripgrep binary for `/api/files/search`. |
 | `MARVIN_WORKTREE_MIN_FREE_GB` | `10` | Free disk space required to create a session worktree. |
 | `MARVIN_WORKTREE_RUNNING_STALE_HOURS` | `24` | After this, a worktree still marked running is treated as stale. |
-| `MARVIN_GIT_PROBE_TIMEOUT_MS` | `5000` | How long a git question about the project may take. |
+| `MARVIN_GIT_PROBE_TIMEOUT_MS` | `5000`, for the uncommitted files `3000` | How long a git question about a worktree may take. |
 
 MARVIN sets `MARVIN_PORT_BASE` and `MARVIN_PORT_COUNT` for turns in a tab's worktree. See [Worktrees](../guides/worktrees.md#ports-each-tab-has-ten).
 
@@ -57,7 +60,7 @@ MARVIN sets `MARVIN_PORT_BASE` and `MARVIN_PORT_COUNT` for turns in a tab's work
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GRAPHIFY_BIN` | `PATH` lookup | Path to the `graphify` binary. |
+| `GRAPHIFY_BIN` | the newest one in the usual folders and on `PATH` | Path to the `graphify` binary. |
 | `GRAPHIFY_MAX_WORKERS` | half the cores, 2 to 6 | Worker processes per graph build. |
 | `GRAPHIFY_REFRESH_MIN_INTERVAL_MS` | `600000`, for the document graph `60000` | Minimum gap between automatic refreshes of a project graph. It is stretched for slow builds. |
 | `GRAPHIFY_WORKTREE_REFRESH_MIN_INTERVAL_MS` | `60000` | The same for a tab's worktree graph. |
@@ -74,7 +77,7 @@ MARVIN sets `GRAPHIFY_NO_AUTO_REFRESH=1`, `GRAPHIFY_BACKEND=none` and `GRAPHIFY_
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MARVIN_CODE_NAV` | on | `off` stops MARVIN from giving turns a language server. |
+| `MARVIN_CODE_NAV` | on | `off`, `0` or `false` stops MARVIN from giving turns a language server. A list of names, separated by commas, offers only these. |
 | `MARVIN_CODE_NAV_MAX` | `4` | Language servers that may run at once. |
 | `MARVIN_CODE_NAV_IDLE_MS` | `600000` | An idle language server is stopped after this. |
 
@@ -97,11 +100,11 @@ When Honeycomb is configured, MARVIN sets `CLAUDE_CODE_ENABLE_TELEMETRY` and the
 
 | Variable | Used by |
 |---|---|
-| `MARVIN_CLAUDE_PACKAGE` | `scripts/build-rust-app.sh`: folder with the `claude` program and its `package.json` |
+| `MARVIN_CLAUDE_PACKAGE` | `scripts/build-rust-app.sh`: folder with the `claude` program and its `package.json`. Not used by `--release`. |
 | `MARVIN_BUILD_LOCK` | `scripts/build-rust-app.sh`: a file that makes several builds take turns |
 | `MARVIN_SNAPSHOT_*` | The app draws its screens to PNG files and exits. See [Testing](../development/testing.md#screens). |
 
-Variables of the development app are in [Local setup](../development/local-setup.md#the-engine-alone).
+Variables of the development app and of an engine started by hand (`MARVIN_RUST_*`) are in [Local setup](../development/local-setup.md#the-engine-alone).
 
 ## Related
 

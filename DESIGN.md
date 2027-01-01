@@ -67,7 +67,6 @@ rounded:
   chip: "5px"
   card: "6px"
   panel: "10px"
-  bubble: "12px"
 spacing:
   xxs: "2px"
   xs: "4px"
@@ -107,7 +106,7 @@ components:
     padding: "6px 10px"
   user-bubble:
     backgroundColor: "{colors.inset-dark}"
-    rounded: "{rounded.bubble}"
+    rounded: "{rounded.panel}"
     padding: "8px 12px"
   activity-rail:
     backgroundColor: "{colors.chrome-dark}"
@@ -134,7 +133,7 @@ Brand commitments that constrain the look (from PRODUCT.md): the user remains ov
 - Two surface greys 1–2 steps apart; hairline borders do the separating.
 - Light and dark both ship, as fixed hex pairs resolved per appearance, not as derived system colors.
 - Dense, small chrome type with a fixed-point scale; semantic text styles in the transcript.
-- Monospace is a first-class voice (tool rows, role labels, notice detail, editor), not just code.
+- Monospace is a first-class voice (tool rows, role labels, editor), not just code.
 - Hover is a real affordance; press feedback is a 0.97 scale and a deeper fill.
 - The system accent is the only chromatic brand color; the app defines none of its own.
 
@@ -237,7 +236,7 @@ animations.
 
 Continuous corners. `MarvinTheme.Radius`: **badge 3**, **chip 5** (buttons,
 chips, rows, fields), **card 6** (notices, cards, code blocks), **panel 10**
-(floating panels). The user bubble is 12. Borders are 0.5 pt on chips and 1 pt
+(floating panels, the user bubble). Borders are 0.5 pt on chips and 1 pt
 on cards. Icons are SF Symbols at `MarvinIcon` sizes (9 chevrons, 12 beside
 text, 16 leading a block, 28 empty state); file and folder icons come from the
 vendored Symbols theme.
@@ -252,10 +251,10 @@ vendored Symbols theme.
 
 ### Left-pane rows and headers
 - **Pane header** (`PaneHeader.swift`): 38 pt, optional 11 pt medium symbol, uppercase 11 semibold title, optional 11 pt muted subtitle (middle truncation), trailing actions keep their size while the title yields.
-- **Section header** (`PaneSectionHeader.swift`): 11 semibold, optional chevron (8 pt, collapsible), count in a tinted capsule that only shows when the count is worth showing.
+- **Section header** (`PaneSectionHeader.swift`): 11 semibold, optional chevron (9 pt, collapsible), count in a tinted capsule that only shows when the count is worth showing.
 - **Row** (`paneRow`, `PaneRow.swift`): modifier, not a container: padding 3×10, radius 5, selected/hover fills; the caller owns hover state.
-- **Notice strip** (`PaneNoticeStrip.swift`): glyph + headline 11 (+ optional 11 mono detail), at most one verb chip ("Retry"/"Undo"), dismiss `xmark`; fill is the kind's tint at 0.08 (none for info); radius 6. Detail is deliberately not selectable (ADR-0062).
-- **Empty / loading** (`PaneStateViews.swift`): centered column capped at 260, symbol 28 light in `textDisabled`, headline + hint, optional neutral chip; loading is a 0.6-scaled small `ProgressView` with 11 muted text.
+- **Notice strip** (`PaneNoticeStrip.swift`): glyph + headline 11 (+ optional 11 detail), at most one verb chip ("Retry"/"Undo"), dismiss `xmark`; fill is the kind's tint at 0.08 (none for info); radius 6. Detail is deliberately not selectable (ADR-0062).
+- **Empty / loading** (`PaneStateViews.swift`): centered column capped at 360, symbol 28 light in `textDisabled`, headline + hint, optional neutral chip; loading is a 0.6-scaled small `ProgressView` with 11 muted text.
 
 ### Library: installed things (`PaneLibrary.swift`)
 Skills and Plugins are one layout with two sets of data and words. A third
@@ -273,7 +272,7 @@ added to the layout, not to the pane.
 - **Dividers**: `MarvinDivider` (`MarvinTheme.swift`), a `Divider()` overlaid with the hairline color so it stays orientation-aware.
 
 ### Chat transcript
-- **User message**: right-aligned bubble, inset fill, 1 pt hairline stroke, radius 12, padding 12×8, tracked uppercase mono "you" label in the accent at 0.8 opacity. Neutral rather than accent-tinted because background-job reports arrive as user messages and would fill the chat with colour.
+- **User message**: right-aligned bubble, inset fill, 1 pt hairline stroke, radius 10, padding 12×8, tracked uppercase mono "you" label in the accent's text colour. Neutral rather than accent-tinted because background-job reports arrive as user messages and would fill the chat with colour.
 - **Assistant / system / result**: no bubble; a 56 pt mono role gutter colored by role (assistant → primary, system → muted, result → muted at 0.7).
 - **Tool call block** (`ChatMessageRow.swift`): radius 6 container on the inset fill with a hairline (`danger` 0.4 stroke only when the call failed), a name badge led by a kind glyph (`terminal`, `doc.text.magnifyingglass`, `pencil`, `globe`), glyph and name in the kind's tint on `tint.opacity(0.15)` (the block itself stays neutral), input/output in mono 11, errors in `danger`. Tool-kind hues are teal (execute), blue (read), indigo (write) and purple (web); `other` stays neutral grey. Light and dark use per-scheme hexes (light 0B6B7D / 0A4FB8 / 4338B8 / 7B2FB0; dark 4FC9DD / 6AAEFF / A3A1F9 / CB94F4), each ≥ 4.5:1 for the label on its 0.15 fill. Never green, orange or red, which are left to the outcome (Outcome Color Rule).
 - **Confirm card** (`ConfirmSheet.swift`): in the tray above the input (ADR-0112), shield glyph in `warning` (`plan` for plan approval), mono tool badge on a tint of it, `Deny` (small) and `Allow` (small, `.borderedProminent`).
@@ -291,7 +290,7 @@ added to the layout, not to the pane.
 - **Resize grips can be stepped**: the composer's and the plan strip's grips are VoiceOver-adjustable (24 pt a step).
 
 ### Diff rows
-- **One vocabulary for both diff surfaces** (`DiffRows.swift`): the Source Control diff sheet and Review Changes draw a line with the same `DiffLineRow`: a wash of the adaptive git colour (`GitDecorationColor` at 0.14) behind **primary** text, a +/− sign in the git colour, an optional 40 pt number gutter, SF Mono 12, long lines wrapping. The text is never tinted, so contrast does not depend on a hue; the sign carries the meaning without colour. Hunk bars are `DiffHunkBar` (`@@` header in 11 pt mono on chrome, actions optional). The sheet parses `git diff` text with `UnifiedDiff` (MARVINLogic), replaces git's `diff --git` / `index` / `---` / `+++` lines with one summary strip (new / deleted / renamed / mode, +N −M), and falls back to the raw text, with a line saying so, when the text is not one file's diff.
+- **One vocabulary for both diff surfaces** (`DiffRows.swift`): the Source Control diff sheet and Review Changes draw a line with the same `DiffLineRow`: a wash of the adaptive git colour (`GitDecorationColor` at 0.14) behind **primary** text, a +/− sign in the git colour, an optional 40 pt number gutter, SF Mono 11.5 with 10 pt line numbers, long lines wrapping. The text is never tinted, so contrast does not depend on a hue; the sign carries the meaning without colour. Hunk bars are `DiffHunkBar` (`@@` header in 11 pt mono on chrome, actions optional). The sheet parses `git diff` text with `UnifiedDiff` (MARVINLogic), replaces git's `diff --git` / `index` / `---` / `+++` lines with one summary strip (new / deleted / renamed / mode, +N −M), and falls back to the raw text, with a line saying so, when the text is not one file's diff.
 - **Accept and Reject do not weigh the same**: Reject restores the baseline on disk, Accept only stops a change counting as pending. Review-wide and file-level: Accept is bordered-prominent, Reject plain and one gap away. Per hunk: Accept bordered, Reject borderless secondary.
 
 ### Editor and markdown

@@ -38,7 +38,7 @@ curl -s http://127.0.0.1:3030/api/health | jq .
 
 `ok` is true when a credential was found (`auth.mode` is not `none`).
 
-- `claudeBinary` is the `claude` program inside the app. An engine started on its
+- `claudeBinary` is the `claude` program inside the app, or the one you let it download. An engine started on its
   own looks for an installed one instead, or takes `MARVIN_CLAUDE_BIN`.
 - `model` is the `MARVIN_MODEL` override, or else the newest Opus in the live
   model list, or else a built-in fallback. A live turn can use a different model:

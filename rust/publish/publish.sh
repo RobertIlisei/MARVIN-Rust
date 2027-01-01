@@ -18,7 +18,7 @@ index=$(mktemp -u); trap 'rm -f "$index"' EXIT
 export GIT_INDEX_FILE=$index
 git read-tree HEAD
 # Files that are not part of MARVIN.
-git rm -rq --cached --ignore-unmatch -- sidecar package.json pnpm-lock.yaml \
+git rm -rq --cached --ignore-unmatch -- sidecar rust/research package.json pnpm-lock.yaml \
   pnpm-workspace.yaml turbo.json tsconfig.json tsconfig.base.json vitest.config.ts biome.json
 tree=$(git write-tree)
 # This script is searched too. 1 is "nothing found"; more is a failed search.

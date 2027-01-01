@@ -43,36 +43,38 @@ It comes from Anthropic's npm package, is checked against a checksum in the
 script and goes to `vendor/claude/`. `MARVIN_CLAUDE_PACKAGE=<folder>` makes the
 build use another copy of that package.
 
-Then build one of the two apps. Neither command installs anything.
+Then build one of the apps. No command installs anything.
 
 | Command | Result |
 |---|---|
 | `scripts/build-rust-app.sh --replace` | MARVIN, in `macos/build-replace/` |
 | `scripts/build-rust-app.sh` | The development app, in `macos/build-rust/` |
+| `scripts/build-rust-app.sh --release` | The MARVIN that others may download, in `macos/build-release/`: without the `claude` program, which the app gets from Anthropic when the user says so ([ADR-0023](../decisions/0023-engine-bundled-in-the-app.md)). `scripts/package-release.sh` makes the zip from it and prints its SHA-256. |
 
 `MARVIN_BUILD_LOCK=<file>` makes builds in several checkouts take turns, which
 helps when memory is short.
 
 ## The development app
 
-"MARVIN Dev" runs beside an installed MARVIN and shares nothing with it but your
+"MARVIN Rust" runs beside an installed MARVIN and shares nothing with it but your
 `~/.claude/` folder.
 
-| | MARVIN | MARVIN Dev |
+| | MARVIN | MARVIN Rust |
 |---|---|---|
 | Port | 3030 | 3130 |
-| Data | `~/.marvin/` | `~/.marvin-dev/` |
-| App settings, logs, icon | its own | its own |
+| Data | `~/.marvin/` | `~/.marvin-rust/` |
+| Logs | `~/Library/Logs/MARVIN/` | `~/Library/Logs/MARVIN Rust/` |
+| App settings, icon | its own | its own |
 | Update check | yes | no |
 
-- It does not open a project that MARVIN uses, because both would write the same `.marvin/` folder. It offers to work on a copy.
+- It does not open a project that MARVIN uses, because both would write the same `.marvin/` folder. It offers to work on a copy, in `~/MARVIN-Rust-projects/`.
 - It does not install, update or remove skills and plugins, because `~/.claude/` is shared.
 
 ## The engine alone
 
 ```bash
 cd rust
-cargo run -p marvin-engine
+MARVIN_RUST_TURNS=rust cargo run -p marvin-engine
 curl -s 127.0.0.1:3130/api/health     # in another terminal
 ```
 
@@ -82,10 +84,14 @@ them. These variables are for development only:
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `MARVIN_RUST_TURNS` | none | Must be `rust`. Without it the engine does not start. |
 | `MARVIN_PORT` | `3130` | Port of the engine |
-| `MARVIN_DEV_DATA_DIR` | `~/.marvin-dev` | Data folder |
-| `MARVIN_DEV_ALLOW_TURNS` | off | `1` allows turns. They use your Claude access and cost what they normally cost. |
-| `MARVIN_DEV_CLAUDE` | none | Path of the `claude` program that turns run with |
+| `MARVIN_RUST_DATA_DIR` | `~/.marvin-rust` | Data folder |
+| `MARVIN_RUST_ALLOW_TURNS` | off | `1` allows turns. They use your Claude access and cost what they normally cost. |
+| `MARVIN_RUST_CLAUDE` | none | Path of the `claude` program that turns run with, for example `vendor/claude/package/claude` |
+
+The development app sets them for its engine. It takes its port from
+`MARVIN_RUST_PORT` instead (default `3130`, never 3030).
 
 ## A throwaway project
 

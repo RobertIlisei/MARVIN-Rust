@@ -15,6 +15,7 @@ flowchart LR
     claude --> provider(["Model provider"])
     engine --> other(["The other calls below"])
     app --> github(["GitHub: is there a new release?"])
+    app --> npm(["npm registry: the claude program,<br/>when you choose Download"])
 ```
 
 ## Outbound calls
@@ -24,8 +25,10 @@ flowchart LR
 | `api.anthropic.com` | Turns, subagents and the model list, with an Anthropic key |
 | `openrouter.ai` | The same with an OpenRouter key, through a local proxy; also credit and key usage |
 | `api.github.com` | The app checks for a new release about once a day. Anonymous. Nothing is installed automatically. |
+| `registry.npmjs.org` | Only in a MARVIN that you downloaded: Anthropic's package with the `claude` program, about 160 MB, when you choose Download. The request carries the app's name and version, as any download does, and no login. |
 | Git hosts you name | Installing a skill or plugin; once a day a look whether the ones with a recorded source have a newer version. Only the Git request is sent, and Settings turns the look off. |
 | Your git remotes | When you push, pull or fetch, or ask MARVIN to |
+| GitHub, through your own `gh` | When you turn a backlog item into an issue, and when you audit a session (its CI runs) |
 | Any site | `WebFetch`, `WebSearch`, commands MARVIN runs, the preview pane |
 | Whatever a plugin's MCP server talks to | When you enable that plugin for a project |
 | Honeycomb | Only if you add a Honeycomb config. See [Observability](../operations/observability.md). |

@@ -143,7 +143,8 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | Main window shell (splits, dividers) | ContentView | ContentView.swift | launch | connecting, offline, onboarding, welcome, project | work-empty; the splits need a window (`MARVIN_SNAPSHOT_VIEW=window-work-area`) |
 | Window toolbar (Layout, Quick Open) and title | ContentView | ContentView.swift | title bar | — | X4 (topbar-toolbar) |
 | Connecting, offline, no file | StartupConnectingView, StartupOfflineView, WorkPaneEmptyHint, CodeBlock | StartupViews.swift | engine not answering | short wait, long wait, dev, installed | startup-connecting, startup-offline-dev, startup-offline-app, work-empty |
-| Onboarding | OnboardingView | OnboardingView.swift | first launch, Help | welcome step, key found, only a login, no key | onboarding, onboarding-key, onboarding-key-missing |
+| Onboarding | OnboardingView | OnboardingView.swift | first launch, Help | welcome step, the claude program (only in the build without it), key found, only a login, no key | onboarding, onboarding-program, onboarding-key, onboarding-key-missing |
+| The claude program | ClaudeProgramDetails, ClaudeProgramSheet | ClaudeProgramViews.swift | onboarding; a launch without the program; app menu (only in the build without it) | asks, downloads, checks, failed, in place | claude-program-asks, claude-program-downloads, claude-program-failed, claude-program-ready |
 | Welcome / project picker | WelcomeView | WelcomeView.swift | no active project | no projects, listed, the list cannot be read | welcome, welcome-empty, welcome-problem |
 | About | AboutView | AboutView.swift | app menu | — | about |
 | Update available | UpdatePromptView | UpdatePromptView.swift | newer release | — | update-prompt |

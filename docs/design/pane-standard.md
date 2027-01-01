@@ -1,7 +1,7 @@
 # The pane standard
 
 One standard for every side pane and panel. The kit (`macos/MARVIN/Pane*.swift`)
-carries it, the rules in `macos/MARVINLogic/` decide it, and two source scans in
+carries it, the rules in `macos/MARVINLogic/` decide it, and three source scans in
 `MARVINTests` hold it. It builds on
 [ADR-0114](../decisions/0114-one-vocabulary-for-the-left-pane.md).
 
@@ -85,7 +85,7 @@ behave the same and live in the same place.
 the tier choices in the menu. **Do not**: a card with four small grey
 buttons and a bare `0.67 / 1.00`.
 
-Kit: `PaneListRow(rowID:title:titleIsIdentifier:leading:secondary:secondaryStyle:trailingText:trailingSymbol:trailingTint:trailingHelp:selected:busy:items:menuLabel:onSelect:showsDetail:detail:)`,
+Kit: `PaneListRow(rowID:title:titleIsIdentifier:titleIsSentence:leading:secondary:secondaryStyle:trailingText:trailingSymbol:trailingTint:trailingHelp:selected:busy:items:menuLabel:onSelect:showsDetail:detail:)`,
 `PaneRowItem`, `PaneRowLeading`. The *decision* of which item is visible is
 `PaneRowActionPlan.plan` in `MARVINLogic`, tested.
 
@@ -222,7 +222,7 @@ Fixed heights that are right: a text editor in a sheet, a control, a glyph box
 
 A filter inside a menu is invisible: the filter button wears a count, and
 `PaneFilterChips` (kit) says *which*: one removable chip per active filter, and
-one "Clear filters". It draws nothing, and costs no height, when nothing narrows.
+one "Clear Filters". It draws nothing, and costs no height, when nothing narrows.
 Several facets of one kind (status) are joined by OR; kinds of filter (status,
 severity, kind, search) are ANDed.
 
@@ -271,7 +271,7 @@ PaneSectionHeader(title:, count: = nil, tint: = muted, collapsed: = nil, onToggl
 PaneGroup(store:, id:, title:, count: = nil, tint: = muted, help: = nil, startsCollapsed: = false,
           filterActive: = false) { trailing } content: { rows }
 PaneCollapseStore(pane: "skills")            // @Observable; persists marvin.pane.<pane>.collapsedGroups
-PaneListRow(rowID:, title:, titleIsIdentifier: = false, leading: = .none, secondary: = nil,
+PaneListRow(rowID:, title:, titleIsIdentifier: = false, titleIsSentence: = false, leading: = .none, secondary: = nil,
             secondaryStyle: = .normal, trailingText: = nil, trailingSymbol: = nil, trailingTint: = muted,
             trailingHelp: = nil, selected: = false, busy: = false, items: = [], menuLabel: = nil,
             onSelect: = nil, showsDetail: = false) { detail }

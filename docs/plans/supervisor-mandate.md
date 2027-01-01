@@ -62,7 +62,7 @@ Each step is usable alone, ships switched off, runs in shadow first (it records 
 
 ### [1] Close the gaps that would matter once it has rights
 
-Found while preparing this plan. The first two were read in the code; the others are reported and to be confirmed when the step starts.
+Built. The lines say what was found while this plan was prepared, not what the code does today.
 
 - [1.1] `main:<path>` counts as strong evidence for any file under the project root, tab worktrees included, because the check is on the spelling (`rust/supervisor/src/policy.rs`, `util.rs` `inside`). A tab could write its own proof. Accept only files tracked on the main checkout's commit, resolved through links.
 - [1.2] The merge pass asks whether the checkout is busy, and one session record without an id ends that check as "not busy" (`merge_pass.rs` `checkout_busy`). It must skip the record and go on.

@@ -13,12 +13,16 @@ public enum RustEngine {
     /// The `claude` the engine runs: the one the build put in the bundle, of
     /// the size the build recorded, or `MARVIN_RUST_CLAUDE` when a test names
     /// one. An installed one is never used: the engine speaks one version's
-    /// protocol.
-    public static func claudeProgram(resources: URL?, bytes: Int?, override: String?) -> String? {
+    /// protocol. `store` is set in the build that carries none: then it is the
+    /// one the user had fetched, and no other.
+    public static func claudeProgram(
+        resources: URL?, bytes: Int?, override: String?, store: ClaudeProgramStore? = nil
+    ) -> String? {
         let files = FileManager.default
         if let override, !override.isEmpty {
             return files.isExecutableFile(atPath: override) ? override : nil
         }
+        if let store { return store.installed()?.path }
         guard let bytes, let path = resources?.appendingPathComponent("claude").path,
               files.isExecutableFile(atPath: path),
               let size = (try? files.attributesOfItem(atPath: path))?[.size] as? Int,

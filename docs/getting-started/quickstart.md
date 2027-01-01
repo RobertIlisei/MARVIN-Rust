@@ -1,6 +1,6 @@
 # Quickstart
 
-From the source to a first chat turn. There is no release to download yet.
+From the source to a first chat turn. There is no release to download yet, and `brew install` does not work.
 
 ## 1. Get the tools
 
@@ -73,7 +73,7 @@ Skills: use the **Skills** pane to add them. See
 | Symptom | Fix |
 |---|---|
 | `auth.mode` is `"none"` | Sign in with `claude auth login`, or add a key in Settings ▸ Authentication |
-| The engine stays offline | Press **Restart engine**, then read the engine's log in `~/Library/Logs/MARVIN/` |
+| The engine stays offline | Press **Restart Engine**, then read the engine's log in `~/Library/Logs/MARVIN/` |
 | Port 3030 in use | Quit the program that uses it: `lsof -iTCP:3030 -sTCP:LISTEN` |
 | Browser automation fails | `npx playwright install chromium` |
 

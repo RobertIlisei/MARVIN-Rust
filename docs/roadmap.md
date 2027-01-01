@@ -29,7 +29,11 @@ There is no release yet.
   [rewind](./decisions/0144-rewind-to-a-message.md), the
   [command sandbox](./security/command-sandbox.md),
   [browser recordings](./guides/browser-checks.md), and a check of hover, focus
-  and VoiceOver in the running app.
+  and VoiceOver in the running app. The download is prepared
+  ([ADR-0023](./decisions/0023-engine-bundled-in-the-app.md) rules 8 to 11): a
+  build without Anthropic's `claude` program, a script that makes the zip, and a
+  draft of the Homebrew cask in `packaging/homebrew/`. Open: where the file
+  lies, the licence of the editor's text view, and how macOS lets the app open.
 - **Pictures** of the screens the README describes in words
   ([list](./assets/SHOTS.md)).
 

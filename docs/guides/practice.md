@@ -128,7 +128,7 @@ When a rule does not have a level that you chose earlier, its row says what hold
 now. The last six cannot be checked, so they are advice.
 
 Eight stops never give way as they are built. For these you can choose *Stop
-Twice, Then Let It Pass*; the table says in brackets what that means for each.
+Twice, Then Let It Pass* (for "Ask it again after many new files": *Stop Once*); the table says in brackets what that means for each.
 
 | Rule | Built as | Gives way after |
 |---|---|---|
@@ -202,8 +202,8 @@ flowchart LR
    sessions after your decision show it again, at half the old rate or more, and
    in at least 2 % of the sessions in which it could have happened. Five sessions
    below that are `confirmed`. The old rate is saved when you decide, so it
-   survives the session window. The row shows `N of M since rule` (or `since
-   fix`) so you can see the ratio behind either verdict.
+   survives the session window. The row shows the ratio behind either verdict, for
+   example "Since the rule: 1 of 12 sessions. Before: 9 of 38 sessions".
 
 ---
 
@@ -328,25 +328,25 @@ session that changed since the last run.
 
 ## Fit weights
 
-The score's five weights start as hand-set defaults. *Fit weights* searches
+The score's five weights start as hand-set defaults. *Fit Weights* searches
 for the weights that best rank findings by what later happened to them:
 confirmed or fixed counts as right, regressed as half right, dismissed as
 wrong. With fewer than eight findings that have an outcome, it ranks by
 measured cost share instead and says so. The sheet shows current and proposed
-side by side; nothing changes until you click Apply, and the provenance sits
-in the header afterwards.
+side by side; nothing changes until you click Apply, and the group
+**Schedule** shows afterwards where the weights come from.
 
 ---
 
 ## Ageing and clearing
 
-Findings are counted over a **window** — 45 days by default, the stepper in
-the header. A session older than that leaves every count at the end of the
-next run: the session total, the rate, the decay, and the "N of M since"
-clock. Its watermark stays, so it is never read again. Widen the window and
+Findings are counted over a **window** — 45 days by default, set in the
+group **Schedule** at the end of the list. A session older than that leaves every count at the end of the
+next run: the session total, the rate, the decay, and the count since
+a rule. Its watermark stays, so it is never read again. Widen the window and
 run **Backtest** to bring old sessions back.
 
-**Reset findings…** (header) deletes every finding of the project with its counts,
+**Reset Findings…** (also in **Schedule**) deletes every finding of the project with its counts,
 what you dismissed and why, what you marked as solved, and the list of runs. It
 cannot be undone. Your rules stay. The next run reads every session inside the
 window again, and what you had dismissed can come back; a fingerprint that already has a rule attaches to that
@@ -409,7 +409,7 @@ proposal.
    reason.
 3. Turn **Run nightly** on. Come back in a week. Rules that held say `confirmed`;
    anything that did not says `regressed`, with *Make It Firmer* next to it.
-4. Once a few outcomes exist, try **Fit weights**.
+4. Once a few outcomes exist, try **Fit Weights**.
 
 ---
 

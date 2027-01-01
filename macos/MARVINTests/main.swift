@@ -14,6 +14,7 @@
 // through the same accumulator so a single failure doesn't stop
 // the run — every test reports.
 
+import CryptoKit
 import Foundation
 import MARVINLogic
 
@@ -13359,6 +13360,363 @@ runner.suite("unsaved text") {
     }
 }
 
+runner.suite("the claude program a download does not carry") {
+    let files = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+        .appendingPathComponent("marvin-claude-\(getpid())")
+    try? files.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: root) }
+    var counter = 0
+    func fresh(_ name: String) -> URL {
+        counter += 1
+        return root.appendingPathComponent("\(counter)-\(name)", isDirectory: true)
+    }
+    func mode(_ url: URL) -> Int {
+        ((try? files.attributesOfItem(atPath: url.path))?[.posixPermissions] as? Int ?? 0) & 0o777
+    }
+    func names(_ url: URL) -> [String] { ((try? files.contentsOfDirectory(atPath: url.path)) ?? []).sorted() }
+
+    /// An invented package: a script that names a version.
+    func makePackage(says: String = "9.9.9 (Test)", packageVersion: String = "0.9.9", tar more: [String] = [],
+                     change: (URL) -> Void = { _ in }) -> Data {
+        let dir = fresh("package")
+        let inner = dir.appendingPathComponent("package")
+        try? files.createDirectory(at: inner, withIntermediateDirectories: true)
+        files.createFile(atPath: inner.path + "/claude", contents: Data("#!/bin/sh\necho '\(says)'\n".utf8),
+                         attributes: [.posixPermissions: 0o755])
+        for (name, text) in [("package.json", #"{"name":"@test/claude","version":"\#(packageVersion)"}"#),
+                             ("LICENSE.md", "All rights reserved."), ("README.md", String(repeating: "x", count: 4000))] {
+            try? text.write(to: inner.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        change(inner)
+        let out = dir.appendingPathComponent("p.tgz")
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-czPf", out.path, "-C", dir.path] + more + ["package"]
+        try? tar.run()
+        tar.waitUntilExit()
+        return (try? Data(contentsOf: out)) ?? Data()
+    }
+    let good = makePackage()
+    let programBytes = "#!/bin/sh\necho '9.9.9 (Test)'\n".utf8.count
+
+    /// Answers every request on a free port of 127.0.0.1 with `body`. It claims
+    /// `claimed` bytes; with `hangs` it stays silent after what it sent.
+    func serve(_ body: Data, claimed: Int? = nil, status: String = "200 OK", hangs: Bool = false) -> (url: URL, stop: () -> Void) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var at = sockaddr_in()
+        at.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        at.sin_family = sa_family_t(AF_INET)
+        at.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &at) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = bind(fd, $0, size); _ = getsockname(fd, $0, &size) }
+        }
+        _ = listen(fd, 8)
+        let port = Int(UInt16(bigEndian: at.sin_port))
+        let head = "HTTP/1.1 \(status)\r\nContent-Length: \(claimed ?? body.count)\r\nLocation: http://127.0.0.1:\(port)/else\r\nConnection: close\r\n\r\n"
+        Thread.detachNewThread {
+            while true {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                var on: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                var request = [UInt8](repeating: 0, count: 4096)
+                _ = read(client, &request, request.count)
+                let answer = Data(head.utf8) + body
+                answer.withUnsafeBytes { _ = write(client, $0.baseAddress, $0.count) }
+                if hangs { _ = read(client, &request, request.count) }
+                close(client)
+            }
+        }
+        return (URL(string: "http://127.0.0.1:\(port)/p.tgz")!, { close(fd) })
+    }
+    func package(_ data: Data, at url: URL, version: String = "0.9.9", says: String = "9.9.9", programBytes size: Int? = nil,
+                 requirement: String? = nil) -> ClaudePackage {
+        ClaudePackage(name: "@test/claude", version: version, address: url, sha512: Data(SHA512.hash(data: data)).base64EncodedString(),
+                      downloadBytes: data.count, programBytes: size ?? programBytes, programVersion: says, requirement: requirement)
+    }
+    /// Waits for `install` on another thread and gives what it threw.
+    func install(_ store: ClaudeProgramStore, steps: Locked<[ClaudeFetchStep]> = Locked([]), cancelAfter: TimeInterval? = nil) -> Error? {
+        let done = DispatchSemaphore(value: 0)
+        let thrown = Locked<Error?>(nil)
+        let task = Task.detached {
+            do { try await store.install { steps.set(steps.get() + [$0]) } } catch { thrown.set(error) }
+            done.signal()
+        }
+        if let cancelAfter {
+            Thread.sleep(forTimeInterval: cancelAfter)
+            task.cancel()
+        }
+        if done.wait(timeout: .now() + 30) == .timedOut { return ClaudeFetchError.cannotWrite("the test waited 30 s") }
+        return thrown.get()
+    }
+    /// `install` must fail with `error` and leave nothing behind.
+    func refuses(_ data: Data, _ error: ClaudeFetchError, _ label: String, package make: (ClaudePackage) -> ClaudePackage = { $0 },
+                 served: Data? = nil, claimed: Int? = nil, status: String = "200 OK", free: Int? = nil) {
+        let server = serve(served ?? data, claimed: claimed, status: status)
+        defer { server.stop() }
+        let store = ClaudeProgramStore(folder: fresh("store"), package: make(package(data, at: server.url)), freeBytes: { _ in free })
+        let thrown = install(store)
+        runner.expect(thrown as? ClaudeFetchError, equals: error, "\(label): says why")
+        runner.expect(store.installed() == nil, "\(label): no program")
+        runner.expect(names(store.folder), equals: [], "\(label): nothing left")
+    }
+
+    runner.test("it is fetched, checked and put in place for this user only") {
+        let server = serve(good)
+        defer { server.stop() }
+        let store = ClaudeProgramStore(folder: fresh("store"), package: package(good, at: server.url))
+        runner.expect(store.installed() == nil, "not there before")
+        let steps = Locked<[ClaudeFetchStep]>([])
+        runner.expect(install(store, steps: steps) == nil, "no error")
+        runner.expect(store.installed(), equals: store.program, "there now")
+        runner.expect(names(store.folder), equals: ["0.9.9"], "one folder, named like the version")
+        runner.expect(names(store.program.deletingLastPathComponent()), equals: ["LICENSE.md", "claude", "package.json"], "only what is needed")
+        runner.expect([mode(store.folder), mode(store.program.deletingLastPathComponent()), mode(store.program)],
+                      equals: [0o700, 0o700, 0o700], "nobody else")
+        runner.expect(steps.get().contains(.downloading(good.count)) && steps.get().last == .checking, "progress up to the end, then the check")
+    }
+
+    runner.test("a download that is not the package is thrown away") {
+        refuses(good, .wrongDownload, "another checksum", served: Data(good.dropLast() + [good.last! ^ 1]))
+        refuses(good, .wrongDownload, "longer", served: good + Data([1, 2, 3]))
+        refuses(good, .cutShort, "cut off", served: good.prefix(good.count / 2), claimed: good.count)
+        refuses(good, .answered(404), "not found", status: "404 Not Found")
+        refuses(good, .answered(302), "sent on to another address", status: "302 Found")
+    }
+
+    runner.test("no server and no room are told apart, and no room is seen before the download") {
+        let server = serve(good)
+        server.stop()
+        let gone = ClaudeProgramStore(folder: fresh("store"), package: package(good, at: server.url), freeBytes: { _ in nil })
+        runner.expect(install(gone) as? ClaudeFetchError, equals: .noNetwork, "nothing answers")
+        let steps = Locked<[ClaudeFetchStep]>([])
+        let full = ClaudeProgramStore(folder: fresh("store"), package: package(good, at: server.url), freeBytes: { _ in 10 })
+        runner.expect(install(full, steps: steps) as? ClaudeFetchError, equals: .diskFull(needed: full.neededBytes), "no room")
+        runner.expect(steps.get().isEmpty, "not one byte was asked for")
+        runner.expect(ClaudeFetchError(CocoaError(.fileWriteOutOfSpace), needed: 7), equals: .diskFull(needed: 7), "full while writing")
+        runner.expect(ClaudeFetchError(POSIXError(.ENOSPC), needed: 7), equals: .diskFull(needed: 7), "the same from the system")
+        runner.expect(ClaudeFetchError(URLError(.networkConnectionLost), needed: 7), equals: .cutShort, "the connection dropped")
+        runner.expect(ClaudeFetchError(URLError(.notConnectedToInternet), needed: 7), equals: .noNetwork, "offline")
+    }
+
+    runner.test("a package that reaches out of its folder is refused as a whole") {
+        let outside = makePackage(tar: ["-s", "|^package/README.md$|package/../../outside|"])
+        refuses(outside, .wrongContents, "a path with ..")
+        refuses(makePackage(tar: ["-s", "|^package/README.md$|/tmp/marvin-outside|"]), .wrongContents, "an absolute path")
+        refuses(makePackage(tar: ["-s", "|^package/README.md$|other/x|"]), .wrongContents, "another folder")
+        refuses(makePackage { dir in
+            try? files.removeItem(at: dir.appendingPathComponent("claude"))
+            try? files.createSymbolicLink(atPath: dir.path + "/claude", withDestinationPath: "/bin/echo")
+        }, .wrongContents, "a link in place of the program")
+        refuses(makePackage { try? files.removeItem(at: $0.appendingPathComponent("LICENSE.md")) }, .wrongContents, "no licence")
+        runner.expect(!files.fileExists(atPath: "/tmp/marvin-outside"), "nothing outside")
+    }
+
+    runner.test("another program than the one the build names does not get in") {
+        refuses(makePackage(says: "9.9.8 (Test)"), .wrongProgram, "another version")
+        refuses(makePackage(says: "9.9.90 (Test)"), .wrongProgram, "a version that only begins the same", package: { var p = $0; p.programBytes += 1; return p })
+        refuses(makePackage(packageVersion: "0.9.8"), .wrongProgram, "another package version")
+        refuses(good, .wrongProgram, "another size", package: { var p = $0; p.programBytes += 1; return p })
+        refuses(good, .wrongProgram, "not signed", package: { var p = $0; p.requirement = "anchor apple generic"; return p })
+    }
+
+    runner.test("a signature counts only with the signer that is asked for, and only on an unchanged file") {
+        let ls = URL(fileURLWithPath: "/bin/ls")
+        runner.expect(ClaudeProgramStore.isSigned(ls, "anchor apple"), "Apple's own")
+        runner.expect(!ClaudeProgramStore.isSigned(ls, #"anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345""#), "another signer")
+        runner.expect(!ClaudeProgramStore.isSigned(ls, "not a requirement ("), "an unreadable requirement is a no")
+        let copy = fresh("ls")
+        guard var bytes = try? Data(contentsOf: ls) else { return runner.expect(false, "read") }
+        bytes[bytes.count / 2] ^= 0xff
+        try? bytes.write(to: copy)
+        runner.expect(!ClaudeProgramStore.isSigned(copy, "anchor apple"), "one byte changed")
+    }
+
+    runner.test("an install that was interrupted is no program, and the next one clears it away") {
+        let server = serve(good)
+        defer { server.stop() }
+        let store = ClaudeProgramStore(folder: fresh("store"), package: package(good, at: server.url))
+        // Ended before the move: everything is unpacked, nothing is in place.
+        let left = store.folder.appendingPathComponent(".incoming-1/package")
+        try? files.createDirectory(at: left, withIntermediateDirectories: true)
+        try? files.copyItem(atPath: "/bin/echo", toPath: left.path + "/claude")
+        runner.expect(store.installed() == nil, "not taken for a program")
+        // A version folder that holds something else, as after a damaged disk.
+        let damaged = store.program.deletingLastPathComponent()
+        try? files.createDirectory(at: damaged, withIntermediateDirectories: true)
+        try? "half".write(to: store.program, atomically: true, encoding: .utf8)
+        runner.expect(store.installed() == nil, "half a program is none")
+        runner.expect(install(store) == nil, "installed over it")
+        runner.expect(store.installed(), equals: store.program, "the whole one")
+        runner.expect(names(store.folder), equals: ["0.9.9"], "nothing left of the two")
+    }
+
+    runner.test("Cancel ends the download and leaves nothing") {
+        let server = serve(good.prefix(100), claimed: good.count, hangs: true)
+        defer { server.stop() }
+        let store = ClaudeProgramStore(folder: fresh("store"), package: package(good, at: server.url))
+        runner.expect(install(store, cancelAfter: 0.5) is CancellationError, "cancelled, not failed")
+        runner.expect(names(store.folder), equals: [], "nothing left")
+    }
+
+    runner.test("a program that is there is the recorded one or none") {
+        let server = serve(good)
+        defer { server.stop() }
+        let store = ClaudeProgramStore(folder: fresh("store"), package: package(good, at: server.url))
+        _ = install(store)
+        runner.expect(store.installed() != nil, "the recorded one")
+        runner.expect(ClaudeProgramStore(folder: store.folder, package: package(good, at: server.url, requirement: "anchor apple")).installed() == nil,
+                      "without the signature")
+        try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: store.program.path)
+        runner.expect(store.installed() == nil, "not executable")
+        try? files.removeItem(at: store.program)
+        try? files.createSymbolicLink(at: store.program, withDestinationURL: URL(fileURLWithPath: "/bin/echo"))
+        runner.expect(ClaudeProgramStore(folder: store.folder, package: package(good, at: server.url, programBytes:
+            (try? files.attributesOfItem(atPath: "/bin/echo"))?[.size] as? Int)).installed() == nil, "a link to another program")
+    }
+
+    runner.test("older versions go once the new one is there, but not while one is in use") {
+        let server = serve(good)
+        defer { server.stop() }
+        let folder = fresh("store")
+        func store(_ version: String) -> ClaudeProgramStore {
+            let data = makePackage(packageVersion: version)
+            let own = serve(data)
+            defer { own.stop() }
+            let store = ClaudeProgramStore(folder: folder, package: package(data, at: own.url, version: version))
+            _ = install(store)
+            return store
+        }
+        let old = store("0.9.7"), older = store("0.9.8"), new = store("0.9.9")
+        try? files.createDirectory(at: folder.appendingPathComponent("notes"), withIntermediateDirectories: true)
+        var hold = old.hold()
+        runner.expect(hold != nil, "an engine holds its program")
+        new.removeOthers()
+        runner.expect(old.installed() != nil, "in use: kept")
+        runner.expect(older.installed() == nil, "not in use: gone")
+        runner.expect(new.installed() != nil, "the new one stays")
+        runner.expect(hold != nil, "held until here")
+        hold = nil
+        new.removeOthers()
+        runner.expect(names(folder), equals: ["0.9.9", "notes"], "gone once it is free; what is no version is not touched")
+        try? files.removeItem(at: new.program)
+        let back = store("0.9.7")
+        new.removeOthers()
+        runner.expect(back.installed() != nil, "nothing is cleared while the new one is missing")
+    }
+
+    runner.test("the question names what is fetched, from whom, the version and the size") {
+        let text = ClaudeProgramText(ClaudePackage(
+            name: "@test/claude", version: "0.9.9", address: URL(string: "https://registry.example.invalid/x")!, sha512: "",
+            downloadBytes: 160_515_755, programBytes: 339_628_400, programVersion: "9.9.9", requirement: nil))
+        let facts = text.facts.map(\.value).joined(separator: " | ")
+        for word in ["Anthropic", "registry.example.invalid", "@test/claude 0.9.9", "claude 9.9.9", "161 MB", "340 MB"] {
+            runner.expect(facts.contains(word), word)
+        }
+        runner.expect(text.progress(64_200_000), equals: "Downloading: 64 of 161 MB", "progress")
+        let errors: [ClaudeFetchError] = [.noNetwork, .answered(503), .cutShort, .diskFull(needed: 500_144_155), .wrongDownload,
+                                          .wrongContents, .wrongProgram, .cannotWrite("The folder is locked.")]
+        let said = errors.map(text.problem)
+        runner.expect(Set(said).count, equals: errors.count, "each says what happened")
+        runner.expect(said[3].contains("500 MB"), "how much room it needs")
+        runner.expect([.downloading(1), .checking].allSatisfy(\ClaudeProgramPhase.isFetching), "Cancel is offered")
+    }
+
+    runner.test("the description in Info.plist is whole or is not used") {
+        let info: [String: Any] = [
+            "MarvinClaudePackage": "@test/claude-sdk", "MarvinClaudeVersion": "0.9.9", "MarvinClaudeSHA512": Data(count: 64).base64EncodedString(),
+            "MarvinClaudeDownloadBytes": "12", "MarvinClaudeBytes": "34", "MarvinClaudeProgramVersion": "9.9.9",
+            "MarvinClaudeRequirement": "anchor apple"]
+        let read = ClaudePackage(info: info)
+        runner.expect(read?.address.absoluteString, equals: "https://registry.npmjs.org/@test/claude-sdk/-/claude-sdk-0.9.9.tgz", "the address")
+        runner.expect([read?.downloadBytes, read?.programBytes], equals: [12, 34], "the sizes")
+        runner.expect(ClaudePackage(info: nil) == nil, "none")
+        for key in info.keys {
+            runner.expect(ClaudePackage(info: info.filter { $0.key != key }) == nil, "without \(key)")
+        }
+        for (key, bad) in [("MarvinClaudeVersion", "../0.9.9"), ("MarvinClaudeVersion", ".."), ("MarvinClaudeSHA512", "abc"),
+                           ("MarvinClaudePackage", "https://example.invalid/x"), ("MarvinClaudeBytes", "0")] {
+            runner.expect(ClaudePackage(info: info.merging([key: bad]) { $1 }) == nil, "\(key) = \(bad)")
+        }
+    }
+}
+
+runner.suite("the download for others") {
+    let files = FileManager.default
+    /// What a program printed, and whether it ended well.
+    func run(_ program: String, _ arguments: [String]) -> (said: String, ok: Bool) {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: program)
+        process.arguments = arguments
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return ("", false) }
+        let said = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return (said, process.terminationStatus == 0)
+    }
+    let scripts = EngineSource.root.appendingPathComponent("scripts").path
+
+    runner.test("one script names the package, and the app can read what it names") {
+        let lines = run("/bin/bash", [scripts + "/fetch-claude.sh", "--package"]).said.split(separator: "\n").map(String.init)
+        guard lines.count == 3 else { return runner.expect(false, "name, version and checksum: \(lines)") }
+        let read = ClaudePackage(info: [
+            "MarvinClaudePackage": lines[0], "MarvinClaudeVersion": lines[1], "MarvinClaudeSHA512": lines[2],
+            "MarvinClaudeDownloadBytes": "1", "MarvinClaudeBytes": "1", "MarvinClaudeProgramVersion": "1",
+            "MarvinClaudeRequirement": "anchor apple"])
+        runner.expect(read?.address.host, equals: "registry.npmjs.org", "a whole description")
+        let client = (try? String(contentsOf: EngineSource.root.appendingPathComponent("rust/claude-cli/src/lib.rs"), encoding: .utf8)) ?? ""
+        runner.expect(client.contains("SDK_VERSION: &str = \"\(lines[1])\""), "the version the engine speaks to")
+    }
+
+    runner.test("no zip is made of a bundle that may not be given away") {
+        let root = files.temporaryDirectory.appendingPathComponent("marvin-release-\(getpid())", isDirectory: true)
+        defer { try? files.removeItem(at: root) }
+        var count = 0
+        /// A bundle of copies of a small program, and what the script says to it.
+        func said(sign: Bool = true, _ change: (URL) -> Void = { _ in }) -> String {
+            count += 1
+            let app = root.appendingPathComponent("\(count)/MARVIN.app"), contents = app.appendingPathComponent("Contents")
+            for dir in ["MacOS", "Resources/licenses"] {
+                try? files.createDirectory(at: contents.appendingPathComponent(dir), withIntermediateDirectories: true)
+            }
+            for name in ["MacOS/MARVIN", "Resources/marvin-engine", "Resources/node"] {
+                try? files.copyItem(atPath: "/bin/echo", toPath: contents.path + "/" + name)
+            }
+            try? "MIT".write(to: contents.appendingPathComponent("Resources/licenses/node.txt"), atomically: true, encoding: .utf8)
+            let info = ["CFBundleExecutable": "MARVIN", "CFBundleIdentifier": "test.marvin", "CFBundlePackageType": "APPL",
+                        "CFBundleShortVersionString": "0.0.1"]
+            try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            change(contents.appendingPathComponent("Resources"))
+            if sign { _ = run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app.path]) }
+            let answer = run("/bin/bash", [scripts + "/package-release.sh", app.path])
+            runner.expect(!answer.ok, "refused")
+            runner.expect(!files.fileExists(atPath: root.path + "/\(count)/MARVIN-0.0.1-arm64.zip"), "no zip")
+            return answer.said
+        }
+        // The plain one is refused only for its commit and its package.
+        let plain = said()
+        for word in ["claude program is in", "no licence", "signature", "home folder", "version is"] {
+            runner.expect(!plain.contains(word), "nothing wrong with the plain one: \(word)")
+        }
+        runner.expect(plain.contains("not the current commit") && plain.contains("another claude package"), "not built from this tree")
+        runner.expect(said { try? files.copyItem(atPath: "/bin/echo", toPath: $0.path + "/claude") }
+            .contains("the claude program is in the bundle"), "the program")
+        runner.expect(said { dir in
+            try? files.copyItem(atPath: "/bin/echo", toPath: dir.path + "/helper")
+            _ = run("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "com.anthropic.claude-code", dir.path + "/helper"])
+        }.contains("the claude program is in the bundle"), "the program under another name")
+        runner.expect(said { try? files.removeItem(at: $0.appendingPathComponent("licenses/node.txt")) }
+            .contains("Resources/node has no licence"), "node without its licence")
+        runner.expect(said(sign: false).contains("the signature does not hold"), "no signature over the bundle")
+        runner.expect(said { try? "in \(NSHomeDirectory())/x".write(to: $0.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8) }
+            .contains("stands in Contents/Resources/a.txt"), "a folder of this Mac")
+    }
+}
+
 #if MARVIN_RUST
 runner.suite("MARVIN Rust, the separate app") {
     let files = FileManager.default
@@ -13538,6 +13896,28 @@ runner.suite("MARVIN with the Rust engine in place of Node") {
         runner.expect(none["MARVIN_NODE"] ?? "", equals: "/own", "a node the owner named")
         runner.expect(none["MARVIN_DATA_DIR"] ?? "", equals: "/d", "a data folder the owner named")
         runner.expect(none["MARVIN_CLAUDE_BIN"] == nil && none["MARVIN_RUST_CLAUDE"] == nil, "nothing stands in")
+    }
+
+    runner.test("the build without the program runs the fetched one and no other") {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.appendingPathComponent("marvin-claude-choice-\(getpid())", isDirectory: true)
+        defer { try? files.removeItem(at: dir) }
+        let text = Data("#!/bin/sh\n".utf8)
+        func put(_ file: URL) {
+            try? files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            files.createFile(atPath: file.path, contents: text, attributes: [.posixPermissions: 0o700])
+        }
+        let store = ClaudeProgramStore(folder: dir.appendingPathComponent("store"), package: ClaudePackage(
+            name: "@test/claude", version: "0.9.9", address: URL(string: "http://127.0.0.1/")!, sha512: "",
+            downloadBytes: 1, programBytes: text.count, programVersion: "9.9.9", requirement: nil))
+        put(dir.appendingPathComponent("claude"))
+        func found(_ override: String? = nil) -> String? {
+            RustEngine.claudeProgram(resources: dir, bytes: text.count, override: override, store: store)
+        }
+        runner.expect(found() == nil, "one that lies in the bundle is not it")
+        put(store.program)
+        runner.expect(found() ?? "", equals: store.program.path, "the fetched one")
+        runner.expect(found("/bin/echo") ?? "", equals: "/bin/echo", "a named stand-in")
     }
 
     runner.test("its record lies in the normal data folder") {

@@ -62,11 +62,12 @@ Decisions: [ADR-0046](../decisions/0046-plan-as-durable-spine.md),
 
 Each tool call is classified as allow, ask or refuse before it runs. The tab's
 setting, `gated`, `auto` or `full`, decides how much is asked. Some calls are
-refused in all three. A card that nobody answers counts as a refusal after five
-minutes.
+refused in all three. In `gated`, an ordinary card that nobody answers counts as a
+refusal after five minutes. Cards that `auto` raises too wait without a limit.
 
-Subagents have a stricter rule: they cannot change the main working tree. The one
-exception is an implementer, which writes only in the worktree made for it.
+Subagents have a stricter rule: they cannot change the main working tree. An
+implementer writes only in the worktree made for it, and the graph extractor only
+under `graphify-out/`.
 
 Details: [tool permission policy](../security/tool-policy.md),
 [confirm gate](../concepts/confirm-gate.md),
@@ -196,7 +197,7 @@ Details: [Memory and decision records](../concepts/memory-and-adrs.md),
 | `scout` | Broad research in the background | no |
 | `graph-extractor` | Builds the detailed graph when the user asks for it | graph output only |
 | `implementer` | One bounded task | only in its own worktree |
-| Agents from plugins | What the plugin says; starting one asks first | no |
+| Agents from plugins | What the plugin says; starting one asks first in `gated` | no |
 
 The advisor and the other roles can use another model than the tab. See
 [Executor and advisor](../concepts/advisor-strategy.md) and
@@ -226,7 +227,7 @@ has not been declined with a reason.
 
 Plugins are read from Claude Code's own registry and load only in projects that
 list them in `.marvin/plugins.json`. Skills, commands, MCP servers and read-only
-agents are used; hooks are not. MCP tools from plugins ask first.
+agents are used; hooks are not. MCP tools from plugins ask first in `gated`.
 
 Details: [Skills and plugins](../guides/plugins-and-skills.md). Code:
 `rust/settings/`. Decisions: [ADR-0053](../decisions/0053-plugins-as-local-plugin-loader.md),
@@ -269,7 +270,7 @@ Code: `rust/followups/`.
 ## 18. Limits
 
 - **The gate is not a sandbox.** It reads what a call says. A script that was allowed to run does what it does.
-- **Localhost is not authentication.** Another program of the same user can call the engine. Only the supervisor's routes need a token, and the [guide](../guides/supervisor.md#the-token-and-what-it-does-not-protect-against) says what that is worth.
+- **Localhost is not authentication.** Another program of the same user can call the engine. The supervisor's routes need a token, and the [guide](../guides/supervisor.md#the-token-and-what-it-does-not-protect-against) says what that is worth. Some routes, such as sign-in settings and installing skills, accept only the app itself.
 - **A worktree separates files, not the machine.** Databases, containers and global caches are shared by all tabs.
 - **The protocol of the `claude` program is not a public contract.** That is why its version is pinned.
 - **One user, one Mac.** Apple Silicon and macOS 14 or later.
