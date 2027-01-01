@@ -1230,6 +1230,8 @@ impl AgentRunner {
                 .into(),
         );
         result.permission_denials = Some(result.permission_denials.unwrap_or(0));
+        // The model was told that the user hears of it, however the turn ends.
+        result.chain_cap = lock(&capped).clone();
         match seen.result_error {
             Some(error) => {
                 result.ok = false;
@@ -1247,7 +1249,6 @@ impl AgentRunner {
                     marvin_sessions::ending::has_scope_met(&final_text) && !closed.scope_rejected;
                 result.final_text = Some(final_text);
                 result.asked_user_question = asked;
-                result.chain_cap = lock(&capped).clone();
             }
         }
         result

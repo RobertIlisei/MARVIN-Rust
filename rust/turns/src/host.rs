@@ -227,6 +227,11 @@ pub trait Followups: Send + Sync {
 
     fn note_machine_turn(&self, _session: &str) {}
 
+    /// No automatic turn may follow one of this depth.
+    fn at_limit(&self, _depth: i64) -> bool {
+        false
+    }
+
     /// The session's own pending jobs and wakeups, and the earliest start.
     fn own_waits(&self, _project: &str, _session: &str) -> (usize, Option<String>) {
         (0, None)

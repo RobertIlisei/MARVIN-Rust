@@ -17,6 +17,8 @@ When MARVIN does notice such a thing, the backlog is a tempting place for it. Th
    - a gap: a new name in a list of siblings, missing in another file that lists at least 2 of the same siblings.
 
    It uses `git` on this repository only. Documents and generated folders are skipped, tests come last. A name found in more than 150 lines is reported as too widespread. There are at most 80 names, 8 places for each, and 40 gaps.
+
+   The names are looked for by the engine itself, all together in one pass over the tracked files, so the time does not grow with their number. Whether a value is new is told from the same pass: a file that is the same as in the base is read once, and only the files that differ are read again as the base had them. After 8 seconds the pass stops, and the answer then says how many files it did not read.
 2. **A commit that needs a review needs the impact as well.** When the project has a graph and the review gate asks for a review ([ADR-0104](./0104-ship-review-gate.md), rule 9), `graph_change_impact` must have run in the same turn. It refuses every time until then ([ADR-0158](./0158-the-working-rules-are-the-users.md), rule 5). The gate is the row `builtin:ship-impact` of the Practice pane. When the user lets it give way, the commit passes after 2 refusals and `ship.impact.bypass` is recorded.
 3. **At scope-met, parked items that name the own change are asked about.** When a turn ends well with scope met, MARVIN takes the items this session captured and the user has not yet confirmed (`provisional`), and compares them with the session's own change.
    - The own change is, in a worktree, the tab's own commits without merges plus the uncommitted files, and in the shared checkout the files this turn edited.
@@ -36,7 +38,7 @@ When MARVIN does notice such a thing, the backlog is a tempting place for it. Th
 
 ## Where it is enforced
 
-- `rust/graph/src/cross.rs` and `rust/graph/src/mcp.rs`: the references. Test: `rust/graph/tests/cross_layer_refs.rs`.
+- `rust/graph/src/cross.rs`, `rust/graph/src/tracked.rs` and `rust/graph/src/mcp.rs`: the references. Test: `rust/graph/tests/cross_layer_refs.rs`.
 - `rust/hooks/src/design.rs`: `check_ship_impact`. Test: `rust/hooks/tests/ship.rs`.
 - `rust/hooks/src/guard.rs`: `own_change_tokens`, `own_change_consequences`, `parse_handovers`, `partition_own_consequences`, `build_reconcile_prompt`, `OWN_CONSEQUENCE_MAX_BLOCKS`; `rust/followups/src/own_consequence.rs`: `settle`; `rust/app/src/turn/after.rs`: `own_consequences`; `rust/trees/src/worktrees.rs`: `session_own_changes`.
 - `rust/context/src/texts.rs`: `CORE_BEHAVIOR`; `rust/runner/src/run.rs`: the two folders of rule 5.
@@ -45,5 +47,6 @@ When MARVIN does notice such a thing, the backlog is a tempting place for it. Th
 ## Alternatives not taken
 
 - Refuse `backlog_add` for such items: the finding would be lost, and at that moment nobody knows whether it was there before.
+- `git grep` with all the names: above about 1,200 names the expression is too large, and a list is tried name by name on every line. A branch of 544 changed files took over 30 seconds, and the search ran out of time without an answer.
 - Add these references to the graph: a match of text is weaker than a call, and mixing them would make both less trustworthy.
 - Let the model judge whether an item belongs to its change: it is the one that parked it.

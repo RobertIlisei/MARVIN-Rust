@@ -4,15 +4,19 @@
 // The set stores what is CLOSED, so a group added in a later version is open by
 // default. An empty stored set is a choice (the person opened everything), not
 // "never stored", which is why `initial` takes an optional. The defaults close
-// only what is reference rather than work: spent worktrees, the commit graph
-// and stashes.
+// only what is reference rather than work: spent worktrees and stashes.
+//
+// "Branches and Merges" was called "History" and began closed, so nobody saw it.
+// It has a new id: a set stored before has never heard of it and opens it once,
+// and closing it afterwards is remembered like any other.
 //
 // Pure (ADR-0022); the view layer owns the UserDefaults key.
 
 import Foundation
 
 public enum SourceControlCollapse {
-    public static let defaultClosed: Set<String> = ["worktrees.spent", "section.history", "section.stashes"]
+    public static let defaultClosed: Set<String> = ["worktrees.spent", "section.stashes"]
+    public static let graph = "section.graph"
 
     public static func initial(stored: [String]?) -> Set<String> {
         stored.map(Set.init) ?? defaultClosed

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use marvin_base::paths::{DataDir, is_safe_project_dir};
 use marvin_base::{fsx, js, json};
+use marvin_sessions::{attention, meta};
 use marvin_turns::host::{BoxFuture, TurnDone, WakeupRecord};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -596,6 +597,8 @@ impl Wakeups {
                         "reasonCode": "deferral-exhausted",
                     }),
                 );
+            } else {
+                self.tell_dropped(record, busy);
             }
             warn(&format!(
                 "[wakeup-scheduler] dropping wakeup {} ({}) — session {session} stayed busy through {max} deferrals.",
@@ -611,6 +614,26 @@ impl Wakeups {
             .insert("fireAt".into(), (now + FIRE_DEFER_BACKOFF_MS).into());
         self.enqueue(later);
         true
+    }
+
+    /// The tab promised this follow-up: the user is told that it will not come.
+    fn tell_dropped(&self, record: &WakeupRecord, busy: bool) {
+        let text = |key: &str| record.text(key).unwrap_or_default();
+        let (project, session) = (text("projectId"), text("marvinSessionId"));
+        let now = self.inner.clock.now_ms();
+        let item = attention::dropped(text("reason"), text("fromTurn"), now);
+        let data = &self.inner.data;
+        meta::with_meta_lock(project, session, || {
+            let kept = meta::read_session_meta(data, project, session)
+                .ok()
+                .flatten();
+            let patch = kept.and_then(|m| attention::drop_patch(item, busy, &m));
+            if let Some(patch) = patch
+                && let Err(why) = meta::update_held(data, project, session, &[patch], now)
+            {
+                warn(&format!("[wakeup-scheduler] {why}"));
+            }
+        });
     }
 
     /// True when the record must not be started now: all places are taken and

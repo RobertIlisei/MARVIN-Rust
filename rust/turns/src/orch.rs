@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use marvin_base::async_lock::LockGuard;
 use marvin_base::{js, json};
-use marvin_sessions::attention::{Facts, decide_attention};
+use marvin_sessions::attention::{self, Facts};
 use marvin_sessions::meta::{self, Meta, TurnStart};
 use marvin_sessions::posture::{api_posture_hold, lookup_in, scheduled_turn_posture};
 use marvin_sessions::recovery::{classify_turn_failure, unknown_outcome_notice};
 use marvin_sessions::transcript::append_session_turn;
 use marvin_sessions::wait_stretch;
+use marvin_sessions::watch::plan_progress;
 use serde_json::{Map, Value, json};
 
 use crate::confirms::CardSummary;
@@ -400,8 +401,11 @@ impl Engine {
         if meta::clears_scope_met(start) {
             self.patch_meta(project, session, &[("scopeMetAt", None)]);
         }
-        let attention = meta::attention_at_start(start, js::now_ms());
-        self.patch_meta(project, session, &attention);
+        meta::with_meta_lock(project, session, || {
+            let now = js::now_ms();
+            let patch = meta::attention_at_start(start, self.meta(project, session).as_ref(), now);
+            let _ = meta::update_held(&self.data, project, session, &patch, now);
+        });
         let event = wait_stretch::Event::Start {
             start,
             pending: self.own_waits(turn).0 > 0,
@@ -764,6 +768,7 @@ impl Engine {
         }
         last["error"] = js::slice_to(&error, 200).into();
         let context = lock(&self.contexts).kept(session, &turn.turn);
+        let facts = self.stop_facts(turn, params, &result, false);
         meta::with_meta_lock(project, session, || {
             let held = self
                 .meta(project, session)
@@ -774,6 +779,12 @@ impl Engine {
                 ("failedTurnsInARow", failed.map(Into::into)),
             ];
             patch.extend(context.map(|c| ("context", Some(c))));
+            // What the user stopped is not told to them as paused.
+            patch.extend(if failure.cancelled && !by_supervisor {
+                vec![(attention::ASIDE, None)]
+            } else {
+                self.settle_attention(turn, &facts)
+            });
             let _ = meta::update_held(&self.data, project, session, &patch, js::now_ms());
         });
         if turn.by_supervisor {
@@ -790,6 +801,37 @@ impl Engine {
                 data: payload,
             },
         );
+    }
+
+    /// What a turn's end says about whether the tab stopped for the user.
+    fn stop_facts<'a>(
+        &self,
+        turn: &'a LiveTurn,
+        params: &TurnParams,
+        result: &'a RunResult,
+        ended_well: bool,
+    ) -> Facts<'a> {
+        let plan = plan_progress(&self.data, &turn.project, &turn.session);
+        let depth = params.wakeup_depth.unwrap_or(0);
+        Facts {
+            turn_id: &turn.turn,
+            final_text: result.final_text.as_deref().unwrap_or_default(),
+            asked_user_question: result.asked_user_question,
+            scope_met: result.scope_met,
+            waiting_on_own: self.parts.followups.waiting(&turn.session),
+            chain_cap: result.chain_cap.clone(),
+            prose_question_off: self.parts.around.prose_question_off(&turn.project),
+            // A turn that failed stopped on its error, not on the limit.
+            at_limit: ended_well && self.parts.followups.at_limit(depth),
+            plan_open: plan.and_then(|p| p["open"].as_u64()),
+        }
+    }
+
+    /// Its patch, for a caller that holds the lock of the session's record.
+    fn settle_attention(&self, turn: &LiveTurn, facts: &Facts) -> attention::Patch {
+        let meta = self.meta(&turn.project, &turn.session);
+        let aside = meta.as_ref().and_then(|m| m.get(attention::ASIDE));
+        attention::settle(facts, aside.filter(|a| a.is_object()), js::now_ms())
     }
 
     async fn completed(&self, turn: &LiveTurn, params: &TurnParams, result: RunResult) {
@@ -825,17 +867,11 @@ impl Engine {
         if let Some(at) = meta::scope_met_at_end(result.scope_met, now) {
             patch.push(("scopeMetAt", Some(at.into())));
         }
-        let raised = decide_attention(&Facts {
-            turn_id: &turn.turn,
-            final_text: result.final_text.as_deref().unwrap_or_default(),
-            asked_user_question: result.asked_user_question,
-            scope_met: result.scope_met,
-            waiting_on_own: self.parts.followups.waiting(session),
-            chain_cap: result.chain_cap.clone(),
-            prose_question_off: self.parts.around.prose_question_off(project),
+        let facts = self.stop_facts(turn, params, &result, true);
+        meta::with_meta_lock(project, session, || {
+            patch.extend(self.settle_attention(turn, &facts));
+            let _ = meta::update_held(&self.data, project, session, &patch, now);
         });
-        patch.extend(meta::attention_at_end(raised.as_ref(), now).unwrap_or_default());
-        self.patch_meta(project, session, &patch);
         self.name_branch(turn, params).await;
         if turn.by_supervisor {
             self.parts.oversight.tab_spend(project, cost);

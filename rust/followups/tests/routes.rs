@@ -6,9 +6,12 @@
 #[path = "common/app.rs"]
 mod app;
 
+use std::sync::{Arc, Mutex};
+
 use app::{App, PROJECT, body, git, query, write};
 use marvin_followups::control::ControlCtx;
 use marvin_followups::graph_usage::Counts;
+use marvin_sessions::attention::ChainCapRefusal;
 use marvin_sessions::context_load::Contexts;
 use marvin_turns::registry::{Kind, NewTurn, Terminal};
 use serde_json::{Value, json};
@@ -162,6 +165,41 @@ async fn a_row_says_how_full_the_tabs_context_is() {
     );
     app.meta("none", json!({}));
     assert_eq!(app.row("none", false).await["context"], Value::Null);
+}
+
+/// The tab said it would look again and the engine may not arm it: the user is
+/// told, as when the tab had asked for the wakeup itself.
+#[tokio::test]
+async fn a_promise_that_cannot_be_armed_at_the_limit_is_told() {
+    let app = App::new();
+    let told: Arc<Mutex<Vec<ChainCapRefusal>>> = Arc::default();
+    let heard = told.clone();
+    let ctx = |depth| ControlCtx {
+        marvin_session_id: "w".into(),
+        project_id: PROJECT.into(),
+        cwd: app.repo.clone(),
+        model: "m".into(),
+        depth,
+        on_chain_cap: Some(Arc::new({
+            let heard = heard.clone();
+            move |refusal| heard.lock().unwrap().push(refusal)
+        })),
+        ..ControlCtx::default()
+    };
+    let said = "The build runs. I'll check back in 3 minutes.";
+    assert!(
+        app.followups
+            .arm_check_back(&ctx(7), "t", said, false, false)
+    );
+    assert!(told.lock().unwrap().is_empty());
+    assert!(
+        !app.followups
+            .arm_check_back(&ctx(8), "t", said, false, false)
+    );
+    let told = told.lock().unwrap();
+    assert_eq!(told.len(), 1);
+    assert!(!told[0].job);
+    assert_eq!(told[0].label, "I'll check back in 3 minutes.");
 }
 
 #[tokio::test]

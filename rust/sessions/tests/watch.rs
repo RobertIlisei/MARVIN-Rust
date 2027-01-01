@@ -122,43 +122,41 @@ fn wakeup<'a>(reason: &'a str, created_at: &'a str, restart: bool) -> Wakeup<'a>
     }
 }
 
+/// Twenty-five turns ran since the first job of this tab was started; the last
+/// one ended 14 minutes ago.
 #[test]
-fn since_is_this_wait_and_waiting_since_the_stretch() {
-    let (created, start) = (ago(3), ago(13));
+fn a_wait_is_counted_from_the_end_of_the_last_turn() {
+    let (started, ended) = (ago(283), ago(14));
+    let job = Job {
+        reason: "gated commit",
+        command: "make gate",
+        started_at: &started,
+    };
     let row = watch_waiting_on(
+        Some(&job),
         None,
-        Some(&wakeup("gate", &created, false)),
         1,
-        Some(&stretch(start.clone(), false)),
+        Some(&ended),
+        Some(&stretch(started.clone(), false)),
     )
     .unwrap();
     assert_eq!(
         row,
-        json!({"kind": "wakeup", "label": "gate", "since": created, "waitingSince": start, "jobs": 1})
+        json!({"kind": "job", "label": "gated commit", "since": started, "waitingSince": ended, "jobs": 1})
     );
 }
 
 #[test]
-fn without_a_stretch_waiting_since_is_this_waits_start() {
-    let created = ago(3);
-    let row = watch_waiting_on(None, Some(&wakeup("gate", &created, false)), 0, None).unwrap();
-    assert_eq!(
-        (&row["waitingSince"], &row["jobs"]),
-        (&json!(created), &json!(1))
-    );
-}
-
-#[test]
-fn a_later_stretch_never_moves_waiting_since_past_since() {
-    let created = ago(30);
-    let row = watch_waiting_on(
-        None,
-        Some(&wakeup("gate", &created, false)),
-        1,
-        Some(&stretch(ago(2), false)),
-    )
-    .unwrap();
-    assert_eq!(row["waitingSince"], json!(created));
+fn a_wait_that_began_after_the_last_turn_is_counted_from_its_own_start() {
+    let (created, ended) = (ago(3), ago(13));
+    for ended in [Some(ended.as_str()), Some("not a date"), None] {
+        let wakeup = wakeup("gate", &created, false);
+        let row = watch_waiting_on(None, Some(&wakeup), 0, ended, None).unwrap();
+        assert_eq!(
+            (&row["waitingSince"], &row["jobs"]),
+            (&json!(created), &json!(1))
+        );
+    }
 }
 
 #[test]
@@ -174,6 +172,7 @@ fn a_job_comes_before_a_wakeup_and_counts_all() {
         Some(&wakeup("check back", &started, false)),
         3,
         None,
+        None,
     )
     .unwrap();
     assert_eq!((&row["kind"], &row["jobs"]), (&json!("job"), &json!(3)));
@@ -183,12 +182,13 @@ fn a_job_comes_before_a_wakeup_and_counts_all() {
 #[test]
 fn a_restart_cause_comes_from_the_wakeup_or_the_stretch() {
     let created = ago(3);
-    let row = watch_waiting_on(None, Some(&wakeup("r", &created, true)), 1, None).unwrap();
+    let row = watch_waiting_on(None, Some(&wakeup("r", &created, true)), 1, None, None).unwrap();
     assert_eq!(row["cause"], "restart");
     let row = watch_waiting_on(
         None,
         Some(&wakeup("r", &created, false)),
         1,
+        None,
         Some(&stretch(ago(20), true)),
     )
     .unwrap();
@@ -197,7 +197,7 @@ fn a_restart_cause_comes_from_the_wakeup_or_the_stretch() {
 
 #[test]
 fn waiting_on_nothing() {
-    assert_eq!(watch_waiting_on(None, None, 0, None), None);
+    assert_eq!(watch_waiting_on(None, None, 0, None, None), None);
 }
 
 #[test]

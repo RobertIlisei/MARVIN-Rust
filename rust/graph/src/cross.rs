@@ -1,18 +1,19 @@
 //! The consumers the call graph cannot see (`cross-layer-refs.ts`): names,
-//! constants and route segments the diff touched, found again by `git grep`.
+//! constants and route segments the diff touched, found again in the text of
+//! the tracked files.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use aho_corasick::AhoCorasick;
 use marvin_base::{fsx, js};
 use marvin_files::collate;
 use regex::Regex;
 
-use crate::exec;
 use crate::impact::git_raw;
 use crate::path::{basename, extname, join};
+use crate::steps;
+use crate::tracked::{self, Asked, Places, Seen};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefKind {
@@ -52,6 +53,8 @@ pub struct Report {
     pub refs: Vec<Ref>,
     pub gaps: Vec<Gap>,
     pub too_common: Vec<String>,
+    /// Files that were not read in time.
+    pub left_out: usize,
 }
 
 /// A list without repeats that keeps the order of arrival.
@@ -145,6 +148,8 @@ const SMALL_FILE_SEGMENTS: usize = 3;
 const MAX_TOKENS: usize = 80;
 const MAX_LOCATIONS: usize = 8;
 const TOO_COMMON_LINES: usize = 150;
+const MAX_GAPS: usize = 40;
+const SIBLINGS_SHOWN: usize = 4;
 
 macro_rules! regex {
     ($name:ident, $pattern:expr) => {
@@ -432,13 +437,6 @@ pub fn plan_tokens(
     plan
 }
 
-#[derive(Debug, Clone)]
-pub struct Hit {
-    pub file: String,
-    pub line: String,
-    pub text: String,
-}
-
 fn search_terms(plan: &Plan) -> Vec<String> {
     let mut all = Ordered::default();
     for (t, _) in &plan.tokens {
@@ -455,56 +453,31 @@ fn search_terms(plan: &Plan) -> Vec<String> {
     all.list
 }
 
-/// `file:line:text`, as `git grep -n` writes it.
-fn hit_of(line: &str) -> Option<Hit> {
-    let (file, rest) = line.split_once(':')?;
-    let (at, text) = rest.split_once(':')?;
-    let number = !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit());
-    (number && !file.is_empty()).then(|| Hit {
-        file: file.to_string(),
-        line: at.to_string(),
-        text: text.to_string(),
-    })
+/// Whether the places of a name in `file` are told: prose names things without
+/// depending on them.
+fn told(file: &str) -> bool {
+    !IGNORED.iter().any(|p| file.starts_with(p)) && !one_of(&ext(file), DOC)
 }
 
-/// Grep hits → the report; the branch's own files are not in it.
-pub fn build_report(plan: &Plan, hits: &[Hit], changed: &HashSet<&str>) -> Report {
-    let terms = search_terms(plan);
-    // All terms in one pass over a line: a wide change has some hundred, and
-    // some hundred thousand lines name one.
-    let Ok(all) = AhoCorasick::new(&terms) else {
-        return Report::default();
+/// The places found → the report; the branch's own files are not in it.
+fn build_report(plan: &Plan, names: &[String], files: &[String], seen: &Seen) -> Report {
+    let none = Places::default();
+    let at: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let places = |name: &str| at.get(name).map_or(&none, |i| &seen.places[*i]);
+    let mut report = Report {
+        left_out: seen.left_out,
+        ..Report::default()
     };
-    let mut named: Vec<usize> = Vec::new();
-    let mut by_token: HashMap<&str, Vec<&Hit>> = HashMap::new();
-    let mut files_with: HashMap<&str, Ordered> = HashMap::new();
-    for h in hits {
-        if changed.contains(h.file.as_str()) || IGNORED.iter().any(|p| h.file.starts_with(p)) {
-            continue;
-        }
-        // Prose names things without depending on them.
-        if one_of(&ext(&h.file), DOC) {
-            continue;
-        }
-        named.clear();
-        named.extend(
-            all.find_overlapping_iter(&h.text)
-                .map(|m| m.pattern().as_usize()),
-        );
-        named.sort_unstable();
-        named.dedup();
-        for t in named.iter().filter_map(|i| terms.get(*i)) {
-            by_token.entry(t).or_default().push(h);
-            files_with.entry(t).or_default().add(&h.file);
-        }
-    }
-
-    let mut report = Report::default();
     for (token, kind) in &plan.tokens {
-        let Some(found) = by_token.get(token.as_str()) else {
+        let found = places(token);
+        if found.lines == 0 {
             continue;
-        };
-        if found.len() > TOO_COMMON_LINES {
+        }
+        if found.lines > TOO_COMMON_LINES {
             report.too_common.push(token.clone());
             continue;
         }
@@ -516,89 +489,77 @@ pub fn build_report(plan: &Plan, hits: &[Hit], changed: &HashSet<&str>) -> Repor
                 u8::from(test(&TEST_PATH, f))
             }
         };
-        let mut ordered = found.clone();
-        ordered.sort_by_key(|h| rank(&h.file));
+        let mut ordered = found.at.clone();
+        ordered.sort_by_key(|(file, _)| rank(&files[*file]));
         report.refs.push(Ref {
             token: token.clone(),
             kind: *kind,
-            total: found.len(),
+            total: found.lines,
             locations: ordered
                 .iter()
                 .take(MAX_LOCATIONS)
-                .map(|h| format!("{}:{}", h.file, h.line))
+                .map(|(file, line)| format!("{}:{line}", files[*file]))
                 .collect(),
         });
     }
 
-    for (token, siblings) in &plan.siblings {
-        let has = files_with.get(token.as_str());
-        let mut order: Vec<&str> = Vec::new();
-        let mut count: HashMap<&str, Vec<&str>> = HashMap::new();
+    // The first of the list are shown, so the names go in its order and the
+    // rest is not made: a wide change has some million.
+    let mut ordered: Vec<&(String, Vec<String>)> = plan.siblings.iter().collect();
+    ordered.sort_by(|a, b| collate::compare(&a.0, &b.0));
+    for (i, (token, siblings)) in ordered.iter().enumerate() {
+        let before = i.checked_sub(1).and_then(|p| ordered.get(p));
+        if report.gaps.len() >= MAX_GAPS
+            && before.is_some_and(|(before, _)| collate::compare(before, token).is_ne())
+        {
+            break;
+        }
+        let has: HashSet<usize> = places(token).files.iter().copied().collect();
+        // A list of words that every file has comes to some hundred million
+        // places: only what is shown is kept.
+        let mut present: HashMap<usize, Vec<&String>> = HashMap::new();
         for s in siblings {
-            for f in files_with.get(s.as_str()).map_or(&[][..], |o| &o.list) {
-                let present = count.entry(f).or_default();
-                if present.is_empty() {
-                    order.push(f);
+            for file in &places(s).files {
+                let shown = present.entry(*file).or_default();
+                if shown.len() < SIBLINGS_SHOWN {
+                    shown.push(s);
                 }
-                present.push(s);
             }
         }
-        for file in order {
-            let present = count.get(file).map_or(&[][..], Vec::as_slice);
-            if test(&PARITY_EXEMPT, file) {
+        for (file, siblings) in present {
+            let name = &files[file];
+            if siblings.len() < 2 || has.contains(&file) || test(&PARITY_EXEMPT, name) {
                 continue;
             }
-            if present.len() >= 2 && !has.is_some_and(|h| h.has(file)) {
-                report.gaps.push(Gap {
-                    token: token.clone(),
-                    file: file.to_string(),
-                    siblings: present.iter().take(4).map(|s| s.to_string()).collect(),
-                });
-            }
+            report.gaps.push(Gap {
+                token: token.clone(),
+                file: name.clone(),
+                siblings: siblings.into_iter().cloned().collect(),
+            });
         }
     }
     report.gaps.sort_by(|a, b| {
-        collate::compare(&a.token, &b.token).then_with(|| collate::compare(&a.file, &b.file))
+        collate::compare(&a.token, &b.token)
+            .then_with(|| collate::compare(&a.file, &b.file))
+            .then_with(|| a.file.cmp(&b.file))
     });
-    report.gaps.truncate(40);
+    report.gaps.truncate(MAX_GAPS);
     report
 }
 
-/// `git grep` for any of `names`. As one expression it takes a tenth of the time
-/// of a list, which git tries name by name on every line; a git without that
-/// kind of expression gets the list.
-async fn git_grep(
-    env: &[(String, String)],
-    work_dir: &str,
-    options: &[&str],
-    names: &[&str],
-    of: Option<&str>,
-    max_buffer: usize,
-) -> Result<String, exec::Failure> {
-    let start = ["-c", "core.quotePath=false", "grep", "-I", "--no-color"];
-    // The longest first: of two that start at one place, `-F` takes it too.
-    let mut longest = names.to_vec();
-    longest.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    let any: Vec<String> = longest.iter().map(|n| regex::escape(n)).collect();
-    let any = any.join("|");
-    let mut args = [&start[..], options, &["-P", "-e", &any]].concat();
-    args.extend(of);
-    // Bytes, not characters: a file need not be UTF-8.
-    let mut plain = env.to_vec();
-    plain.push(("LC_ALL".into(), "C".into()));
-    match git_raw(&plain, work_dir, &args, max_buffer).await {
-        Err(f) if f.code == Some(128) => {}
-        done => return done,
-    }
-    let mut args = [&start[..], options, &["-F"]].concat();
-    for name in names {
-        args.extend(["-e", name]);
-    }
-    args.extend(of);
-    git_raw(env, work_dir, &args, max_buffer).await
+/// The files git tracks under `work_dir`, without those it takes for binary by
+/// an attribute.
+async fn listed(env: &[(String, String)], work_dir: &str, args: &[&str]) -> Option<Vec<String>> {
+    let args = [args, &["--", ".", ":(exclude,attr:-diff)"]].concat();
+    let out = git_raw(env, work_dir, &args, 64 * 1024 * 1024).await.ok()?;
+    let listed = out.split('\0').filter(|f| !f.is_empty());
+    let mut files: Vec<String> = listed.map(str::to_string).collect();
+    // A file in a merge conflict is listed once per side.
+    files.dedup();
+    Some(files)
 }
 
-/// Diff against `base`, plan the tokens, one `git grep`, the report.
+/// Diff against `base`, plan the names, one pass over the text, the report.
 pub async fn cross_layer_references(
     env: &[(String, String)],
     work_dir: &str,
@@ -622,6 +583,69 @@ pub async fn cross_layer_references(
     let diff = git_raw(env, work_dir, &diff_args, BIG)
         .await
         .unwrap_or_default();
+    let (dir, changed) = (work_dir.to_string(), changed_files.to_vec());
+    let Ok(mut plan) = steps::aside(move || {
+        let _step = steps::time("plan-names");
+        plan_of(&dir, &diff, &changed)
+    })
+    .await
+    else {
+        return Report::default();
+    };
+    let names = search_terms(&plan);
+    steps::count("names", names.len());
+    if names.is_empty() {
+        return Report::default();
+    }
+    // Parity is about values new to the repository.
+    let parity = !plan.siblings.is_empty();
+    let (files, changed) = tokio::join!(listed(env, work_dir, &["ls-files", "-z"]), async {
+        if !parity {
+            return None;
+        }
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--relative",
+            "-z",
+            base,
+        ];
+        listed(env, work_dir, &args).await
+    });
+    let Some(files) = files else {
+        return Report::default();
+    };
+    let (env, dir, base) = (env.to_vec(), work_dir.to_string(), base.to_string());
+    let own: HashSet<String> = changed_files.iter().cloned().collect();
+    let done = steps::aside(move || {
+        let _step = steps::time("search-names");
+        let changed = changed.map(HashSet::from_iter);
+        let added: HashSet<&str> = plan.siblings.iter().map(|(t, _)| t.as_str()).collect();
+        let perhaps_new: Vec<usize> = (0..names.len())
+            .filter(|i| added.contains(names[*i].as_str()))
+            .collect();
+        let asked = Asked {
+            env: &env,
+            root: &dir,
+            files: &files,
+            names: &names,
+            perhaps_new: &perhaps_new,
+            base: &base,
+            changed: changed.as_ref(),
+            at_most: TOO_COMMON_LINES,
+        };
+        let seen = tracked::search(&asked, |file| told(file) && !own.contains(file));
+        let had: HashSet<&str> = seen.existed.iter().map(|i| names[*i].as_str()).collect();
+        plan.siblings.retain(|(t, _)| !had.contains(t.as_str()));
+        build_report(&plan, &names, &files, &seen)
+    });
+    done.await.unwrap_or_default()
+}
+
+/// What the diff and the text of the changed files give to search for.
+fn plan_of(work_dir: &str, diff: &str, changed_files: &[String]) -> Plan {
     let read_changed = |rel: &str| -> Option<String> {
         // `rel` can be the model's: nothing outside the repository, by path or link.
         let path = Path::new(&join(work_dir, rel)).canonicalize().ok()?;
@@ -632,7 +656,7 @@ pub async fn cross_layer_references(
             .ok()
             .map(|t| js::slice_to(&t, 400_000))
     };
-    let mut hunks = parse_diff(&diff);
+    let mut hunks = parse_diff(diff);
     let in_diff: HashSet<String> = hunks.iter().map(|h| h.file.clone()).collect();
     // An untracked file has no diff: all of it is added.
     for f in changed_files {
@@ -647,34 +671,7 @@ pub async fn cross_layer_references(
             });
         }
     }
-    let mut plan = plan_tokens(&hunks, changed_files, &read_changed);
-    // Parity is about values new to the repository.
-    if !plan.siblings.is_empty() {
-        let new: Vec<&str> = plan.siblings.iter().map(|(t, _)| t.as_str()).collect();
-        let existed = git_grep(env, work_dir, &["-h", "-o"], &new, Some(base), BIG)
-            .await
-            .unwrap_or_default();
-        let seen: HashSet<&str> = existed
-            .split('\n')
-            .map(js::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        plan.siblings.retain(|(t, _)| !seen.contains(t.as_str()));
-    }
-    let search = search_terms(&plan);
-    if search.is_empty() {
-        return Report::default();
-    }
-    let names: Vec<&str> = search.iter().map(String::as_str).collect();
-    // `git grep` exits 1 when nothing matches.
-    let out = match git_grep(env, work_dir, &["-n"], &names, None, BIG).await {
-        Ok(out) => out,
-        Err(f) if f.code == Some(1) => String::new(),
-        Err(f) => f.out.stdout,
-    };
-    let hits: Vec<Hit> = out.split('\n').filter_map(hit_of).collect();
-    let changed: HashSet<&str> = changed_files.iter().map(String::as_str).collect();
-    build_report(&plan, &hits, &changed)
+    plan_tokens(&hunks, changed_files, &read_changed)
 }
 
 /// The section appended to `graph_change_impact`'s output.
@@ -720,6 +717,13 @@ pub fn render(r: &Report) -> String {
         lines.push(format!(
             "Not traced (too widespread to mean one thing): {}",
             shown.join(", ")
+        ));
+    }
+    if r.left_out > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "NOT COMPLETE: the time ran out before {} file(s) were read, so places can be missing here and a value can be listed as missing that is not new. Pass `files` for a smaller question.",
+            r.left_out
         ));
     }
     lines.join("\n")

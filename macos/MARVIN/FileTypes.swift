@@ -148,6 +148,10 @@ struct GitStatusResponse: Codable, Equatable {
     let error: String?
     let branch: GitStatusBranch?
     let files: [GitStatusFile]?
+    /// What a commit made now would take, as one word; goes back with the commit.
+    let commitState: String?
+    /// "merge", "rebase", "cherry-pick", "revert" or "am" while one is open here.
+    let operation: String?
 }
 
 /// Branch + upstream metadata. Every field is nullable per the
@@ -311,6 +315,8 @@ struct GitGraphCommit: Codable, Equatable, Identifiable {
     let date: String
     let relativeDate: String
     let refs: [String]
+    /// Those of `refs` that are branches of a remote.
+    let remoteRefs: [String]?
     let parents: [String]
     let subject: String
 

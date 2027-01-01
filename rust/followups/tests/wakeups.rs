@@ -5,10 +5,12 @@
 mod common;
 
 use common::{Bench, PROJECT, SESSION, advance, input};
+use marvin_base::paths::DataDir;
 use marvin_followups::wakeups::{
     ArmStats, MAX_CHAIN_DEPTH, MAX_FIRE_DEFERRALS, MAX_JOB_DONE_DEFERRALS, MAX_PENDING_PER_SESSION,
     is_job_done,
 };
+use marvin_sessions::meta::{Seed, read_session_meta, upsert_session_meta};
 use serde_json::json;
 
 #[tokio::test(start_paused = true)]
@@ -243,6 +245,46 @@ async fn a_job_completion_outlives_the_twenty_minute_rule() {
     assert_eq!(ids, ["w-job"]);
     assert_eq!(pending[0].0["deferrals"], MAX_FIRE_DEFERRALS + 1);
     assert!(b.started().is_empty());
+}
+
+/// The tab ends its turn on that follow-up, so the user is told that it will
+/// not come: at once, or when the turn that kept it back is over.
+#[tokio::test(start_paused = true)]
+async fn a_wakeup_that_is_given_up_is_told() {
+    for (busy, key) in [(true, "pausedAside"), (false, "attention")] {
+        let b = Bench::new();
+        let data = DataDir(b.dir.path().to_path_buf());
+        let seed = Seed {
+            work_dir: "/tmp/project".into(),
+            tree: json!({"mode": "shared"}),
+            posture: json!({}),
+        };
+        upsert_session_meta(&data, PROJECT, SESSION, seed, &[], 1).unwrap();
+        if busy {
+            b.busy(SESSION);
+        } else {
+            b.host.rewinding.lock().unwrap().insert(SESSION.into());
+        }
+        let last = json!({"deferrals": MAX_FIRE_DEFERRALS});
+        let mut supervisors = last.clone();
+        supervisors["author"] = "supervisor".into();
+        b.wakeups.fire_now(b.record(supervisors)).await;
+        let item = |key: &str| {
+            let meta = read_session_meta(&data, PROJECT, SESSION).unwrap().unwrap();
+            meta.get(key).cloned()
+        };
+        assert_eq!(item(key), None, "the supervisor's message is not the tab's");
+        b.wakeups.fire_now(b.record(last)).await;
+        let told = item(key).expect("told");
+        assert_eq!(
+            (&told["kind"], &told["reason"]),
+            (&json!("chain-cap"), &json!("dropped"))
+        );
+        assert!(
+            told["excerpt"].as_str().unwrap().contains("check build"),
+            "{told}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

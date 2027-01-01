@@ -109,8 +109,9 @@ final class PanelWindow: NSObject, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         if window?.inLiveResize == false { rememberSoon() }
     }
-    func windowWillEnterFullScreen(_ notification: Notification) { changesFullScreen = true }
-    func windowDidExitFullScreen(_ notification: Notification) { changesFullScreen = false }
+    /// A move just before is kept: the place is not written again until it is back.
+    func windowWillEnterFullScreen(_ notification: Notification) { remember(); changesFullScreen = true }
+    func windowDidExitFullScreen(_ notification: Notification) { changesFullScreen = false; rememberSoon() }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { changesFullScreen = false }
 
     func windowWillClose(_ notification: Notification) {

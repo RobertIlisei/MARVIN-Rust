@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -179,6 +180,22 @@ struct Lexer<'a> {
     lang: &'a Lang,
     code: Vec<bool>,
     at: usize,
+    /// Bytes at which something other than plain code can begin.
+    begins: [bool; 256],
+}
+
+/// The bytes [`Lexer::code`] has to look at closely.
+fn begins(lang: &Lang) -> [bool; 256] {
+    let mut out = [false; 256];
+    let marks = lang.line_comment.iter().copied();
+    let first = marks.chain(lang.block_comment.map(|(open, _)| open));
+    let first = first.filter_map(|mark| mark.bytes().next());
+    // Brackets for the end of a value in a string, `r` and `#` for raw strings,
+    // `/` for an expression, `'` for a character.
+    for b in first.chain(lang.quotes.iter().copied()).chain(*b"(){}r#/'") {
+        out[usize::from(b)] = true;
+    }
+    out
 }
 
 impl Lexer<'_> {
@@ -217,6 +234,14 @@ impl Lexer<'_> {
         let mut last = b'\n';
         while self.at < self.text.len() {
             let b = self.text[self.at];
+            if !self.begins[usize::from(b)] {
+                self.code[self.at] = true;
+                if !b.is_ascii_whitespace() {
+                    last = b;
+                }
+                self.at += 1;
+                continue;
+            }
             if self.lang.line_comment.iter().any(|c| self.starts(c))
                 && !(self.lang.family == "Lua" && self.starts("--[["))
             {
@@ -425,6 +450,7 @@ fn code_mask(text: &[u8], lang: &Lang) -> Vec<bool> {
         lang,
         code: vec![false; text.len()],
         at: 0,
+        begins: begins(lang),
     };
     lexer.code(None, 0);
     lexer.code
@@ -444,7 +470,7 @@ pub enum How {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     /// Relative to the searched folder.
-    pub file: String,
+    pub file: Arc<str>,
     pub line: u32,
     pub how: How,
     /// Code that only tests run.
@@ -618,13 +644,42 @@ fn statements(text: &[u8], code: &[bool], lang: &Lang) -> (Vec<(usize, usize)>, 
     (imports, tests)
 }
 
+/// The names looked for. Most words of a file are told apart from them by their
+/// first letter and their length.
+struct Wanted<'n> {
+    names: HashSet<&'n [u8]>,
+    /// By first byte: a bit for each length, all from 63 on together.
+    lengths: [u64; 256],
+}
+
+impl<'n> Wanted<'n> {
+    fn of(names: &[&'n str]) -> Wanted<'n> {
+        let mut lengths = [0; 256];
+        for name in names.iter().map(|n| n.as_bytes()) {
+            if let Some(first) = name.first() {
+                lengths[usize::from(*first)] |= 1 << name.len().min(63);
+            }
+        }
+        Wanted {
+            names: names.iter().map(|n| n.as_bytes()).collect(),
+            lengths,
+        }
+    }
+
+    fn contains(&self, word: &[u8]) -> bool {
+        word.first()
+            .is_some_and(|first| self.lengths[usize::from(*first)] & (1 << word.len().min(63)) != 0)
+            && self.names.contains(word)
+    }
+}
+
 /// One file's lines that name one of `wanted`: per name the hits, and how often
 /// a comment or a string names it.
 fn read_hits<'n>(
     file: &str,
     text: &[u8],
     lang: &Lang,
-    wanted: &HashSet<&'n [u8]>,
+    wanted: &Wanted<'n>,
     out: &mut HashMap<&'n [u8], Named>,
 ) {
     let mut words: Vec<(usize, usize)> = Vec::new();
@@ -645,6 +700,7 @@ fn read_hits<'n>(
     if words.is_empty() {
         return;
     }
+    let shared: Arc<str> = Arc::from(file);
     let code = code_mask(text, lang);
     let (imports, tests) = statements(text, &code, lang);
     let in_test_file = is_test_path(file);
@@ -652,7 +708,7 @@ fn read_hits<'n>(
     for (from, to) in words {
         line += memchr::memchr_iter(b'\n', &text[counted..from]).count() as u32;
         counted = from;
-        let Some(name) = wanted.get(&text[from..to]) else {
+        let Some(name) = wanted.names.get(&text[from..to]) else {
             continue;
         };
         let named = out.entry(name).or_default();
@@ -692,7 +748,7 @@ fn read_hits<'n>(
             How::Named
         };
         let hit = Hit {
-            file: file.to_string(),
+            file: shared.clone(),
             line,
             how,
             test: in_test_file || from > tests,
@@ -745,6 +801,20 @@ pub struct Named {
 pub(crate) const REACH: u32 = 8;
 
 impl Named {
+    /// For the places in one file: keeps the calls that stand for none of the
+    /// `known` lines of it.
+    pub(crate) fn keep_unknown_calls(&mut self, known: impl IntoIterator<Item = u32>) {
+        let told: HashSet<u32> = known
+            .into_iter()
+            .filter_map(|line| {
+                let reach = line..line + REACH;
+                self.hits.iter().map(|h| h.line).find(|l| reach.contains(l))
+            })
+            .collect();
+        self.hits
+            .retain(|h| h.how == How::Call && !told.contains(&h.line));
+    }
+
     /// The call lines that stand for none of the known places.
     pub(crate) fn unknown_calls<'a>(
         &self,
@@ -765,7 +835,7 @@ impl Named {
         }
         self.hits
             .iter()
-            .filter(|h| h.how == How::Call && !told.contains(&(h.file.as_str(), h.line)))
+            .filter(|h| h.how == How::Call && !told.contains(&(&*h.file, h.line)))
             .collect()
     }
 }
@@ -849,8 +919,20 @@ const THREADS: usize = 4;
 /// `names`. With `family`, only files of that family of languages; files
 /// without a known language count as one text without comments.
 pub fn search(root: &str, files: &[String], names: &[&str], family: Option<&str>) -> Scan {
-    let wanted: HashSet<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
-    if wanted.is_empty() {
+    search_keeping(root, files, names, family, |_, _, _| {})
+}
+
+/// [`search`], and `keep` drops from the places of one name in one file those
+/// that are not needed: a common name stands in some million of them.
+pub(crate) fn search_keeping(
+    root: &str,
+    files: &[String],
+    names: &[&str],
+    family: Option<&str>,
+    keep: impl Fn(&str, &str, &mut Named) + Sync,
+) -> Scan {
+    let wanted = Wanted::of(names);
+    if wanted.names.is_empty() {
         return Scan::default();
     }
     let Ok(real_root) = std::fs::canonicalize(root) else {
@@ -874,6 +956,7 @@ pub fn search(root: &str, files: &[String], names: &[&str], family: Option<&str>
     let started = Instant::now();
     let work = || {
         let mut found: HashMap<&[u8], Named> = HashMap::new();
+        let mut here: HashMap<&[u8], Named> = HashMap::new();
         while let Some((file, lang)) = chosen.get(next.fetch_add(1, Ordering::Relaxed)) {
             // Git still lists what is no longer on disk.
             let Place::Here(path, meta) = place(&real_root, file) else {
@@ -891,7 +974,17 @@ pub fn search(root: &str, files: &[String], names: &[&str], family: Option<&str>
             if one.as_ref().is_some_and(|f| f.find(&text).is_none()) {
                 continue;
             }
-            read_hits(file, &text, lang, &wanted, &mut found);
+            read_hits(file, &text, lang, &wanted, &mut here);
+            for (name, mut named) in here.drain() {
+                keep(
+                    std::str::from_utf8(name).unwrap_or_default(),
+                    file,
+                    &mut named,
+                );
+                let held = found.entry(name).or_default();
+                held.hits.append(&mut named.hits);
+                held.quiet += named.quiet;
+            }
         }
         found
     };
@@ -952,4 +1045,36 @@ pub fn other_files(root: &str, files: &[String], name: &str) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_file_at_a_time_gives_the_same_unknown_calls() {
+        let hit = |line, how| Hit {
+            file: Arc::from("a.rs"),
+            line,
+            how,
+            test: false,
+            qualifier: None,
+        };
+        let hows = [How::Call, How::Named, How::Declared];
+        for shape in 0..3_usize.pow(5) {
+            // Lines 2, 5, 8 …: a known one reaches over two or three of them.
+            let hits = (0..5).map(|i| hit(2 + 3 * i, hows[shape / 3_usize.pow(i) % 3]));
+            let whole = Named {
+                hits: hits.collect(),
+                quiet: 0,
+            };
+            for known in [vec![], vec![2], vec![1, 9], vec![3, 4], vec![14, 20]] {
+                let all = known.iter().map(|l| ("a.rs", *l));
+                let want: Vec<Hit> = whole.unknown_calls(all).into_iter().cloned().collect();
+                let mut kept = whole.clone();
+                kept.keep_unknown_calls(known.iter().copied());
+                assert_eq!(kept.hits, want, "{shape} {known:?}");
+            }
+        }
+    }
 }

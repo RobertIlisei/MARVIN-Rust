@@ -11,11 +11,16 @@ public struct ReloadPacer {
     public static let quiet: TimeInterval = 2
     public static let gap: TimeInterval = 15
 
+    private let quiet: TimeInterval
+    private let gap: TimeInterval
     private var firstUnseen: Date?
     private var lastEvent: Date?
     private var lastReload: Date?
 
-    public init() {}
+    public init(quiet: TimeInterval = Self.quiet, gap: TimeInterval = Self.gap) {
+        self.quiet = quiet
+        self.gap = gap
+    }
 
     public mutating func event(at now: Date) {
         firstUnseen = firstUnseen ?? now
@@ -25,8 +30,8 @@ public struct ReloadPacer {
     /// When to reload; nil when nothing changed since the last one.
     public var due: Date? {
         guard let firstUnseen, let lastEvent else { return nil }
-        let settled = min(lastEvent.addingTimeInterval(Self.quiet), firstUnseen.addingTimeInterval(Self.gap))
-        return max(settled, lastReload?.addingTimeInterval(Self.gap) ?? settled)
+        let settled = min(lastEvent.addingTimeInterval(quiet), firstUnseen.addingTimeInterval(gap))
+        return max(settled, lastReload?.addingTimeInterval(gap) ?? settled)
     }
 
     /// Call when a reload STARTS: an event during it is news again.

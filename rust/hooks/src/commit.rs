@@ -68,7 +68,7 @@ struct Entry<'a> {
 }
 
 /// The NUL-separated fields of a `-z` answer.
-fn fields(out: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn fields(out: &str) -> impl Iterator<Item = &str> {
     out.split('\0').filter(|f| !f.is_empty())
 }
 
@@ -136,7 +136,7 @@ impl<'a> Reads<'a> {
     }
 
     /// Runs `work`, but no longer than what is left.
-    async fn bounded<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
+    pub async fn bounded<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
         let Some(until) = self.until else {
             return Ok(work.await);
         };
@@ -188,7 +188,7 @@ fn real_path(path: &str) -> String {
 }
 
 /// A path the command names, as git names it: relative to the repository root.
-fn from_root(path: &str, root: &str, prefix: &str) -> String {
+pub(crate) fn from_root(path: &str, root: &str, prefix: &str) -> String {
     let clean = if let Some(rest) = path.strip_prefix(":/") {
         rest.to_string()
     } else if path.starts_with('/') {
@@ -201,9 +201,25 @@ fn from_root(path: &str, root: &str, prefix: &str) -> String {
     normal.strip_suffix('/').unwrap_or(&normal).to_string()
 }
 
+/// The root of the repository around `dir`, and the way from it to `dir`. Git
+/// names paths from the root; a command may run below it.
+pub(crate) async fn root_of(reads: Reads<'_>, dir: &str) -> Result<(String, String), Stop> {
+    let args = ["rev-parse", "--show-cdup", "--show-prefix"];
+    let top = reads.git(dir, &args, 4000).await?;
+    let mut top = top.split('\n');
+    let cdup = top.next().unwrap_or_default();
+    let prefix = top.next().unwrap_or_default().to_string();
+    let root = if cdup.is_empty() {
+        dir.to_string()
+    } else {
+        posix::join(dir, cdup)
+    };
+    Ok((root, prefix))
+}
+
 /// Lines of the untracked files. Only a plain file is read: a link to a device
 /// or a pipe never ends (and git stores a link as one line).
-fn untracked_lines(files: &[String]) -> u64 {
+pub(crate) fn untracked_lines(files: &[String]) -> u64 {
     let mut lines = 0;
     let mut read = 0;
     for path in files {
@@ -241,18 +257,8 @@ pub(crate) async fn collect_commit_diff(
 }
 
 async fn diff_of(reads: Reads<'_>, cwd: &str, parsed: &CommitCommand) -> Result<ShipDiff, Stop> {
-    let mut dir = commit_dir(cwd, parsed);
-    // Git names paths from the repository root; the command may run below it.
-    let top = reads
-        .git(&dir, &["rev-parse", "--show-cdup", "--show-prefix"], 4000)
-        .await?;
-    let mut top = top.split('\n');
-    let cdup = top.next().unwrap_or_default();
-    let prefix = top.next().unwrap_or_default();
-    if !cdup.is_empty() {
-        dir = posix::join(&dir, cdup);
-    }
-    let dir = dir.as_str();
+    let (root, prefix) = root_of(reads, &commit_dir(cwd, parsed)).await?;
+    let dir = root.as_str();
     let git = async |args: &[&str]| reads.git(dir, args, 4000).await;
 
     let mut files = Names::default();
@@ -295,7 +301,7 @@ async fn diff_of(reads: Reads<'_>, cwd: &str, parsed: &CommitCommand) -> Result<
         // One pass over the entries for all the named paths, in the order named.
         let mut taken: HashSet<String> = HashSet::new();
         for p in &parsed.add_paths {
-            let norm = from_root(p, dir, prefix);
+            let norm = from_root(p, dir, &prefix);
             if !taken.insert(norm.clone()) {
                 continue;
             }
@@ -366,11 +372,11 @@ async fn diff_of(reads: Reads<'_>, cwd: &str, parsed: &CommitCommand) -> Result<
 }
 
 /// How git lists changes for `numstat`, whatever the repository's config says.
-const NUMSTAT: [&str; 5] = ["--numstat", "-z", "-M", "--no-ext-diff", "--no-relative"];
+pub(crate) const NUMSTAT: [&str; 5] = ["--numstat", "-z", "-M", "--no-ext-diff", "--no-relative"];
 
 /// The changes of a `--numstat -z` answer, of one commit or of many: for each
 /// file `added<tab>deleted<tab>name`, and a rename has its two names after it.
-fn numstat(out: &str) -> ShipDiff {
+pub(crate) fn numstat(out: &str) -> ShipDiff {
     let mut files = Names::default();
     let mut moved = Names::default();
     let mut changed_lines: u64 = 0;
@@ -471,7 +477,7 @@ pub(crate) async fn since(
 }
 
 /// Runs of names that fit on one command line.
-fn batches<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'a [&'a str]> {
+pub(crate) fn batches<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'a [&'a str]> {
     let mut rest = names;
     std::iter::from_fn(move || {
         let mut used = 0;

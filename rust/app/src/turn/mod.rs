@@ -125,6 +125,11 @@ const ROUTES: &[(Method, &str, Handler)] = &[
     ),
     (
         Method::POST,
+        "/api/sessions/continue",
+        handler!(chat::continue_post),
+    ),
+    (
+        Method::POST,
         "/api/sessions/close",
         handler!(supervisor::close_post),
     ),

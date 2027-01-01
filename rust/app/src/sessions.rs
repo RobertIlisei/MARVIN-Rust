@@ -21,13 +21,14 @@ use serde_json::{Value, json};
 use crate::routes::{Answer, App, Behind, NEXT_VARY};
 
 /// The fixed names under `/api/sessions/`, which are routes and not ids.
-const NAMED: [&str; 11] = [
+const NAMED: [&str; 12] = [
     "meta",
     "posture",
     "attention",
     "interrupted",
     "watch",
     "close",
+    "continue",
     "plans",
     "resume",
     "sync",

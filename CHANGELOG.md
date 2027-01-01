@@ -11,7 +11,7 @@ There is no release yet. This part lists what MARVIN can do today.
 **Workspace**
 
 - File tree, editor with syntax highlighting, project-wide search and replace, quick open, symbol search and a command palette.
-- Source control: stage, commit, push, pull, fetch, branches, diffs and history.
+- Source control: stage, commit, push, pull, fetch, branches, diffs, and branches and merges as a graph. The panel follows what other programs do to the repository, and a commit takes what the panel showed or nothing.
 - Terminal, problems panel and preview pane.
 - Review of the assistant's edits by hunk, file or all at once, with line comments sent back as one message.
 
@@ -30,6 +30,7 @@ There is no release yet. This part lists what MARVIN can do today.
 
 - A git worktree, a branch and a block of ten ports for each new tab.
 - A Sessions pane that shows which tabs are working, waiting or need you.
+- A tab that stops after 8 automatic turns in a row says so under Needs you, with what is still open and a Continue button.
 - A trial merge before every merge, local merges, and one merge request for several finished branches.
 - Rewind to any of your messages: the chat, the files or both.
 
@@ -38,7 +39,7 @@ There is no release yet. This part lists what MARVIN can do today.
 - A permission gate for every tool call, with three postures: asks first, auto-approve and full auto.
 - Only you give a tab more freedom: a message from another program that would do so is refused, and a message that says nothing about it leaves the tab as it is.
 - Commands that are refused in every posture, such as a force push or publishing a package.
-- A review that must run before a commit on sensitive paths.
+- A review that must run before a commit on sensitive paths. Of a merge of the project's line it counts only what the tab changed itself and the conflicts it resolved.
 - An optional sandbox for shell commands.
 - A question in every posture before a tool that MARVIN does not know.
 - A turn that runs without the hooks of your Claude Code settings when one of them would answer permission questions, and says so.

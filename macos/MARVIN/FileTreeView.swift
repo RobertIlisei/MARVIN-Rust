@@ -168,11 +168,8 @@ final class FileTreeModel {
     @State private var trashContext: FileNode? = nil
     /// Surface mutation errors (HTTP 4xx/5xx, transport) inline.
     @State private var mutationError: String? = nil
-    /// FSEvents watcher on the active project (see FileSystemWatcher). Held
-    /// here so its lifetime matches the view's, and torn down on project
-    /// switch — a watcher left on the previous project would refetch a tree
-    /// nobody is looking at.
-    @State private var watcher: FileSystemWatcher? = nil
+    /// This view's place in the shared file events (`CheckoutWatcher`).
+    @State private var watch = UUID()
     /// Collects the watcher's callbacks: each one is a whole-tree refetch.
     @State private var pacer = ReloadPacer()
     @State private var pendingReload: Task<Void, Never>? = nil
@@ -267,8 +264,7 @@ final class FileTreeModel {
         }
         .onDisappear {
             pendingReload?.cancel()
-            watcher?.stop()
-            watcher = nil
+            CheckoutWatcher.shared.drop(watch)
         }
         // Phase 3h — Finder-style space-bar Quick Look. `.focusable()`
         // makes the tree key-targetable; `.focusEffectDisabled()`
@@ -395,21 +391,17 @@ final class FileTreeModel {
 
     /// Watch the active project so an agent's file changes reach the tree
     /// without a manual refresh. Idempotent: re-called on every project
-    /// switch, and always replaces the previous watcher.
+    /// switch, which replaces the previous one.
     private func startWatching() {
         pendingReload?.cancel()
         pacer = ReloadPacer()
-        watcher?.stop()
-        watcher = nil
-        guard let cwd = bridge.projectWorkDir, !cwd.isEmpty else { return }
-        let w = FileSystemWatcher(path: cwd) {
+        guard let cwd = bridge.projectWorkDir, !cwd.isEmpty else { return CheckoutWatcher.shared.drop(watch) }
+        CheckoutWatcher.shared.follow(watch, path: cwd) { change in
             // A batch delivered after a project switch is the old project's.
-            guard bridge.projectWorkDir == cwd else { return }
+            guard change.contains(.shown), bridge.projectWorkDir == cwd else { return }
             pacer.event(at: Date())
             scheduleWatchedRefresh()
         }
-        w.start()
-        watcher = w
     }
 
     /// Whole-tree refetch when `ReloadPacer` says so, and only on screen.

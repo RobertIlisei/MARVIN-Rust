@@ -23,8 +23,10 @@ pub mod routes;
 pub mod search;
 pub mod slice;
 pub mod stale;
+pub mod steps;
 pub mod terse;
 pub mod text;
+mod tracked;
 mod v8_json;
 
 use std::collections::{HashMap, HashSet};
@@ -74,12 +76,18 @@ pub struct Graph {
     pub deps: gate::Deps,
     pub gate: gate::Gate,
     pub slice_wait: Duration,
+    /// A tool call that takes longer is logged with its steps.
+    pub slow_after: Duration,
+    pub slow_log: Arc<dyn Fn(&str) + Send + Sync>,
     pub memo: read::Memo,
     pub resolvers: read::Resolvers,
     pub indexes: calls::Indexes,
     pub areas: areas::Cache,
     pub(crate) terse_slots: Semaphore,
     pub(crate) slices: Semaphore,
+    /// Every check of a whole branch holds its tab's graph.
+    pub branch_checks: Semaphore,
+    pub branch_wait: Duration,
     bin: Arc<Mutex<Option<String>>>,
     pub(crate) watched: Mutex<HashMap<String, refresh::Watched>>,
     pub(crate) seeding: tokio::sync::Mutex<()>,
@@ -107,12 +115,16 @@ impl Graph {
             server_cwd,
             deps,
             slice_wait: slice::SLICE_WAIT,
+            slow_after: steps::SLOW,
+            slow_log: Arc::new(|line| println!("{}", steps::stamped("graph-slow", line))),
             memo: read::Memo::default(),
             resolvers: read::Resolvers::default(),
             indexes: calls::Indexes::default(),
             areas: areas::Cache::default(),
             terse_slots: Semaphore::new(terse::TERSE_MAX_CONCURRENT),
             slices: Semaphore::new(slice::SLICE_MAX),
+            branch_checks: Semaphore::new(impact::AT_ONCE),
+            branch_wait: impact::WAIT,
             bin: Arc::default(),
             watched: Mutex::default(),
             seeding: tokio::sync::Mutex::default(),
@@ -133,7 +145,7 @@ impl Graph {
     /// `GRAPHIFY_BIN`, else the newest install.
     pub async fn graphify_bin(&self) -> String {
         let (env, home, held) = (self.env.clone(), self.home.clone(), self.bin.clone());
-        tokio::task::spawn_blocking(move || graphify::resolve_bin(&env, &home, &mut lock(&held)))
+        steps::aside(move || graphify::resolve_bin(&env, &home, &mut lock(&held)))
             .await
             .unwrap_or_else(|_| "graphify".into())
     }
@@ -144,7 +156,7 @@ impl Graph {
             return Some(*known);
         }
         let (path, env) = (bin.to_string(), self.env.clone());
-        let found = tokio::task::spawn_blocking(move || graphify::version(&path, &env))
+        let found = steps::aside(move || graphify::version(&path, &env))
             .await
             .ok()
             .flatten()?;

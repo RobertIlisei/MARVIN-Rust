@@ -151,6 +151,18 @@ enum CommandRegistry {
                 MarvinBridge.shared.requestChatTab(.select(target))
             }
         })
+        // The same act as the button over the message box, for the keyboard.
+        c.append(AppCommand(
+            id: "chat.continuePaused", title: "Continue This Paused Tab",
+            slot: placed("go.nextTabNeedingMe").slot, keywords: ["resume", "limit", "automatic turns", "stopped", "go on"],
+            isEnabled: {
+                guard let id = MarvinBridge.shared.activeMarvinSessionId else { return false }
+                return PausedTab(SessionRegistry.shared.entry(id)) != nil && !SessionRegistry.shared.isContinuing(id)
+            }
+        ) {
+            guard let id = MarvinBridge.shared.activeMarvinSessionId else { return }
+            Task { await SessionRegistry.shared.continueStopped(id) }
+        })
         c.append(AppCommand(
             id: "file.openProject", title: "Open Project…",
             slot: .file, shortcut: "⌘O", keywords: ["folder", "workspace"]

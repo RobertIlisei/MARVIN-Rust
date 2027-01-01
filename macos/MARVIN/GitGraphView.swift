@@ -167,15 +167,38 @@ final class GitGraphModel {
     private(set) var loadError: String? = nil
     private(set) var loadedCwd: String? = nil
 
-    private var task: Task<Void, Never>?
+    /// How many commits are read. The engine gives a thousand at most.
+    private(set) var limit = 120
+    static let mostCommits = 1000
+    /// Older commits than the last row, for "Show More".
+    private(set) var hasMore = false
 
-    func refresh(cwd: String, limit: Int = 120, force: Bool = false) {
+    private var task: Task<Void, Never>?
+    @ObservationIgnored private var wanted: String?
+    /// Something changed during the reading: read once more after it.
+    @ObservationIgnored private var again = false
+
+    func loadMore() {
+        guard let loadedCwd, hasMore else { return }
+        limit = min(limit * 3, Self.mostCommits)
+        refresh(cwd: loadedCwd, force: true)
+    }
+
+    func refresh(cwd: String, force: Bool = false) {
         if !force, loadedCwd == cwd, !rows.isEmpty, !isLoading { return }
+        if isLoading, wanted == cwd { again = true; return }
         task?.cancel()
+        wanted = cwd
+        again = false
         isLoading = true
-        loadError = nil
+        let limit = limit
         task = Task { @MainActor in
-            defer { isLoading = false }
+            defer {
+                if !Task.isCancelled {
+                    isLoading = false
+                    if again { refresh(cwd: cwd, force: true) }
+                }
+            }
             do {
                 let res = try await FilesService.shared.fetchGraph(
                     cwd: cwd, limit: limit
@@ -184,19 +207,23 @@ final class GitGraphModel {
                 let commits = res.commits ?? []
                 // Lane assignment over 120 commits is cheap, but it is
                 // still pure CPU on the main actor for no reason.
-                rows = await Task.detached(priority: .userInitiated) {
+                let built = await Task.detached(priority: .userInitiated) {
                     GitGraphLayout.build(commits)
                 }.value
+                guard !Task.isCancelled else { return }
+                // The same rows again draw nothing and keep the scroll place.
+                if rows != built { rows = built }
+                hasMore = commits.count >= limit && limit < Self.mostCommits
+                if loadError != nil { loadError = nil }
                 loadedCwd = cwd
             } catch is CancellationError {
                 /* project switch raced us */
             } catch {
-                // `refresh` cancels the previous request on every call, and a
+                // `refresh` cancels the request of another tree, and a
                 // cancelled URLSession task arrives as URLError(.cancelled)
                 // (NSURLErrorDomain -999), never as CancellationError — so the
                 // clause above never caught it and the pane rendered a page of
-                // NSError internals for work that was simply superseded. Every
-                // session switch triggers a refresh, so this fired constantly
+                // NSError internals for work that was simply superseded
                 // (user, 2026-09-10).
                 guard !BenignCancellation.matches(error) else { return }
                 loadError = ErrorText.plain(error)
@@ -206,7 +233,10 @@ final class GitGraphModel {
 
     func clear() {
         task?.cancel()
+        isLoading = false
+        wanted = nil
         rows = []
+        hasMore = false
         loadedCwd = nil
         loadError = nil
     }
@@ -217,6 +247,8 @@ final class GitGraphModel {
 @MainActor struct GitGraphView: View {
     let cwd: String
     var model: GitGraphModel
+    /// Nil when no branch is checked out; HEAD is marked then.
+    var currentBranch: String?
 
     private static let rowHeight: CGFloat = 24
     private static let laneWidth: CGFloat = 13
@@ -238,11 +270,20 @@ final class GitGraphModel {
                         ForEach(model.rows) { row in
                             GitGraphRowView(
                                 row: row,
+                                refs: GraphRef.ordered(row.commit.refs, remote: row.commit.remoteRefs ?? [], current: currentBranch),
                                 laneCount: laneCount,
                                 rowHeight: Self.rowHeight,
                                 laneWidth: Self.laneWidth,
                                 dotRadius: Self.dotRadius
                             )
+                        }
+                        if model.hasMore {
+                            Button("Show More Commits") { model.loadMore() }
+                                .rowChip(.neutral)
+                                .disabled(model.isLoading)
+                                .frame(height: Self.rowHeight)
+                        } else if model.rows.count >= GitGraphModel.mostCommits {
+                            message("These are the newest \(GitGraphModel.mostCommits) commits.")
                         }
                     }
                 }
@@ -277,6 +318,7 @@ final class GitGraphModel {
 
 @MainActor private struct GitGraphRowView: View {
     let row: GitGraphRow
+    let refs: [GraphRef]
     let laneCount: Int
     let rowHeight: CGFloat
     let laneWidth: CGFloat
@@ -294,10 +336,38 @@ final class GitGraphModel {
         .background(hovering ? MarvinTheme.rowHover : Color.clear)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .help("\(row.commit.shortSha) · \(row.commit.author) · \(row.commit.relativeDate)")
+        .help(tip)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(spoken)
         .contextMenu {
             Button("Copy SHA") { copy(row.commit.sha) }
             Button("Copy Subject") { copy(row.commit.subject) }
+            ForEach(refs) { ref in Button("Copy “\(ref.name)”") { copy(ref.name) } }
+        }
+    }
+
+    /// A stash has two parents too, and merges nothing.
+    private var isMerge: Bool { row.commit.parents.count > 1 && !refs.contains { $0.kind == .stash } }
+
+    /// Every name in full: the row has room for a few.
+    private var tip: String {
+        let first = "\(row.commit.shortSha) · \(row.commit.author) · \(row.commit.relativeDate)"
+        return ([first] + refs.map { "\(Self.says($0.kind)) \($0.name)" }).joined(separator: "\n")
+    }
+
+    private var spoken: String {
+        ([isMerge ? "Merge: \(row.commit.subject)" : row.commit.subject]
+            + refs.map { "\(Self.says($0.kind)) \($0.name)" } + [row.commit.author, row.commit.relativeDate]).joined(separator: ", ")
+    }
+
+    private static func says(_ kind: GraphRef.Kind) -> String {
+        switch kind {
+        case .current: return "Current branch"
+        case .detached: return "Checked out, on no branch:"
+        case .branch: return "Branch"
+        case .remote: return "Remote branch"
+        case .tag: return "Tag"
+        case .stash: return "Newest"
         }
     }
 
@@ -357,7 +427,7 @@ final class GitGraphModel {
                 height: dotRadius * 2
             )
             let colour = GitGraphPalette.color(row.lane)
-            if row.commit.parents.count > 1 {
+            if isMerge {
                 ctx.stroke(Path(ellipseIn: rect), with: .color(colour), lineWidth: 1.8)
             } else {
                 ctx.fill(Path(ellipseIn: rect), with: .color(colour))
@@ -367,28 +437,44 @@ final class GitGraphModel {
     }
 
     /// Ref chips, then the subject, then the author. The chips are the part a
-    /// person scans for (which row is HEAD, which is main), so they keep their
-    /// width and the author is what leaves first: at a 260 pt sidebar they were
-    /// squeezed to "H…D" and "f…er" while the author kept its column (U15).
+    /// person scans for (which row is the current branch, which is main), so the
+    /// others leave first: the author, then the chips after the first ones, then
+    /// the subject. A name is cut in the middle only when it is alone and too long.
     private var content: some View {
         ViewThatFits(in: .horizontal) {
-            contentRow(showsAuthor: true)
-            contentRow(showsAuthor: false)
+            contentRow(chips: 3, showsAuthor: true)
+            contentRow(chips: 3, showsAuthor: false)
+            if refs.count > 1 {
+                contentRow(chips: 2, showsAuthor: false)
+                contentRow(chips: 1, showsAuthor: false)
+            }
+            contentRow(chips: 1, showsAuthor: false, squeezes: true)
         }
     }
 
-    private func contentRow(showsAuthor: Bool) -> some View {
+    private func contentRow(chips: Int, showsAuthor: Bool, squeezes: Bool = false) -> some View {
         HStack(spacing: 6) {
-            ForEach(row.commit.refs.prefix(3), id: \.self) { ref in
-                refChip(ref)
-                    .layoutPriority(2)
+            ForEach(refs.prefix(chips)) { ref in
+                refChip(ref).fixedSize(horizontal: !squeezes, vertical: false).layoutPriority(2)
+            }
+            if refs.count > chips {
+                Text("+\(refs.count - chips)")
+                    .font(MarvinFont.detail)
+                    .foregroundStyle(MarvinTheme.textMuted)
+                    .fixedSize()
+                    .layoutPriority(3)
+            }
+            if isMerge {
+                Image(systemName: "arrow.triangle.merge")
+                    .font(.system(size: 9))
+                    .foregroundStyle(MarvinTheme.textMuted)
             }
             Text(row.commit.subject)
                 .font(MarvinFont.detail)
-                .foregroundStyle(MarvinTheme.textPrimary)
+                .foregroundStyle(isMerge ? MarvinTheme.textMuted : MarvinTheme.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Spacer(minLength: 0)
+                .frame(minWidth: 0, idealWidth: squeezes ? 0 : 60, maxWidth: .infinity, alignment: .leading)
             if showsAuthor || hovering {
                 Text(hovering ? row.commit.shortSha : row.commit.author)
                     .font(MarvinFont.detail.monospaced())
@@ -399,33 +485,28 @@ final class GitGraphModel {
         }
     }
 
-    /// `HEAD`, a branch, a remote branch and a tag each read
-    /// differently and the reference colours them apart, so we do too.
-    private func refChip(_ ref: String) -> some View {
-        let isTag = ref.hasPrefix("tag: ")
-        let name = isTag ? String(ref.dropFirst("tag: ".count)) : ref
-        let isHead = name == "HEAD"
-        let isRemote = name.contains("/") && !isTag
-        let tint: Color =
-            isTag ? GitDecorationColor.modified
-            : isHead ? Color.accentColor
-            : isRemote ? GitGraphPalette.color(1)
-            : GitDecorationColor.added
+    /// The checked-out branch, a branch, a remote branch and a tag each read
+    /// differently, by symbol and by colour.
+    private func refChip(_ ref: GraphRef) -> some View {
+        let (symbol, tint): (String, Color) = switch ref.kind {
+        case .current: ("checkmark", .accentColor)
+        case .detached: ("smallcircle.filled.circle", .accentColor)
+        case .branch: ("arrow.triangle.branch", GitDecorationColor.added)
+        case .remote: ("cloud.fill", GitGraphPalette.color(1))
+        case .tag: ("tag.fill", GitDecorationColor.modified)
+        case .stash: ("tray.full", MarvinTheme.textMuted)
+        }
         return HStack(spacing: 3) {
-            Image(systemName: isTag ? "tag.fill" : (isRemote ? "cloud.fill" : "arrow.triangle.branch"))
-                .font(.system(size: 9))
-            Text(name)
-                .font(MarvinFont.detail.weight(.medium))
+            Image(systemName: symbol).font(.system(size: 9))
+            Text(ref.name)
+                .font(MarvinFont.detail.weight(ref.kind == .current ? .semibold : .medium))
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
         .foregroundStyle(MarvinTheme.onWash(tint))
         .padding(.horizontal, 5)
         .padding(.vertical, 1)
-        .background(
-            Capsule().fill(tint.opacity(0.14))
-        )
-        .frame(maxWidth: 160, alignment: .leading)
+        .background(Capsule().fill(tint.opacity(ref.kind == .current ? 0.26 : 0.14)))
     }
 
     private func copy(_ text: String) {

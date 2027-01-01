@@ -23,7 +23,8 @@ A timed follow-up, for example "check the pipeline in 10 minutes".
 
 - Delay between 1 minute and 24 hours.
 - At most 5 pending per session.
-- A chain of wakeups is capped at depth 8.
+- After 8 automatic turns in a row the tab pauses until you press **Continue** or
+  write to it. See [A paused tab](./tabs-and-sessions.md#the-sessions-pane).
 - Wakeups are saved to disk. One that fell due while MARVIN was closed fires
   once at the next start. One more than 24 hours late is dropped.
 - A wakeup that fires while the session is busy waits for the turn to end.

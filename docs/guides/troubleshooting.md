@@ -3,7 +3,8 @@
 Common problems, their causes and their fixes.
 
 > **Logs.** The engine's output and the app's own errors are in
-> `~/Library/Logs/MARVIN/`.
+> `~/Library/Logs/MARVIN/`. A graph question that took over 10 seconds leaves a
+> line `[graph-slow]` there, with the time of each step and no name of a file.
 
 ## macOS refuses to open the app
 

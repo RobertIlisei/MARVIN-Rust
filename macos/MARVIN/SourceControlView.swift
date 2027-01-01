@@ -38,8 +38,12 @@ import SwiftUI
 @Observable
 final class SourceControlModel {
     private(set) var response: GitStatusResponse? = nil
+    /// A person asked for this reading, or it is the first of a tree. What the
+    /// pane reads by itself shows no spinner.
     private(set) var isLoading: Bool = false
     private(set) var lastError: String? = nil
+    /// When what is on screen was read, while newer readings fail; nil when it is current.
+    private(set) var staleSince: Date? = nil
     /// The directory every request here uses. Set synchronously by `view`, before
     /// any fetch, so a stage or a discard can never reach the PREVIOUS tree while
     /// the new one is loading.
@@ -53,6 +57,19 @@ final class SourceControlModel {
     /// The status banner's ×; it used to be an empty closure (audit L18).
     func dismissStatusError() { lastError = nil }
 
+    /// Called when a reading starts, with what it is about: the graph, the
+    /// preview and the worktree list go along with it.
+    @ObservationIgnored var onRead: ((CheckoutChange) -> Void)?
+    /// Status requests since the start, for the live check.
+    @ObservationIgnored static private(set) var readings = 0
+
+    /// One reading at a time; what changes meanwhile is read after it.
+    @ObservationIgnored private var pace = CheckoutPace(isVisible: false)
+    @ObservationIgnored private var isAsked = false
+    @ObservationIgnored private var tag: String?
+    @ObservationIgnored private var readAt: Date?
+    @ObservationIgnored private let watch = UUID()
+    @ObservationIgnored private var nextTask: Task<Void, Never>?
     private var fetchTask: Task<Void, Never>?
     private var probeRetryTask: Task<Void, Never>?
 
@@ -83,8 +100,7 @@ final class SourceControlModel {
         targetPhrase = phrase
         if loadedCwd != cwd {
             if let old = loadedCwd { drafts[old] = commitMessage }
-            fetchTask?.cancel()
-            probeRetryTask?.cancel()
+            stopReading()
             loadedCwd = cwd
             response = nil
             groups = [:]
@@ -97,9 +113,19 @@ final class SourceControlModel {
         refresh(cwd: cwd, force: true)
     }
 
-    func clear() {
+    private func stopReading() {
+        nextTask?.cancel(); nextTask = nil
         fetchTask?.cancel(); fetchTask = nil
         probeRetryTask?.cancel(); probeRetryTask = nil
+        pace = CheckoutPace(isVisible: pace.isVisible)
+        tag = nil
+        readAt = nil
+        staleSince = nil
+    }
+
+    func clear() {
+        stopReading()
+        stopFollowing()
         response = nil
         groups = [:]
         stashes = []
@@ -119,29 +145,97 @@ final class SourceControlModel {
         // sidecar was busy, and even `not-a-git-repo` should be asked again on the
         // next appear — a repo can be initialised underneath an open project.
         if !force, let r = response, r.enabled, !isLoading { return }
-        fetchTask?.cancel()
-        isLoading = true
-        lastError = nil
-        fetchTask = Task { @MainActor in
-            defer { if loadedCwd == cwd { isLoading = false } }
-            do {
-                async let status = FilesService.shared.fetchGitStatus(cwd: cwd)
-                async let stashList = FilesService.shared.fetchStashes(cwd: cwd)
-                let res = try await status
-                guard !Task.isCancelled, loadedCwd == cwd else { return }
-                response = res
-                groups = Self.partition(res, cwd: cwd)
-                if !res.enabled, res.reason == "probe-failed" { scheduleProbeRetry(cwd: cwd) }
-                let entries = (try? await stashList)?.entries ?? []
-                guard !Task.isCancelled, loadedCwd == cwd else { return }
-                stashes = entries
-            } catch is CancellationError {
-                /* racing a tree switch — quiet */
-            } catch {
-                guard !BenignCancellation.matches(error), loadedCwd == cwd else { return }
-                lastError = ErrorText.plain(error)
-            }
+        isAsked = true
+        if pace.isVisible { isLoading = true }
+        pace.ask(for: .everything)
+        schedule()
+    }
+
+    /// Something changed the tree or its repository, maybe another program.
+    func changed(_ change: CheckoutChange) {
+        pace.changed(change, at: Date())
+        schedule()
+    }
+
+    /// A hidden pane only remembers; what it missed is read when it is shown.
+    func show(_ visible: Bool) {
+        guard pace.isVisible != visible else { return }
+        pace.isVisible = visible
+        guard visible else { nextTask?.cancel(); return }
+        isLoading = isAsked && loadedCwd != nil
+        pace.ask(for: .everything)
+        schedule()
+    }
+
+    func stopFollowing() { CheckoutWatcher.shared.drop(watch) }
+
+    private func schedule() {
+        nextTask?.cancel()
+        guard loadedCwd != nil, let due = pace.due else { return }
+        guard due > Date() else { return read() }
+        nextTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(max(0, due.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            read()
         }
+    }
+
+    private func read() {
+        guard let cwd = loadedCwd else { return }
+        let about = pace.start(at: Date())
+        isAsked = false
+        Self.readings += 1
+        CheckoutWatcher.shared.follow(watch, path: cwd) { [weak self] in self?.changed($0) }
+        onRead?(about)
+        fetchTask = Task { @MainActor in
+            var missed: CheckoutChange = []
+            do {
+                let wantsStashes = about.contains(.stash)
+                async let stashList = wantsStashes ? FilesService.shared.fetchStashes(cwd: cwd) : nil
+                let answer = try await FilesService.shared.fetchGitStatus(cwd: cwd, seen: tag)
+                guard !Task.isCancelled else { return }
+                if let (res, tag) = answer, !res.enabled, res.reason == "probe-failed" {
+                    // Git was busy. That is no answer, so it does not replace one.
+                    if response?.enabled == true {
+                        fails(with: "Git did not answer in time.")
+                        missed = about
+                    } else {
+                        response = res
+                        self.tag = tag
+                    }
+                    scheduleProbeRetry(cwd: cwd)
+                } else {
+                    if let (res, tag) = answer { take(res, tag: tag, cwd: cwd) }
+                    if lastError != nil { lastError = nil }
+                    if staleSince != nil { staleSince = nil }
+                    readAt = Date()
+                }
+                let entries = wantsStashes ? (try await stashList)?.entries ?? [] : stashes
+                guard !Task.isCancelled else { return }
+                if stashes != entries { stashes = entries }
+            } catch {
+                // Cancelled by a change of the tree: its reading has begun already.
+                guard !Task.isCancelled else { return }
+                if !BenignCancellation.matches(error) { fails(with: ErrorText.plain(error)) }
+                missed = about
+            }
+            pace.finish(missed: missed, at: Date())
+            if isLoading != isAsked { isLoading = isAsked }
+            schedule()
+        }
+    }
+
+    private func take(_ res: GitStatusResponse, tag: String?, cwd: String) {
+        self.tag = tag
+        guard response != res else { return }
+        response = res
+        let next = Self.partition(res, cwd: cwd)
+        if groups != next { groups = next }
+    }
+
+    private func fails(with why: String) {
+        lastError = why
+        if response?.enabled == true { staleSince = readAt }
     }
 
     private static func partition(_ res: GitStatusResponse, cwd: String) -> [ChangeGroup: [ChangeItem]] {
@@ -231,28 +325,36 @@ final class SourceControlModel {
         commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Not while a reading that the person's own click started is on its way:
+    /// the commit would be of the state before that click, and be refused.
     var canCommit: Bool {
-        !trimmedMessage.isEmpty && stagedCount > 0 && !runner.isRunning("commit")
+        !trimmedMessage.isEmpty && stagedCount > 0 && !runner.isRunning("commit") && !isLoading
     }
 
     /// Amend is allowed with an empty box — git keeps the old message.
     var canAmend: Bool {
-        !runner.isRunning("commit") && response?.enabled == true
+        !runner.isRunning("commit") && response?.enabled == true && !isLoading
     }
 
     func commit(amend: Bool = false, then followUp: FollowUp = .none) {
         guard let cwd = loadedCwd else { return }
         let message = trimmedMessage
         guard amend || (!message.isEmpty && stagedCount > 0) else { return }
+        // What the person sees now, also when a confirm comes in between.
+        let shown = response?.commitState
         runner.run(
             verb: "commit",
             key: "",
             cwd: cwd,
             context: context,
-            body: { token in
-                try await FilesService.shared.commit(
-                    cwd: cwd, message: message, amend: amend, confirmToken: token
-                )
+            body: { [weak self] token in
+                do {
+                    return try await FilesService.shared.commit(
+                        cwd: cwd, message: message, amend: amend, expected: shown, confirmToken: token)
+                } catch {
+                    self?.refresh(cwd: cwd, force: true)
+                    throw error
+                }
             },
             onSuccess: { [weak self] in
                 self?.commitMessage = ""
@@ -271,12 +373,37 @@ final class SourceControlModel {
     /// Stage everything, then commit. VS Code's "Commit All".
     func stageAllAndCommit() {
         guard let cwd = loadedCwd else { return }
-        guard !trimmedMessage.isEmpty else { return }
+        guard !trimmedMessage.isEmpty, let shown = response else { return }
+        let message = trimmedMessage
+        var expected: String?
         runner.run(
-            verb: "stage", key: ".", cwd: cwd, context: context,
-            body: { _ in try await FilesService.shared.stage(cwd: cwd, paths: ["."]) },
-            onSuccess: { [weak self] in self?.commit() }
+            verb: "commit", key: "", cwd: cwd, context: context,
+            body: { [weak self] token in
+                do {
+                    if expected == nil { expected = try await Self.stageAll(cwd: cwd, shown: shown) }
+                    return try await FilesService.shared.commit(cwd: cwd, message: message, expected: expected, confirmToken: token)
+                } catch {
+                    self?.refresh(cwd: cwd, force: true)
+                    throw error
+                }
+            },
+            onSuccess: { [weak self] in self?.commitMessage = "" }
         )
+    }
+
+    /// Stages everything and answers the state that a commit may take: the
+    /// branch, the commit and the files that were `shown`, and nothing more.
+    private static func stageAll(cwd: String, shown: GitStatusResponse) async throws -> String? {
+        _ = try await FilesService.shared.stage(cwd: cwd, paths: ["."])
+        let now = try await FilesService.shared.fetchGitStatus(cwd: cwd)
+        func paths(_ files: [GitStatusFile]) -> [String] { files.flatMap { [$0.path, $0.renamedFrom].compactMap { $0 } } }
+        let staged = (now.files ?? []).filter { ![".", "?"].contains($0.indexStatus) || $0.entryType == "unmerged" }
+        guard now.branch?.oid == shown.branch?.oid, now.branch?.name == shown.branch?.name, now.operation == shown.operation,
+              ShownState.covers(staged: paths(staged), shown: paths(shown.files ?? []))
+        else {
+            throw GitStateChanged(sentence: "The repository changed since it was shown. Everything is staged now, and nothing was committed. Look at it, then commit.")
+        }
+        return now.commitState
     }
 
     // MARK: - Remote
@@ -318,17 +445,7 @@ final class SourceControlModel {
     /// exact failure this button exists to prevent.
     func sync() {
         guard let cwd = loadedCwd else { return }
-        let ctx = context
-        Task { @MainActor in
-            let pulled = await runner.runRemoteAwaiting(verb: "pull", cwd: cwd, context: ctx) { token in
-                try await FilesService.shared.pull(cwd: cwd, strategy: "ff-only", confirmToken: token)
-            }
-            guard pulled else { return }
-            _ = await runner.runRemoteAwaiting(verb: "push", cwd: cwd, context: ctx) { token in
-                try await FilesService.shared.push(cwd: cwd, confirmToken: token)
-            }
-            refresh(cwd: cwd, force: true)
-        }
+        runner.sync(cwd: cwd, target: targetPhrase)
     }
 
     // MARK: - Stash
@@ -405,7 +522,11 @@ struct SourceControlInitialState {
 }
 
 @MainActor struct SourceControlView: View {
-    init(initial: SourceControlInitialState = SourceControlInitialState()) {
+    /// False while another pane covers this one: `LeftPane` keeps it mounted.
+    var isVisible: Bool
+
+    init(isVisible: Bool = true, initial: SourceControlInitialState = SourceControlInitialState()) {
+        self.isVisible = isVisible
         _scope = State(initialValue: initial.scope)
         _pin = State(initialValue: initial.pin)
         _filter = State(initialValue: initial.filter)
@@ -427,6 +548,8 @@ struct SourceControlInitialState {
     @State private var branchPickerOpen = false
     @State private var prepareMROpen = false
     @State private var confirmation: ProjectConfirmation? = nil
+    /// The worktree list may have changed while nobody looked.
+    @State private var projectIsOld = false
 
     /// Collapsed group ids, remembered across launches. Sections default to open
     /// except the reference ones (`SourceControlCollapse.defaultClosed`).
@@ -484,7 +607,21 @@ struct SourceControlInitialState {
         .frame(minWidth: 0)
         .background(MarvinTheme.background)
         .preferredColorScheme(bridge.preferredColorScheme)
-        .onAppear { syncFromBridge() }
+        .onAppear {
+            model.show(isVisible)
+            syncFromBridge()
+        }
+        .onDisappear { model.stopFollowing() }
+        .onChange(of: isVisible) { _, visible in
+            model.show(visible)
+            if visible, !root.isEmpty {
+                project.refresh(root: root, force: projectIsOld)
+                projectIsOld = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.changed(.everything)
+        }
         .onChange(of: bridge.projectWorkDir) { _, _ in
             pin = .followTab
             syncFromBridge()
@@ -495,9 +632,8 @@ struct SourceControlInitialState {
             // A finished turn is the moment tool-driven file writes become visible
             // to `git status`, and a tab's branch may have a new commit.
             if wasBusy, !isBusy, !root.isEmpty {
-                model.refresh(cwd: model.loadedCwd ?? root, force: true)
-                graphModel.refresh(cwd: model.loadedCwd ?? root, force: true)
-                project.refresh(root: root, force: true)
+                model.changed(.everything)
+                if isVisible { project.refresh(root: root, force: true) } else { projectIsOld = true }
             }
         }
         .onChange(of: project.worktrees) { _, list in
@@ -567,7 +703,8 @@ struct SourceControlInitialState {
         // left edge (ADR-0114).
         // Top-aligned in every state: a short one (no project, a clean tree) used to float in
         // the middle of the slot with its header halfway down.
-        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // minHeight 0: AppKit asks for the least height at ~0 pt wide, where the strips wrap a letter per line.
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
     }
 
@@ -582,14 +719,18 @@ struct SourceControlInitialState {
             return
         }
         let projectRoot = root
-        project.onIntegrated = { [model, graphModel] in
+        project.onIntegrated = { [model] in
             // A merge landed in the project checkout: if that is what is on screen, reload it.
-            if let cwd = model.loadedCwd, cwd == projectRoot {
-                model.refresh(cwd: cwd, force: true)
-                graphModel.refresh(cwd: cwd, force: true)
-            }
+            if let cwd = model.loadedCwd, cwd == projectRoot { model.refresh(cwd: cwd, force: true) }
         }
-        project.refresh(root: root)
+        model.onRead = { [weak model, graphModel, preview, project] about in
+            guard let cwd = model?.loadedCwd else { return }
+            if !about.isDisjoint(with: [.head, .refs]) { graphModel.refresh(cwd: cwd, force: true) }
+            if !about.isDisjoint(with: [.files, .index, .head]) { preview.recheck() }
+            // The worktree list costs over a second: only when it shows and may be another one.
+            if about != .everything, about.contains(.refs), scope == .project { project.refresh(root: projectRoot, force: true) }
+        }
+        if isVisible { project.refresh(root: root) } else { projectIsOld = true }
         viewTarget()
     }
 
@@ -602,13 +743,11 @@ struct SourceControlInitialState {
             folderOverrides = [:]
         }
         model.view(cwd: target.path, phrase: target.actionPhrase)
-        graphModel.refresh(cwd: target.path, force: true)
     }
 
     private func refreshAll() {
         guard !root.isEmpty else { return }
         model.refresh(cwd: model.loadedCwd ?? root, force: true)
-        graphModel.refresh(cwd: model.loadedCwd ?? root, force: true)
         project.refresh(root: root, force: true)
     }
 
@@ -773,11 +912,13 @@ struct SourceControlInitialState {
                 .padding(.bottom, 4)
         }
         if let err = model.lastError {
+            // While something older is on screen this stays: without it the old would look current.
+            let old = model.staleSince.map { " This is the state of \($0.formatted(date: .omitted, time: .shortened))." } ?? ""
             PaneNoticeStrip(
-                notice: PaneNotice(kind: .error, text: "Could not read git status. \(err)"),
+                notice: PaneNotice(kind: .error, text: "Could not read git status.\(old) \(err)"),
                 actionTitle: "Retry",
                 onAction: { if let target { model.refresh(cwd: target.path, force: true) } },
-                onDismiss: { model.dismissStatusError() })
+                onDismiss: model.staleSince == nil ? { model.dismissStatusError() } : nil)
                 .padding(.bottom, 4)
         }
     }

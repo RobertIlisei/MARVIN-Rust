@@ -1557,6 +1557,7 @@ fn forget_since(session_meta: &Meta, at: &str, patch: &mut Vec<(&str, Option<Val
     patch.extend([
         ("scopeMetAt", None),
         ("attention", None),
+        (marvin_sessions::attention::ASIDE, None),
         ("waitStretch", None),
     ]);
     let empty = Map::new();

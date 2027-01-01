@@ -177,6 +177,34 @@ async fn a_job_that_died_with_the_engine_is_a_wait_marked_restart() {
     assert_eq!(row["waitingOn"]["cause"], "restart");
 }
 
+/// The tab's first job began hours ago and turns have run since: what the user
+/// reads is the wait since the last of them, before and after a restart.
+#[tokio::test]
+async fn the_wait_of_a_long_tab_begins_with_its_last_turns_end() {
+    let app = App::new();
+    let (first, ended) = (ago(283), ago(14));
+    let mut last = previous("completed");
+    last["endedAt"] = ended.clone().into();
+    tab(
+        &app,
+        "s",
+        &[user(), started("t1"), completed()],
+        json!({"lastTurn": last, "waitStretch": {"since": first}}),
+    );
+    let ctx = json!({"marvinSessionId": "s", "projectId": PROJECT, "cwd": app.repo,
+                     "model": "m", "permissionStrategy": "gated", "thinkingMode": "high",
+                     "depth": 0});
+    write(
+        app.data.0.join("background-jobs.json"),
+        &json!({"jobs": [{"id": "j1", "command": "make fast", "reason": "gate",
+                          "pid": 999_999, "startedAt": first, "ctx": ctx}]})
+        .to_string(),
+    );
+    let row = boot(&app, "s").await;
+    assert_eq!(row["waitingOn"]["since"], json!(first), "{row}");
+    assert_eq!(row["waitingOn"]["waitingSince"], json!(ended), "{row}");
+}
+
 #[tokio::test]
 async fn posture_changes_without_a_turn_and_the_supervisor_only_narrows() {
     let app = App::new();

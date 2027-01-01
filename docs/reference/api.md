@@ -344,9 +344,9 @@ ADR-0127 §7, ADR-0059 amended. CSRF-guarded and token-gated. **Body:** `{ targe
 **The watch row — the wait clock and the restart mark (ADR-0130).** `GET /api/sessions/watch` answers `{ projectId, rows, generatedAt, sidecarStartedAt }`; `sidecarStartedAt` is the ISO start time of the engine that answered; the app drops any turn that began before it (ADR-0146). A row's `waitingOn` is `{ kind: "job" | "wakeup", label, since, waitingSince?, jobs?, cause? }`:
 
 - `since` — this wait's own start (the job's start, or the wakeup's creation). It restarts whenever the tab re-arms.
-- `waitingSince` — the start of the **unbroken stretch** in which the session has been waiting; never later than `since`, equal to it when no stretch was recorded. It survives a re-arm and a restart of the engine (kept on the session meta as `waitStretch`). **Rule :** the stretch ends when a turn finishes with nothing pending, when a turn **edits files** (a call to `Edit`, `Write`, `NotebookEdit` or `MultiEdit` — a Bash command never counts, because reading and writing cannot be told apart there, and wake turns routinely `tail`/`grep` before re-arming), and when a person's or the supervisor's turn starts on a tab with nothing pending. Reading, searching, graph calls, `TodoWrite` and re-arming a job or wakeup leave it running.
+- `waitingSince` — when the session began to wait: `since`, or the end of its last turn (`lastTurn.endedAt`) when that came later. Neither a restart of the engine nor one of the app moves it.
 - `jobs` — how many background jobs plus own (non-supervisor) wakeups the session waits on now; at least 1 on this row.
-- `cause` — `"restart"` when boot recovery re-queued the wait (`recoverInterruptedJobs`); it stays on the stretch, so a job the model starts after that wakeup carries it too, until the stretch restarts. Clients switch on this field and never on the `reason` text. More causes may be added; ignore unknown values.
+- `cause` — `"restart"` when boot recovery re-queued the wait (`recoverInterruptedJobs`); it stays on the session (`waitStretch` on its meta), so a job the model starts after that wakeup carries it too, until a turn ends with nothing pending or calls `Edit`, `Write`, `NotebookEdit` or `MultiEdit`, or a person or the supervisor starts a turn with nothing pending. Clients switch on this field and never on the `reason` text. More causes may be added; ignore unknown values.
 
 All four are optional: a client treats a missing `waitingSince` as `since`.
 
@@ -379,6 +379,8 @@ The snapshot behind the Sessions pane (ADR-0107): one row per session with live 
 **Response:** `{ projectId, rows, generatedAt, sidecarStartedAt }`. The supervisor fields of a row are described under [Supervisor](#supervisor). A waiting card in `pending` is `{ turnId, toolUseId, toolName, since, excerpt?, whole, reason?, raisedBy?, handedAs?, userOnly }`. `excerpt` is one line of at most 160 characters. `whole` is `true` only when that line is the whole act: no line was folded, nothing was cut, no other input of the call matters, and no character is invisible or turns the reading order. Otherwise it is `false`, and the act must be opened before it is allowed.
 
 `context` says how full the tab's context is ([ADR-0022](../decisions/0022-context-pressure-observability-and-session-hygiene.md)): `{ tokens, window, band, compacting }`, or `null` before the first answer. `tokens` is what the model walked for its latest answer, `window` is where the conversation is compacted, as the `claude` program reports it, or the model's own window where that is smaller (before the first report, `MARVIN_AUTO_COMPACT_WINDOW` or a guess from the model's name), and `band` is `healthy` (below 20 % of the window), `climbing` (below 40 %), `high` (below 70 %) or `critical`. `compacting` is `true` while the program summarises the conversation, and never without a running turn.
+
+`attention` is why a tab that stands still needs the user (ADR-0130): `{ kind, excerpt, turnId, since, reason? }` or `null`. `kind` is `prose-question` or `chain-cap`; a `chain-cap` has a `reason`: `refused`, `limit` or `dropped`.
 
 `closedAt` is there when the session is closed: a row that was asked for by id, or whose worktree still holds work. A closed session waits for nobody, so without a running turn its `attention` and `waitingOn` are `null`. The record keeps the question, and a reopened session shows it again.
 
@@ -439,6 +441,12 @@ A refusal, for example a running turn or a moved HEAD, is `409 { error, code }`.
 ### `POST /api/sessions/attention`
 
 `{ projectId, marvinSessionId }` → `{ ok: true, dismissed }`. Dismisses a tab's "awaiting you" mark (ADR-0130). Sending the tab a message also clears it.
+
+### `POST /api/sessions/continue`
+
+`{ projectId, marvinSessionId, since }` → `202 { ok: true, turnId }`. The user's Continue on a tab that stopped at the limit of automatic turns ([ADR-0130](../decisions/0130-a-session-says-what-it-is-waiting-on.md)): one turn as a message of the user's, with the tab's stored posture and tree. `since` is the one of the row's `attention`. It approves nothing.
+
+**Errors:** `403` `user-only` without the user's key, also on an engine that has none · `400` a field is missing or bad · `404` no such conversation · `409` with a `code`: `not-paused` (another pause than the one named, or none), `already-running`, `tab-closed`, `worktree-missing` · `503` `engine-stopping`.
 
 ## Running work
 
@@ -681,11 +689,11 @@ Git is the third mutation channel, next to the model's tools and the file write 
 
 | Route | Returns |
 |---|---|
-| `GET /api/git/status?cwd=` | `{ enabled: true, branch: { oid, name, upstream, ahead, behind }, files }`, or `{ enabled: false, reason: "not-a-git-repo" \| "probe-failed" }`. Sends a weak `ETag`; `If-None-Match` gets `304` |
+| `GET /api/git/status?cwd=` | `{ enabled: true, branch: { oid, name, upstream, ahead, behind }, files, commitState, operation? }`, or `{ enabled: false, reason: "not-a-git-repo" \| "probe-failed" }`. `commitState` names what a commit made now would take: branch, HEAD and the staged entries with their content. `operation` is there while one is open in this checkout: `merge`, `rebase`, `cherry-pick`, `revert` or `am`. Sends a weak `ETag`; `If-None-Match` gets `304` |
 | `GET /api/git/diff?cwd=&path=&mode=working\|staged\|head` | `{ path, mode, diff, binary, truncated }`; 2 MB cap |
 | `GET /api/git/branch?cwd=` | `{ enabled, current, detached, locals, remotes, tags }`; each entry carries sha, author, relative date and subject, and locals add upstream and ahead/behind |
 | `GET /api/git/log?cwd=&limit=50&path=` | `{ enabled, commits: [{ sha, shortSha, author, email, date, subject }] }`; limit at most 500 |
-| `GET /api/git/graph?cwd=&limit=100&all=1` | The commit DAG: `{ enabled, commits: [{ sha, shortSha, author, date, relativeDate, refs, parents, subject }] }`; limit at most 1000; `all=0` walks only HEAD |
+| `GET /api/git/graph?cwd=&limit=100&all=1` | The commit DAG: `{ enabled, commits: [{ sha, shortSha, author, date, relativeDate, refs, remoteRefs, parents, subject }] }`, where `remoteRefs` are those of `refs` that are remote branches; limit at most 1000; `all=0` walks only HEAD |
 | `GET /api/git/repos?cwd=` | `{ enabled, repos }`: the main tree and linked worktrees, with branch and dirty count |
 | `GET /api/git/stash?cwd=` | `{ enabled, entries: [{ ref, index, message, relativeDate, sha }] }` |
 
@@ -699,7 +707,7 @@ Git is the third mutation channel, next to the model's tools and the file write 
 | `POST /api/git/stage` | `{ cwd, paths }` | auto; `{ ok, staged }` |
 | `POST /api/git/unstage` | `{ cwd, paths }` | auto; `{ ok, unstaged }` |
 | `POST /api/git/discard` | `{ cwd, paths, mode: "staged" \| "working" \| "untracked" }` | staged auto, working warn, untracked danger (`git clean -f -d`); `{ ok, discarded, mode }` |
-| `POST /api/git/commit` | `{ cwd, message, amend? }` | amending a pushed commit is danger; `{ ok, amend, hasPushedHead }`; `409 nothing-to-commit`; message at most 16 KB |
+| `POST /api/git/commit` | `{ cwd, message, amend?, expected? }` | `expected` is the `commitState` the user was shown: another state now gets `409 state-changed` and nothing is committed, and a commit into an open merge, rebase, cherry-pick or revert needs a confirm (warn). Without `expected`, neither is checked. Amending a pushed commit is danger; `{ ok, amend, hasPushedHead }`; `409 nothing-to-commit`; message at most 16 KB |
 | `POST /api/git/commit-message` | `{ cwd, amend? }` | Drafts a message from the staged diff with the `commitMessage` model, with no tools. `{ ok, message, truncated, model, costUsd }`; `409 nothing-staged` |
 | `POST /api/git/stash` | `{ cwd, action: "push" \| "pop" \| "apply" \| "drop", message?, index?, includeUntracked? }` | `drop` is danger; `{ ok, action, note }`; `409 nothing-to-stash` |
 | `POST /api/git/branch/create` | `{ cwd, name, from? }` | auto; `{ ok, name, from }`; `409 branch-exists` |

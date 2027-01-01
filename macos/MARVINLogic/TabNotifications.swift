@@ -58,12 +58,15 @@ public struct TabObservation: Equatable, Sendable {
     public let title: String
     public let state: SessionRowState
     public let outcome: TurnOutcome?
+    /// The words of a tab that stopped at the limit of automatic turns (`PausedTab.headline`).
+    public let paused: String?
 
-    public init(id: String, title: String, state: SessionRowState, outcome: TurnOutcome?) {
+    public init(id: String, title: String, state: SessionRowState, outcome: TurnOutcome?, paused: String? = nil) {
         self.id = id
         self.title = title
         self.state = state
         self.outcome = outcome
+        self.paused = paused
     }
 }
 
@@ -196,7 +199,7 @@ public struct TabNotificationPlanner {
         switch kind {
         case .needsYou:
             if case .needsYou(let n) = tab.state, n != 1 { return "\(n) things are waiting for your answer" }
-            return "1 thing is waiting for your answer"
+            return tab.paused ?? "1 thing is waiting for your answer"
         case .failed: return "Stopped with an error"
         case .interrupted: return "Cut off by a restart; open it to resume"
         case .finished: return tab.state == .done ? "Finished: scope met" : "Finished its turn"

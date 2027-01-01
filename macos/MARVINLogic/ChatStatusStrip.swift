@@ -23,13 +23,13 @@ import CoreGraphics
 
 public enum ChatStatusKind: Int, CaseIterable, Sendable {
     // Ask something of the person — never folded.
-    case confirm, closed, interrupted, approvePlan, decision, pausedPlan, scopeMet
+    case confirm, closed, interrupted, stopped, approvePlan, decision, pausedPlan, scopeMet
     // Report state — fold into the strip. Raw order is the summary order.
     case plan, job, files, backlog, resetArmed
 
     public var needsUser: Bool {
         switch self {
-        case .confirm, .closed, .interrupted, .approvePlan, .decision, .pausedPlan, .scopeMet: return true
+        case .confirm, .closed, .interrupted, .stopped, .approvePlan, .decision, .pausedPlan, .scopeMet: return true
         case .plan, .job, .files, .backlog, .resetArmed: return false
         }
     }

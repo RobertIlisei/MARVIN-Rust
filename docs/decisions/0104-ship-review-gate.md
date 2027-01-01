@@ -36,6 +36,19 @@ A brake is needed too. A gate that can never be passed turns a small mistake of 
 11. **Large new files are not read.** An untracked file above 5 MB, or untracked files above 50 MB together, count as a large change.
 12. **The skills come with MARVIN.** `pr-review` and `security-audit` are served from the app's own `skills` folder, or from `.claude/skills/` in a checkout of MARVIN, together with `systematic-debugging`, `test-driven-development` and `verification-before-completion`. A copy in the user's Claude skills folder, or in the project's `.marvin/skills/`, is used instead.
 
+## Addendum 2027-01-01: of a merge, the tab's own part counts
+
+A tab takes the project's line in with `git merge --no-commit`, runs the tests and commits. Compared with HEAD, everything the line brought is part of that commit, although it was reviewed in the tab that wrote it. So while a merge is open, this gate counts only what the tab changed and the conflicts it resolved.
+
+1. **Only for the line.** The one commit in the worktree's own `MERGE_HEAD` must be on the local branch that the session's record names as the one it was cut from. Another tab's branch, a remote's branch, or a session without that record counts in full. So does a line that a checkout has and that was moved from outside it, as `git update-ref` does.
+2. **Left out is a file that will be sealed exactly as the line has it**, content and mode, or gone as it is gone there. A file that differs from both sides counts: a conflict, resolved or not, an edit made during the merge, and a file in which git put both sides together. A file also counts when work was dropped in it: the line's version although the tab had changed it, or the tab's version although only the line had changed it, or a conflict that was decided for the tab's side.
+3. **What the same command stages is judged as it lies in the working tree**, not as the index has it.
+4. **In doubt, everything counts:** git fails or is too slow, the sides parted at more than one point, several branches are merged at once, or the command does more than `git add` of named files or of everything, `git commit` and looks that change nothing.
+
+The refusal says how many files were left out, or why none was. A merge that goes through on this count is recorded as `ship.review.merge`, with the line, how many files were left out and what counted. The blast radius, numbered files, skills and the user's own rules still see the whole commit, and a `git merge` that commits at once is not stopped, as before.
+
+What it trusts is the local line. Work that got onto it without a review is not found here. So a shell command in a worktree tab that moves, renames or deletes that line, such as `git update-ref`, `git branch -f` or `git fetch . x:main`, asks first, in every permission mode, as far as it can be read from the command; a subagent is refused.
+
 ## Consequences
 
 - A small commit is not held up; a commit with a boundary path needs both reviews.
@@ -50,9 +63,11 @@ A brake is needed too. A gate that can never be passed turns a small mistake of 
 
 - `rust/hooks/src/design.rs`: `check_ship_review`, `check_ship_impact`, `apply_gate`.
 - `rust/hooks/src/commit.rs`: `classify_ship_diff`, `SHIP_REVIEW_PR_FILES`, `SHIP_REVIEW_PR_LINES`, `DEADLINE`; `rust/hooks/src/adr.rs`: the shared boundary list; `rust/hooks/src/commit_command.rs`: `parse_commit_command`.
+- `rust/hooks/src/merge.rs`: what counts of an open merge; `rust/hooks/src/staging.rs`: whether the command is understood in full.
+- `rust/policy/src/base_line.rs`: which shell commands move the line.
 - `rust/hooks/src/reviewed.rs`: when a review counts, and what was committed without one.
 - `rust/hooks/src/lib.rs`: `guard_pre`, the refusal when the check breaks.
-- Tests: `rust/hooks/tests/ship.rs`, `rust/hooks/tests/reviewed.rs`, `rust/hooks/tests/commit.rs`, `rust/hooks/tests/faults.rs`.
+- Tests: `rust/hooks/tests/ship.rs`, `rust/hooks/tests/merge.rs`, `rust/hooks/tests/reviewed.rs`, `rust/hooks/tests/commit.rs`, `rust/hooks/tests/faults.rs`.
 - `rust/context/src/core_skills.rs`: `ADOPTED`; `scripts/build-rust-app.sh` puts the skills into the app.
 
 ## Alternatives not taken

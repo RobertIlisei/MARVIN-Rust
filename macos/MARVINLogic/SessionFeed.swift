@@ -333,8 +333,8 @@ public struct SessionWatchRowWire: Decodable, Equatable, Sendable {
         public let label: String?
         /// This wait's own start. Restarts whenever the tab re-arms a job or wakeup.
         public let since: String?
-        /// ADR-0130 addendum — the start of the UNBROKEN stretch the tab has been waiting in (never later
-        /// than `since`). nil from an older sidecar: fall back to `since`.
+        /// ADR-0130 — when the tab began to wait: `since`, or the end of its last turn when that came
+        /// later. nil from an older sidecar: fall back to `since`.
         public let waitingSince: String?
         /// ADR-0130 addendum — how many background jobs plus own wakeups the tab waits on now. nil from an older sidecar.
         public let jobs: Int?
@@ -347,14 +347,16 @@ public struct SessionWatchRowWire: Decodable, Equatable, Sendable {
         }
     }
     /// ADR-0130 — why a stopped session needs the user: its last turn ended on a
-    /// question in prose (`prose-question`), or the chain cap refused a job or
-    /// wakeup (`chain-cap`). `since` identifies the item.
+    /// question in prose (`prose-question`), or it stopped at the limit of automatic
+    /// turns (`chain-cap`, whose `reason` is `refused`, `limit` or `dropped`).
+    /// `since` identifies the item.
     public struct Attention: Decodable, Equatable, Sendable {
         public let kind: String
         public let excerpt: String
         public let since: String?
-        public init(kind: String, excerpt: String, since: String? = nil) {
-            self.kind = kind; self.excerpt = excerpt; self.since = since
+        public let reason: String?
+        public init(kind: String, excerpt: String, since: String? = nil, reason: String? = nil) {
+            self.kind = kind; self.excerpt = excerpt; self.since = since; self.reason = reason
         }
     }
     public struct Cost: Decodable, Equatable, Sendable {

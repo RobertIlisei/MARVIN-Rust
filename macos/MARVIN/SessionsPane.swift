@@ -798,7 +798,9 @@ import SwiftUI
         var inline: PendingConfirmInfo?
         if case .needsYou = row.state, let c = head, !covered.contains(c.toolUseId), c.toolName != "AskUserQuestion" { inline = c }
         // The inline card says what is asked, so line 2 does not say it twice.
-        let fact = inline == nil ? SessionRowText.keyFact(row.state, e, now: registry.now) : nil
+        // So does the card of a paused tab, which has the row's main button.
+        let paused = PausedTab(e)
+        let fact = inline == nil && paused == nil ? SessionRowText.keyFact(row.state, e, now: registry.now) : nil
         return VStack(alignment: .leading, spacing: 4) {
             // R2-11 / W-03 / W-10 — two lines. Line 1: the name, then the state
             // sentence, which is never cut before the name is. Line 2: the one
@@ -855,7 +857,8 @@ import SwiftUI
             if supervisor.isEnabled, let c = head, !covered.contains(c.toolUseId), let p = c.supervisorProposal {
                 SupervisorProposalLine(model: supervisor, proposal: p, revealedOnServer: c.proposalRevealed ?? false)
             }
-            if let a = e.attention { attentionLine(a, sessionId: row.id) }
+            if let paused { pausedLines(paused, sessionId: row.id, name: name) }
+            else if let a = e.attention { attentionLine(a, sessionId: row.id) }
             escalations(for: row)
         }
         .padding(.horizontal, 14)
@@ -878,6 +881,10 @@ import SwiftUI
         .help(hoverCard(e, state: row.state, name: name, isOpenTab: isTab))
         .contextMenu {
             Button(isTab ? "Switch to Tab" : "Open Tab") { supervisor.showTab(row.id) }
+            if paused != nil {
+                Button("Continue") { Task { await registry.continueStopped(row.id) } }
+                    .disabled(registry.isContinuing(row.id))
+            }
             if row.state == .finished {
                 Button("Mark Reviewed") { registry.markReviewed(row.id) }
             }
@@ -1015,8 +1022,54 @@ import SwiftUI
         }
     }
 
-    /// ADR-0130 — what a stopped tab is waiting on (its closing question, or the
-    /// job the chain cap refused) and a Dismiss that clears it. Answering it is
+    /// ADR-0130 — a tab that stopped by itself: why, what is open, and Continue.
+    /// Why a Continue did not work stands here too, until the next try.
+    private func pausedLines(_ p: PausedTab, sessionId: String, name: String) -> some View {
+        let busy = registry.isContinuing(sessionId)
+        return VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(p.headline)
+                    .font(MarvinFont.detail)
+                    .foregroundStyle(MarvinTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = p.detail {
+                    Text(detail)
+                        .font(MarvinFont.detail)
+                        .foregroundStyle(MarvinTheme.textMuted)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(detail)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            if let failure = registry.continueFailure(sessionId) {
+                Label(failure, systemImage: "exclamationmark.triangle.fill")
+                    .font(MarvinFont.detail)
+                    .foregroundStyle(MarvinTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                smallAction("Open", role: .neutral) { supervisor.showTab(sessionId) }
+                    .accessibilityLabel("Open \(name)")
+                Button("Dismiss") { Task { await registry.dismissAttention(sessionId) } }
+                    .rowChip(.neutral)
+                    .disabled(busy)
+                    .help("Clear this note and leave the tab as it is.")
+                    .accessibilityLabel("Dismiss the pause of \(name)")
+                Button(busy ? "Continuing…" : "Continue") { Task { await registry.continueStopped(sessionId) } }
+                    .rowChip(.primary)
+                    .disabled(busy)
+                    .help(PausedTabCard.help)
+                    .accessibilityLabel("Continue \(name)")
+                    .accessibilityHint(p.headline)
+            }
+        }
+        .padding(.leading, 18)
+    }
+
+    /// ADR-0130 — what a stopped tab is waiting on (its closing question) and a
+    /// Dismiss that clears it. Answering it is
     /// sending the tab a message, which clears it too.
     private func attentionLine(_ a: SessionWatchRowWire.Attention, sessionId: String) -> some View {
         HStack(alignment: .top, spacing: 6) {
@@ -1112,6 +1165,8 @@ import SwiftUI
     @ViewBuilder
     private func action(for row: Row, isTab: Bool, asks: Bool) -> some View {
         switch row.state {
+        // Its buttons are together, under what it says.
+        case .needsYou where PausedTab(row.entry) != nil: EmptyView()
         case .needsYou:
             // With Allow / Deny on the row, going to the tab is not the headline
             // act: one decision, one set of weights.

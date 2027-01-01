@@ -33,6 +33,7 @@ A third channel beside the tool gate ([ADR-0004](./0004-structural-confirm-gate.
 | discard untracked files | `confirm` (danger): git never had them |
 | commit | `auto`; `deny` with an empty message unless it amends |
 | amend a commit that is on the upstream branch | `confirm` (danger) |
+| commit from the pane while a merge, rebase, cherry-pick, revert or `git am` is open in the checkout | `confirm` (warn), naming it |
 | create a branch | `auto` |
 | switch a branch | `auto` with a clean tree; `confirm` (warn) with changes; `confirm` (warn) for a detached checkout |
 | delete a branch | `auto` when merged; `confirm` (danger) when not merged; `deny` for the current branch |
@@ -45,7 +46,8 @@ A third channel beside the tool gate ([ADR-0004](./0004-structural-confirm-gate.
 7. **Tokens** work as in ADR-0008: once, for 60 seconds, for exactly this operation in this folder. `POST /api/git/confirm` gives one. Without a token the answer is `409 needs-confirm`, with a wrong one `409 token-rejected`, and a refusal is `403 policy-deny`.
 8. **Branch routes:** `GET /api/git/branch`, `POST /api/git/branch/create`, `/switch` and `/delete`. A switch that would overwrite changes is refused by git and answers `409 local-changes-would-be-overwritten`; MARVIN never stashes by itself. A branch that another worktree holds answers `409 branch-in-other-worktree`, with nothing to confirm.
 9. **A drafted commit message is only text.** `POST /api/git/commit-message` gives a model the staged diff, up to 60,000 characters, with no tools, no MCP server and no hooks. It never commits.
-10. **Not in this channel:** staging single hunks, rebase, cherry-pick and solving conflicts. Folding a worktree branch into the current branch is a separate, local action, see [ADR-0103](./0103-implementer-branch-lifecycle.md). Remote operations and credentials are in [ADR-0013](./0013-git-remote-ops-and-credentials.md).
+10. **A commit takes what was shown.** Other programs change the index and the branch while the pane shows them. `GET /api/git/status` answers with `commitState`, a digest of the branch, HEAD, the open operation and each staged entry with its content. The pane sends it back as `expected`; the engine computes it again as its last step before `git commit`, and another state answers `409 state-changed`. The pane then reads the repository again and says that nothing was committed. A request without `expected` commits what is staged and is not asked about an open operation. Git has no commit that names the state it expects, so a change between that last look and the start of `git commit`, some milliseconds, is not seen.
+11. **Not in this channel:** staging single hunks, rebase, cherry-pick and solving conflicts. Folding a worktree branch into the current branch is a separate, local action, see [ADR-0103](./0103-implementer-branch-lifecycle.md). Remote operations and credentials are in [ADR-0013](./0013-git-remote-ops-and-credentials.md).
 
 ## Consequences
 
@@ -61,7 +63,7 @@ A third channel beside the tool gate ([ADR-0004](./0004-structural-confirm-gate.
 
 - `rust/base/src/spawn.rs` and `rust/base/src/repo_programs.rs`: how every git starts, with tests in `rust/base/tests/repo_programs.rs`; `rust/policy/src/exec.rs`: `run_git`; `rust/policy/src/argv_guards.rs`: the name checks; tests in `rust/policy/tests/git_exec.rs`.
 - `rust/policy/src/git_write_policy.rs`: the classes; `rust/policy/src/git_write_confirm_registry.rs`: the tokens; `rust/policy/src/parse_porcelain_v2.rs`: git's status output.
-- `rust/files/src/git_confirm_gate.rs` and `rust/files/src/routes/git.rs`: the routes; tests in `rust/files/tests/fixes.rs`.
+- `rust/files/src/git_confirm_gate.rs` and `rust/files/src/routes/git.rs`: the routes; tests in `rust/files/tests/fixes.rs` and `rust/files/tests/commit_shown.rs`.
 - `rust/practice/loop/src/commit.rs`: the drafted message.
 - `macos/MARVIN/SourceControlView.swift`, `macos/MARVIN/GitRefPicker.swift`, `macos/MARVIN/GitOpRunner.swift`, `macos/MARVIN/GitConfirmSheet.swift`, `macos/MARVIN/AppStatusBar.swift` (the branch button).
 

@@ -60,27 +60,46 @@ public final class FileSystemWatcher {
     private static let latency: CFTimeInterval = 0.35
 
     private var stream: FSEventStreamRef?
+    private let paths: [String]
+    private let excluded: [String]
     private let path: String
     private let realPath: String
-    private let onChange: () -> Void
+    private let onPaths: (FileSystemWatcher, [String]?) -> Void
     /// Serial queue the stream is scheduled on — never the main queue, so a
     /// noisy tree cannot compete with the UI for the main run loop.
     private let queue = DispatchQueue(label: "net.marvin.fswatch", qos: .utility)
 
-    public init(path: String, onChange: @escaping () -> Void) {
-        self.path = path
-        self.realPath = realpath(path, nil).map { resolved in
-            defer { free(resolved) }
-            return String(cString: resolved)
-        } ?? path
-        self.onChange = onChange
+    /// Tells, on the main queue, that something the file tree shows has changed.
+    public convenience init(path: String, onChange: @escaping () -> Void) {
+        self.init(paths: [path], excluding: []) { watcher, changed in
+            // One refresh per batch, and only when a path is something the
+            // tree would actually render.
+            guard changed?.contains(where: watcher.isRelevant) != false else { return }
+            DispatchQueue.main.async { onChange() }
+        }
+    }
+
+    /// Several folders in one stream, without the folders in `excluding` (eight
+    /// at most). `onPaths` runs on the watcher's own queue with each batch, and
+    /// with nil when the system no longer knows what changed.
+    public convenience init(paths: [String], excluding: [String], onPaths: @escaping ([String]?) -> Void) {
+        self.init(paths: paths, excluding: excluding) { _, changed in onPaths(changed) }
+    }
+
+    private init(paths: [String], excluding: [String], tell: @escaping (FileSystemWatcher, [String]?) -> Void) {
+        self.paths = paths
+        self.excluded = Array(excluding.prefix(8))
+        self.path = paths.first ?? ""
+        self.realPath = GitDirs.realPath(paths.first ?? "")
+        self.onPaths = tell
     }
 
     deinit { stopStream() }
 
     public func start() {
         stopStream()
-        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return }
+        let there = paths.filter { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) }
+        guard !there.isEmpty else { return }
 
         // `self` is handed to a C callback, so it must be retained for the
         // stream's lifetime and released in the release callback — the stream
@@ -96,7 +115,7 @@ public final class FileSystemWatcher {
             copyDescription: nil
         )
 
-        let callback: FSEventStreamCallback = { _, info, count, paths, _, _ in
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
             guard let info else { return }
             let watcher = Unmanaged<FileSystemWatcher>.fromOpaque(info).takeUnretainedValue()
             // With `kFSEventStreamCreateFlagUseCFTypes` the paths argument is a
@@ -106,16 +125,11 @@ public final class FileSystemWatcher {
             // the tree would never refresh. Confirmed against a standalone
             // FSEvents probe, which printed the real path only under the
             // CFArray reading.
-            guard let list = unsafeBitCast(paths, to: CFArray.self) as? [String] else {
-                watcher.fire()  // can't inspect the batch — refreshing is the safe side
-                return
-            }
-            _ = count
-            // One refresh per batch, and only when a path is something the
-            // tree would actually render.
-            if list.contains(where: { watcher.isRelevant($0) }) {
-                watcher.fire()
-            }
+            let lost = UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+            let list = unsafeBitCast(paths, to: CFArray.self) as? [String]
+            // What cannot be read, or was dropped on the way, may be anything.
+            let whole = (0..<count).allSatisfy { flags[$0] & lost == 0 }
+            watcher.onPaths(watcher, whole ? list : nil)
         }
 
         // `NoDefer` — deliver at the START of the latency window, so the first
@@ -131,7 +145,7 @@ public final class FileSystemWatcher {
             kCFAllocatorDefault,
             callback,
             &context,
-            [path] as CFArray,
+            there as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             Self.latency,
             flags
@@ -143,6 +157,7 @@ public final class FileSystemWatcher {
         }
 
         stream = created
+        if !excluded.isEmpty { FSEventStreamSetExclusionPaths(created, excluded as CFArray) }
         FSEventStreamSetDispatchQueue(created, queue)
         FSEventStreamStart(created)
     }
@@ -160,9 +175,16 @@ public final class FileSystemWatcher {
     /// True when a changed path is one the tree could show. Exposed so the
     /// ignore list is testable without provoking real filesystem events.
     public func isRelevant(_ changed: String) -> Bool {
-        let components = below(changed).split(separator: "/").map(String.init)
-        if components.contains(where: Self.ignoredComponents.contains) { return false }
-        return !zip(components, components.dropFirst()).contains { Self.ignoredPairs.contains([$0, $1]) }
+        Self.isShown(below(changed).split(separator: "/").map(String.init))
+    }
+
+    /// The same for a path below the project, in parts.
+    static func isShown(_ components: [String]) -> Bool {
+        !components.contains(where: ignoredComponents.contains) && !isNestedCheckout(components)
+    }
+
+    static func isNestedCheckout(_ components: [String]) -> Bool {
+        zip(components, components.dropFirst()).contains { ignoredPairs.contains([$0, $1]) }
     }
 
     /// The part under the project: a project that itself lives in a folder
@@ -172,10 +194,5 @@ public final class FileSystemWatcher {
             return String(changed.dropFirst(root.count))
         }
         return changed
-    }
-
-    private func fire() {
-        let handler = onChange
-        DispatchQueue.main.async { handler() }
     }
 }

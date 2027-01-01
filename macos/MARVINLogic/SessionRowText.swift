@@ -66,7 +66,8 @@ public enum SessionRowText {
                     .trimmingCharacters(in: .whitespaces)
                 return what.isEmpty ? "asks you to allow: \(tool)" : "\(tool): \(what)"
             }
-            if let a = e.attention { return a.kind == "chain-cap" ? "stopped at the chain cap" : "asked you a question" }
+            if let paused = PausedTab(e) { return paused.headline }
+            if e.attention?.kind == "prose-question" { return "asked you a question" }
             return "waiting for your answer"
         case .working:
             return e.activityLabel ?? "running"

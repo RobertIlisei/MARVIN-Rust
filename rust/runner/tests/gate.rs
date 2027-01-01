@@ -166,7 +166,8 @@ impl Fixture {
             Some("worktree") => (
                 self.tree.clone(),
                 Some(json!({"mode": "worktree", "slug": "x", "path": self.tree,
-                            "branch": "marvin/tab/x", "base": "abc"})),
+                            "branch": "marvin/tab/x", "base": "abc",
+                            "baseRef": "main"})),
             ),
             Some("laned") => (
                 self.root.clone(),
@@ -446,6 +447,67 @@ async fn shell_that_names_the_main_tree_asks_and_runs_nothing_unattended() {
     let unattended = f.gate("auto", Some("worktree"), false);
     let command = json!({"command": format!("git -C {} reset --hard", f.root)});
     denied(unattended.decide(call("Bash", command, None)).await);
+}
+
+#[tokio::test]
+async fn the_line_a_tab_was_cut_from_moves_by_the_users_click() {
+    let moves = "npm test && git update-ref refs/heads/main abc";
+    for strategy in ["gated", "auto", "full"] {
+        let f = Fixture::new();
+        let gate = f.gate(strategy, Some("worktree"), true);
+        for (tool, input) in [
+            ("Bash", shell(moves)),
+            (JOB, json!({"command": moves, "reason": "r"})),
+        ] {
+            let got = first(&f, gate.clone(), tool, input, None).await;
+            assert_eq!(got.raised, Some(Rule::SessionWorktree), "{strategy} {tool}");
+            let card = got.card.unwrap();
+            let reason = card["reason"].as_str().unwrap();
+            assert!(reason.contains("put `main` on another commit"), "{reason}");
+        }
+        // Nobody can ask for a subagent.
+        let agent = bound(&f, true);
+        let asked = call("Bash", shell(moves), Some(agent));
+        let why = denied(gate.decide(asked).await);
+        assert!(why.contains("has no way to ask. `git update-ref`"), "{why}");
+        // A push is refused wherever it goes.
+        let push = shell("git push . marvin/tab/x:main");
+        let got = first(&f, gate, "Bash", push, None).await;
+        assert_eq!(got.behaviour(), "deny", "{strategy}");
+
+        let unattended = f.gate(strategy, Some("worktree"), false);
+        denied(unattended.decide(call("Bash", shell(moves), None)).await);
+    }
+    for strategy in ["auto", "full"] {
+        for command in [
+            "git merge --no-commit main",
+            "git commit -am 'git branch -f main'",
+            "git fetch origin main",
+            "git branch -D old",
+        ] {
+            let f = Fixture::new();
+            let gate = f.gate(strategy, Some("worktree"), true);
+            let got = first(&f, gate, "Bash", shell(command), None).await;
+            assert_eq!(got.behaviour(), "allow", "{strategy} {command}");
+        }
+    }
+    // A shared tab was cut from no line.
+    let f = Fixture::new();
+    let gate = f.gate("auto", Some("shared"), true);
+    allowed(gate.decide(call("Bash", shell(moves), None)).await);
+}
+
+#[tokio::test]
+async fn a_commit_in_the_main_checkout_asks() {
+    for strategy in ["gated", "auto"] {
+        for command in ["git -C ROOT commit -m x", "cd ROOT && git commit -m x"] {
+            let f = Fixture::new();
+            let gate = f.gate(strategy, Some("worktree"), true);
+            let command = shell(command.replace("ROOT", &f.root));
+            let got = first(&f, gate, "Bash", command, None).await;
+            assert_eq!(got.raised, Some(Rule::SessionWorktree), "{strategy}");
+        }
+    }
 }
 
 #[tokio::test]

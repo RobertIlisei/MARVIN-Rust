@@ -136,15 +136,19 @@ final class FilesService {
     /// Richer working-tree status than /api/files/status — porcelain
     /// v2 with branch metadata, per-file index/working codes, rename
     /// sources, and entry-type discriminator. Phase 3e drives the
-    /// native SourceControlView from this response. The web side
-    /// uses ETag for poll efficiency; the native client doesn't poll
-    /// today (manual + project-switch refresh) so we don't bother
-    /// threading If-None-Match yet.
+    /// native SourceControlView from this response.
+    ///
+    /// `seen` is the tag of the state the caller has; nil comes back when it is
+    /// still that one, with nothing read or decoded.
+    func fetchGitStatus(cwd: String, seen: String?) async throws -> (GitStatusResponse, tag: String?)? {
+        let url = gitURL("api/git/status", query: ["cwd": cwd])
+        guard let (data, http) = try await getData(url: url, seen: seen) else { return nil }
+        return (try await decoded(data), http.value(forHTTPHeaderField: "ETag"))
+    }
+
     func fetchGitStatus(cwd: String) async throws -> GitStatusResponse {
-        let url = baseURL.appendingPathComponent("api/git/status")
-        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)!
-        comps.queryItems = [URLQueryItem(name: "cwd", value: cwd)]
-        return try await getJSON(url: comps.url!, as: GitStatusResponse.self)
+        guard let (status, _) = try await fetchGitStatus(cwd: cwd, seen: nil) else { throw URLError(.badServerResponse) }
+        return status
     }
 
     // MARK: - Git diff
@@ -420,20 +424,27 @@ final class FilesService {
     /// Normal commits are auto-class; `amend: true` on a pushed
     /// HEAD trips the confirm gate. The route uses `git commit -F -`
     /// internally so the message bytes never hit the argv — we just
-    /// pass them through.
+    /// pass them through. `expected` is the `commitState` the person was
+    /// shown; anything else in the repository by now throws `GitStateChanged`.
     func commit(
         cwd: String,
         message: String,
         amend: Bool = false,
+        expected: String? = nil,
         confirmToken: String? = nil
     ) async throws -> GitMutationOutcome {
         var body: [String: Any] = ["cwd": cwd, "message": message]
         if amend { body["amend"] = true }
-        return try await postMutation(
-            path: "api/git/commit",
-            body: body,
-            confirmToken: confirmToken
-        )
+        if let expected { body["expected"] = expected }
+        do {
+            return try await postMutation(
+                path: "api/git/commit",
+                body: body,
+                confirmToken: confirmToken
+            )
+        } catch FilesServiceError.httpStatus(409, let said) where (said ?? "").contains("\"state-changed\"") {
+            throw GitStateChanged(sentence: "\(GitOpRunner.humanDetail(said ?? "")) Look at the state it has now, then commit again.")
+        }
     }
 
     // MARK: - Git remote ops (push / pull / fetch)
@@ -971,6 +982,14 @@ final class FilesService {
         url: URL,
         as: T.Type
     ) async throws -> T {
+        guard let (data, _) = try await getData(url: url, seen: nil) else {
+            throw FilesServiceError.transport(underlying: URLError(.badServerResponse))
+        }
+        return try await decoded(data)
+    }
+
+    /// Nil when the engine says that `seen` is still the state.
+    private func getData(url: URL, seen: String?) async throws -> (Data, HTTPURLResponse)? {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -980,6 +999,7 @@ final class FilesService {
         // mutations), but applying it uniformly means we don't have
         // to track which endpoint enforces it as the surface grows.
         req.setValue("1", forHTTPHeaderField: "x-marvin-client")
+        if let seen { req.setValue(seen, forHTTPHeaderField: "If-None-Match") }
         let data: Data
         let response: URLResponse
         do {
@@ -992,6 +1012,7 @@ final class FilesService {
                 underlying: URLError(.badServerResponse)
             )
         }
+        if seen != nil, http.statusCode == 304 { return nil }
         guard (200..<300).contains(http.statusCode) else {
             var body = String(data: data, encoding: .utf8) ?? ""
             if body.count > 1024 {
@@ -999,6 +1020,10 @@ final class FilesService {
             }
             throw FilesServiceError.httpStatus(http.statusCode, body: body)
         }
+        return (data, http)
+    }
+
+    private func decoded<T: Decodable & Sendable>(_ data: Data) async throws -> T {
         // Decode off the main actor. /api/files/tree on a 5k-node project
         // is ~800 KB; on a heavy monorepo it cracks several MB. Decoding
         // on @MainActor noticeably blocks the UI on launch / project
@@ -1012,4 +1037,9 @@ final class FilesService {
             throw FilesServiceError.decode(underlying: error)
         }
     }
+}
+
+/// The repository was no longer as the person had been shown it; nothing was committed.
+struct GitStateChanged: Error {
+    let sentence: String
 }

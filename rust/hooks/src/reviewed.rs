@@ -17,6 +17,11 @@ use crate::state::{DesignCtx, Effect, Marks, Snapshot, Tree};
 
 const REVIEWS: [Review; 2] = [Review::PrReview, Review::SecurityAudit];
 
+/// The line the session's branch was cut from; empty when not on record.
+pub(crate) fn line_of(meta: Option<&Value>) -> &str {
+    meta.map_or("", |m| string(&m["tree"], "baseRef"))
+}
+
 /// The checkout as it was before a shell call.
 pub(crate) struct Before {
     commit: String,
@@ -34,7 +39,7 @@ impl Before {
     pub fn of(ctx: &DesignCtx, tree: &Tree, meta: &Snapshot<'_>) -> Option<Before> {
         let head = head_commit(Path::new(&ctx.session_cwd))?;
         let meta = meta.0.as_ref();
-        let base = meta.map_or("", |m| string(&m["tree"], "baseRef"));
+        let base = line_of(meta);
         // Without one, what was fetched is the work of others.
         let known = if base.is_empty() {
             vec!["--remotes".to_string()]

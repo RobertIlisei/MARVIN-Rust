@@ -16,6 +16,7 @@ use crate::exec::{self, Kind, Run};
 use crate::graphify::MISSING_HINT;
 use crate::impact::{ExternalCaller, Impact, lines_in_order, sorted_files};
 use crate::path::relative;
+use crate::steps;
 use crate::text::{self, is_test_path};
 
 pub const TERSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,7 +44,9 @@ pub struct TerseRun {
 impl Graph {
     /// One `graphify <args>` in `cwd`; stdout survives a non-zero exit.
     pub async fn run_terse(&self, args: &[String], cwd: &str) -> TerseRun {
+        let waiting = steps::time("wait-for-graphify");
         let _slot = self.terse_slots.acquire().await;
+        drop(waiting);
         let bin = self.graphify_bin().await;
         let env = self.graphify_env();
         let run = exec::run(Run {
@@ -373,10 +376,9 @@ impl Graph {
             );
         }
         let (root, files, asked) = (a.text_root.to_string(), a.text_files.to_vec(), name.clone());
-        let scan =
-            tokio::task::spawn_blocking(move || text::search(&root, &files, &[&asked], None))
-                .await
-                .unwrap_or_default();
+        let scan = steps::aside(move || text::search(&root, &files, &[&asked], None))
+            .await
+            .unwrap_or_default();
         let known = rows
             .iter()
             .filter_map(|r| Some((r.file.as_str(), crate::doc::line_of(&r.line)?)));
@@ -388,7 +390,7 @@ impl Graph {
             }
             let line = format!("L{}", hit.line);
             match files.last_mut() {
-                Some((file, lines)) if *file == hit.file => lines.push(line),
+                Some((file, lines)) if **file == *hit.file => lines.push(line),
                 _ => files.push((&hit.file, vec![line])),
             }
         }
@@ -694,6 +696,7 @@ impl Graph {
             mentioned: Vec::new(),
             shared_names: Vec::new(),
             searched: 0,
+            unread: 0,
             fallback: Some((
                 format!(
                     "graph.json is {mb} MB, over the {} MB in-process limit; answered from graphify outline / callers / god-nodes",
@@ -702,6 +705,7 @@ impl Graph {
                 notes,
             )),
             changed_files: sorted,
+            out_of: None,
         }
     }
 

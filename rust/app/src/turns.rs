@@ -17,6 +17,7 @@ const TURN_ROUTES: &[&str] = &[
     "/api/chat",
     "/api/confirm",
     "/api/confirm/answer",
+    "/api/sessions/continue",
     "/api/sessions/resume",
     "/api/sessions/sync",
     "/api/audit",

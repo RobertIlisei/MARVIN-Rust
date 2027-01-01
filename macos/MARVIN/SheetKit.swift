@@ -182,6 +182,22 @@ struct FloatingScrollBar: NSViewRepresentable {
             guard let scroll = enclosingScrollView else { return }
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             FileViewerNSView.applyScrollerStyle(to: scroll, isDark: dark)
+            Self.hold(scroll)
+        }
+
+        nonisolated(unsafe) private static var holds = 0
+
+        /// A SwiftUI list gives its scroll view the system's bar at every update.
+        /// Taken back at once, before a layout sees it. Kept by the scroll view:
+        /// this view goes when the row it lies in is scrolled away.
+        private static func hold(_ scroll: NSScrollView) {
+            guard objc_getAssociatedObject(scroll, &holds) == nil else { return }
+            let watch = scroll.observe(\.scrollerStyle) { scroll, _ in
+                MainActor.assumeIsolated {
+                    if scroll.scrollerStyle != .overlay { scroll.scrollerStyle = .overlay }
+                }
+            }
+            objc_setAssociatedObject(scroll, &holds, watch, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
     }
 

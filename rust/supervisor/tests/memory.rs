@@ -817,7 +817,16 @@ async fn after_a_restart_the_next_wake_knows_what_was_open_and_answers_once() {
     };
     assert_eq!(replies(&w), 1);
 
-    // One more restart: all of it is settled.
+    // One more restart: all of it is settled. The ledger has a wake's end before
+    // its reasons are struck off, and a stop in between asks them again.
+    w.until("the last wake is written down", || {
+        let all = w.ledger();
+        let ended = all
+            .iter()
+            .rfind(|l| l["kind"] == "wake" && l["verb"] == "end");
+        ended.is_some_and(|l| w.supervisor.state(PROJECT)["lastWake"]["wakeId"] == l["wakeId"])
+    })
+    .await;
     let w = starts_again(&w).await;
     tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
     assert_eq!(packets(&w).len(), 3, "{}", w.dump());

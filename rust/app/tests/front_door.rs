@@ -551,6 +551,7 @@ async fn turns_are_refused_unless_allowed() {
     for path in [
         "/api/chat",
         "/api/confirm/answer",
+        "/api/sessions/continue",
         "/api/sessions/resume",
         "/api/%63hat",
     ] {

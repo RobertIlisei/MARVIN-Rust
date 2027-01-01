@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use marvin_base::js;
 use marvin_claude::{McpServer, Tool, ToolResult};
@@ -24,6 +24,7 @@ use crate::refresh::{GraphRoot, resolve_graph_root};
 use crate::search;
 use crate::slice::SliceError;
 use crate::stale;
+use crate::steps;
 use crate::terse::{AffectedRequest, TerseRun};
 use crate::text;
 
@@ -383,6 +384,19 @@ impl Session {
     /// which graph spoke and what it does not know yet. A name MARVIN offered
     /// before answers under the new one.
     pub async fn call(self: &Arc<Self>, tool: &str, args: &Value) -> Answer {
+        let from = Instant::now();
+        let (answer, steps) = steps::of(self.answer(tool, args)).await;
+        let took = from.elapsed();
+        if took >= self.graph.slow_after {
+            // The name is the model's: only one that is offered is written down.
+            let known = !fields(tool).is_empty() || renamed(tool, args).is_some();
+            let tool = if known { tool } else { "unknown" };
+            (self.graph.slow_log)(&format!("tool={tool} {}", steps.line(took)));
+        }
+        answer
+    }
+
+    async fn answer(self: &Arc<Self>, tool: &str, args: &Value) -> Answer {
         let (now, moved) = match renamed(tool, args) {
             None => (None, None),
             Some(Renamed::Gone(why)) => return error(why),
@@ -451,7 +465,7 @@ impl Session {
     /// The graph is parsed here: off the async threads.
     async fn aside(self: &Arc<Self>, args: &Args, answer: fn(&Session, &Args) -> Answer) -> Answer {
         let (session, args) = (self.clone(), args.clone());
-        tokio::task::spawn_blocking(move || answer(&session, &args))
+        steps::aside(move || answer(&session, &args))
             .await
             .map_err(|e| e.to_string())?
     }
@@ -556,7 +570,7 @@ impl Session {
                 continue;
             }
             let (graph, asked) = (self.graph.clone(), query.clone());
-            let hits = tokio::task::spawn_blocking(move || {
+            let hits = steps::aside(move || {
                 let Some(doc) = read::load(&graph.memo, &graph.env, &path) else {
                     return Ok(Vec::new());
                 };
@@ -994,7 +1008,7 @@ impl Session {
     ) -> Answer {
         let (graph, path) = (self.graph.clone(), self.path_for(Scope::Code));
         let (root, text_root) = (self.root().root, self.text_root());
-        tokio::task::spawn_blocking(move || {
+        steps::aside(move || {
             let index = graph
                 .indexes
                 .build(&graph.memo, &graph.env, &root, None)?;
@@ -1041,6 +1055,13 @@ impl Session {
         let graph = &self.graph;
         let mut changed = strings(args, "files");
         let all_changes = args.get("files").is_none();
+        let _only = if all_changes {
+            let _step = steps::time("wait-for-check");
+            let turn = graph.branch_checks.acquire();
+            tokio::time::timeout(graph.branch_wait, turn).await.ok()
+        } else {
+            None
+        };
         // The graph and git at the same time.
         let (built, branch) = tokio::join!(
             async {
@@ -1048,7 +1069,7 @@ impl Session {
                     return Ok(None);
                 }
                 let (graph, root, path) = (graph.clone(), root.clone(), path.clone());
-                tokio::task::spawn_blocking(move || {
+                steps::aside(move || {
                     let memo = graph.memo.for_one_call(&graph.env, &path);
                     let index = graph.indexes.build(&memo, &graph.env, &root, None);
                     index.map(|index| Some((memo, index)))
@@ -1078,6 +1099,7 @@ impl Session {
             None => None,
         };
         let mut base = None;
+        let mut out_of = None;
         let mut note = String::new();
         // What the text diff is taken against (ADR-0121).
         let mut diff_base = "HEAD".to_string();
@@ -1085,18 +1107,20 @@ impl Session {
             match branch {
                 Ok(branch) => {
                     changed = branch.files;
+                    out_of = Some(branch.total).filter(|n| *n > changed.len());
                     base = Some(branch.base);
                     diff_base = branch.merge_base;
-                    if let Some(partial) = branch.note {
-                        note = format!("{partial}\n\n");
+                    if let Some(said) = branch.note {
+                        note = format!("{said}\n\n");
                     }
                 }
                 Err(why) => return error(format!("git failed: {why}")),
             }
         }
+        steps::count("files", changed.len());
         if changed.is_empty() {
             return text(match base {
-                Some(base) => format!("No changes on this branch relative to {base}."),
+                Some(base) => format!("{note}No changes on this branch relative to {base}."),
                 None => "No files given.".to_string(),
             });
         }
@@ -1118,10 +1142,11 @@ impl Session {
             }
         };
         let (calls, layers) = tokio::join!(calls, layers);
-        let (how, report) = match calls {
+        let (how, mut report) = match calls {
             Ok(calls) => calls,
             Err(answer) => return answer,
         };
+        report.out_of = out_of;
         note.push_str(&how);
         let layers = cross::render(&layers);
         let limit = int(args, "limit").unwrap_or(40).max(0) as usize;
@@ -1195,7 +1220,7 @@ impl Session {
             graph_path.to_string(),
             files.to_vec(),
         );
-        tokio::task::spawn_blocking(move || {
+        steps::aside(move || {
             let doc = read::load(&memo, &graph.env, &path);
             let nodes: &[Node] = match &doc {
                 Some(doc) if doc.null_node => {
@@ -1204,7 +1229,10 @@ impl Session {
                 Some(doc) => &doc.nodes,
                 None => &[],
             };
+            let step = steps::time("labels");
             let resolver = graph.resolvers.get(&memo, &graph.env, &path);
+            drop(step);
+            let step = steps::time("summary");
             let (god_ids, defined) = match whole {
                 Some(whole) => (whole.gods, Some(whole.defined)),
                 None => {
@@ -1212,6 +1240,8 @@ impl Session {
                     (gods.into_iter().map(|g| g.id).collect(), None)
                 }
             };
+            drop(step);
+            let _step = steps::time("report");
             Ok(impact::change_impact(impact::Change {
                 work_dir: &root,
                 nodes,

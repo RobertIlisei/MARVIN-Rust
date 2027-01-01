@@ -135,6 +135,58 @@ final class GitOpRunner {
         return await executeRemote(verb: verb, cwd: cwd, token: nil, context: context, body: body)
     }
 
+    /// Pull, then push, in this order: a push beside the pull sends a branch
+    /// that the pull is still moving. A push is asked about first (`SyncPlan`),
+    /// from the state at the click and not from what a view last showed.
+    func sync(cwd: String, target: String) {
+        // Not `isBusy`: Commit & Sync comes here while its commit is still counted.
+        guard !isRunning("sync"), pendingConfirm == nil else { return }
+        inFlight.insert("sync")
+        lastError = nil
+        lastNote = nil
+        Task { @MainActor in
+            defer { inFlight.remove("sync") }
+            do {
+                let now = try await FilesService.shared.fetchGitStatus(cwd: cwd)
+                guard now.enabled, let branch = now.branch else {
+                    lastError = "Git did not answer in time, so nothing was pulled or pushed."
+                    return
+                }
+                switch SyncPlan(branch: branch.name, upstream: branch.upstream, ahead: branch.ahead ?? 0, hasChanges: now.files?.isEmpty == false) {
+                case .refused(let why): lastError = why
+                case .pullOnly: _ = await pull(cwd: cwd)
+                case .ask(let text):
+                    pendingConfirm = PendingGitConfirm(
+                        actionVerb: text.confirmLabel, reason: "Sync pulls first, then pushes.", severity: "warn", paths: [],
+                        context: GitConfirmContext(target: target, text: text),
+                        confirm: { [weak self] in
+                            self?.pendingConfirm = nil
+                            Task { @MainActor in await self?.pullThenPush(cwd: cwd, asked: branch) }
+                        },
+                        cancel: { [weak self] in self?.pendingConfirm = nil })
+                }
+            } catch { lastError = "sync failed: \(describe(error))" }
+        }
+    }
+
+    private func pull(cwd: String) async -> Bool {
+        await runRemoteAwaiting(verb: "pull", cwd: cwd) { token in
+            try await FilesService.shared.pull(cwd: cwd, strategy: "ff-only", confirmToken: token)
+        }
+    }
+
+    /// The yes was for these commits: with others on top, nothing is pushed.
+    private func pullThenPush(cwd: String, asked: GitStatusBranch) async {
+        guard await pull(cwd: cwd) else { return }
+        await runRemoteAwaiting(verb: "push", cwd: cwd) { token in
+            let now = try await FilesService.shared.fetchGitStatus(cwd: cwd).branch
+            guard let now, now.oid == asked.oid, now.name == asked.name else {
+                throw GitStateChanged(sentence: "The branch changed since you were asked. Nothing was pushed.")
+            }
+            return try await FilesService.shared.push(cwd: cwd, branch: now.name, confirmToken: token)
+        }
+    }
+
     // MARK: - Internals
 
     @discardableResult
@@ -179,6 +231,9 @@ final class GitOpRunner {
                 }
                 return false
             }
+        } catch let changed as GitStateChanged {
+            lastError = changed.sentence
+            return false
         } catch {
             lastError = "\(verb) failed: \(describe(error))"
             return false
@@ -225,6 +280,9 @@ final class GitOpRunner {
                 }
                 return false
             }
+        } catch let changed as GitStateChanged {
+            lastError = changed.sentence
+            return false
         } catch {
             lastError = "\(verb) failed: \(describe(error))"
             return false

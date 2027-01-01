@@ -1,10 +1,10 @@
 // BranchService — ADR-0021 M3.
-// Polls GET /api/files/status?cwd= every 15s, replacing the web
-// side's `branch-changed` bridge message. Also triggers an immediate
-// poll on marvin.turnCompleted (posted by ChatPreviewModel when the
-// SSE stream ends) so the dirty pip updates right after a turn that
-// wrote files, without waiting for the next 15s cycle.
-// Visibility-aware. Keeps last-known branch on transient errors;
+// Reads GET /api/files/status?cwd= for the project checkout: the title bar's
+// branch and the file tree's badges. At once when git's own state there changes
+// (a commit, a checkout, a merge, also by another program), after a turn and
+// when the app comes to the front; else every 15 s, for files that were edited.
+// One reading at a time. Only while the app is in front.
+// Keeps the last-known branch on transient errors;
 // clears after 3 consecutive failures.
 
 import Foundation
@@ -15,23 +15,24 @@ import MARVINLogic
 final class BranchService {
     static let shared = BranchService()
 
-    private var pollingTask: Task<Void, Never>?
+    private static let interval: TimeInterval = 15
+
+    private var timer: Task<Void, Never>?
+    private var pace = CheckoutPace(isVisible: true)
+    private var lastPoll = Date.distantPast
+    private let watch = UUID()
     private var currentWorkDir: String? = nil
     private var consecutiveFailures: Int = 0
-    private var turnObserver: Any?
+    private var observers: [Any] = []
+    /// The live check's window is never in front.
+    var isInFront: () -> Bool = { NSApp.isActive }
 
     private init() {
-        // Observe turn completion to kick an immediate branch refresh.
-        // The dirty-file count changes right after a turn writes files —
-        // waiting up to 15s for the next poll would feel stale.
-        turnObserver = NotificationCenter.default.addObserver(
-            forName: .marvinTurnCompleted,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.kickImmediatePoll()
-            }
+        // The dirty-file count changes right after a turn writes files.
+        for name in [Notification.Name.marvinTurnCompleted, NSApplication.didBecomeActiveNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { BranchService.shared.ask() }
+            })
         }
     }
 
@@ -42,31 +43,43 @@ final class BranchService {
     func onProjectChanged(to workDir: String) {
         currentWorkDir = workDir
         consecutiveFailures = 0
-        restartPolling()
+        CheckoutWatcher.shared.follow(watch, path: workDir) { [weak self] change in
+            guard let self else { return }
+            // Edited files wait for the next turn of the clock, as before.
+            pace.changed(change.intersection([.index, .head, .refs]), at: Date())
+            schedule()
+        }
+        ask()
     }
 
     // MARK: - Polling
 
-    private func restartPolling() {
-        pollingTask?.cancel()
-        pollingTask = Task {
+    private func ask() {
+        guard currentWorkDir != nil else { return }
+        pace.ask(for: .everything)
+        schedule()
+    }
+
+    private func schedule() {
+        guard !pace.isReading else { return }
+        timer?.cancel()
+        let clock = lastPoll.addingTimeInterval(Self.interval)
+        let due = min(pace.due ?? clock, clock)
+        timer = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(max(0, due.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            _ = pace.start(at: Date())
+            let asked = currentWorkDir
             await poll()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                guard !Task.isCancelled else { break }
-                await poll()
-            }
+            lastPoll = Date()
+            pace.finish(at: lastPoll)
+            if asked != currentWorkDir { pace.ask(for: .everything) }
+            schedule()
         }
     }
 
-    /// Restart the polling loop immediately (used after turn completion).
-    private func kickImmediatePoll() {
-        guard pollingTask != nil else { return }
-        restartPolling()
-    }
-
     private func poll() async {
-        guard NSApp.isActive else { return }
+        guard isInFront() else { return }
         guard let cwd = currentWorkDir,
               let encoded = cwd.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "\(ServerConfig.baseURLString)/api/files/status?cwd=\(encoded)")
@@ -80,6 +93,8 @@ final class BranchService {
                   (200..<300).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
+
+            guard cwd == currentWorkDir else { return }
 
             struct Wire: Codable {
                 let isGit: Bool

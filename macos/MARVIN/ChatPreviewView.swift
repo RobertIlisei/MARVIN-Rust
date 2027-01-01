@@ -1119,6 +1119,17 @@ final class ChatPreviewModel {
         sendInternal(message: instruction, cwd: cwd, display: .system(text: display))
     }
 
+    /// Continue on a paused tab is a request of its own, not a message sent from
+    /// here: the row the chat shows for it, when it shows that tab.
+    func echoContinue(session: String) -> String? {
+        guard loadedSessionId == session else { return nil }
+        let row = ChatMessage.system(text: "▶ Continuing")
+        messages.append(row)
+        return row.id
+    }
+
+    func dropEcho(_ id: String) { messages.removeAll { $0.id == id } }
+
     private func sendInternal(
         message: String, cwd: String?, display: ChatMessage? = nil, allowAccountSwitch: Bool = false,
         onOutcome: ((Bool) -> Void)? = nil
@@ -4213,6 +4224,18 @@ final class ChatPreviewModel {
            SessionRegistry.shared.entry(sid)?.interrupted == true {
             rows.append(TrayEntry(.interrupted, interruptedChip(sid)))
         }
+        // ADR-0130 — it stopped at the limit of automatic turns, or a planned
+        // follow-up was given up. The way back is here, by the message box.
+        let paused = model.isSending ? nil : model.loadedSessionId.flatMap { PausedTab(SessionRegistry.shared.entry($0)) }
+        if let paused, let sid = model.loadedSessionId {
+            rows.append(TrayEntry(.stopped, PausedTabCard(
+                paused: paused,
+                busy: SessionRegistry.shared.isContinuing(sid),
+                failure: SessionRegistry.shared.continueFailure(sid),
+                onContinue: { Task { await SessionRegistry.shared.continueStopped(sid) } },
+                onDismiss: { Task { await SessionRegistry.shared.dismissAttention(sid) } }
+            )))
+        }
         if scopeMetVisible { rows.append(TrayEntry(.scopeMet, scopeMetChipStrip)) }
         // The waiting banner names the job; the generic chip would say it twice.
         let waitingBanner = planPausedWaiting && pauseBanner != .paused
@@ -4263,7 +4286,9 @@ final class ChatPreviewModel {
                 // Waiting on a job that will resume the tab: it reports, it asks nothing.
                 let job = jobStatusItem
                 rows.append(TrayEntry(.job, job.line, attention: job.attention, continuePlanChip))
-            } else {
+            } else if paused == nil, model.loadedSessionId.flatMap({ SessionRegistry.shared.entry($0) })?.isLive != true {
+                // The paused tab's card has a Continue already, and a turn that
+                // one just started may not have reached this chat yet.
                 rows.append(TrayEntry(.pausedPlan, continuePlanChip))
             }
         }

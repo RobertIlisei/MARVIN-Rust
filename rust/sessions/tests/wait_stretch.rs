@@ -9,7 +9,7 @@ use marvin_base::paths::DataDir;
 use marvin_sessions::meta::{Seed, TurnStart, read_session_meta, upsert_session_meta};
 use marvin_sessions::wait_stretch::{
     Event, WaitStretch, is_file_edit_tool_call, mark_restart_rearmed, next_wait_stretch,
-    read_wait_stretch, settle, waiting_since_of,
+    read_wait_stretch, settle,
 };
 use serde_json::{Value, json};
 
@@ -113,13 +113,6 @@ fn anything_else_is_no_stretch() {
     ] {
         assert_eq!(read_wait_stretch(&meta_with(bad)), None);
     }
-}
-
-#[test]
-fn waiting_since_is_the_earlier_of_the_stretch_and_this_wait() {
-    assert_eq!(waiting_since_of(Some(&at(T0)), T1), T0);
-    assert_eq!(waiting_since_of(Some(&at(T2)), T1), T1);
-    assert_eq!(waiting_since_of(None, T1), T1);
 }
 
 #[test]

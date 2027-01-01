@@ -43,7 +43,7 @@ The pane (left rail) reads one feed for the whole project. It groups sessions:
 
 | Group | What is in it |
 |---|---|
-| Needs you | Waiting on a question, a confirm or a decision; interrupted or failed |
+| Needs you | Waiting on a question, a confirm or a decision; paused, interrupted or failed |
 | Working | A turn is running |
 | Waiting | Waiting on a background job or a wakeup |
 | Finished | Done, not yet reviewed |
@@ -52,6 +52,12 @@ The pane (left rail) reads one feed for the whole project. It groups sessions:
 | History | Older sessions |
 
 A row shows the tab's state, what it is doing, its plan progress and cost.
+
+**A paused tab.** After 8 automatic turns in a row (a job or wakeup that starts
+the next turn, and so on) a tab stops and waits for you. Its row says so and how
+many plan steps are open. **Continue**, there or over the message box, starts one
+turn that goes on with the open work, and the count begins again. It approves
+nothing. A message of yours does the same.
 
 "Ready to integrate" rows offer a dry-run verdict, **Sync**, **Merge**,
 **Merge all** and **Prepare MR…**. See

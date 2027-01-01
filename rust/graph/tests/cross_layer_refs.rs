@@ -198,3 +198,122 @@ async fn reads_nothing_outside_the_repository_by_path_or_through_a_link() {
         );
     }
 }
+
+/// More names than fit in one expression of `git grep`, which then took them
+/// one by one until its time was up and said that nothing was found.
+#[tokio::test]
+async fn a_change_with_thousands_of_names_is_answered_whole() {
+    let p = repo();
+    let values = |from: usize| -> String {
+        (from..from + 3000)
+            .map(|n| format!("  FRESH_VALUE_OF_THE_LIST_{n},\n"))
+            .collect()
+    };
+    p.write(
+        "api/DocumentType.java",
+        &ENUM.replace(
+            "  REPORT_SUMMARY,\n",
+            &format!("{}  REPORT_SUMMARY,\n", values(0)),
+        ),
+    );
+    let r = refs(&p, "api/DocumentType.java").await;
+    assert_eq!((r.gaps.len(), r.left_out), (40, 0));
+    let order: Vec<&str> = r.gaps.iter().map(|g| g.token.as_str()).collect();
+    assert_eq!(
+        order[..2],
+        ["FRESH_VALUE_OF_THE_LIST_0", "FRESH_VALUE_OF_THE_LIST_1"]
+    );
+    assert!(
+        r.gaps
+            .iter()
+            .all(|g| g.file == "spec/document.openapi.yaml")
+    );
+}
+
+/// Adds `value` between the others of the list and gives what lacks it.
+async fn lacks(p: &Project, value: &str) -> usize {
+    p.write(
+        "api/DocumentType.java",
+        &ENUM.replace("ORIGIN,\n", &format!("ORIGIN,\n  {value},\n")),
+    );
+    refs(p, "api/DocumentType.java").await.gaps.len()
+}
+
+#[tokio::test]
+async fn a_value_the_base_had_anywhere_is_not_new() {
+    let p = repo();
+    p.write("docs/old.md", "Once called PROOF_IN_PROSE here.\n");
+    p.write("old/Gone.java", "class Gone { int PROOF_OF_THE_PAST; }\n");
+    p.write(
+        "old/Sparse.java",
+        "class Sparse { int PROOF_NOT_ON_DISK; }\n",
+    );
+    p.write(
+        "old/Longer.java",
+        "class Longer { int PROOF_OF_A_LONGER_NAME; }\n",
+    );
+    p.write("old/Raw.bin", "\0PROOF_IN_BYTES\n");
+    p.write(".gitattributes", "*.dump -diff\n");
+    p.write(
+        "old/table.dump",
+        "PROOF_IN_A_DUMP INVOICE_FINAL REPORT_SUMMARY\n",
+    );
+    p.commit_all("more");
+    p.git(&["rm", "-q", "old/Gone.java"]);
+    p.git(&["update-index", "--skip-worktree", "old/Sparse.java"]);
+    std::fs::remove_file(p.path("old/Sparse.java")).expect("removed");
+
+    assert_eq!(lacks(&p, "PROOF_OF_SUBMISSION").await, 1);
+    // In a document, in a deleted file, in one that is not checked out, and as
+    // a part of another word.
+    assert_eq!(lacks(&p, "PROOF_IN_PROSE").await, 0);
+    assert_eq!(lacks(&p, "PROOF_OF_THE_PAST").await, 0);
+    assert_eq!(lacks(&p, "PROOF_NOT_ON_DISK").await, 0);
+    assert_eq!(lacks(&p, "PROOF_OF_A_LONGER").await, 0);
+    // A binary file, and one an attribute calls so, say nothing.
+    assert_eq!(lacks(&p, "PROOF_IN_BYTES").await, 1);
+    assert_eq!(lacks(&p, "PROOF_IN_A_DUMP").await, 1);
+    // The longer name is added with it: the shorter one is new.
+    assert_eq!(
+        lacks(&p, "PROOF_OF_A_LONGER,\n  PROOF_OF_A_LONGER_NAME").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn long_lines_and_a_file_without_an_end_of_line_are_read() {
+    let p = repo();
+    // Longer than what is read at a time, with a name across the border.
+    let half = 512 * 1024 - 5;
+    let long = format!("{}storage.toml{}", "x".repeat(half), "y".repeat(half));
+    p.write(
+        "data/long.txt.in",
+        &format!("first\n{long}\nstorage.toml\nlast storage.toml"),
+    );
+    p.commit_all("long");
+    p.write("infra/storage.toml", "rpc_bind_addr = \"other\"\n");
+    let r = refs(&p, "infra/storage.toml").await;
+    let file = r
+        .refs
+        .iter()
+        .find(|f| f.token == "storage.toml")
+        .expect("told");
+    assert_eq!(
+        file.locations[..3],
+        [
+            "data/long.txt.in:2",
+            "data/long.txt.in:3",
+            "data/long.txt.in:4"
+        ]
+    );
+}
+
+#[test]
+fn an_answer_that_ran_out_of_time_says_so() {
+    let late = Report {
+        left_out: 12,
+        ..Report::default()
+    };
+    assert!(render(&late).contains("NOT COMPLETE: the time ran out before 12 file(s)"));
+    assert!(!render(&Report::default()).contains("NOT COMPLETE"));
+}

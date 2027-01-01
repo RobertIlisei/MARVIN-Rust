@@ -7,7 +7,7 @@ use marvin_base::{js, json};
 use marvin_notes::plans::state::read_plan_state;
 use serde_json::{Value, json};
 
-use crate::wait_stretch::{WaitStretch, waiting_since_of};
+use crate::wait_stretch::WaitStretch;
 
 const RECENT_WINDOW_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BUSY_MS: i64 = 30_000;
@@ -71,11 +71,20 @@ pub struct Wakeup<'a> {
     pub restart: bool,
 }
 
+/// When the wait began: the start of what it waits for, or the end of the last
+/// turn when that came later. Before that the tab was working.
+fn waiting_since<'a>(since: &'a str, turn_ended: Option<&'a str>) -> &'a str {
+    turn_ended
+        .filter(|ended| js::date_parse(ended) > js::date_parse(since))
+        .unwrap_or(since)
+}
+
 /// The row's `waitingOn`: the job before a wakeup, `jobs` counting both.
 pub fn watch_waiting_on(
     job: Option<&Job>,
     wakeup: Option<&Wakeup>,
     count: usize,
+    turn_ended: Option<&str>,
     stretch: Option<&WaitStretch>,
 ) -> Option<Value> {
     let (kind, label, since) = match (job, wakeup) {
@@ -95,7 +104,7 @@ pub fn watch_waiting_on(
         "kind": kind,
         "label": label,
         "since": since,
-        "waitingSince": waiting_since_of(stretch, since),
+        "waitingSince": waiting_since(since, turn_ended),
         "jobs": count.max(1),
     });
     if restart {

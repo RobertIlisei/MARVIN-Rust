@@ -11,6 +11,7 @@ use marvin_base::paths::DataDir;
 use marvin_base::{fsx, js, json};
 use serde_json::{Map, Value};
 
+use crate::attention;
 use crate::transcript::Unreadable;
 
 pub const SESSION_META_MAX_BYTES: usize = 64 * 1024;
@@ -466,26 +467,18 @@ pub fn scope_met_at_end(scope_met: bool, at_ms: i64) -> Option<String> {
 }
 
 /// The `attention` patch of a turn start: cleared, and a turn the user started
-/// stamps `lastUserTurnAt`.
-pub fn attention_at_start(start: TurnStart, at_ms: i64) -> Vec<(&'static str, Option<Value>)> {
+/// stamps `lastUserTurnAt`. A stop at the limit waits behind a turn that nobody
+/// wrote for.
+pub fn attention_at_start(start: TurnStart, meta: Option<&Meta>, at_ms: i64) -> attention::Patch {
     let mut patch = vec![("attention", None)];
+    let held = meta.and_then(|m| m.get("attention"));
+    if start.someone_spoke() {
+        patch.push((attention::ASIDE, None));
+    } else if let Some(held) = held.filter(|a| a["kind"] == "chain-cap") {
+        patch.push((attention::ASIDE, Some(held.clone())));
+    }
     if start.human && !start.by_supervisor {
         patch.push(("lastUserTurnAt", Some(js::iso(at_ms).into())));
     }
     patch
-}
-
-/// The patch of a turn end: set when something was raised, else nothing.
-pub fn attention_at_end(
-    raised: Option<&crate::attention::Raised>,
-    at_ms: i64,
-) -> Option<Vec<(&'static str, Option<Value>)>> {
-    let raised = raised?;
-    let value = serde_json::json!({
-        "kind": raised.kind,
-        "excerpt": raised.excerpt,
-        "turnId": raised.turn_id,
-        "since": js::iso(at_ms),
-    });
-    Some(vec![("attention", Some(value))])
 }

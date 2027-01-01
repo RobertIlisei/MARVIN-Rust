@@ -44,6 +44,8 @@ struct Chat {
     project: String,
     /// From a program that is not the app, when the engine can tell.
     external: bool,
+    /// What the engine tells the model beside the message, not in its words.
+    note: Option<String>,
 }
 
 impl Chat {
@@ -216,17 +218,7 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
         Err(refusal) => return refusal,
     };
     waits.done("request");
-    // ADR-0041: both graphs of the open project, fire and forget.
-    for graph in [
-        Refresh::Code {
-            work_dir: place.work_dir.clone(),
-        },
-        Refresh::Knowledge {
-            work_dir: place.work_dir.clone(),
-        },
-    ] {
-        service.graph.refresh(graph, "chat-turn");
-    }
+    refresh_graphs(&service, &place.work_dir);
     let session = trimmed(&body, "marvinSessionId").unwrap_or_else(|| Uuid::new_v4().to_string());
     let project =
         trimmed(&body, "projectId").unwrap_or_else(|| projects::slugify_work_dir(&place.work_dir));
@@ -242,6 +234,7 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
     }
     let chat = Chat {
         external: hand(&parts) == Hand::External,
+        note: None,
         body,
         message,
         place,
@@ -260,6 +253,128 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
     })
     .await
     .unwrap_or_else(|_| error(500, "the turn could not be started"))
+}
+
+/// ADR-0041: both graphs of the open project, fire and forget.
+fn refresh_graphs(service: &TurnService, work_dir: &str) {
+    for graph in [
+        Refresh::Code {
+            work_dir: work_dir.into(),
+        },
+        Refresh::Knowledge {
+            work_dir: work_dir.into(),
+        },
+    ] {
+        service.graph.refresh(graph, "chat-turn");
+    }
+}
+
+/// What the user's Continue says in a tab that stopped at the limit of
+/// automatic turns. What the tab itself had written is not in it: this counts
+/// as the user's own words.
+const CONTINUE: &str = "Go on with the open work of this tab. If something was not started because of the limit of automatic turns, start it now if it is still needed. This is no answer to anything else that waits for me.";
+
+/// `POST /api/sessions/continue`: the user's click on a tab that stopped at the
+/// limit starts one turn there, as a message of the user's does (ADR-0130). The
+/// tab keeps its tree and posture, and nothing that waits is approved.
+pub async fn continue_post(
+    service: Arc<TurnService>,
+    parts: request::Parts,
+    body: Bytes,
+) -> Response<Body> {
+    if let Some(refusal) = csrf::require_marvin_client(&parts.headers) {
+        return refusal;
+    }
+    // Never a tab, a model or a supervisor, which could undo the limit so.
+    if let Err(why) = hand(&parts).own() {
+        return answer(403, json!({"error": why, "code": "user-only"}));
+    }
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body) else {
+        return error(400, "Invalid JSON body");
+    };
+    let (Some(project), Some(session), Some(since)) = (
+        trimmed(&body, "projectId"),
+        trimmed(&body, "marvinSessionId"),
+        trimmed(&body, "since"),
+    ) else {
+        return error(400, "projectId, marvinSessionId and since are required");
+    };
+    let data = DataDir(service.config.data_dir.clone());
+    if !is_safe_project_dir(&project) || data.session_file(&project, &session).is_none() {
+        return error(400, "invalid projectId or marvinSessionId");
+    }
+    service.ensure_supervisor();
+    if service.supervisor.is_supervisor_session(&session) {
+        return refused_continue("not-paused", "The supervisor's session is not a tab.");
+    }
+    tokio::spawn(async move {
+        let _one = service.engine.hold_session(&session).await;
+        go_on(&service, project, session, &since).await
+    })
+    .await
+    .unwrap_or_else(|_| error(500, "the turn could not be started"))
+}
+
+fn refused_continue(code: &str, why: &str) -> Response<Body> {
+    answer(409, json!({"error": why, "code": code}))
+}
+
+/// Under the lock of the session, so that a second click finds the turn of the
+/// first one, or its item gone.
+async fn go_on(
+    service: &TurnService,
+    project: String,
+    session: String,
+    since: &str,
+) -> Response<Body> {
+    let engine = &service.engine;
+    let meta = match meta::session_meta_to_start(&engine.data, &project, &session) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return error(404, projects::NO_CONVERSATION),
+        Err(why) => return error(500, why.to_string()),
+    };
+    if meta.get("closedAt").is_some_and(|v| !v.is_null()) {
+        return refused_continue(
+            "tab-closed",
+            "This tab is closed. Open it and write to it to go on.",
+        );
+    }
+    if engine.turns.get(&session).is_some_and(|t| !t.ended()) {
+        return refused_continue("already-running", "This tab is already running.");
+    }
+    let stopped = meta
+        .get("attention")
+        .filter(|a| a["kind"] == "chain-cap" && a["since"] == since);
+    let Some(stopped) = stopped else {
+        return refused_continue("not-paused", "This tab is not paused any more.");
+    };
+    let quoted = stopped.get("excerpt").and_then(Value::as_str).map(|what| {
+        let what = Value::from(what);
+        format!("The tab had stopped at the limit of automatic turns, and the user pressed Continue. The count starts again. What the engine noted then, with the tab's own words in it: {what}")
+    });
+    let work_dir = meta.get("workDir").and_then(Value::as_str);
+    let place = match place(service, work_dir.map(Into::into)).await {
+        Ok(place) => place,
+        Err(refusal) => return refusal,
+    };
+    refresh_graphs(service, &place.work_dir);
+    let mut body = Map::new();
+    body.insert("marvinSessionId".into(), session.as_str().into());
+    let chat = Chat {
+        external: false,
+        note: quoted,
+        body,
+        message: CONTINUE.into(),
+        place,
+        session: session.clone(),
+        project,
+    };
+    let started = start(service, chat, Waits::begin()).await;
+    if !started.status().is_success() {
+        return started;
+    }
+    let turn = engine.turns.get(&session).map(|t| t.turn.clone());
+    answer(202, json!({"ok": true, "turnId": turn}))
 }
 
 fn stopping() -> Response<Body> {
@@ -771,6 +886,12 @@ async fn start(service: &TurnService, chat: Chat, mut waits: Waits) -> Response<
     if placed.fresh {
         let where_it_is = session_context.unwrap_or_default();
         session_context = Some(format!("{FRESH_TREE} {where_it_is}"));
+    }
+    if let Some(note) = &chat.note {
+        let before = session_context
+            .map(|c| format!("{c}\n\n"))
+            .unwrap_or_default();
+        session_context = Some(format!("{before}{note}"));
     }
     // The making of a tree takes long enough for a stop to arrive.
     if engine.stopping() {

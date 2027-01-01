@@ -124,10 +124,17 @@ private let statusBarPopoverEdge: Edge = .top
                 reason: pending.reason,
                 severity: pending.severity,
                 paths: pending.paths,
+                context: pending.context,
                 onConfirm: pending.confirm,
                 onCancel: pending.cancel
             )
         }
+        // The bar has no room for a sentence, and a Sync that did nothing must say so.
+        .alert("Sync", isPresented: Binding(
+            get: { statusBarRunner.lastError != nil }, set: { if !$0 { statusBarRunner.dismissError() } }
+        )) {
+            Button("OK") { statusBarRunner.dismissError() }
+        } message: { Text(statusBarRunner.lastError ?? "") }
     }
 
     private func bar(_ detail: Detail, fleet: SessionFleet.Detail?) -> some View {
@@ -407,25 +414,9 @@ private let statusBarPopoverEdge: Edge = .top
         StatusBarText.syncHelp(ahead: bridge.branchAhead, behind: bridge.branchBehind, upstream: bridge.branchUpstream)
     }
 
-    /// Pull then push, sequenced. Same reasoning as the panel's Sync:
-    /// firing both at once pushes a branch the pull is still rewriting.
     private func runSync() {
         guard let cwd = bridge.projectWorkDir, !cwd.isEmpty else { return }
-        Task { @MainActor in
-            let pulled = await statusBarRunner.runRemoteAwaiting(
-                verb: "pull", cwd: cwd
-            ) { token in
-                try await FilesService.shared.pull(
-                    cwd: cwd, strategy: "ff-only", confirmToken: token
-                )
-            }
-            guard pulled else { return }
-            _ = await statusBarRunner.runRemoteAwaiting(
-                verb: "push", cwd: cwd
-            ) { token in
-                try await FilesService.shared.push(cwd: cwd, confirmToken: token)
-            }
-        }
+        statusBarRunner.sync(cwd: cwd, target: "in the project checkout")
     }
 
     // MARK: - Right cluster

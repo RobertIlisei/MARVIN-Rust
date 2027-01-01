@@ -70,14 +70,14 @@ extension LiveCheck {
     }
 
     /// What can be pressed in the window, or in the sheet over it.
-    private func elements(_ window: NSWindow) -> [SidebarSnapshot.Element] { SidebarSnapshot.elements(in: window.attachedSheet ?? window) }
+    func elements(_ window: NSWindow) -> [SidebarSnapshot.Element] { SidebarSnapshot.elements(in: window.attachedSheet ?? window) }
 
     /// The same with every plain text.
-    private func texts(_ window: NSWindow) -> [String] {
+    func texts(_ window: NSWindow) -> [String] {
         SidebarSnapshot.elements(in: window.attachedSheet ?? window, withTexts: true).map(\.label)
     }
 
-    private func press(_ label: String, _ window: NSWindow, last: Bool = false) async throws {
+    func press(_ label: String, _ window: NSWindow, last: Bool = false) async throws {
         var node: AnyObject?
         try await untilSeen("“\(label)”", window) {
             let all = self.elements(window).filter { $0.label.hasPrefix(label) && ($0.node.isAccessibilityEnabled?() ?? true) }
@@ -91,7 +91,7 @@ extension LiveCheck {
         try need(node?.accessibilityPerformPress?() == true, "“\(label)” does not take a press")
     }
 
-    private func untilSeen(_ what: String, _ window: NSWindow, _ there: () -> Bool) async throws {
+    func untilSeen(_ what: String, _ window: NSWindow, _ there: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(30)
         while !there() {
             try need(Date() < deadline, "never on screen: \(what). There is: \(texts(window).joined(separator: " | ").prefix(1800))")

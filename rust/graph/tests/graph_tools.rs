@@ -4,8 +4,11 @@
 mod common;
 
 use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
+use marvin_graph::Graph;
 use marvin_graph::graphify::{cycles_args, format_cycles, lookup_args, lookup_version_message};
 use marvin_graph::mcp::graph_server;
 use serde_json::json;
@@ -373,4 +376,85 @@ fn the_tool_texts_stay_short_and_promise_nothing_the_graph_cannot_hold() {
     ] {
         assert!(!all.contains(word), "{word}");
     }
+}
+
+#[tokio::test]
+async fn a_third_branch_check_waits_and_then_runs_beside_the_others() {
+    let p = project();
+    p.git_init();
+    p.write("src/Gate.java", "class Gate { void open() {} }\n");
+    p.graph(&json!({
+        "nodes": [node("a", "open", "src/Gate.java"), node("b", "shut", "src/Gate.java")],
+        "links": [calls("b", "a", "src/Gate.java", "L1")],
+    }));
+    p.commit_all("one");
+    p.write("src/Gate.java", "class Gate { void open() { int a; } }\n");
+    let home = p.base().join("home").display().to_string();
+    let mut graph = Graph::new(p.env(), home, p.dir());
+    graph.branch_wait = Duration::from_millis(300);
+    let graph = Arc::new(graph);
+    let dir = p.dir();
+    let ask = || call_in(&graph, &dir, &dir, "graph_change_impact", json!({}));
+    let alone = ask().await;
+    assert!(
+        alone.text.contains("Branch vs main: 1 file(s)"),
+        "{}",
+        alone.text
+    );
+
+    let others = graph.branch_checks.acquire_many(2).await.expect("turns");
+    let started = std::time::Instant::now();
+    assert_eq!(ask().await.text, alone.text);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    drop(others);
+    assert_eq!(graph.branch_checks.available_permits(), 2);
+}
+
+/// The log is read by others than the project's owner.
+#[tokio::test]
+async fn a_slow_call_is_logged_with_its_steps_and_no_name_of_the_project() {
+    let p = project();
+    p.git_init();
+    p.write("src/Secret.java", "class Secret { void hidden() {} }\n");
+    p.write(
+        "src/Other.java",
+        "class Other { void other() { hidden(); } }\n",
+    );
+    p.graph(&json!({
+        "nodes": [node("a", "hidden", "src/Secret.java"), node("b", "other", "src/Other.java")],
+        "links": [calls("b", "a", "src/Other.java", "L1")],
+    }));
+    p.commit_all("one");
+    p.write(
+        "src/Secret.java",
+        "class Secret { void hidden() { int a; } }\n",
+    );
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let engine = |slow_after| {
+        let home = p.base().join("home").display().to_string();
+        let mut graph = Graph::new(p.env(), home, p.dir());
+        let lines = logged.clone();
+        graph.slow_after = slow_after;
+        graph.slow_log = Arc::new(move |line| lines.lock().expect("lines").push(line.to_string()));
+        Arc::new(graph)
+    };
+    let quick = engine(Duration::from_secs(600));
+    call_in(&quick, &p.dir(), &p.dir(), "graph_summary", json!({})).await;
+    assert!(logged.lock().expect("lines").is_empty());
+
+    let slow = engine(Duration::ZERO);
+    call_in(&slow, &p.dir(), &p.dir(), "graph_change_impact", json!({})).await;
+    call_in(&slow, &p.dir(), &p.dir(), "Secret_tool", json!({})).await;
+    let lines = logged.lock().expect("lines").clone();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].starts_with("tool=graph_change_impact total="),
+        "{lines:?}"
+    );
+    for step in ["git-diff=", "report=", "search-text=", "files=1"] {
+        assert!(lines[0].contains(step), "{step} {lines:?}");
+    }
+    assert!(lines[1].starts_with("tool=unknown total="), "{lines:?}");
+    let all = lines.concat();
+    assert!(!all.contains("ecret") && !all.contains("hidden"));
 }

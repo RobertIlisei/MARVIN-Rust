@@ -173,6 +173,7 @@ import SwiftUI
         oneColumn()
         sideBySide()
         mouse()
+        fullScreen()
         longWords()
         manyItems()
         keys()

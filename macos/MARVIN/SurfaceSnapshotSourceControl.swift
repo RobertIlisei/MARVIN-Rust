@@ -40,7 +40,7 @@ enum SurfaceSourceControlFixtures {
             let cwd = query["cwd"] ?? root
             return ok(status(scenario, inTab: cwd.contains("/.marvin/worktrees/")))
         case "/api/git/graph":
-            return ok(longGraph)
+            return ok(graph(branch: (query["cwd"] ?? root).contains("/.marvin/worktrees/") ? "marvin/tab/fix-flaky-test" : "main"))
         case "/api/git/repos":
             return ok(repos)
         case "/api/worktrees" where method != "POST":
@@ -48,6 +48,16 @@ enum SurfaceSourceControlFixtures {
         default:
             return nil
         }
+    }
+
+    /// The graph with this branch checked out, and the remote branches named as such.
+    private static func graph(branch: String) -> String {
+        var json = longGraph.replacingOccurrences(of: #""refs":["HEAD","feature/usage-ledger"]"#, with: #""refs":["HEAD","\#(branch)"]"#)
+        if branch == "main" { json = json.replacingOccurrences(of: #""refs":["main","origin/main"]"#, with: #""refs":["feature/usage-ledger","origin/main"]"#) }
+        for name in ["origin/main", "origin/feature/usage-ledger", "origin/docs/sync-flow"] {
+            json = json.replacingOccurrences(of: #""\#(name)"],"#, with: #""\#(name)"],"remoteRefs":["\#(name)"],"#)
+        }
+        return json
     }
 
     // MARK: Status
@@ -67,7 +77,8 @@ enum SurfaceSourceControlFixtures {
         case .conflicts: files = conflicted
         case .fleet: files = inTab ? tabTwelve : projectHundred
         }
-        return #"{"enabled":true,"branch":\#(branch),"files":[\#(files.joined(separator: ","))]}"#
+        let open = scenario == .conflicts ? #","operation":"merge""# : ""
+        return #"{"enabled":true,"branch":\#(branch),"files":[\#(files.joined(separator: ","))],"commitState":"made-up"\#(open)}"#
     }
 
     private static let tabTwelve: [String] = [
@@ -232,25 +243,25 @@ enum SurfaceSourceControlSurfaces {
             surface("sc-pinned", "Source Control — a worktree tab selected, the view pinned to the project checkout", .fleet, tab: worktreeTab,
                     initial: SourceControlInitialState(pin: .project)),
             surface("sc-clean", "Source Control — nothing to commit", .clean, tab: sharedTab),
-            surface("sc-conflicts", "Source Control — merge conflicts above ordinary changes", .conflicts, tab: sharedTab),
-            // The owner's screenshot (25.11): clean tree, Stashes folded, History open, a pane taller than its content.
-            surface("sc-clean-tall", "Source Control — clean tree, Stashes folded, History open, a tall pane", .clean, tab: sharedTab,
+            surface("sc-conflicts", "Source Control — an open merge, its conflicts above ordinary changes", .conflicts, tab: sharedTab),
+            // The owner's screenshot (25.11): clean tree, Stashes folded, Branches and Merges open, a pane taller than its content.
+            surface("sc-clean-tall", "Source Control — clean tree, Stashes folded, Branches and Merges open, a tall pane", .clean, tab: sharedTab,
                     initial: SourceControlInitialState(collapsed: ["worktrees.spent", "section.stashes"]),
                     widths: [420], height: tall),
-            surface("sc-clean-tall-stashes", "Source Control — clean tree, Stashes and History both open, a tall pane", .clean, tab: sharedTab,
+            surface("sc-clean-tall-stashes", "Source Control — clean tree, Stashes and Branches and Merges both open, a tall pane", .clean, tab: sharedTab,
                     initial: SourceControlInitialState(collapsed: ["worktrees.spent"]),
                     widths: [420], height: tall),
-            surface("sc-clean-tall-publish", "Source Control — a tab's clean tree with no upstream (Publish Branch), History open, a tall pane", .clean, tab: worktreeTab,
+            surface("sc-clean-tall-publish", "Source Control — a tab's clean tree with no upstream (Publish Branch), Branches and Merges open, a tall pane", .clean, tab: worktreeTab,
                     initial: SourceControlInitialState(collapsed: ["worktrees.spent", "section.stashes"]),
                     widths: [420], height: tall),
-            surface("sc-tab-12-tall", "Source Control — 12 changes and History open, a tall pane", .fleet, tab: worktreeTab,
+            surface("sc-tab-12-tall", "Source Control — 12 changes and Branches and Merges open, a tall pane", .fleet, tab: worktreeTab,
                     initial: SourceControlInitialState(collapsed: ["worktrees.spent", "section.stashes"]),
                     widths: [420], height: tall),
-            surface("sc-project-100-tall", "Source Control — 100 changes (list scrolls) and History open, a tall pane", .fleet, tab: sharedTab,
+            surface("sc-project-100-tall", "Source Control — 100 changes (list scrolls) and Branches and Merges open, a tall pane", .fleet, tab: sharedTab,
                     initial: SourceControlInitialState(collapsed: ["worktrees.spent", "section.stashes"]),
                     widths: [420], height: tall),
-            surface("sc-tab-12-history-folded", "Source Control — 12 changes, History folded: the list takes the pane", .fleet, tab: worktreeTab,
-                    initial: SourceControlInitialState(collapsed: ["worktrees.spent", "section.stashes", "section.history"]),
+            surface("sc-tab-12-graph-folded", "Source Control — 12 changes, Branches and Merges folded: the list takes the pane", .fleet, tab: worktreeTab,
+                    initial: SourceControlInitialState(collapsed: ["worktrees.spent", "section.stashes", "section.graph"]),
                     widths: [420], height: tall),
             surface("sc-worktrees-14", "Source Control — the project scope: fourteen worktrees in mixed states", .fleet, tab: worktreeTab,
                     initial: SourceControlInitialState(scope: .project)),

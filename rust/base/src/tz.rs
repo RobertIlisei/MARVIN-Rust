@@ -133,6 +133,20 @@ pub fn local_of_utc(utc_ms: i64) -> i64 {
         .map_or(utc_ms, |(_, zone)| zone.local_of(utc_ms))
 }
 
+fn written(zone: &Zone, utc_ms: i64) -> String {
+    let local = zone.local_of(utc_ms);
+    let minutes = (local - utc_ms) / 60_000;
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let (h, m) = (minutes.abs() / 60, minutes.abs() % 60);
+    let clock = crate::js::iso(local);
+    format!("{}{sign}{h:02}:{m:02}", clock.trim_end_matches('Z'))
+}
+
+/// Now, as the clock on the wall shows it: `2027-01-05T09:30:00.120+02:00`.
+pub fn now_iso_local() -> String {
+    written(&here(), crate::js::now_ms())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +185,22 @@ mod tests {
         let mut long = b"TZif2".to_vec();
         long.resize(44, 0xff);
         assert!(Zone::parse(&long).is_none());
+    }
+
+    #[test]
+    fn an_instant_is_written_with_its_offset() {
+        let zone = |name: &str, clock: &str| written(&Zone::load(Some(name)), at(clock));
+        assert_eq!(
+            zone("Europe/Bucharest", "2027-01-05T09:30"),
+            "2027-01-05T11:30:00.000+02:00"
+        );
+        assert_eq!(
+            zone("America/St_Johns", "2027-01-05T00:10"),
+            "2027-01-04T20:40:00.000-03:30"
+        );
+        assert_eq!(
+            zone("", "2027-01-05T09:30"),
+            "2027-01-05T09:30:00.000+00:00"
+        );
     }
 }

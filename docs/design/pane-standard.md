@@ -189,13 +189,20 @@ height. In full:
 
 - A folded group takes its header and nothing else.
 - An open section takes what its rows need, and never less than a usable
-  minimum (about five rows) while the pane can afford it.
+  minimum (five to eight rows) while the pane can afford it.
 - When the open sections want more than the pane has, the surplus is shared by
-  weight (the change list 2, History 1), each capped at what it wants. The list
-  scrolls; History keeps its minimum; either can still be folded.
+  weight (the change list 2, Branches and Merges 1), each capped at what it wants. The
+  list scrolls; the graph keeps its minimum of eight rows; either can still be folded.
 - When they want less, the last open section that *can grow* takes the rest. A
   preview of a three-line diff cannot grow; the list and the graph can.
 - A new sibling is a new row in the plan, not a new constant.
+- **A pane asks for no height.** AppKit asks for a column's least size at about
+  0 pt wide, where text that wraps is a letter per line, and holds the split view
+  to the answer: one strip once made that 1498 pt in a window of 1319, and the
+  rail and the pane's header stood behind the title bar. `LeftPane` therefore
+  frames the column with `minHeight: 0` and `alignment: .top`, and each pane's
+  outer frame has `minHeight: 0` too. `scripts/source-control-check.sh` measures
+  it in every pane.
 
 The decision is `PaneBandPlan.contentHeights(available:sections:)` in
 `MARVINLogic` (pure, tested: fixed cases and a 400-case property run that checks

@@ -263,8 +263,7 @@ public enum SessionWait {
 
 extension SessionEntry {
     /// When the wait the feed reports began; nil when not waiting or no start was given.
-    /// The start of the unbroken stretch when the sidecar reports one (ADR-0130 addendum): a tab that re-arms the
-    /// same wait every few minutes has still been waiting since the first one. Falls back to this wait's own start.
+    /// Not before the tab's last turn ended (ADR-0130): the time that turn took was work.
     public var waitSince: Date? {
         (waitingOn?.waitingSince ?? waitingOn?.since).flatMap(SessionLedger.parseISO)
     }

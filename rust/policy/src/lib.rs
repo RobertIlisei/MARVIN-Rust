@@ -14,6 +14,7 @@ mod js;
 mod posix;
 
 pub mod argv_guards;
+pub mod base_line;
 pub mod containment;
 pub mod destructive_forms;
 pub mod exec;

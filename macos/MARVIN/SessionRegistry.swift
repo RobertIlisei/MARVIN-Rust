@@ -94,6 +94,7 @@ final class SessionRegistry {
         undoExpiry?.cancel()
         dismissedCutOffs = []
         firstMessages = [:]
+        continues = ContinueRequests()
         snapshotSeen = []
         ledger = SessionLedger()
         forgetActivities()
@@ -712,6 +713,34 @@ final class SessionRegistry {
         } catch {
             NSLog("[SessionRegistry] resume failed: \(error)")
         }
+    }
+
+    /// Presses of Continue on their way, and the ones that failed (ADR-0130).
+    private(set) var continues = ContinueRequests()
+
+    func isContinuing(_ id: String) -> Bool { continues.isBusy(id) }
+
+    /// Why the last Continue of this pause did not start a turn.
+    func continueFailure(_ id: String) -> String? {
+        PausedTab(entry(id)).flatMap { continues.failure(id, $0.item) }
+    }
+
+    /// Go on in a tab that stopped at the limit of automatic turns: one turn, as
+    /// a message of the person's would start it, with the tab's own tree and
+    /// posture. Every other window and a second click get the engine's refusal.
+    func continueStopped(_ id: String) async {
+        guard let pid = projectId, let item = PausedTab(entry(id))?.item, continues.begin(id) else { return }
+        let echo = ChatPreviewModel.shared.echoContinue(session: id)
+        do {
+            try await SessionMetaService.continueStopped(projectId: pid, sessionId: id, since: item.since ?? "")
+            continues.end(id, since: item.since, failure: nil)
+            // The feed says the same; it may be a moment behind, or not connected.
+            if entry(id)?.attention == item { change { $0.clearAttention(id) } }
+        } catch {
+            if let echo { ChatPreviewModel.shared.dropEcho(echo) }
+            continues.end(id, since: item.since, failure: "Could not continue. \(ErrorText.plain(error))")
+        }
+        refreshStates()
     }
 
     /// Dismiss a session's attention item (a closing question, a chain-cap

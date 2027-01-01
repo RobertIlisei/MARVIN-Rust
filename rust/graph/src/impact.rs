@@ -3,6 +3,7 @@
 //! graph has no link for.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use marvin_base::js;
@@ -14,6 +15,7 @@ use crate::doc::{Node, line_of};
 use crate::exec::{self, Run};
 use crate::path::{basename, relative};
 use crate::read::Resolver;
+use crate::steps;
 use crate::text::{self, lang_of};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub struct Touched {
 #[derive(Debug, Clone, Default)]
 pub struct Impact {
     pub changed_files: Vec<String>,
+    /// How many the branch changes, when not all of them were analysed.
+    pub out_of: Option<usize>,
     pub unindexed: Vec<String>,
     pub changed_symbols: usize,
     pub ambiguous: Vec<String>,
@@ -47,6 +51,8 @@ pub struct Impact {
     pub shared_names: Vec<String>,
     /// Files whose text was searched; nothing when no search ran.
     pub searched: usize,
+    /// Files it left out: too large, unreadable, or not reached in time.
+    pub unread: usize,
     /// Why and what was cut, when the graphify CLI answered.
     pub fallback: Option<(String, Vec<String>)>,
 }
@@ -149,38 +155,51 @@ fn mentions(args: &Change<'_>, changed: &[&Node], own: &HashSet<&str>, out: &mut
     if files.is_empty() || asked.is_empty() {
         return;
     }
-    let scan = text::search(args.text_root, &files, &asked, None);
-    out.searched = scan.files;
-    for (name, found) in &scan.names {
-        let Some(node) = names.get(name.as_str()) else {
-            continue;
-        };
-        let family = node.file().and_then(lang_of).map(|l| l.family);
-        let known: Vec<(String, u32)> = args
-            .index
-            .by_id
-            .get(node.id_text())
-            .into_iter()
-            .flatten()
-            .filter_map(|s| Some((to_rel(args.work_dir, &s.file), line_of(&s.location)?)))
-            .collect();
-        for hit in found.unknown_calls(known.iter().map(|(f, l)| (f.as_str(), *l))) {
-            if lang_of(&hit.file).map(|l| l.family) != family {
-                continue;
+    let step = steps::time("search-text");
+    // The lines the graph has, by name and file.
+    let known: HashMap<&str, HashMap<String, Vec<u32>>> = names
+        .iter()
+        .map(|(name, node)| {
+            let mut lines: HashMap<String, Vec<u32>> = HashMap::new();
+            for site in args.index.by_id.get(node.id_text()).into_iter().flatten() {
+                if let Some(line) = line_of(&site.location) {
+                    let file = to_rel(args.work_dir, &site.file);
+                    lines.entry(file).or_default().push(line);
+                }
             }
+            (*name, lines)
+        })
+        .collect();
+    let scan = text::search_keeping(args.text_root, &files, &asked, None, |name, file, named| {
+        let family = |f: &str| lang_of(f).map(|l| l.family);
+        let defined = names.get(name).and_then(|n| n.file()).and_then(family);
+        if family(file) != defined {
+            named.hits.clear();
+            return;
+        }
+        let lines = known.get(name).and_then(|files| files.get(file));
+        named.keep_unknown_calls(lines.into_iter().flatten().copied());
+    });
+    drop(step);
+    steps::count("searched", scan.files);
+    steps::count("symbols", changed.len());
+    out.searched = scan.files;
+    out.unread = scan.skipped;
+    for (name, found) in &scan.names {
+        let mut place_of: HashMap<&str, usize> = HashMap::new();
+        for hit in &found.hits {
             let line = format!("L{}", hit.line);
-            match out
-                .mentioned
-                .iter_mut()
-                .find(|m| m.callee == *name && m.file == hit.file)
-            {
-                Some(held) => held.lines.push(line),
-                None => out.mentioned.push(ExternalCaller {
-                    callee: name.clone(),
-                    label: String::new(),
-                    file: hit.file.clone(),
-                    lines: vec![line],
-                }),
+            match place_of.get(&*hit.file) {
+                Some(i) => out.mentioned[*i].lines.push(line),
+                None => {
+                    place_of.insert(&hit.file, out.mentioned.len());
+                    out.mentioned.push(ExternalCaller {
+                        callee: name.clone(),
+                        label: String::new(),
+                        file: hit.file.to_string(),
+                        lines: vec![line],
+                    });
+                }
             }
         }
     }
@@ -346,12 +365,18 @@ const NOISE: [&str; 4] = [
     ":(exclude,glob)**/node_modules/**",
 ];
 pub const MAX_FILES: usize = 5000;
+/// Checks of a whole branch that run at a time.
+pub(crate) const AT_ONCE: usize = 2;
+/// One more waits this long for its turn, then runs beside them.
+pub const WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
 pub struct Branch {
     pub base: String,
     pub merge_base: String,
+    /// At most as many as were asked for, of `total`.
     pub files: Vec<String>,
+    pub total: usize,
     pub note: Option<String>,
 }
 
@@ -372,127 +397,223 @@ pub(crate) async fn git_raw(
     .map(|out| out.stdout)
 }
 
+#[derive(Clone, Copy)]
+struct Git<'a> {
+    env: &'a [(String, String)],
+    work_dir: &'a str,
+}
+
+impl Git<'_> {
+    async fn raw(self, args: &[&str]) -> Result<String, String> {
+        git_raw(self.env, self.work_dir, args, 64 * 1024 * 1024)
+            .await
+            .map_err(|f| f.message)
+    }
+
+    async fn line(self, args: &[&str]) -> Result<String, String> {
+        self.raw(args).await.map(|out| js::trim(&out).to_string())
+    }
+
+    /// The files a command lists, without tool and dependency folders. `-z`:
+    /// without it git quotes a name that is not ASCII, which then matches
+    /// nothing in the graph (the original's fault).
+    async fn files(self, args: &[&str]) -> Result<Vec<String>, String> {
+        let mut args = args.to_vec();
+        args.extend(["-z", "--", "."]);
+        args.extend(NOISE);
+        let out = self.raw(&args).await?;
+        let names = out.split('\0').filter(|f| !f.is_empty());
+        Ok(names.map(str::to_string).collect())
+    }
+
+    /// The files that differ between two commits, or a commit and the disk.
+    async fn between(self, ends: &[&str]) -> Result<HashSet<String>, String> {
+        let mut args = vec!["diff", "--name-only", "--no-renames"];
+        args.extend(ends);
+        self.files(&args).await.map(HashSet::from_iter)
+    }
+
+    /// Where `base` and the merge of all `tips` part.
+    async fn merge_base(self, base: &str, tips: &[String]) -> Result<String, String> {
+        let mut args = vec!["merge-base", base];
+        args.extend(tips.iter().map(String::as_str));
+        self.line(&args).await
+    }
+}
+
+/// Of every branch this one may come from, the nearest: a tab cut from a working
+/// line is not diffed against an old `main`, and a line that was pushed after
+/// its local branch was last moved, or the other way round, counts with what is
+/// newest of the two. Only what is on the disk is asked. `tips` is HEAD, and
+/// what an open merge brings.
+async fn nearest_base(git: Git<'_>, tips: &[String]) -> String {
+    let mut candidates = Vec::new();
+    if let Ok(head) = git
+        .line(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .await
+    {
+        candidates.push(head);
+    }
+    let mut lines: Vec<String> = vec!["main".into(), "master".into()];
+    if let Ok(list) = git.line(&["worktree", "list", "--porcelain"]).await {
+        let first = list.split("\n\n").next().unwrap_or_default();
+        let branch = first
+            .split(['\n', '\r'])
+            .find_map(|l| l.strip_prefix("branch refs/heads/"))
+            .filter(|b| !b.is_empty());
+        lines.extend(branch.map(str::to_string));
+    }
+    for line in ["main", "master"] {
+        candidates.extend([format!("origin/{line}"), line.to_string()]);
+    }
+    let own = git
+        .line(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .unwrap_or_default();
+    let remotes = git.line(&["remote"]).await.unwrap_or_default();
+    for line in &lines {
+        candidates.push(line.clone());
+        if *line == own {
+            continue;
+        }
+        let set = git
+            .line(&[
+                "for-each-ref",
+                "--format=%(upstream:remotename) %(upstream)",
+                &format!("refs/heads/{line}"),
+            ])
+            .await
+            .unwrap_or_default();
+        let (remote, upstream) = set.split_once(' ').unwrap_or_default();
+        match upstream.strip_prefix("refs/remotes/") {
+            Some(upstream) => {
+                candidates.extend([upstream.to_string(), format!("{remote}/{line}")]);
+            }
+            None => candidates.extend(remotes.lines().map(|r| format!("{r}/{line}"))),
+        }
+    }
+    let head = git.line(&["rev-parse", "HEAD"]).await.unwrap_or_default();
+    let own_copy = format!("/{own}");
+    let mut best: Option<(String, f64)> = None;
+    let mut at_head = String::new();
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if !seen.insert(candidate.clone()) {
+            continue;
+        }
+        let Ok(sha) = git
+            .line(&["rev-parse", "--verify", "--quiet", &candidate])
+            .await
+        else {
+            continue;
+        };
+        if sha == head && (candidate == own || candidate.ends_with(&own_copy)) {
+            if at_head.is_empty() {
+                at_head = candidate;
+            }
+            continue;
+        }
+        let Ok(merge_base) = git.merge_base(&candidate, tips).await else {
+            continue;
+        };
+        let mut args = vec!["rev-list", "--count"];
+        args.extend(tips.iter().map(String::as_str));
+        let not = format!("^{merge_base}");
+        args.push(&not);
+        let Ok(count) = git.line(&args).await else {
+            continue;
+        };
+        let distance = js::number(&count);
+        if distance.is_finite() && best.as_ref().is_none_or(|(_, d)| distance < *d) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map_or(at_head, |b| b.0)
+}
+
 /// What the branch changes against `base`, the working tree and untracked files
-/// included, from the merge base on.
+/// included, from the merge base on. What a merge that is still open brought in
+/// unchanged is not the branch's.
 pub async fn changed_files_on_branch(
     env: &[(String, String)],
     work_dir: &str,
     base: Option<&str>,
     max_files: usize,
 ) -> Result<Branch, String> {
-    let git = |args: Vec<String>| async move {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_raw(env, work_dir, &args, 64 * 1024 * 1024)
-            .await
-            .map(|out| js::trim(&out).to_string())
-            .map_err(|f| f.message)
-    };
-    let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let git = Git { env, work_dir };
+    let mut tips = vec!["HEAD".to_string()];
+    if let Ok(place) = git.line(&["rev-parse", "--git-path", "MERGE_HEAD"]).await
+        && let Ok(heads) = std::fs::read_to_string(Path::new(work_dir).join(place))
+    {
+        let commits = heads.lines().map(str::trim);
+        tips.extend(commits.filter(|h| is_commit_id(h)).map(str::to_string));
+    }
     let mut resolved = base.map(js::trim).unwrap_or_default().to_string();
     if resolved.is_empty() {
-        // Of every branch this one may come from, the nearest: a tab cut from
-        // a working line is not diffed against an old `main`.
-        let mut candidates = Vec::new();
-        if let Ok(head) = git(words("symbolic-ref --short refs/remotes/origin/HEAD")).await {
-            candidates.push(head);
-        }
-        candidates.extend(words("origin/main main origin/master master"));
-        if let Ok(list) = git(words("worktree list --porcelain")).await {
-            let first = list.split("\n\n").next().unwrap_or_default();
-            let branch = first
-                .split(['\n', '\r'])
-                .find_map(|l| l.strip_prefix("branch refs/heads/"))
-                .filter(|b| !b.is_empty());
-            candidates.extend(branch.map(str::to_string));
-        }
-        let head = git(words("rev-parse HEAD")).await.unwrap_or_default();
-        let mut best: Option<(String, f64)> = None;
-        let mut at_head = String::new();
-        let mut seen = HashSet::new();
-        for candidate in candidates {
-            if !seen.insert(candidate.clone()) {
-                continue;
-            }
-            let Ok(sha) = git(vec![
-                "rev-parse".into(),
-                "--verify".into(),
-                "--quiet".into(),
-                candidate.clone(),
-            ])
-            .await
-            else {
-                continue;
-            };
-            if sha == head {
-                if at_head.is_empty() {
-                    at_head = candidate;
-                }
-                continue;
-            }
-            let Ok(merge_base) =
-                git(vec!["merge-base".into(), candidate.clone(), "HEAD".into()]).await
-            else {
-                continue;
-            };
-            let Ok(count) = git(vec![
-                "rev-list".into(),
-                "--count".into(),
-                format!("{merge_base}..HEAD"),
-            ])
-            .await
-            else {
-                continue;
-            };
-            let distance = js::number(&count);
-            if distance.is_finite() && best.as_ref().is_none_or(|(_, d)| distance < *d) {
-                best = Some((candidate, distance));
-            }
-        }
-        resolved = best.map_or(at_head, |b| b.0);
+        resolved = nearest_base(git, &tips).await;
     }
     if resolved.is_empty() {
         return Err("could not resolve a base branch — pass `base` (e.g. \"origin/main\")".into());
     }
-    let merge_base = git(vec!["merge-base".into(), resolved.clone(), "HEAD".into()]).await?;
-    // `-z`: without it git quotes a name that is not ASCII, which then matches
-    // nothing in the graph (the original's fault).
-    let mut tracked = vec!["diff", "--name-only", "-z", merge_base.as_str(), "--", "."];
-    tracked.extend(NOISE);
-    let mut untracked = vec![
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        ".",
-    ];
-    untracked.extend(NOISE);
-    let mut all = Vec::new();
-    for args in [tracked, untracked] {
-        let out = git_raw(env, work_dir, &args, 64 * 1024 * 1024)
-            .await
-            .map_err(|f| f.message)?;
-        all.extend(
-            out.split('\0')
-                .filter(|f| !f.is_empty())
-                .map(str::to_string),
-        );
+    let merge_base = git.merge_base(&resolved, &tips).await?;
+    let mut all = git.files(&["diff", "--name-only", &merge_base]).await?;
+    let mut notes = Vec::new();
+    if tips.len() > 1 {
+        let (mut brought, mut by_hand) = (HashSet::new(), Vec::new());
+        for theirs in &tips[1..] {
+            let fork = git.line(&["merge-base", "HEAD", theirs]).await?;
+            let here = git.between(&["HEAD", theirs]).await?;
+            let ours = git.between(&[&fork, "HEAD"]).await?;
+            let differs = git.between(&[theirs]).await?;
+            for file in git.between(&[&fork, theirs]).await? {
+                // Changed on both sides and taken from the other one: that was
+                // somebody's choice, not the merge's.
+                let chosen = ours.contains(&file) && here.contains(&file);
+                if differs.contains(&file) || chosen {
+                    by_hand.push(file);
+                } else {
+                    brought.insert(file);
+                }
+            }
+        }
+        by_hand.retain(|f| !brought.contains(f));
+        // Still in conflict, whatever stands in the file now.
+        let open = git
+            .files(&["diff", "--name-only", "--diff-filter=U"])
+            .await?;
+        brought.retain(|f| !open.contains(f));
+        all.retain(|f| !brought.contains(f));
+        all.extend(by_hand);
+        all.extend(open);
+        notes.push(format!(
+            "A merge is open: {} file(s) it brought in unchanged are not listed.",
+            brought.len()
+        ));
     }
+    all.extend(
+        git.files(&["ls-files", "--others", "--exclude-standard"])
+            .await?,
+    );
     all.sort_by(|a, b| js::cmp_utf16(a, b));
     all.dedup();
     let total = all.len();
-    let note = (total > max_files).then(|| {
-        format!(
+    if total > max_files {
+        notes.push(format!(
             "Partial: this branch changes {total} files; only the first {max_files} of {total} (alphabetical) were analysed. Pass `files` to analyse a specific subset."
-        )
-    });
+        ));
+    }
     all.truncate(max_files);
     Ok(Branch {
         base: resolved,
         merge_base,
         files: all,
-        note,
+        total,
+        note: (!notes.is_empty()).then(|| notes.join("\n")),
     })
+}
+
+fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// `L9` before `L188`: the digits as a number.
@@ -521,8 +642,9 @@ pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
         Some(base) => format!("Branch vs {base}"),
         None => "Changed files".into(),
     };
+    let of = r.out_of.map(|n| format!(" of {n}")).unwrap_or_default();
     lines.push(format!(
-        "{head}: {} file(s), {} code symbol(s), {} external caller(s), {} internal call site(s).",
+        "{head}: {}{of} file(s), {} code symbol(s), {} external caller(s), {} internal call site(s).",
         r.changed_files.len(),
         r.changed_symbols,
         r.external.len(),
@@ -603,6 +725,12 @@ pub fn render(r: &Impact, base: Option<&str>, limit: usize) -> String {
                 r.mentioned.len() - MENTIONS_SHOWN
             ));
         }
+    }
+    if r.unread > 0 {
+        lines.push(format!(
+            "NOT COMPLETE: the text of {} more file(s) was not read (over 2 MB, unreadable, or the time ran out).",
+            r.unread
+        ));
     }
     if !r.shared_names.is_empty() {
         let shown: Vec<&str> = r.shared_names.iter().take(15).map(String::as_str).collect();

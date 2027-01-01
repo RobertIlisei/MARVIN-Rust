@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::clock::Clock;
 use crate::jobs::{JobContext, Jobs};
-use crate::wakeups::{MAX_DELAY_SECONDS, MIN_DELAY_SECONDS, Wakeups};
+use crate::wakeups::{MAX_DELAY_SECONDS, MIN_DELAY_SECONDS, Refusal, Wakeups};
 
 const LISTING: &str = include_str!("control_tools.json");
 
@@ -68,6 +68,20 @@ impl ControlCtx {
             on_chain_cap,
             marks,
         }
+    }
+
+    /// Passes a refusal at the limit of automatic turns on to the turn's end,
+    /// where the user is told (ADR-0130). Any other refusal is not told.
+    pub fn told_of(&self, refusal: &Refusal, job: bool, what: &str) {
+        let Some(told) = self.on_chain_cap.as_ref().filter(|_| refusal.chain_depth) else {
+            return;
+        };
+        let label = if js::len(what) > 120 {
+            format!("{}…", js::slice_to(what, 119))
+        } else {
+            what.to_string()
+        };
+        told(ChainCapRefusal { job, label });
     }
 
     fn root(&self) -> &str {
@@ -214,12 +228,7 @@ impl Control {
                         arg("reason")
                     )),
                     Err(refusal) if refusal.chain_depth => {
-                        if let Some(told) = &ctx.on_chain_cap {
-                            told(ChainCapRefusal {
-                                job: false,
-                                label: arg("reason").into(),
-                            });
-                        }
+                        ctx.told_of(&refusal, false, arg("reason"));
                         ToolResult::text(chain_cap_text("wakeup"))
                     }
                     Err(refusal) => {
@@ -269,14 +278,7 @@ impl Control {
                         "Background job started (id {id}, pid {pid}): `{command}`. END THE TURN now — when it finishes, a new turn will start automatically with the result. Do NOT narrate watching it; the completion turn is real."
                     )),
                     Err(refusal) if refusal.chain_depth => {
-                        if let Some(told) = &ctx.on_chain_cap {
-                            let label = if js::len(command) > 120 {
-                                format!("{}…", js::slice_to(command, 119))
-                            } else {
-                                command.to_string()
-                            };
-                            told(ChainCapRefusal { job: true, label });
-                        }
+                        ctx.told_of(&refusal, true, command);
                         ToolResult::text(chain_cap_text("background job"))
                     }
                     Err(refusal) => ToolResult::text(format!(

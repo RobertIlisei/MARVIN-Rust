@@ -39,9 +39,10 @@ final class LiveCheck {
         CheckWindows.keepOffDisplays { if check.engine.isRunning { check.engine.terminate() } }
         var done = false
         Task { await check.run(engine: engine, claude: claude); done = true }
-        let deadline = Date().addingTimeInterval(240)
+        let limit = part == nil ? 240.0 : 900 + (Double(env["MARVIN_LIVE_SECONDS"] ?? "") ?? 600) * 2.5
+        let deadline = Date().addingTimeInterval(limit)
         while !done, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-        if !done { check.failures.append("not finished after 240 seconds, at: \(check.now)") }
+        if !done { check.failures.append("not finished after \(Int(limit)) seconds, at: \(check.now)") }
         check.end()
     }
 
@@ -50,8 +51,11 @@ final class LiveCheck {
         init(_ why: String) { errorDescription = why }
     }
 
+    /// One part alone, by its script: "source-control" (LiveCheckSourceControl.swift). Nil: everything else.
+    static let part = ProcessInfo.processInfo.environment["MARVIN_LIVE_PART"]
+
     let root: URL
-    private var engine = Process()
+    private(set) var engine = Process()
     private let began = Date()
     private var now = "start"
     private var count = 0
@@ -128,6 +132,13 @@ final class LiveCheck {
             "FAKE_CLAUDE_SCRIPT": root.appendingPathComponent("script.json").path,
             "FAKE_CLAUDE_LOG": root.appendingPathComponent("log").path, "FAKE_CLAUDE_ROOT": root.path,
         ]
+        if Self.part != nil {
+            // Beside the installed MARVIN and never in its place.
+            engine.environment?["MARVIN_RUST_REPLACES"] = nil
+            engine.environment?["MARVIN_RUST_TEST_PORT"] = nil
+            engine.environment?["MARVIN_DATA_DIR"] = nil
+            engine.environment?["MARVIN_RUST_DATA_DIR"] = env["MARVIN_DATA_DIR"]
+        }
         let log = root.appendingPathComponent("engine.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let out = try FileHandle(forWritingTo: log)
@@ -242,6 +253,7 @@ final class LiveCheck {
     private func run(engine: String, claude: String) async {
         await check("the engine starts with the app's key") { try await start(engine: engine, claude: claude) }
         guard failures.isEmpty else { return }
+        if Self.part == "source-control" { return await sourceControl(engine: engine, claude: claude) }
         await lists()
         await turns()
         await pace()
@@ -250,6 +262,7 @@ final class LiveCheck {
         await rules()
         await pages()
         await library()
+        await paused()
         await usersOnly()
         await key()
         await damaged(engine: engine, claude: claude)

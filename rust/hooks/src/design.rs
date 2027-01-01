@@ -28,8 +28,9 @@ use crate::commit::{
 };
 use crate::commit_command::{CommitCommand, parse_commit_command};
 use crate::facts::skills_first_facts;
+use crate::merge::{self, Merge};
 use crate::numbered::{MERGED, Numbered, collect_elsewhere, find_collisions, sequence_token};
-use crate::reviewed::{Before, foreign_review, review_of};
+use crate::reviewed::{Before, foreign_review, line_of, review_of};
 use crate::search_stdin::searches_without_path;
 use crate::state::{DesignCtx, Effect, Marks, Mode, SessionFacts, Snapshot, Tree, turn_key};
 use crate::util::{clock, fancy, fill, plural, re};
@@ -135,6 +136,8 @@ pub(crate) fn has_skill_run(tree: &Tree, turn_id: &str, skill: &str) -> bool {
 #[derive(Default)]
 struct Committing {
     diff: Option<ShipDiff>,
+    /// The merge it ends, for the ship review alone.
+    merge: Option<Merge>,
     /// Numbered files the commit adds, and what is numbered beside them
     /// elsewhere.
     added: Vec<String>,
@@ -143,14 +146,44 @@ struct Committing {
     skipped: Option<String>,
 }
 
+impl Committing {
+    /// What the ship review counts.
+    fn reviewed(&self) -> Option<&ShipDiff> {
+        match &self.merge {
+            Some(Merge::Own { diff, .. }) => Some(diff),
+            _ => self.diff.as_ref(),
+        }
+    }
+}
+
 /// All that the checks need from git, read before the checkout is locked and
 /// under one deadline. Past it, or on a git error, the checks that need the
 /// missing part let the call pass.
-async fn read_commit(marks: &Marks, ctx: &DesignCtx, parsed: &CommitCommand) -> Committing {
+async fn read_commit(
+    marks: &Marks,
+    ctx: &DesignCtx,
+    parsed: &CommitCommand,
+    command: &str,
+    line: &str,
+) -> Committing {
     let reads = Reads {
         cap: &marks.git,
         until: Some(Instant::now() + ctx.commit_deadline),
     };
+    let mut facts = read_sealed(reads, ctx, parsed).await;
+    if let Some(sealed) = &facts.diff {
+        let call = merge::Call {
+            cwd: &ctx.session_cwd,
+            command,
+            parsed,
+            line,
+        };
+        facts.merge = merge::open_merge(reads, &call, sealed).await;
+    }
+    facts
+}
+
+async fn read_sealed(reads: Reads<'_>, ctx: &DesignCtx, parsed: &CommitCommand) -> Committing {
     let mut facts = Committing::default();
     if parsed.unread {
         facts.skipped = Some("the command was too much to read to its end".into());
@@ -237,7 +270,7 @@ fn record(
         // ADR-0158: a commit that got this far without the review it needed is
         // on record, for whoever would take this branch for reviewed. The rule
         // can be off, only advise, give way after two refusals, or be measured.
-        let missed: Vec<String> = match &commit.diff {
+        let missed: Vec<String> = match commit.reviewed() {
             Some(diff) => classify_ship_diff(diff)
                 .iter()
                 .filter(|n| !review_satisfied(tree, n.skill, &ctx.turn_id))
@@ -248,6 +281,19 @@ fn record(
         };
         if !missed.is_empty() {
             effects.push(Effect::Unreviewed(missed));
+        }
+        if let Some(Merge::Own {
+            diff,
+            line,
+            left_out,
+        }) = &commit.merge
+        {
+            telemetry(
+                effects,
+                json!({"kind": "ship.review.merge", "turnId": ctx.turn_id, "tool": tool,
+                    "line": line, "leftOut": left_out, "files": diff.files.len(),
+                    "changedLines": diff.changed_lines}),
+            );
         }
         tree.last_commit = Some(marks.mark(&ctx.turn_id));
         if let Some(session) = &ctx.spine_session {
@@ -681,6 +727,24 @@ fn seals(diff: &ShipDiff) -> [String; 3] {
     ]
 }
 
+/// What an open merge does to the count, for the refusal.
+fn of_merge(merge: Option<&Merge>) -> String {
+    match merge {
+        Some(Merge::Own { line, left_out, .. }) if *left_out > 0 => fill(
+            texts::SHIP_MERGE_OWN,
+            &[
+                line,
+                &left_out.to_string(),
+                plural(*left_out),
+                if *left_out == 1 { "is" } else { "are" },
+                line,
+            ],
+        ),
+        Some(Merge::Full(why)) => fill(texts::SHIP_MERGE_FULL, &[why]),
+        _ => String::new(),
+    }
+}
+
 fn check_ship_review(
     ctx: &mut DesignCtx,
     tree: &Tree,
@@ -690,7 +754,8 @@ fn check_ship_review(
     effects: &mut Vec<Effect>,
 ) -> Option<String> {
     let tool = "Bash";
-    let diff = commit?.diff.as_ref()?;
+    let commit = commit?;
+    let diff = commit.reviewed()?;
     // A subagent's commit has no brake set: only a boundary path holds it.
     let holds = |boundary: bool| match gate.brake.as_deref() {
         Some("always") => true,
@@ -770,6 +835,7 @@ fn check_ship_review(
             &calls.join("\n\n"),
         ],
     );
+    message.push_str(&of_merge(commit.merge.as_ref()));
     // What holds a commit only through the rule's brake says nothing more here:
     // the words of the brake are added to every rule.
     message.push_str(if !deniable.iter().any(|n| n.boundary && holds(true)) {
@@ -1824,7 +1890,11 @@ pub(crate) async fn pre(
     // All the waiting on git happens before the checkout is locked, so another
     // tab on it goes on meanwhile.
     let commit = match commit_of(&tool, &input) {
-        Some(parsed) => Some(read_commit(marks, ctx, &parsed).await),
+        Some(parsed) => {
+            let command = string(&input, "command");
+            let line = line_of(facts.meta.as_ref());
+            Some(read_commit(marks, ctx, &parsed, command, line).await)
+        }
         None => None,
     };
     let lock = marks.tree(&ctx.session_cwd);

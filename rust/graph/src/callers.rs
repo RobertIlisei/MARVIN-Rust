@@ -323,7 +323,7 @@ impl<'a> Reader<'a> {
 
 /// Rows for lines that only the text search found, named by the function above.
 fn mention_rows(doc: &Doc, root: &str, index: &CallIndex, hits: &[&Hit]) -> Vec<Row> {
-    let files: HashSet<&str> = hits.iter().map(|h| h.file.as_str()).collect();
+    let files: HashSet<&str> = hits.iter().map(|h| &*h.file).collect();
     let mut functions: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     for n in &doc.nodes {
         if !n.name().ends_with("()") {
@@ -342,30 +342,29 @@ fn mention_rows(doc: &Doc, root: &str, index: &CallIndex, hits: &[&Hit]) -> Vec<
         }
     }
     let mut out: Vec<Row> = Vec::new();
+    let mut at: HashMap<(&str, &str), usize> = HashMap::new();
     for hit in hits {
         let near = functions
-            .get(&hit.file)
+            .get(&*hit.file)
             .and_then(|all| {
                 all.iter()
                     .filter(|(l, _)| *l <= hit.line)
                     .max_by_key(|(l, _)| *l)
             })
-            .map_or(String::new(), |(_, label)| label.clone());
-        match out
-            .iter_mut()
-            .find(|r| r.file == hit.file && r.label == near)
-        {
-            Some(row) => row.lines.push(hit.line),
-            None => out.push(Row {
-                label: near,
-                file: hit.file.clone(),
-                lines: vec![hit.line],
+            .map_or("", |(_, label)| label);
+        let row = *at.entry((&hit.file, near)).or_insert_with(|| {
+            out.push(Row {
+                label: near.to_string(),
+                file: hit.file.to_string(),
+                lines: Vec::new(),
                 hop: 1,
                 test: hit.test,
                 moved: false,
                 via: None,
-            }),
-        }
+            });
+            out.len() - 1
+        });
+        out[row].lines.push(hit.line);
     }
     out
 }
@@ -671,13 +670,9 @@ fn sites_of(index: &CallIndex, group: &Group) -> Vec<Site> {
         return index.by_callee.get(name).cloned().unwrap_or_default();
     }
     let of = |n: &&Node| index.by_id.get(n.id_text()).map_or(&[][..], Vec::as_slice);
-    let mut out: Vec<Site> = Vec::new();
-    for site in group.nodes.iter().flat_map(of) {
-        if !out.contains(site) {
-            out.push(site.clone());
-        }
-    }
-    out
+    let mut seen: HashSet<&Site> = HashSet::new();
+    let sites = group.nodes.iter().flat_map(of);
+    sites.filter(|s| seen.insert(s)).cloned().collect()
 }
 
 impl Answer<'_, '_> {
@@ -694,7 +689,7 @@ impl Answer<'_, '_> {
         self.named
             .hits
             .iter()
-            .filter(|h| h.how == how && !used.contains(&(h.file.clone(), h.line)))
+            .filter(|h| h.how == how && !used.contains(&(h.file.to_string(), h.line)))
             .filter(|h| !self.q.tests || h.test)
             .collect()
     }
@@ -882,7 +877,7 @@ impl Answer<'_, '_> {
                 out.push(said);
                 list(&self.rows_of(&abroad), beside(self.q.limit), true, &mut out);
             } else {
-                let files = by_file(abroad.iter().map(|h| (h.file.as_str(), 1)));
+                let files = by_file(abroad.iter().map(|h| (&*h.file, 1)));
                 out.push(format!("{said} {files}."));
             }
         }
@@ -920,7 +915,7 @@ impl Answer<'_, '_> {
             out.push(format!(
                 "Named without a call on {} more line(s): {}.",
                 named.len(),
-                by_file(named.iter().map(|h| (h.file.as_str(), 1)))
+                by_file(named.iter().map(|h| (&*h.file, 1)))
             ));
         }
     }
@@ -1036,7 +1031,7 @@ impl Answer<'_, '_> {
             } else {
                 out.push(format!(
                     "  {}",
-                    by_file(calls.iter().map(|h| (h.file.as_str(), 1)))
+                    by_file(calls.iter().map(|h| (&*h.file, 1)))
                 ));
             }
         }
@@ -1115,11 +1110,11 @@ pub fn implementing(s: &Sources, symbol: &str, limit: usize) -> String {
     let real_root = std::fs::canonicalize(s.text_root).ok();
     for hit in scan.names.get(name).map_or(&[][..], |n| &n.hits) {
         if matches!(hit.how, How::Imported | How::Declared)
-            || known.contains(&(hit.file.as_str(), hit.line))
+            || known.contains(&(&*hit.file, hit.line))
         {
             continue;
         }
-        if open.as_ref().is_none_or(|(file, _)| *file != hit.file) {
+        if open.as_ref().is_none_or(|(file, _)| **file != *hit.file) {
             let place = real_root.as_deref().map(|r| text::place(r, &hit.file));
             let text = match place {
                 Some(Place::Here(path, _)) => std::fs::read_to_string(path).unwrap_or_default(),
@@ -1135,7 +1130,7 @@ pub fn implementing(s: &Sources, symbol: &str, limit: usize) -> String {
         if names_a_parent(family, line, name) {
             beside.push(Row {
                 label: line.trim().chars().take(100).collect(),
-                file: hit.file.clone(),
+                file: hit.file.to_string(),
                 lines: vec![hit.line],
                 hop: 1,
                 test: hit.test,

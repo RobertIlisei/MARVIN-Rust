@@ -17,6 +17,7 @@ use crate::exec::{self, Run};
 use crate::gate::Running;
 use crate::graphify::MISSING_HINT;
 use crate::path::join;
+use crate::steps;
 use crate::text::{self, Place};
 use crate::{Graph, set_background_priority};
 
@@ -156,6 +157,7 @@ const EDITED_SHOWN: usize = 5;
 /// Says which source files of `tree` changed after the graph of `graph_root`
 /// was written; nothing when it is up to date or that cannot be told.
 pub async fn edited_note(env: &[(String, String)], graph_root: &str, tree: &str) -> Option<String> {
+    let _step = steps::time("edited-note");
     let written = std::fs::metadata(join(graph_root, "graphify-out/graph.json"))
         .and_then(|m| m.modified())
         .ok()?;

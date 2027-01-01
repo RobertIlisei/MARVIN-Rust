@@ -16,6 +16,7 @@ mod facts;
 mod git;
 mod governor;
 mod guard;
+mod merge;
 mod nested;
 mod numbered;
 mod posix;
@@ -23,6 +24,7 @@ mod refusal;
 mod reminders;
 mod reviewed;
 mod search_stdin;
+mod staging;
 mod state;
 #[rustfmt::skip]
 mod texts;

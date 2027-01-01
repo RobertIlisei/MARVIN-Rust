@@ -95,7 +95,7 @@ private let runner = TestRunner()
 
 // MARK: - watch feed: the honest wait clock and the restart mark (ADR-0130 addendum, 2026-11-24)
 //
-// `waitingOn` gains `waitingSince` (the unbroken stretch), `jobs` (how many waits)
+// `waitingOn` gains `waitingSince` (when the tab began to wait), `jobs` (how many waits)
 // and `cause` (`restart`); the snapshot gains `sidecarStartedAt`. All optional:
 // a row or a response from an older sidecar still decodes, and nothing is guessed.
 
@@ -103,7 +103,7 @@ runner.suite("watch-feed-wait-clock") {
     runner.test("a waitingOn with the new fields decodes them") {
         let json = #"{"rows":[{"marvinSessionId":"w","state":"waiting","waitingOn":{"kind":"wakeup","label":"gated commit rerun after restart: baseline","since":"2026-11-24T20:37:07.000Z","waitingSince":"2026-11-24T20:27:54.000Z","jobs":3,"cause":"restart"}}],"sidecarStartedAt":"2026-11-24T19:49:00.000Z"}"#
         let w = SessionWatchRowWire.decodeSnapshot(Data(json.utf8))?.first?.waitingOn
-        runner.expect(w?.waitingSince, equals: "2026-11-24T20:27:54.000Z", "the stretch's start")
+        runner.expect(w?.waitingSince, equals: "2026-11-24T20:27:54.000Z", "when the tab began to wait")
         runner.expect(w?.jobs, equals: 3, "how many waits")
         runner.expect(w?.cause, equals: "restart", "the structural cause")
         runner.expect(w?.since, equals: "2026-11-24T20:37:07.000Z", "this wait's own start is kept")
@@ -129,15 +129,34 @@ runner.suite("watch-feed-wait-clock") {
         runner.expect(l["w"]?.waitingOn?.jobs, equals: 2, "kept on the entry")
     }
 
-    runner.test("the wait every surface shows is the unbroken stretch, not the last re-arm (R2-04: 13 minutes read as 3)") {
+    runner.test("the wait every surface shows begins when the last turn ended, not when its job was started") {
         var l = SessionLedger()
-        let json = #"{"rows":[{"marvinSessionId":"w","state":"waiting","waitingOn":{"kind":"job","since":"2026-11-24T20:37:07.000Z","waitingSince":"2026-11-24T20:27:54.000Z"}},{"marvinSessionId":"old","state":"waiting","waitingOn":{"kind":"job","since":"2026-11-24T20:37:07.000Z"}}]}"#
+        let json = #"{"rows":[{"marvinSessionId":"w","state":"waiting","waitingOn":{"kind":"job","since":"2026-11-24T16:01:00.000Z","waitingSince":"2026-11-24T20:30:00.000Z"}},{"marvinSessionId":"old","state":"waiting","waitingOn":{"kind":"job","since":"2026-11-24T20:37:07.000Z"}}]}"#
         l.apply(snapshot: SessionWatchRowWire.decodeSnapshot(Data(json.utf8))!, now: Date())
-        runner.expect(l["w"]?.waitSince, equals: SessionLedger.parseISO("2026-11-24T20:27:54.000Z"), "the stretch's start")
+        runner.expect(l["w"]?.waitSince, equals: SessionLedger.parseISO("2026-11-24T20:30:00.000Z"), "the end of its last turn")
         runner.expect(l["old"]?.waitSince, equals: SessionLedger.parseISO("2026-11-24T20:37:07.000Z"), "an older sidecar: this wait's start")
         let now = SessionLedger.parseISO("2026-11-24T20:44:00.000Z")!
-        runner.expect(l["w"]?.isLongWait(now: now), equals: true, "16 minutes unbroken is a long wait though the last re-arm was 7 minutes ago")
+        runner.expect(SessionRowText.stateSentence(.waiting, l["w"]!, now: now), equals: "Waiting 14 min", "the job runs since 4 h 43 min")
+        runner.expect(l["w"]?.isLongWait(now: now), equals: false, "14 minutes is ordinary")
+        runner.expect(l["w"]?.isLongWait(now: now.addingTimeInterval(60)), equals: true, "15 minutes is long")
         runner.expect(l["w"]?.waitCause == nil, "no cause given")
+    }
+
+    runner.test("a working tab counts from the start of the turn that runs now") {
+        var l = SessionLedger()
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ minutes: Double) -> Date { t.addingTimeInterval(minutes * 60) }
+        func turn(_ id: String, from: Double, to: Double?) {
+            l.apply(.registered(sessionId: "s", turnId: id, kind: "machine", startedAt: at(from).timeIntervalSince1970 * 1000), now: at(from))
+            if let to { l.apply(.ended(sessionId: "s", turnId: id, outcome: .completed, costUsd: nil), now: at(to)) }
+        }
+        turn("t1", from: 0, to: 100)
+        turn("t2", from: 200, to: nil)
+        runner.expect(SessionRowText.stateSentence(.working, l["s"]!, now: at(203)), equals: "Working 3m", "from the feed")
+        var restarted = SessionLedger()
+        let row = #"{"rows":[{"marvinSessionId":"s","state":"working","turn":{"turnId":"t2","kind":"machine","startedAt":"\#(ISO8601DateFormatter().string(from: at(200)))"}}]}"#
+        restarted.apply(snapshot: SessionWatchRowWire.decodeSnapshot(Data(row.utf8))!, now: at(203))
+        runner.expect(SessionRowText.stateSentence(.working, restarted["s"]!, now: at(203)), equals: "Working 3m", "after a start of the app")
     }
 
     runner.test("a worktree git has not delivered yet keeps the one already known") {
@@ -1832,9 +1851,16 @@ runner.suite("source control: a selected file's diff preview") {
 }
 
 runner.suite("source control: collapsed groups survive") {
-    runner.test("first launch: spent worktrees, the graph and stashes start closed; everything else open") {
+    runner.test("first launch: spent worktrees and stashes start closed; everything else open") {
         let c = SourceControlCollapse.initial(stored: nil)
-        runner.expect(c, equals: ["worktrees.spent", "section.history", "section.stashes"], "defaults")
+        runner.expect(c, equals: ["worktrees.spent", "section.stashes"], "defaults")
+    }
+    runner.test("Branches and Merges is open once for who had the old section folded, then as they leave it") {
+        let before = SourceControlCollapse.initial(stored: ["group.staged", "section.history", "section.stashes"])
+        runner.expect(!before.contains(SourceControlCollapse.graph), "open after the update")
+        runner.expect(before.contains("group.staged") && before.contains("section.stashes"), "the rest stays as it was")
+        let folded = SourceControlCollapse.encode(SourceControlCollapse.toggled(SourceControlCollapse.graph, in: before))
+        runner.expect(SourceControlCollapse.initial(stored: folded).contains(SourceControlCollapse.graph), "folded, and folded at the next start")
     }
     runner.test("a stored set wins, even an empty one (the person opened everything)") {
         runner.expect(SourceControlCollapse.initial(stored: []), equals: [], "empty is a choice")
@@ -1844,6 +1870,227 @@ runner.suite("source control: collapsed groups survive") {
         runner.expect(SourceControlCollapse.toggled("staged", in: ["b", "a"]), equals: ["a", "b", "staged"], "closed")
         runner.expect(SourceControlCollapse.toggled("a", in: ["a", "b"]), equals: ["b"], "opened")
         runner.expect(SourceControlCollapse.encode(["b", "a"]), equals: ["a", "b"], "sorted for storage")
+    }
+}
+
+runner.suite("source control: what a file event means for a checkout") {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("marvin-checkout-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: base) }
+    func put(_ path: String, _ text: String = "") {
+        let file = base.appendingPathComponent(path)
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? text.write(to: file, atomically: true, encoding: .utf8)
+    }
+    // A repository, a tab's worktree inside it, and a worktree elsewhere, as git lays them out.
+    put("app/.git/HEAD", "ref: refs/heads/main\n")
+    put("app/.git/objects/x")
+    for name in ["tab-a", "tab-b", "far"] {
+        put("app/.git/worktrees/\(name)/commondir", "../..\n")
+        put("app/.git/worktrees/\(name)/HEAD", "ref: refs/heads/\(name)\n")
+        let place = name == "far" ? "elsewhere/far" : "app/.marvin/worktrees/\(name)"
+        put("\(place)/.git", "gitdir: \(base.path)/app/.git/worktrees/\(name)\n")
+    }
+    let main = CheckoutWatch(path: base.path + "/app")
+    let tab = CheckoutWatch(path: base.path + "/app/.marvin/worktrees/tab-a")
+    let far = CheckoutWatch(path: base.path + "/elsewhere/far")
+    let root = main.path
+
+    runner.test("git keeps a worktree's own state apart from what all share") {
+        runner.expect(main.git, equals: GitDirs(own: root + "/.git", common: root + "/.git"), "the main checkout")
+        runner.expect(tab.git, equals: GitDirs(own: root + "/.git/worktrees/tab-a", common: root + "/.git"), "a linked one")
+        runner.expect(GitDirs.find(for: base.path + "/app/deep/down")?.own, equals: root + "/.git", "a folder of the repository")
+        put("sub/.git", "gitdir: ../app/.git\n")
+        runner.expect(GitDirs.find(for: base.path + "/sub")?.own, equals: root + "/.git", "a relative pointer")
+        runner.expect(CheckoutWatch(path: NSTemporaryDirectory()).git == nil, "no repository")
+    }
+    runner.test("each event reaches whom it concerns") {
+        func expect(_ path: String, main m: CheckoutChange, tab t: CheckoutChange) {
+            runner.expect(main.change(for: root + "/" + path), equals: m, "\(path), the main checkout")
+            runner.expect(tab.change(for: root + "/" + path), equals: t, "\(path), the tab")
+        }
+        // The system names the folder that something was written in, not the file.
+        expect(".git/", main: .lookAtGit, tab: .lookAtGit)
+        expect(".git", main: .lookAtGit, tab: .lookAtGit)
+        expect(".git/rebase-merge/", main: .lookAtGit, tab: .lookAtGit)
+        expect(".git/worktrees/tab-a/", main: [], tab: .lookAtGit)
+        expect(".git/worktrees/tab-b/", main: [], tab: [])
+        expect(".git/worktrees/", main: [], tab: [])
+        expect(".git/refs/heads/feature/", main: .refs, tab: .refs)
+        expect(".git/refs/", main: [.refs, .lookAtGit], tab: [.refs, .lookAtGit])
+        expect(".git/logs/refs/", main: .lookAtGit, tab: .lookAtGit)
+        expect(".git/objects/ab/", main: [], tab: [])
+        expect(".git/fsmonitor--daemon/cookies/", main: [], tab: [])
+        expect("", main: [.shown, .files], tab: [])
+        expect("src/", main: [.shown, .files], tab: [])
+        expect("vendor/", main: .files, tab: [])
+        expect("node_modules/a/", main: [], tab: [])
+        expect(".marvin/worktrees/tab-a/src/", main: [], tab: [.shown, .files])
+        expect(".marvin/worktrees/tab-b/src/", main: [], tab: [])
+        runner.expect(main.change(for: root + "-other/"), equals: [], "a neighbour with a longer name")
+    }
+    runner.test("git's folder is told apart by what changed in it") {
+        func marks(_ watch: CheckoutWatch) -> GitMarks? { watch.git.map(GitMarks.init) }
+        var mine = marks(main), tabs = marks(tab)
+        func expect(_ what: String, _ folder: String, main m: CheckoutChange, tab t: CheckoutChange) {
+            let batch = [root + "/" + folder]
+            runner.expect(main.change(for: batch, marks: &mine), equals: m, what + ", the main checkout")
+            runner.expect(tab.change(for: batch, marks: &tabs), equals: t, what + ", the tab")
+        }
+        expect("nothing", ".git/", main: [], tab: [])
+        put("app/.git/index.lock", "x")
+        expect("a lock", ".git/", main: [], tab: [])
+        put("app/.git/index", "x")
+        expect("something staged", ".git/", main: .index, tab: [])
+        expect("the same again", ".git/", main: [], tab: [])
+        put("app/.git/MERGE_HEAD", "x")
+        expect("a merge begins", ".git/", main: .index, tab: [])
+        try? FileManager.default.removeItem(at: base.appendingPathComponent("app/.git/MERGE_HEAD"))
+        expect("and ends", ".git/", main: .index, tab: [])
+        put("app/.git/HEAD", "ref: refs/heads/other\n")
+        expect("another branch", ".git/", main: .head, tab: [])
+        put("app/.git/packed-refs", "x")
+        expect("packed branches", ".git/", main: .refs, tab: .refs)
+        put("app/.git/refs/stash", "x")
+        expect("a stash", ".git/refs/", main: [.refs, .stash], tab: [.refs, .stash])
+        put("app/.git/logs/refs/stash", "x")
+        expect("a stash gone from the middle", ".git/logs/refs/", main: .stash, tab: .stash)
+        put("app/.git/worktrees/tab-a/index", "x")
+        expect("something staged in the tab", ".git/worktrees/tab-a/", main: [], tab: .index)
+        put("app/.git/index", "yy")
+        runner.expect(main.change(for: nil, marks: &mine), equals: .everything, "events were lost: anything may have changed")
+        expect("what was lost is known now", ".git/", main: [], tab: [])
+        put("app/.git/index", "zzz")
+        runner.expect(main.change(for: [root + "/.git/", root + "/src/"], marks: &mine), equals: [.index, .files, .shown], "a batch")
+        try? FileManager.default.removeItem(at: base.appendingPathComponent("app/.git/refs/stash"))
+    }
+    runner.test("one stream: no folder twice, and what git stores is left out") {
+        runner.expect(CheckoutWatch.places(for: [main, tab, main]), equals: [root], "all inside the project")
+        runner.expect(CheckoutWatch.places(for: [far]).count, equals: 2, "a worktree elsewhere, and the shared folder of git")
+        runner.expect(CheckoutWatch.places(for: [main, far]), equals: [root, far.path], "beside the project")
+        runner.expect(CheckoutWatch.excluded(for: [main, tab]), equals: [root + "/.git/objects", root + "/.git/lfs"], "objects")
+    }
+    runner.test("the stream tells of something staged, and not of an object") {
+        let heard = Locked<[String]>([]), said = Locked<CheckoutChange>([]), marks = Locked<GitMarks?>(main.git.map(GitMarks.init))
+        let w = FileSystemWatcher(paths: CheckoutWatch.places(for: [main]), excluding: CheckoutWatch.excluded(for: [main])) { batch in
+            heard.set(heard.get() + (batch ?? []))
+            var now = marks.get()
+            said.set(said.get().union(main.change(for: batch, marks: &now)))
+            marks.set(now)
+        }
+        w.start()
+        let limit = Date().addingTimeInterval(60)
+        var n = 0
+        while !said.get().contains(.index), Date() < limit {
+            n += 1
+            put("app/.git/objects/y\(n)", "\(n)")
+            put("app/.git/index", "number \(n)")
+            pumpRunLoop(for: 0.5)
+        }
+        w.stop()
+        runner.expect(said.get().contains(.index), "the index is heard within 60 s")
+        runner.expect(!heard.get().contains { $0.contains("/objects/") }, "objects are not: \(heard.get())")
+    }
+}
+
+runner.suite("source control: when it reads") {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
+    /// Starts of the readings, each `long` seconds, for events given by second.
+    func readings(_ events: [(TimeInterval, CheckoutChange)], long: TimeInterval = 0.8, until end: TimeInterval) -> [TimeInterval] {
+        var pace = CheckoutPace(isVisible: true), out: [TimeInterval] = [], ends: TimeInterval?
+        for step in 0...Int(end * 10) {
+            let now = TimeInterval(step) / 10
+            if let e = ends, now >= e { pace.finish(at: at(now)); ends = nil }
+            for (when, what) in events where abs(when - now) < 0.01 { pace.changed(what, at: at(now)) }
+            if let due = pace.due, due <= at(now) { _ = pace.start(at: at(now)); out.append(now); ends = now + long }
+        }
+        return out
+    }
+    runner.test("a commit from outside is read within a second, a written file within the file tree's time") {
+        runner.expect(readings([(1, .refs)], until: 30), equals: [1.5], "git")
+        runner.expect(readings([(1, .files)], until: 30), equals: [3], "files")
+        runner.expect(readings([], until: 60), equals: [], "nothing changed, nothing read")
+    }
+    runner.test("git that never rests is read every two seconds, files that never rest every fifteen") {
+        let git = readings((0..<600).map { (TimeInterval($0) / 10, .index) }, until: 60)
+        runner.expect(git.count >= 28 && git.count <= 31, "\(git.count) readings in a minute")
+        let files = readings((0..<600).map { (TimeInterval($0) / 10, .files) }, until: 60)
+        runner.expect(files.count == 3 && files[0] <= 15, "\(files)")
+    }
+    runner.test("never two at once: what changes during a slow reading is read after it") {
+        runner.expect(readings([(1, .index), (3, .index)], long: 10, until: 40), equals: [1.5, 11.5], "one after the other")
+        let slow = readings((0..<600).map { (TimeInterval($0) / 10, .index) }, long: 5, until: 60)
+        runner.expect(zip(slow, slow.dropFirst()).allSatisfy { $1 - $0 >= 5 } && slow.count >= 11, "constant events do not starve it: \(slow)")
+    }
+    runner.test("hidden it remembers, shown it reads") {
+        var pace = CheckoutPace(isVisible: false)
+        pace.changed([.refs, .files], at: at(1))
+        runner.expect(pace.due == nil, "hidden")
+        pace.isVisible = true
+        runner.expect((pace.due ?? .distantFuture) <= at(1.5), "shown")
+        runner.expect(pace.start(at: at(9)), equals: [.refs, .files], "it knows what about")
+        runner.expect(pace.due == nil && pace.unread.isEmpty, "and is done")
+    }
+    runner.test("a failed reading comes again by itself; a click does not wait for it") {
+        var pace = CheckoutPace(isVisible: true)
+        pace.ask(for: .everything)
+        let about = pace.start(at: at(0))
+        pace.finish(missed: about, at: at(1))
+        runner.expect(pace.due, equals: at(16), "tried again")
+        pace.ask(for: .index)
+        runner.expect((pace.due ?? .distantFuture) < at(0), "now")
+        runner.expect(pace.start(at: at(2)), equals: .everything, "with what was missed")
+        pace.finish(at: at(3))
+        runner.expect(pace.due == nil, "and is done")
+    }
+}
+
+runner.suite("source control: what is shown, committed and said") {
+    runner.test("Stage All & Commit takes the listed files and no other") {
+        let shown = ["a.txt", "old name.txt", "new/"]
+        runner.expect(ShownState.covers(staged: ["a.txt", "new/x.txt", "new/deep/y.txt"], shown: shown), "listed, and what is in a listed folder")
+        runner.expect(ShownState.covers(staged: [], shown: shown), "less than listed")
+        runner.expect(!ShownState.covers(staged: ["a.txt", "b.txt"], shown: shown), "a file that came later")
+        runner.expect(!ShownState.covers(staged: ["newer.txt"], shown: shown), "not a folder's name alone")
+        runner.expect(!ShownState.covers(staged: ["a.txt/x"], shown: shown), "a file is no folder")
+    }
+    runner.test("Sync asks before it pushes, and says why it cannot start") {
+        func plan(_ ahead: Int, branch: String? = "main", upstream: String? = "origin/main", changes: Bool = false) -> SyncPlan {
+            SyncPlan(branch: branch, upstream: upstream, ahead: ahead, hasChanges: changes)
+        }
+        func title(_ plan: SyncPlan) -> String? { if case .ask(let text) = plan { return text.title } else { return nil } }
+        runner.expect(title(plan(71)), equals: "Push 71 commits of main to origin?", "the number, the branch and the remote")
+        runner.expect(title(plan(1)), equals: "Push 1 commit of main to origin?", "one")
+        runner.expect(plan(0), equals: .pullOnly, "nothing to push, nothing to ask")
+        for ahead in [0, 71] {
+            guard case .refused(let why) = plan(ahead, changes: true) else { runner.expect(false, "with changes, \(ahead) ahead"); continue }
+            runner.expect(why.contains("uncommitted changes"), why)
+        }
+        if case .refused = plan(3, upstream: nil) {} else { runner.expect(false, "no upstream") }
+        if case .refused = plan(3, branch: nil) {} else { runner.expect(false, "no branch") }
+        // The push goes to the branch of the same name on origin, whatever was counted against.
+        guard case .ask(let text) = plan(2, branch: "mine", upstream: "origin/main") else { return runner.expect(false, "another upstream") }
+        runner.expect(text.message.contains("origin/main") && text.message.contains("origin/mine"), text.message)
+        runner.expect(text.confirmLabel, equals: "Push", "the button")
+    }
+    runner.test("what git has open is named") {
+        for name in ["merge", "rebase", "cherry-pick", "revert", "bisect"] {
+            runner.expect(ShownState.says(operation: name)?.contains(name) == true, name)
+        }
+        runner.expect(ShownState.says(operation: "am")?.contains("git am") == true, "am")
+        runner.expect(ShownState.says(operation: nil) == nil, "nothing open, nothing said")
+    }
+    runner.test("Sync says what it moves") {
+        runner.expect(ShownState.syncLabel(behind: 2, ahead: 71), equals: "Sync 2↓ 71↑", "both")
+        runner.expect(ShownState.syncLabel(behind: 0, ahead: 71), equals: "Sync 71↑", "ahead")
+        runner.expect(ShownState.syncLabel(behind: 0, ahead: 0), equals: "Sync", "level")
+    }
+    runner.test("the branch you are on comes first, and a slash makes no remote branch") {
+        func names(_ refs: [String], _ remote: [String], _ current: String?) -> [GraphRef] { GraphRef.ordered(refs, remote: remote, current: current) }
+        runner.expect(names(["HEAD", "feature/x", "main", "tag: v1", "origin/main"], ["origin/main"], "main"),
+                      equals: [GraphRef("main", .current), GraphRef("feature/x", .branch), GraphRef("v1", .tag), GraphRef("origin/main", .remote)], "HEAD is the current branch")
+        runner.expect(names(["HEAD", "main"], [], nil), equals: [GraphRef("HEAD", .detached), GraphRef("main", .branch)], "no branch checked out")
+        runner.expect(names(["refs/stash"], [], "main"), equals: [GraphRef("stash", .stash)], "stash")
     }
 }
 
@@ -10211,12 +10458,88 @@ runner.suite("session-restart-trace") {
 
 // MARK: - Chat column, group C (UX review round 2: R2-05..09, R2-18, R2-19, S-02, S-05)
 
+// MARK: - A tab that stopped at the limit of automatic turns (ADR-0130)
+
+runner.suite("paused-tab") {
+    typealias Item = SessionWatchRowWire.Attention
+    func tab(open: Int? = nil, reason: String? = "refused", excerpt: String = "Not started: the background job \u{201C}nightly tests\u{201D}.",
+             _ change: (inout SessionEntry) -> Void = { _ in }) -> SessionEntry {
+        var e = SessionEntry(id: "s")
+        e.attention = Item(kind: "chain-cap", excerpt: excerpt, since: "2026-12-30T20:00:00.000Z", reason: reason)
+        e.plan = open.map { SessionPlanProgress(done: 2, total: 2 + $0, open: $0) }
+        change(&e)
+        return e
+    }
+    runner.test("the words say why it stopped and what is open") {
+        runner.expect(PausedTab(tab(open: 3))?.headline, equals: "Paused after 8 automatic turns. 3 plan steps open.", "several")
+        runner.expect(PausedTab(tab(open: 1))?.headline, equals: "Paused after 8 automatic turns. 1 plan step open.", "one")
+        runner.expect(PausedTab(tab(open: 0))?.headline, equals: "Paused after 8 automatic turns.", "a plan that is done is not mentioned")
+        runner.expect(PausedTab(tab())?.headline, equals: "Paused after 8 automatic turns.", "no plan")
+        runner.expect(PausedTab(tab(open: 2, reason: "dropped"))?.headline,
+                      equals: "Paused: a planned follow-up did not run. 2 plan steps open.", "it was not the limit")
+        runner.expect(PausedTab(tab(reason: nil))?.headline, equals: "Paused after 8 automatic turns.", "an engine that gives no reason")
+        runner.expect(PausedTab(tab { $0.plan = SessionPlanProgress(done: 1, total: 4) })?.openSteps, equals: 3, "an engine that does not count open steps")
+    }
+    runner.test("the second line is what did not start, and is not a repetition") {
+        runner.expect(PausedTab(tab())?.detail, equals: "Not started: the background job \u{201C}nightly tests\u{201D}.", "what was refused")
+        runner.expect(PausedTab(tab(open: 3, reason: "limit", excerpt: "The last automatic turn ended with plan steps open."))?.detail == nil, "the count said it")
+        runner.expect(PausedTab(tab(reason: "limit", excerpt: "The last automatic turn ended with plan steps open."))?.detail,
+                      equals: "The last automatic turn ended with plan steps open.", "without a count it is said")
+        runner.expect(PausedTab(tab(excerpt: "  "))?.detail == nil, "nothing to say")
+    }
+    runner.test("only a tab that stands still because of it is paused") {
+        runner.expect(PausedTab(SessionEntry(id: "x")) == nil, "nothing waits")
+        runner.expect(PausedTab(tab { $0.attention = Item(kind: "prose-question", excerpt: "Shall I?") }) == nil, "a question wants an answer, not Continue")
+        runner.expect(PausedTab(tab { $0.liveTurnId = "t" }) == nil, "it runs")
+        runner.expect(PausedTab(tab { $0.closedAt = Date(timeIntervalSince1970: 1_800_000_000) }) == nil, "it is closed")
+    }
+    runner.test("the wire carries the reason, and a row without one still reads") {
+        let json = #"{"rows":[{"marvinSessionId":"a","state":"awaiting-you","attention":{"kind":"chain-cap","excerpt":"x","since":"s","reason":"dropped"}},{"marvinSessionId":"b","state":"awaiting-you","attention":{"kind":"chain-cap","excerpt":"x","since":"s"}}]}"#
+        struct Rows: Decodable { let rows: [SessionWatchRowWire] }
+        let rows = (try? JSONDecoder().decode(Rows.self, from: Data(json.utf8)))?.rows ?? []
+        runner.expect(rows.map(\.attention?.reason), equals: ["dropped", nil], "reason")
+    }
+    runner.test("a double click is one request, and a failure stays with the pause it belongs to") {
+        let first = Item(kind: "chain-cap", excerpt: "x", since: "1"), later = Item(kind: "chain-cap", excerpt: "x", since: "2")
+        var c = ContinueRequests()
+        runner.expect(c.begin("s"), "the first click")
+        runner.expect(!c.begin("s"), "the second click does nothing")
+        runner.expect(c.begin("other"), "another tab is free")
+        runner.expect(c.isBusy("s"), "busy")
+        c.end("s", since: first.since, failure: "MARVIN's engine isn't reachable. Try again in a moment.")
+        runner.expect(!c.isBusy("s"), "free again")
+        runner.expect(c.failure("s", first), equals: "MARVIN's engine isn't reachable. Try again in a moment.", "said")
+        runner.expect(c.failure("s", later) == nil, "a later pause did not fail")
+        runner.expect(c.begin("s"), "tried again")
+        runner.expect(c.failure("s", first) == nil, "a new try takes the old failure away")
+        c.end("s", since: first.since, failure: nil)
+        runner.expect(c.failure("s", first) == nil && !c.isBusy("s"), "it went on")
+    }
+    runner.test("the notification says that the tab is paused") {
+        var p = TabNotificationPlanner()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let words = PausedTab(tab(open: 3))?.headline
+        p.observe([TabObservation(id: "s", title: "Nightly tests", state: .working, outcome: nil)], now: t0)
+        let after = TabObservation(id: "s", title: "Nightly tests", state: .needsYou(1), outcome: .completed, paused: words)
+        p.observe([after], now: t0)
+        let out = p.flush(now: t0.addingTimeInterval(3), current: [after], selectedId: nil, appIsFrontmost: false)
+        runner.expect(out.map(\.body), equals: ["Paused after 8 automatic turns. 3 plan steps open."], "body")
+    }
+    runner.test("the number in the words is the engine's limit") {
+        let engine = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("rust/followups/src/wakeups.rs")
+        let source = (try? String(contentsOf: engine, encoding: .utf8)) ?? ""
+        let line = source.split(separator: "\n").first { $0.contains("const MAX_CHAIN_DEPTH") } ?? ""
+        runner.expect(line.contains("= \(PausedTab.limit);"), "\(line)")
+    }
+}
+
 runner.suite("chat-status-strip") {
     func item(_ k: ChatStatusKind, _ line: String = "x", attention: Bool = false) -> ChatStatusItem {
         ChatStatusItem(kind: k, line: line, attention: attention)
     }
     runner.test("the kinds that ask something of the person are never folded") {
-        for k in [ChatStatusKind.confirm, .closed, .interrupted, .approvePlan, .decision, .pausedPlan, .scopeMet] {
+        for k in [ChatStatusKind.confirm, .closed, .interrupted, .stopped, .approvePlan, .decision, .pausedPlan, .scopeMet] {
             runner.expect(k.needsUser, "\(k) needs the user")
         }
         for k in [ChatStatusKind.plan, .job, .files, .backlog, .resetArmed] {
@@ -10919,7 +11242,7 @@ runner.suite("session-row-text-r2-11") {
         let q = entry { $0.attention = .init(kind: "prose-question", excerpt: "Shall I merge?") }
         runner.expect(SessionRowText.keyFact(.needsYou(1), q, now: at(1)), equals: "asked you a question", "a closing question")
         let cap = entry { $0.attention = .init(kind: "chain-cap", excerpt: "x") }
-        runner.expect(SessionRowText.keyFact(.needsYou(1), cap, now: at(1)), equals: "stopped at the chain cap", "chain cap")
+        runner.expect(SessionRowText.keyFact(.needsYou(1), cap, now: at(1)), equals: "Paused after 8 automatic turns. 1 plan step open.", "why it stopped and what is open")
         let live = entry { $0.liveTurnId = "t"; $0.activity = .tool; $0.activityTool = "Bash" }
         runner.expect(SessionRowText.keyFact(.working, live, now: at(1)), equals: "using Bash", "what a working tab is doing")
         let asks = entry { $0.liveTurnId = "t"; $0.activity = .tool; $0.activityTool = "mcp__marvin-graph__graph_lookup" }
@@ -13430,6 +13753,7 @@ runner.suite("git and tools that the app starts") {
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = ["-c", "cd '\(root)' && \(script)"]
             p.environment = ["PATH": "/usr/bin:/bin", "HOME": root, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"]
+            p.standardInput = FileHandle.nullDevice
             p.standardOutput = FileHandle.nullDevice
             try? p.run()
             p.waitUntilExit()

@@ -290,5 +290,78 @@ extension PanelWindowCheck {
         }
         window.setFrame(start, display: true)
         spin(0.4)
+        steps(window, least)
+    }
+
+    /// The two edges the mouse cannot take here, in the frames AppKit asks for
+    /// while a hand drags them: the other three edges rest, past the minimum too.
+    private static func steps(_ window: NSWindow, _ least: NSSize) {
+        let start = window.frame
+        for (what, height) in [("the right edge, inward", false), ("the top edge, down", true)] {
+            window.setFrame(start, display: true)
+            spin(0.2)
+            var moved = 0, wrong: [String] = []
+            for step in stride(from: CGFloat(0), through: 760, by: 20) {
+                let asked = height ? NSRect(x: start.minX, y: start.minY, width: start.width, height: start.height - step)
+                    : NSRect(x: start.minX, y: start.minY, width: start.width - step, height: start.height)
+                guard asked.width > 0, asked.height > 0 else { break }
+                window.setFrame(asked, display: true)
+                let now = window.frame
+                if now.minX != start.minX || now.minY != start.minY || (height ? now.maxX != start.maxX : now.maxY != start.maxY) { moved += 1 }
+                if Int(step) % 100 == 0 { spin(0.2); wrong += faults(in: window).wrong.map { "\(now.size): \($0)" } }
+            }
+            let end = window.frame.size
+            expect("edges: \(what), to the minimum", height ? end.height == least.height : end.width == least.width, "\(end), least \(least)")
+            expect("edges: \(what), and the others stay", moved == 0, "\(moved) times")
+            expect("edges: \(what), and nothing is cut off on the way", wrong.isEmpty, wrong.prefix(8).joined(separator: "\n      "))
+        }
+        window.setFrame(start, display: true)
+        spin(0.4)
+    }
+
+    // MARK: - Full screen
+
+    /// Full screen needs a display. What it does to the window is a new frame
+    /// between two notices, and that can be done here.
+    static func fullScreen() {
+        guard let window = PanelWindow.backlog.window else { return expect("the backlog has a window", false) }
+        let key = "marvin.backlog.windowFrame"
+        func saved() -> String { UserDefaults.standard.string(forKey: key) ?? "nothing" }
+        func note(_ name: Notification.Name) { NotificationCenter.default.post(name: name, object: window) }
+        ask(window, NSSize(width: 940, height: 640))
+        spin(0.6)
+        for (width, height) in [(1470, 956), (1920, 1080), (3440, 1440)] {
+            // Moved and at once put to full screen: the move counts.
+            let place = window.frame.offsetBy(dx: 12, dy: -6)
+            window.setFrame(place, display: true)
+            note(NSWindow.willEnterFullScreenNotification)
+            window.setFrame(NSRect(x: -12_000, y: -12_000, width: width, height: height), display: true)
+            note(NSWindow.didEnterFullScreenNotification)
+            spin(0.6)
+            expect("full screen \(width): the window fills it", window.frame.size == NSSize(width: width, height: height), "\(window.frame)")
+            select(window)
+            expect("full screen \(width): the list and the detail", named(window, "Edit") != nil && named(window, "Add") != nil && named(window, "Back to the list") == nil)
+            let (seen, wrong) = faults(in: window)
+            expect("full screen \(width): nothing is cut off or covered (\(seen) elements)", wrong.isEmpty && seen > 4, wrong.prefix(8).joined(separator: "\n      "))
+            expect("full screen \(width): its size is not the one that is remembered", saved() == PanelFrame.encode(place), "\(saved()), wanted \(place)")
+            shoot(window, "full-screen-\(width)")
+            note(NSWindow.willExitFullScreenNotification)
+            window.setFrame(place, display: true)
+            note(NSWindow.didExitFullScreenNotification)
+            spin(0.6)
+            expect("full screen \(width): afterwards it is as before", window.frame == place && saved() == PanelFrame.encode(place), "\(window.frame), \(saved())")
+            let (_, after) = faults(in: window)
+            expect("full screen \(width): and nothing is cut off", after.isEmpty, after.prefix(8).joined(separator: "\n      "))
+        }
+        // Closed out of full screen, it opens at its own size again.
+        let place = window.frame
+        note(NSWindow.willEnterFullScreenNotification)
+        window.setFrame(NSRect(x: -12_000, y: -12_000, width: 1920, height: 1080), display: true)
+        note(NSWindow.didEnterFullScreenNotification)
+        spin(0.4)
+        PanelWindow.backlog.close()
+        PanelRequests.openBacklog()
+        spin(1.5)
+        expect("full screen: closed in it, the window opens at its own size", PanelWindow.backlog.window?.frame == place, "\(PanelWindow.backlog.window?.frame ?? .zero), wanted \(place)")
     }
 }

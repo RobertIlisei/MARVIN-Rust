@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ pub struct Recorded {
     /// Held: the supervisor's message is read until the test lets go.
     pub reading: tokio::sync::Mutex<()>,
     pub read: AtomicUsize,
+    /// The tab has a job or wakeup of its own pending.
+    pub waiting: AtomicBool,
 }
 
 struct Recorder(Arc<Recorded>);
@@ -59,6 +61,14 @@ impl Followups for Recorder {
 
     fn rearm_preempted(&self, record: &WakeupRecord, _: i64) {
         self.0.rearmed.lock().expect("lock").push(record.clone());
+    }
+
+    fn at_limit(&self, depth: i64) -> bool {
+        depth >= 8
+    }
+
+    fn waiting(&self, _: &str) -> bool {
+        self.0.waiting.load(Ordering::SeqCst)
     }
 }
 

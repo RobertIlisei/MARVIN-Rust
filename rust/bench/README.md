@@ -27,6 +27,21 @@ side by side need one each). The engine runs under `sandbox-exec` with no
 network but this machine's. `HOME` and `MARVIN_DATA_DIR` are inside the fixture,
 and ports 3000 to 3200 are never used.
 
+## The graph tools on a large project
+
+```bash
+cd rust && cargo build --release -p marvin-graph --example ask
+python3 bench/impact.py world            # once, about 6 GB under MARVIN_BENCH_ROOT/impact
+python3 bench/impact.py run              # times, steps and peak memory
+python3 bench/impact.py compare <ask>    # the answers of another build
+```
+
+An invented project of 57,000 tracked files with eight tabs of 10 to 544 changed
+files. `run` asks each question to a new engine and then again, and at last four
+tabs at once while graphs are replaced. A line of steps is what the engine logs
+as `[graph-slow]` for a call over 10 seconds; steps run beside each other, so
+they add up to more than the total.
+
 ## A scenario
 
 One JSON file in `scenarios/`:

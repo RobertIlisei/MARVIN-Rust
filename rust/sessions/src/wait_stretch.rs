@@ -1,4 +1,6 @@
 //! `wait-stretch.ts`: where a session's unbroken wait began, kept on its meta.
+//! It carries the restart mark of a wait. The time a row shows is not taken
+//! from it (`watch_waiting_on`): a stretch can hold many turns.
 
 use marvin_base::js;
 use marvin_base::paths::DataDir;
@@ -44,14 +46,6 @@ fn not_after(a: &str, b: &str) -> bool {
 
 fn earlier<'a>(a: &'a str, b: &'a str) -> &'a str {
     if not_after(a, b) { a } else { b }
-}
-
-/// What a row reports as `waitingSince`.
-pub fn waiting_since_of<'a>(stretch: Option<&'a WaitStretch>, since: &'a str) -> &'a str {
-    match stretch {
-        Some(stretch) if not_after(&stretch.since, since) => &stretch.since,
-        _ => since,
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

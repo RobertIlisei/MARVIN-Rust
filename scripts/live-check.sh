@@ -25,6 +25,9 @@ echo "live check in $folder on port $port"
 exec env -i PATH="$PATH" TMPDIR="$folder" USER="${USER:-}" \
   HOME="$folder/home" CFFIXED_USER_HOME="$folder/home" \
   MARVIN_DATA_DIR="$folder/data" MARVIN_PORT="$port" MARVIN_LIVE_CHECK="$folder" \
+  ${MARVIN_LIVE_PART:+MARVIN_LIVE_PART="$MARVIN_LIVE_PART"} ${MARVIN_LIVE_SECONDS:+MARVIN_LIVE_SECONDS="$MARVIN_LIVE_SECONDS"} \
+  ${MARVIN_LIVE_WORLD:+MARVIN_LIVE_WORLD="$MARVIN_LIVE_WORLD"} \
+  ${MARVIN_LIVE_PICTURES:+MARVIN_LIVE_PICTURES="$MARVIN_LIVE_PICTURES"} \
   MARVIN_LIVE_ENGINE="$repo/rust/target/debug/marvin-engine" \
   MARVIN_LIVE_CLAUDE="$repo/rust/target/debug/fake-claude" \
   "$repo/macos/.build/debug/MARVIN" -AppleShowScrollBars Always

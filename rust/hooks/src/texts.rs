@@ -27,6 +27,9 @@ pub(crate) const SHIP_CALL: &str =
 pub(crate) const SHIP_DENY: &str = "ship-review gate (ADR-0104): this commit seals \u{1} file\u{1} / \u{1} changed lines, and \u{1} has not run for this tree since the last commit. The review is required before this commit, not a suggestion. Run it now:\n\n\u{1}\n\nthen act on its findings and re-run the commit. A review this turn covers every commit this turn; one from an earlier turn holds until the next commit. Docs-only and lockfile-only commits are exempt. ";
 pub(crate) const SHIP_PAST_CAP: &str = "This diff touches a security boundary, so the refusal does not lift by repetition. If the review skill cannot run, stop and tell the user: they can run the review, commit themselves, or lower this gate in the Practice pane.";
 pub(crate) const SHIP_BOUNDARY: &str = "This diff touches a security boundary: the review is the only way through, however many times the commit is retried.";
+pub(crate) const SHIP_MERGE_OWN: &str = "A merge of `\u{1}` is open: \u{1} file\u{1} of it \u{1} not counted, because what the commit takes is already on `\u{1}`. What counts is what this tab changed and the conflicts it resolved. ";
+pub(crate) const SHIP_MERGE_FULL: &str =
+    "A merge is open and every file of it counts, because \u{1}. ";
 pub(crate) const SPINE_DENY: &str = "plan-spine gate (ADR-0124): this tab has committed since its plan last moved — \u{1} seeded step\u{1} still open (\u{1}\u{1}). Update the plan: TodoWrite with every step's `[N]` tag — mark what this work completed, add `[N.M]` sub-steps for what you found, mark a step superseded if it no longer applies — then retry the commit.";
 pub(crate) const SKILL_CALL: &str = "`Skill { skill: \"\u{1}\" }`";
 pub(crate) const FIRST_DENY: &str = "skills-first gate (ADR-0138): the brief marks \u{1} to run before the first change, and \u{1} would be that change. Run \u{1} now, act on what \u{1}, then retry: \u{1}. Reads, searches and the graph are not affected.";

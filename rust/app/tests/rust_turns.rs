@@ -1,6 +1,8 @@
 //! The binary with `MARVIN_RUST_TURNS=rust` and the stand-in `claude`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "routes/continue_stopped.rs"]
+mod continue_stopped;
 #[path = "routes/damaged.rs"]
 mod damaged;
 #[path = "routes/each_route.rs"]

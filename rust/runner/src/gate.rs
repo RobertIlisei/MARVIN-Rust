@@ -14,6 +14,7 @@ use futures_util::FutureExt;
 use marvin_claude::{CanUseTool, McpGate, PermissionResult, can_use_tool};
 use marvin_policy::PolicyEnv;
 use marvin_policy::Unreadable;
+use marvin_policy::base_line::base_line_question;
 use marvin_policy::containment::{
     Decision, SessionTree, local_only_integration_policy, session_worktree_policy,
 };
@@ -62,6 +63,8 @@ pub enum Tree {
     Worktree {
         path: String,
         branch: String,
+        /// The branch it was cut from; empty when not on record.
+        line: String,
     },
     /// A tree that cannot be read. Every call is refused.
     Unreadable,
@@ -88,6 +91,7 @@ impl Tree {
                 Some(path) => Self::Worktree {
                     path: path.into(),
                     branch: text("branch").unwrap_or_default().into(),
+                    line: text("baseRef").unwrap_or_default().into(),
                 },
                 None => Self::Unreadable,
             },
@@ -577,12 +581,26 @@ impl Gate {
         };
         let command = str_of(&input, "command").filter(|c| name == "Bash" && !c.is_empty());
 
+        // ADR-0104: what is on the line counts as reviewed, so a tab does not
+        // move it alone.
+        let line_moved = || match (command, &facts.tree) {
+            (Some(command), Tree::Worktree { path, line, .. }) => {
+                base_line_question(&self.engine.policy, command, path, facts.root(), line)
+            }
+            _ => None,
+        };
+
         // The subagent invariant decides before any question is put.
         if let Some(agent_id) = agent {
             let judged = classify(agent, worktree);
             let mut refusal =
                 (judged.decision == Decision::Deny).then(|| reason_of(&judged, &call.input));
-            refusal = refusal.or_else(integration);
+            refusal = refusal.or_else(integration).or_else(|| {
+                let why = line_moved()?;
+                Some(format!(
+                    "Sub-agent ({agent_id}) may not run this, and has no way to ask. {why}"
+                ))
+            });
             if refusal.is_none()
                 && let Some(command) = command
             {
@@ -681,6 +699,9 @@ impl Gate {
             }
         }
 
+        // In every mode, `full` included.
+        let line = line_moved().map(|reason| question(Rule::SessionWorktree, reason));
+
         let judged = classify(agent, worktree);
         if agent.is_some() {
             let decision = match judged.decision {
@@ -734,7 +755,7 @@ impl Gate {
             .map(|reason| question(Rule::WorktreeMerge, reason));
 
         let questions: Vec<Question> = [
-            touched, metered, shared, lane, contained, discard, merge, unknown,
+            touched, metered, shared, lane, contained, line, discard, merge, unknown,
         ]
         .into_iter()
         .flatten()

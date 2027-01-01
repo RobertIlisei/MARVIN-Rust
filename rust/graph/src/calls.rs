@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::doc::{Link, Node, Place};
 use crate::path::join;
 use crate::read::Memo;
+use crate::steps;
 use crate::text::lang_of;
 
 /// Above this many call sites one name says nothing.
@@ -20,7 +21,7 @@ pub const AMBIGUITY_THRESHOLD: usize = 40;
 
 const ROOT_PLACEHOLDER: &str = "$graphify-root$_";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Site {
     pub caller: Arc<str>,
     pub file: Arc<str>,
@@ -188,6 +189,7 @@ impl Indexes {
             return Ok(None);
         };
         let stamp = format!("{file}:{}:{}", fsx::mtime_ms(&meta), meta.len());
+        let _step = steps::time("call-index");
         let mut held = self.graph.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((dir, at, index)) = held.as_ref()
             && dir == work_dir

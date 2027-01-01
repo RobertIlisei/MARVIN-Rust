@@ -728,6 +728,10 @@ impl Followups {
         let (turns, cost_usd) = shared.costs.get(&id).copied().unwrap_or((0, 0.0));
         let jobs = self.jobs.list(Some(&id));
         let wakeups = shared.wakeups.get(&id).map_or(&[][..], Vec::as_slice);
+        let last_turn = meta
+            .and_then(|m| m.get("lastTurn"))
+            .filter(|v| v.is_object());
+        let last = |key: &str| last_turn.and_then(|t| t.get(key)).and_then(Value::as_str);
         let stretch = meta.and_then(read_wait_stretch);
         let waiting_on = facts::watch_waiting_on(
             jobs.first()
@@ -746,16 +750,13 @@ impl Followups {
                 })
                 .as_ref(),
             jobs.len() + wakeups.len(),
+            last("endedAt"),
             stretch.as_ref(),
         )
         .filter(|_| !shut);
         let waiting_kind = waiting_on
             .as_ref()
             .map_or(Value::Null, |w| w["kind"].clone());
-        let last_turn = meta
-            .and_then(|m| m.get("lastTurn"))
-            .filter(|v| v.is_object());
-        let last = |key: &str| last_turn.and_then(|t| t.get(key)).and_then(Value::as_str);
         let attention = meta
             .and_then(|m| m.get("attention"))
             .filter(|a| a.is_object() && !shut);
@@ -898,7 +899,7 @@ impl Followups {
             "attention",
             attention.map_or(Value::Null, |a| {
                 let mut out = Map::new();
-                for key in ["kind", "excerpt", "since"] {
+                for key in ["kind", "reason", "excerpt", "since"] {
                     if let Some(v) = a.get(key) {
                         out.insert(key.into(), v.clone());
                     }

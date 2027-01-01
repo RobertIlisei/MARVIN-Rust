@@ -117,7 +117,7 @@ document disagree, the prompt is what MARVIN reads.
 | Shared `HEAD`, CI minutes | `rust/policy/src/shared_tree.rs`, `metered_ci.rs` |
 | Graph first, graph pointers, reading drift | `rust/hooks/src/design.rs`, `bash_search.rs` |
 | Advisor before sensitive edits; verdicts | `rust/hooks/src/advisor.rs`, `design.rs` |
-| Review skills before a commit ([ADR-0104](./docs/decisions/0104-ship-review-gate.md)) | `rust/hooks/src/commit.rs`, `design.rs` |
+| Review skills before a commit ([ADR-0104](./docs/decisions/0104-ship-review-gate.md)) | `rust/hooks/src/commit.rs`, `merge.rs`, `design.rs`, `rust/policy/src/base_line.rs` |
 | Skills a brief names ([ADR-0138](./docs/decisions/0138-skills-a-brief-names-are-recorded-and-checked-at-the-close.md)) | `rust/runner/src/brief.rs`, `rust/hooks/src/turn_close.rs` |
 | Numbered files that collide between tabs ([ADR-0123](./docs/decisions/0123-parallel-tabs-share-a-machine-and-a-numbering.md)) | `rust/hooks/src/numbered.rs` |
 | Plans: steps by `[N]` tag, seeded from a checklist, checked at the close | `rust/notes/src/plans/`, `rust/hooks/src/turn_close.rs`, `macos/MARVINLogic/PlanModel.swift` |

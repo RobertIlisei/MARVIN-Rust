@@ -17,6 +17,8 @@ use serde_json::Value;
 
 /// How long after a close the corrective turn starts.
 const RECONCILE_SECONDS: i64 = 60;
+/// What that turn is for, as the user reads it when it is refused.
+const LEFT_OPEN: &str = "go through what the last turn left open";
 
 pub struct Arms(pub Arc<Followups>);
 
@@ -102,7 +104,10 @@ impl FollowUp for Armed {
         let request = self.ctx.request(RECONCILE_SECONDS, reason, prompt);
         match self.followups.wakeups.schedule(&request) {
             Ok(record) => Ok(record.text("id").unwrap_or_default().to_string()),
-            Err(refusal) => Err(refusal.error),
+            Err(refusal) => {
+                self.ctx.told_of(&refusal, false, LEFT_OPEN);
+                Err(refusal.error)
+            }
         }
     }
 

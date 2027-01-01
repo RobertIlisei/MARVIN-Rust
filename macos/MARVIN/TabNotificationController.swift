@@ -75,7 +75,8 @@ final class TabNotificationController {
                 id: id,
                 title: registry.displayName(id),
                 state: registry.rowState(id),
-                outcome: e.lastOutcome
+                outcome: e.lastOutcome,
+                paused: PausedTab(e)?.headline
             )
         }
     }

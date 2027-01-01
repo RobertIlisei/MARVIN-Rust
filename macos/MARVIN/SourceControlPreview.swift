@@ -41,9 +41,18 @@ final class SourceControlPreviewModel {
         if let cwd, let item { show(cwd: cwd, item: item, force: true) }
     }
 
+    /// The file may have been written again: the diff is read once more and
+    /// replaces the shown one, which stays until then.
+    func recheck() {
+        guard let cwd, let item else { return }
+        show(cwd: cwd, item: item, force: true)
+    }
+
     func show(cwd: String, item: ChangeItem, force: Bool = false) {
         if !force, self.item == item, state != .idle { return }
         task?.cancel()
+        var keeps = false
+        if self.item == item, self.cwd == cwd, case .ready = state { keeps = true }
         self.item = item
         self.cwd = cwd
         switch item.group {
@@ -56,7 +65,7 @@ final class SourceControlPreviewModel {
         case .staged, .changes:
             break
         }
-        state = .loading
+        if !keeps { state = .loading }
         let mode = item.group == .staged ? "staged" : "working"
         let path = item.path
         task = Task { @MainActor in
@@ -76,7 +85,8 @@ final class SourceControlPreviewModel {
                 }.value
                 guard !Task.isCancelled else { return }
                 lastLoadMs = Int(Date().timeIntervalSince(started) * 1000)
-                state = preview.map(State.ready) ?? .note("Could not read this as a diff. Open it to see git's own output.")
+                let next = preview.map(State.ready) ?? .note("Could not read this as a diff. Open it to see git's own output.")
+                if state != next { state = next }
             } catch is CancellationError {
                 /* the selection moved — quiet */
             } catch {

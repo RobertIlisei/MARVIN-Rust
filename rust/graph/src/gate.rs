@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use crate::exec::{self, Run};
 use crate::graphify::var;
 use crate::read::bounded;
+use crate::steps::stamped;
 
 pub const DEFAULT_MAX: u64 = 1;
 pub const DEFAULT_MIN_FREE_PCT: u64 = 30;
@@ -107,7 +108,7 @@ impl Default for Deps {
         Deps {
             free_pct: Arc::new(|| Box::pin(available_memory_pct())),
             now: Arc::new(js::now_ms),
-            log: Arc::new(|line| println!("[graph-refresh] {line}")),
+            log: Arc::new(|line| println!("{}", stamped("graph-refresh", line))),
         }
     }
 }

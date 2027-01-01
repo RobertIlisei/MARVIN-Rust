@@ -53,6 +53,41 @@ impl StashAction {
     }
 }
 
+/// What git has begun in a checkout and not finished. A commit made meanwhile
+/// ends it, or becomes a part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+    /// `git am`.
+    Am,
+}
+
+impl OpenOperation {
+    fn says(self) -> &'static str {
+        match self {
+            OpenOperation::Merge => {
+                "a merge is open in this checkout; this commit concludes it with everything that is staged"
+            }
+            OpenOperation::Rebase => {
+                "a rebase is open in this checkout; this commit becomes a part of it, and the rebase stays open"
+            }
+            OpenOperation::CherryPick => {
+                "a cherry-pick is open in this checkout; this commit concludes it with everything that is staged"
+            }
+            OpenOperation::Revert => {
+                "a revert is open in this checkout; this commit concludes it with everything that is staged"
+            }
+            OpenOperation::Am => {
+                "patches are being applied in this checkout (git am); this commit goes between them, and git am stays open"
+            }
+        }
+    }
+}
+
 /// Equality is the structural op check of the confirm registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -75,6 +110,8 @@ pub enum GitOp {
         message: String,
         amend: bool,
         has_pushed_head: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<OpenOperation>,
     },
     BranchCreate {
         name: String,
@@ -202,15 +239,24 @@ pub fn git_write_policy(op: &GitOp) -> GitWriteDecision {
             message,
             amend,
             has_pushed_head,
+            operation,
         } => {
             if js::trim(message).is_empty() && !amend {
                 return deny("commit: empty message");
             }
+            let open = operation.map(OpenOperation::says);
             if *amend && *has_pushed_head {
+                let rewrites =
+                    "amending a commit that has already been pushed rewrites shared history";
                 return confirm(
-                    "amending a commit that has already been pushed rewrites shared history",
+                    open.map_or(rewrites.to_string(), |open| {
+                        format!("{rewrites}; and {open}")
+                    }),
                     Danger,
                 );
+            }
+            if let Some(open) = open {
+                return confirm(open, Warn);
             }
             auto("commit is reversible via `git reset HEAD@{1}`")
         }

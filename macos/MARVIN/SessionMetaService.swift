@@ -97,6 +97,20 @@ enum SessionMetaService {
         guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
     }
 
+    /// POST /api/sessions/continue: one turn in a tab that stopped at the limit
+    /// of automatic turns, as a message of the user's starts one (ADR-0130).
+    /// `since` names the pause on screen: a later one is not continued by it.
+    static func continueStopped(projectId: String, sessionId: String, since: String) async throws {
+        var req = URLRequest(url: baseURL.appendingPathComponent("api/sessions/continue"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "x-marvin-client")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["projectId": projectId, "marvinSessionId": sessionId, "since": since])
+        let (data, response) = try await UserKey.send(req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw failure(status: status, data: data) }
+    }
+
     /// POST /api/sessions/attention — dismiss a session's attention item (ADR-0130).
     static func dismissAttention(projectId: String, sessionId: String) async throws {
         var req = URLRequest(url: baseURL.appendingPathComponent("api/sessions/attention"))

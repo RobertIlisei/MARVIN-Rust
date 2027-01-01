@@ -22,7 +22,7 @@ use crate::stop_all;
 use crate::supervisor::ledger::Ledger;
 use crate::supervisor::state::SupervisorState;
 use crate::telemetry;
-use crate::wakeups::{Host, Wakeups};
+use crate::wakeups::{Host, MAX_CHAIN_DEPTH, Wakeups};
 use crate::watch::WatchMemos;
 
 pub struct Followups {
@@ -153,7 +153,10 @@ impl Followups {
         });
         match &armed {
             Ok(record) => fields["wakeupId"] = record.text("id").unwrap_or_default().into(),
-            Err(refusal) => fields["skipped"] = refusal.error.clone().into(),
+            Err(refusal) => {
+                ctx.told_of(refusal, false, &found.quote);
+                fields["skipped"] = refusal.error.clone().into();
+            }
         }
         telemetry(fields);
         armed.is_ok()
@@ -251,6 +254,10 @@ impl marvin_turns::host::Followups for Followups {
 
     fn note_machine_turn(&self, session: &str) {
         self.wakeups.note_machine_turn(session);
+    }
+
+    fn at_limit(&self, depth: i64) -> bool {
+        depth >= MAX_CHAIN_DEPTH
     }
 
     fn own_waits(&self, project: &str, session: &str) -> (usize, Option<String>) {

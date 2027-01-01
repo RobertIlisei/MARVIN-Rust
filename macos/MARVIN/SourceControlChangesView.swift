@@ -1,7 +1,7 @@
 // SourceControlChangesView — the first scope: ONE working tree.
 //
 //   Viewing: T54 cleanup · marvin/tab/t54 · .marvin/worktrees/tab-t54   [pin]
-//   ⎇ marvin/tab/t54 ↑2                                          ⟳
+//   ⎇ marvin/tab/t54                                       [Sync 2↑]
 //   [ Commit message (⌘⏎)                                  ✨ Generate ]
 //   [ ✓ Commit 3                                                    ▾ ]
 //   ⌕ Filter
@@ -10,7 +10,7 @@
 //      ▸ 📁 Sources/App/Services                                  12
 //   ▸ UNTRACKED 4
 //   ── preview of the selected file ──
-//   ▸ HISTORY
+//   ▾ BRANCHES AND MERGES
 //
 // Everything here reads and writes `target.path` and nothing else; the
 // project-level work is the other scope. A hundred files read as a tree with
@@ -39,7 +39,7 @@ import SwiftUI
     @FocusState private var listFocused: Bool
     @FocusState private var composerFocused: Bool
     /// The height of the band under the composer, measured (never a fixed number):
-    /// the list, the preview and the history share it by `PaneBandPlan`.
+    /// the list, the preview and the graph share it by `PaneBandPlan`.
     @State private var bandHeight: CGFloat = 0
 
     // MARK: Rows
@@ -64,10 +64,15 @@ import SwiftUI
         VStack(spacing: 0) {
             viewingStrip
             noticeStrip
-            if model.response?.enabled == true, model.response?.error?.isEmpty != false {
-                branchRow
+            Group {
+                if model.response?.enabled == true, model.response?.error?.isEmpty != false {
+                    branchRow
+                    operationStrip
+                }
+                state
             }
-            state
+            // Old numbers do not look like current ones; the strip below says since when.
+            .opacity(model.staleSince == nil ? 1 : 0.5)
         }
         .onChange(of: selection) { _, id in showPreview(for: id) }
         .onChange(of: model.groups) { _, _ in refreshSelection() }
@@ -116,14 +121,25 @@ import SwiftUI
         }
     }
 
+    @ViewBuilder
+    private var operationStrip: some View {
+        if let open = ShownState.says(operation: model.response?.operation) {
+            PaneNoticeStrip(notice: PaneNotice(kind: .warning, text: open))
+                .padding(.bottom, 4)
+        }
+    }
+
     // MARK: Branch
 
     private var branchRow: some View {
         HStack(spacing: 6) {
             branchChip
             Spacer(minLength: 4)
-            Button { model.sync() } label: { Image(systemName: "arrow.triangle.2.circlepath") }
-                .paneIconButton(10)
+            // In words: two round arrows read as "refresh", and this pulls and pushes.
+            Button { model.sync() } label: {
+                Text(ShownState.syncLabel(behind: model.behind, ahead: model.ahead)).lineLimit(1).fixedSize()
+            }
+                .rowChip(.neutral)
                 .disabled(!model.hasUpstream || model.runner.isBusy)
                 .help(syncHelp)
                 .accessibilityLabel(syncHelp)
@@ -146,9 +162,6 @@ import SwiftUI
                     .font(MarvinFont.detail)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if model.isDiverged {
-                    Text(divergenceLabel).font(MarvinFont.detail.monospaced())
-                }
                 Image(systemName: "chevron.down").font(.system(size: 9))
             }
             .foregroundStyle(MarvinTheme.textMuted)
@@ -205,7 +218,7 @@ import SwiftUI
                 band(sections: dirtySections) { heights in
                     list.frame(height: heights["list"] ?? 0)
                     previewPanel(bodyHeight: heights["preview"] ?? 0)
-                    history(bodyHeight: heights["history"] ?? 0)
+                    graph(bodyHeight: heights["graph"] ?? 0)
                 }
             }
         } else if model.lastError != nil && !model.isLoading {
@@ -221,7 +234,7 @@ import SwiftUI
         }
     }
 
-    /// A clean tree is one line, not a poster: the History under it is what a person
+    /// A clean tree is one line, not a poster: the graph under it is what a person
     /// came for, and it takes every point the line and the button leave.
     private var clean: some View {
         VStack(spacing: 0) {
@@ -251,7 +264,7 @@ import SwiftUI
             }
             band(sections: cleanSections) { heights in
                 if !model.stashes.isEmpty { stashes(bodyHeight: heights["stashes"] ?? 0) }
-                history(bodyHeight: heights["history"] ?? 0)
+                graph(bodyHeight: heights["graph"] ?? 0)
             }
         }
     }
@@ -409,33 +422,33 @@ import SwiftUI
         }
     }
 
-    // MARK: The band: list, preview, stashes, history
+    // MARK: The band: list, preview, stashes, branches and merges
 
     private static let rowHeight: CGFloat = 22
     private static let groupRowHeight: CGFloat = 26
     private static let stashRowHeight: CGFloat = 26
     private static let graphRowHeight: CGFloat = 24
-    /// A group header (`PaneSectionHeader`'s 28 pt floor) and the divider above History's.
+    /// A group header (`PaneSectionHeader`'s 28 pt floor) and the divider above the graph's.
     private static let headerHeight: CGFloat = 28
     private static let dividerHeight: CGFloat = 1
     private static let previewBodyMax: CGFloat = 150
     private static let previewChrome: CGFloat = 27
 
-    private var historyOpen: Bool { !collapsed.contains("section.history") }
+    private var graphOpen: Bool { !collapsed.contains(SourceControlCollapse.graph) }
     private var stashesOpen: Bool { !collapsed.contains("section.stashes") }
 
-    private var historyNatural: Double {
-        graphModel.rows.isEmpty ? 40 : Double(graphModel.rows.count) * Double(Self.graphRowHeight)
+    private var graphNatural: Double {
+        graphModel.rows.isEmpty ? 40 : Double(graphModel.rows.count + (graphModel.hasMore ? 1 : 0)) * Double(Self.graphRowHeight)
     }
 
-    private var historySection: PaneBandSection {
+    private var graphSection: PaneBandSection {
         PaneBandSection(
-            id: "history", chrome: Double(Self.headerHeight + Self.dividerHeight), isOpen: historyOpen,
-            natural: historyNatural, minimum: min(historyNatural, 5 * Double(Self.graphRowHeight)))
+            id: "graph", chrome: Double(Self.headerHeight + Self.dividerHeight), isOpen: graphOpen,
+            natural: graphNatural, minimum: min(graphNatural, 8 * Double(Self.graphRowHeight)))
     }
 
-    /// The change list, the preview of the selected file, and History. The list is weighted
-    /// 2:1 over History; the preview never grows past its diff; the last open one that can
+    /// The change list, the preview of the selected file, and the graph. The list is weighted
+    /// 2:1 over the graph; the preview never grows past its diff; the last open one that can
     /// grow takes what is left, so there is no empty grey under it.
     private var dirtySections: [PaneBandSection] {
         let stashNatural = model.stashes.isEmpty || isFiltering ? 0
@@ -451,7 +464,7 @@ import SwiftUI
                 id: "preview", chrome: Double(Self.previewChrome), isOpen: true,
                 natural: ready ? Double(Self.previewBodyMax) : 34, minimum: ready ? 60 : 34, grows: false))
         }
-        out.append(historySection)
+        out.append(graphSection)
         return out
     }
 
@@ -463,7 +476,7 @@ import SwiftUI
                 id: "stashes", chrome: Double(Self.headerHeight), isOpen: stashesOpen,
                 natural: natural, minimum: min(natural, 2 * Double(Self.stashRowHeight)), grows: false))
         }
-        out.append(historySection)
+        out.append(graphSection)
         return out
     }
 
@@ -534,17 +547,17 @@ import SwiftUI
     }
 
     @ViewBuilder
-    private func history(bodyHeight: CGFloat) -> some View {
+    private func graph(bodyHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             MarvinDivider()
-            groupHeader("History", count: nil, id: "section.history") {
+            groupHeader("Branches and Merges", count: nil, id: SourceControlCollapse.graph) {
                 Button { graphModel.refresh(cwd: target.path, force: true) } label: { Image(systemName: "arrow.clockwise") }
                     .paneIconButton(9)
-                    .help("Refresh history")
-                    .accessibilityLabel("Refresh history")
+                    .help("Refresh the branches")
+                    .accessibilityLabel("Refresh the branches")
             }
-            if historyOpen {
-                GitGraphView(cwd: target.path, model: graphModel)
+            if graphOpen {
+                GitGraphView(cwd: target.path, model: graphModel, currentBranch: model.branch?.name)
                     .frame(height: bodyHeight, alignment: .top)
             }
         }

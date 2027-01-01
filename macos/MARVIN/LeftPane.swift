@@ -280,7 +280,7 @@ private struct LeftPaneWidthKey: PreferenceKey {
                     active: tab == .files
                 )
                 paneSlot(FindInFilesView(), active: tab == .search)
-                paneSlot(SourceControlView(), active: tab == .sourceControl)
+                paneSlot(SourceControlView(isVisible: tab == .sourceControl && !collapsed), active: tab == .sourceControl)
                 paneSlot(SessionsPane(), active: tab == .sessions)
                 paneSlot(SkillsPane(), active: tab == .skills)
                 paneSlot(PluginsPane(), active: tab == .plugins)
@@ -296,7 +296,7 @@ private struct LeftPaneWidthKey: PreferenceKey {
             // clipping what doesn't fit keeps the rail pinned.
             // Leading: a pane that is still too wide is cut on the right only, never
             // centred and cut on both sides, which took the first letter of every name.
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
             .clipped()
             .background(MarvinTheme.background)
             // No animation on `tab`.
@@ -315,6 +315,13 @@ private struct LeftPaneWidthKey: PreferenceKey {
             .opacity(collapsed ? 0 : 1)
             .allowsHitTesting(!collapsed)
         }
+        // The column takes the height it is given and asks for none. AppKit makes its minimum
+        // a constraint and asks for it at about 0 pt wide, where text that wraps is a letter
+        // per line: Source Control's strip about a missing worktree asked for 1498 pt in a
+        // window of 1319, and the rail's first icons and the pane's header went up behind the
+        // title bar (2027-01-01; Search and Files had it on 2026-10-31). Whatever a pane does,
+        // the top stays in sight; what is too long is cut at the bottom.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .clipped()
         .task(id: bridge.projectWorkDir) { await library.follow(project: bridge.projectWorkDir) }
         // A View-menu item or a Command Palette entry asks for a tab by

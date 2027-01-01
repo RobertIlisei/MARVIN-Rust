@@ -155,6 +155,17 @@ Twice, Then Let It Pass*; the table says in brackets what that means for each.
 | Answer briefly, result first | advice | |
 | Point out what a project still lacks | advice | |
 
+**Review before a commit, and merges.** When a tab takes your project's line in
+with `git merge --no-commit` and then commits, the rule counts what the tab
+changed itself and the conflicts it resolved. Files that are taken exactly as
+they are on the line were reviewed where they were written. This holds for the
+local branch the tab was cut from, not for another tab's branch or one that was
+only fetched. When MARVIN cannot tell the two parts apart, all of it counts, and
+the refusal says why. The commit should be a command of its own: with tests or
+other steps in the same command everything counts. A shell command of a tab that
+would move or delete that branch itself asks you first, in every permission mode
+([ADR-0104](../decisions/0104-ship-review-gate.md)).
+
 With `"strict": true` in the project's `.marvin/skills.json` the two rules about
 named skills never give way, whatever you choose here.
 

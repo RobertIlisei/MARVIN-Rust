@@ -1,6 +1,7 @@
 //! `/api/git/*` but the commit message, which asks a model. Mutating routes
 //! check CSRF in the front door first, and share one token ledger.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use marvin_base::{js, sha1};
@@ -10,7 +11,8 @@ use marvin_policy::argv_guards::{
 use marvin_policy::exec::{RunGitErr, RunGitError, RunGitOk, RunGitOptions, run_git};
 use marvin_policy::git_write_confirm_registry::ConfirmRegistry;
 use marvin_policy::git_write_policy::{
-    DiscardMode, GitOp, GitWriteClass, PullStrategy, PushForce, StashAction, git_write_policy,
+    DiscardMode, GitOp, GitWriteClass, OpenOperation, PullStrategy, PushForce, StashAction,
+    git_write_policy,
 };
 use marvin_policy::parse_porcelain_v2::parse_porcelain_v2;
 use serde_json::{Map, Value, json};
@@ -200,6 +202,96 @@ fn required<'a>(query: &'a Query, key: &str) -> Option<&'a str> {
     query.get(key).filter(|v| !v.is_empty())
 }
 
+// ── What a commit would take ────────────────────────────────────────────────
+
+/// Whether this is a work tree, and where git keeps what it has begun: each
+/// linked worktree has its own.
+const PROBE: [&str; 14] = [
+    "rev-parse",
+    "--is-inside-work-tree",
+    "--git-path",
+    "rebase-merge",
+    "--git-path",
+    "rebase-apply",
+    "--git-path",
+    "rebase-apply/applying",
+    "--git-path",
+    "MERGE_HEAD",
+    "--git-path",
+    "CHERRY_PICK_HEAD",
+    "--git-path",
+    "REVERT_HEAD",
+];
+
+fn inside(probe: &str) -> bool {
+    probe.lines().next().map(js::trim) == Some("true")
+}
+
+/// From the answer to `PROBE`. A rebase stops with the others' marks too.
+fn open_operation(root: &str, probe: &str) -> Option<OpenOperation> {
+    let there: Vec<bool> = probe
+        .lines()
+        .skip(1)
+        .map(|path| Path::new(root).join(path).exists())
+        .collect();
+    let is = |n: usize| there.get(n) == Some(&true);
+    match () {
+        () if is(2) => Some(OpenOperation::Am),
+        () if is(0) || is(1) => Some(OpenOperation::Rebase),
+        () if is(3) => Some(OpenOperation::Merge),
+        () if is(4) => Some(OpenOperation::CherryPick),
+        () if is(5) => Some(OpenOperation::Revert),
+        () => None,
+    }
+}
+
+/// What a commit made now would take: the branch and its commit, what is open,
+/// and each staged entry with its content. Changes that are not staged are not
+/// in it. `raw` is `git status --porcelain=v2 --branch -z`.
+fn commit_state(raw: &str, operation: Option<OpenOperation>) -> String {
+    let mut parts = vec![operation.map_or(String::new(), |o| json!(o).to_string())];
+    let mut records = raw.split('\0');
+    while let Some(record) = records.next() {
+        let fields = |n: usize| record.splitn(n, ' ').collect::<Vec<_>>();
+        let kind = record.chars().next();
+        let from = match kind {
+            Some('2') => records.next().unwrap_or_default(),
+            _ => "",
+        };
+        let staged = |f: &[&str]| f.get(1).is_some_and(|xy| !xy.starts_with('.'));
+        let kept: Vec<&str> = match kind {
+            Some('#') if record.starts_with("# branch.oid ") => vec![record],
+            Some('#') if record.starts_with("# branch.head ") => vec![record],
+            // 1 XY sub mH mI mW hH hI path, and for a rename a score before the path.
+            Some('1') => Some(fields(9))
+                .filter(|f| staged(f))
+                .map(|f| {
+                    [4, 7, 8]
+                        .iter()
+                        .filter_map(|i| f.get(*i).copied())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Some('2') => Some(fields(10))
+                .filter(|f| staged(f))
+                .map(|f| {
+                    [4, 7, 9]
+                        .iter()
+                        .filter_map(|i| f.get(*i).copied())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Some('u') => vec![record],
+            _ => Vec::new(),
+        };
+        if !kept.is_empty() {
+            parts.push(kept.join(" "));
+            parts.push(from.to_string());
+        }
+    }
+    sha1::hex(parts.join("\0").as_bytes())
+}
+
 // ── Reads ───────────────────────────────────────────────────────────────────
 
 pub async fn status(ctx: Arc<Ctx>, query: Query, if_none_match: Option<String>) -> Reply {
@@ -211,7 +303,8 @@ async fn status_step(ctx: Arc<Ctx>, query: Query, seen: Option<String>) -> Step<
         return stop(Reply::error(400, "cwd required"));
     };
     let root = root_of(&ctx, cwd).await?;
-    match git(&ctx, &root, &["rev-parse", "--is-inside-work-tree"], 2000).await {
+    let probe = git(&ctx, &root, &PROBE, 2000).await;
+    let operation = match probe {
         Err(e) if e.error != RunGitError::NonZeroExit => {
             return Ok(Reply::ok(&json!({
                 "enabled": false,
@@ -219,9 +312,9 @@ async fn status_step(ctx: Arc<Ctx>, query: Query, seen: Option<String>) -> Step<
                 "error": error_name(e.error),
             })));
         }
-        Ok(probe) if js::trim(&probe.stdout) == "true" => {}
+        Ok(probe) if inside(&probe.stdout) => open_operation(&root, &probe.stdout),
         _ => return Ok(not_a_repo()),
-    }
+    };
     let argv = ["status", "--porcelain=v2", "--branch", "-z"];
     let out = match git(&ctx, &root, &argv, 5000).await {
         Ok(out) => out,
@@ -236,7 +329,11 @@ async fn status_step(ctx: Arc<Ctx>, query: Query, seen: Option<String>) -> Step<
             ));
         }
     };
-    let hash = sha1::hex(out.stdout.as_bytes());
+    let named = operation.map(|o| json!(o));
+    let hash = match &named {
+        Some(name) => sha1::hex(format!("{}\0{name}", out.stdout).as_bytes()),
+        None => sha1::hex(out.stdout.as_bytes()),
+    };
     let etag = format!("W/\"{}\"", hash.get(..16).unwrap_or_default());
     if seen.as_deref() == Some(etag.as_str()) {
         return Ok(Reply::new(304, Vec::new()).header("etag", etag));
@@ -245,6 +342,11 @@ async fn status_step(ctx: Arc<Ctx>, query: Query, seen: Option<String>) -> Step<
     body.insert("enabled".into(), true.into());
     if let Ok(Value::Object(parsed)) = serde_json::to_value(parse_porcelain_v2(&out.stdout)) {
         body.extend(parsed);
+    }
+    let state = commit_state(&out.stdout, operation);
+    body.insert("commitState".into(), state.into());
+    if let Some(name) = named {
+        body.insert("operation".into(), name);
     }
     Ok(Reply::ok(&Value::Object(body)).header("etag", etag))
 }
@@ -397,6 +499,17 @@ pub async fn graph(ctx: Arc<Ctx>, query: Query) -> Reply {
 }
 
 /// The names in a `%D` decoration, `HEAD -> main` as both.
+/// `full` names are `refs/heads/…`; the pane shows them as git's short ones.
+fn short_ref(full: &str) -> String {
+    if let Some(tag) = full.strip_prefix("tag: refs/tags/") {
+        return format!("tag: {tag}");
+    }
+    let short = ["refs/heads/", "refs/remotes/"]
+        .iter()
+        .find_map(|kind| full.strip_prefix(kind));
+    short.unwrap_or(full).to_string()
+}
+
 fn decorations(raw: &str) -> Vec<&str> {
     let mut out = Vec::new();
     if js::trim(raw).is_empty() {
@@ -433,6 +546,7 @@ async fn graph_step(ctx: Arc<Ctx>, query: Query) -> Step<Reply> {
         "--date-order",
         "--pretty=format:%H%x00%h%x00%an%x00%aI%x00%cr%x00%D%x00%P%x00%s",
         "--no-color",
+        "--decorate=full",
     ];
     if all {
         argv.push("--all");
@@ -468,13 +582,16 @@ async fn graph_step(ctx: Arc<Ctx>, query: Query) -> Step<Reply> {
             let mut next = || f.next().unwrap_or_default();
             let (author, date, relative) = (next(), next(), next());
             let (refs, parents, subject) = (next(), next(), next());
+            let refs = decorations(refs);
+            let remote = refs.iter().filter(|r| r.starts_with("refs/remotes/"));
             Some(json!({
                 "sha": sha,
                 "shortSha": short,
                 "author": author,
                 "date": date,
                 "relativeDate": relative,
-                "refs": decorations(refs),
+                "refs": refs.iter().map(|r| short_ref(r)).collect::<Vec<_>>(),
+                "remoteRefs": remote.map(|r| short_ref(r)).collect::<Vec<_>>(),
                 "parents": parents.split(' ').filter(|p| !p.is_empty()).collect::<Vec<_>>(),
                 "subject": subject,
             }))
@@ -848,6 +965,10 @@ fn parse_git_op(raw: Option<&Value>) -> Option<Parsed> {
             message: string("message")?,
             amend: boolean("amend")?,
             has_pushed_head: boolean("hasPushedHead")?,
+            operation: match r.get("operation") {
+                None => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).ok()?),
+            },
         },
         "branch-create" => GitOp::BranchCreate {
             name: string("name")?,
@@ -985,10 +1106,38 @@ async fn commit_step(req: Request) -> Step<Reply> {
     }
     let root = root_of(&req.ctx, cwd).await?;
     let has_pushed_head = pushed_head(&req.ctx, &root).await;
+    // The last look before the commit. What git is told to do in the moment
+    // between the two is not seen: git has no commit that names what it expects.
+    let operation = match body.get("expected") {
+        None => None,
+        Some(expected) => {
+            let operation = match git(&req.ctx, &root, &PROBE, 2000).await {
+                Ok(probe) => open_operation(&root, &probe.stdout),
+                Err(e) => return Ok(failed(&e)),
+            };
+            let argv = [
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=no",
+            ];
+            let now = match git(&req.ctx, &root, &argv, 5000).await {
+                Ok(out) => commit_state(&out.stdout, operation),
+                Err(e) => return Ok(failed(&e)),
+            };
+            if expected.as_str() != Some(now.as_str()) {
+                let reason = "The repository changed since it was shown. Nothing was committed.";
+                return Ok(because(409, "state-changed", reason));
+            }
+            operation
+        }
+    };
     let op = GitOp::Commit {
         message: message.clone(),
         amend,
         has_pushed_head,
+        operation,
     };
     req.gate(&op, &root)?;
     let mut argv = vec!["commit"];

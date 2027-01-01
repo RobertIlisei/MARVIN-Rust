@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use marvin_base::js;
 use marvin_base::paths::DataDir;
 use marvin_sessions::activity::{Activities, derive_activity};
-use marvin_sessions::attention::{ChainCapRefusal, Facts, Raised, decide_attention};
+use marvin_sessions::attention::{ChainCapRefusal, Facts, decide_attention};
 use marvin_sessions::meta::*;
 use serde_json::{Value, json};
 
@@ -414,36 +414,31 @@ const HUMAN: TurnStart = TurnStart {
 
 #[test]
 fn a_turn_start_clears_attention() {
-    let cleared = vec![("attention", None)];
+    let cleared = vec![("attention", None), ("pausedAside", None)];
     let machine = TurnStart {
         human: false,
         by_supervisor: false,
     };
-    assert_eq!(attention_at_start(machine, NOW), cleared);
+    assert_eq!(
+        attention_at_start(machine, None, NOW),
+        [("attention", None)]
+    );
     let supervisor = TurnStart {
         human: true,
         by_supervisor: true,
     };
-    assert_eq!(attention_at_start(supervisor, NOW), cleared);
+    assert_eq!(attention_at_start(supervisor, None, NOW), cleared);
     let mut user = cleared;
     user.push(("lastUserTurnAt", Some(json!(js::iso(NOW)))));
-    assert_eq!(attention_at_start(HUMAN, NOW), user);
+    assert_eq!(attention_at_start(HUMAN, None, NOW), user);
 }
 
 #[test]
-fn a_turn_end_sets_attention_only_when_raised() {
-    assert_eq!(attention_at_end(None, NOW), None);
-    let raised = Raised {
-        kind: "prose-question",
-        excerpt: "q?".into(),
-        turn_id: "t1".into(),
-    };
-    let want =
-        json!({"kind": "prose-question", "excerpt": "q?", "turnId": "t1", "since": js::iso(NOW)});
-    assert_eq!(
-        attention_at_end(Some(&raised), NOW).unwrap(),
-        [("attention", Some(want))]
-    );
+fn a_raised_question_is_an_item_of_the_record() {
+    let raised = decide_attention(&facts(ASK)).unwrap();
+    let want = json!({"kind": "prose-question", "excerpt": "Shall I go ahead with step 1?",
+                      "turnId": "t1", "since": js::iso(NOW)});
+    assert_eq!(raised.record(NOW), want);
 }
 
 const ASK: &str = "I changed the migration.\n\nShall I go ahead with step 1?";
@@ -456,7 +451,7 @@ fn facts(final_text: &str) -> Facts<'_> {
         scope_met: false,
         waiting_on_own: false,
         chain_cap: None,
-        prose_question_off: false,
+        ..Facts::default()
     }
 }
 

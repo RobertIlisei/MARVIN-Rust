@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::doc::{self, Doc, Link, Node};
 use crate::graphify::var;
+use crate::steps;
 
 pub const INPROC_DEFAULT_MB: u64 = 400;
 const PARSE_MEMO_TTL: Duration = Duration::from_secs(60);
@@ -172,7 +173,10 @@ fn reading() -> MutexGuard<'static, ()> {
 
 /// Read and parse, keeping nothing.
 pub fn parse_file(graph_path: &str) -> Result<Doc, String> {
+    let waiting = steps::time("wait-to-read");
     let _reading = reading();
+    drop(waiting);
+    let _step = steps::time("read-graph");
     let path = Path::new(graph_path);
     if let Some(doc) = std::fs::File::open(path).ok().and_then(doc::stream) {
         return Ok(doc);
@@ -342,7 +346,9 @@ pub fn summarize(memo: &Memo, env: &[(String, String)], path: &str) -> Result<Su
             return Ok(summary);
         }
         // Tabs that ask together after a change wait for one read.
+        let waiting = steps::time("wait-for-summary");
         _alone = Some(crate::lock(&SUMMARIZING));
+        drop(waiting);
         if let Some(summary) = known() {
             return Ok(summary);
         }

@@ -118,7 +118,7 @@ A new tab gets its own git worktree, branch and block of ten ports. The Sessions
 
 ### Editor and source control
 
-An editor with syntax highlighting, project-wide search and replace, a terminal, a problems panel and a preview pane. Stage, commit, push, pull and browse history without leaving the window. Review the assistant's edits side by side, accept or reject them by hunk, or comment on lines and send the comments back as one message.
+An editor with syntax highlighting, project-wide search and replace, a terminal, a problems panel and a preview pane. Stage, commit, push and pull without leaving the window, and see branches and merges as a graph that follows what other programs do to the repository. A commit takes what the panel showed you, or nothing. Review the assistant's edits side by side, accept or reject them by hunk, or comment on lines and send the comments back as one message.
 
 <p align="center">
   <picture>

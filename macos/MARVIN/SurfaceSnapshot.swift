@@ -471,6 +471,7 @@ enum SurfaceSnapshot {
             + PaneKitFixtures.surfaces
             + SupervisorPageFixtures.surfaces + SupervisorWorkFixtures.surfaces + SupervisorCareFixtures.surfaces
             + ExactActFixtures.surfaces
+            + SurfacePausedTab.surfaces
     }
 
     // MARK: - Per-surface preparation

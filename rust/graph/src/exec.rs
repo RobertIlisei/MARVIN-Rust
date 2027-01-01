@@ -12,6 +12,8 @@ use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
+use crate::steps;
+
 pub struct Run<'a> {
     pub program: &'a str,
     pub args: &'a [String],
@@ -145,6 +147,7 @@ fn spawn_failure(program: &str, error: &io::Error) -> Failure {
 }
 
 pub async fn run(run: Run<'_>) -> Result<Output, Failure> {
+    let _step = steps::time(steps::program(run.program, run.args));
     let mut command = command(run.program, run.args, run.env);
     command.kill_on_drop(true);
     if let Some(cwd) = run.cwd {

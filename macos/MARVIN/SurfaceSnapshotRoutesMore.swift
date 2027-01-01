@@ -12,6 +12,7 @@ enum SurfaceRoutesMore {
         }
         if let paneKit = PaneKitFixtures.response(path: path) { return paneKit }
         if let readme = ReadmeFixtures.response(path: path, root: root) { return readme }
+        if let paused = SurfacePausedTab.response(path: path) { return paused }
         switch path {
         case "/api/sessions/watch": return ok(SurfaceSessionsFleet.active ? SurfaceSessionsFleet.watchJSON() : watchJSON())
         case "/api/chat/announce": return announce()

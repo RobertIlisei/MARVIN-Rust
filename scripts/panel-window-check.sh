@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Opens the Project Backlog and Plans windows outside of every screen and checks
 # their sizes: the minimum holds, nothing is cut off or covered at ten widths,
-# and clicks, the line between list and detail, and the edges answer the mouse.
+# clicks, the line between list and detail, and the edges answer the mouse, and
+# full screen takes and gives back the size. The scroll bars are the ones that take
+# room, whatever the setting of this Mac. The pointer's shape cannot be seen here.
 #
 #   scripts/panel-window-check.sh [folder for the pictures]
 #
@@ -19,4 +21,4 @@ exec env -i PATH="$PATH" TMPDIR="$folder" USER="${USER:-}" \
   HOME="$folder/home" CFFIXED_USER_HOME="$folder/home" \
   MARVIN_DATA_DIR="$folder/data" MARVIN_PORT="$port" \
   MARVIN_PANEL_CHECK="$folder" MARVIN_PANEL_OUT="${1:-$folder/pictures}" \
-  "$repo/macos/.build/debug/MARVIN"
+  "$repo/macos/.build/debug/MARVIN" -AppleShowScrollBars Always
