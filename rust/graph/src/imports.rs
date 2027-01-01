@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use marvin_base::fsx;
-use regex::bytes::Regex;
+use regex::bytes::{Captures, Regex};
 use serde_json::Value;
 
 use crate::text::{self, Place};
@@ -36,9 +36,10 @@ const ENDINGS: &[&str] = &[
     ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
 ];
 
+/// For [`openings`], as [`GIVEN`] is.
 static STATEMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"(?m-u)^[ \t]*(?:import\s+(?:type\s+)?([^'"`;()=]+?)\s*from\s*|(import)\s*|export\s+(?:type\s+)?(\{[^}'"`;]*\}|\*(?:\s*as\s+[\w$]+)?)\s*from\s*)["']([^"'\n]+)["']"#,
+        r#"(?m-u)\A[ \t]*(?:import\s+(?:type\s+)?([^'"`;()=]+?)\s*from\s*|(import)\s*|export\s+(?:type\s+)?(\{[^}'"`;]*\}|\*(?:\s*as\s+[\w$]+)?)\s*from\s*)["']([^"'\n]+)["']"#,
     )
     .ok()
 });
@@ -53,7 +54,7 @@ static CALLED: LazyLock<Option<Regex>> = LazyLock::new(|| {
 /// given on.
 static GIVEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"(?m-u)^[ \t]*export\s+(?:(?:type\s+)?\{([^}'"`;]*)\}|default\s+([\w$]+)[ \t]*;?[ \t]*$)"#,
+        r#"(?m-u)\A[ \t]*export\s+(?:(?:type\s+)?\{([^}'"`;]*)\}|default\s+([\w$]+)[ \t]*;?[ \t]*$)"#,
     )
     .ok()
 });
@@ -63,6 +64,31 @@ static DECLARED: LazyLock<Option<Regex>> = LazyLock::new(|| {
     )
     .ok()
 });
+
+/// Where `re` matches at the start of a line that opens with `import` or
+/// `export`, and from which byte: only those lines are looked at closely.
+fn openings<'t>(re: &Regex, text: &'t [u8]) -> Vec<(usize, Captures<'t>)> {
+    let (mut out, mut end) = (Vec::new(), 0);
+    for at in memchr::memmem::find_iter(text, b"port") {
+        let before = &text[..at];
+        let Some(before) = [b"im", b"ex"].iter().find_map(|w| before.strip_suffix(*w)) else {
+            continue;
+        };
+        let blank = before
+            .iter()
+            .rev()
+            .take_while(|b| matches!(b, b' ' | b'\t'));
+        let start = before.len() - blank.count();
+        if start < end || (start > 0 && text[start - 1] != b'\n') {
+            continue;
+        }
+        if let Some(found) = re.captures(&text[start..]) {
+            end = start + found.get(0).map_or(0, |m| m.end());
+            out.push((start, found));
+        }
+    }
+    out
+}
 
 fn words(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -140,7 +166,7 @@ pub fn script(text: &[u8]) -> Vec<Import> {
         at: 0,
         line: 1,
     };
-    for found in statement.captures_iter(text) {
+    for (at, found) in openings(statement, text) {
         let Some((whole, from)) = found.get(0).zip(found.get(4)) else {
             continue;
         };
@@ -157,7 +183,7 @@ pub fn script(text: &[u8]) -> Vec<Import> {
             (None, None) => Taken::All,
         };
         // The spaces before it may hold empty lines.
-        let start = whole.end() - whole.as_bytes().trim_ascii_start().len();
+        let start = at + whole.end() - whole.as_bytes().trim_ascii_start().len();
         out.push(Import {
             line: lines.of(start),
             from: words(from.as_bytes()),
@@ -185,11 +211,13 @@ pub fn script(text: &[u8]) -> Vec<Import> {
     }
     // Here, name given on.
     let mut passed: Vec<(String, String)> = Vec::new();
-    for found in given.captures_iter(text) {
+    for (at, found) in openings(given, text) {
         if let Some(name) = found.get(2) {
             passed.push((words(name.as_bytes()), "default".into()));
         } else if let Some((whole, list)) = found.get(0).zip(found.get(1))
-            && !text[whole.end()..].trim_ascii_start().starts_with(b"from")
+            && !text[at + whole.end()..]
+                .trim_ascii_start()
+                .starts_with(b"from")
         {
             passed.extend(pairs(&words(list.as_bytes())));
         }
@@ -226,7 +254,7 @@ pub fn given_as(text: &[u8], names: &HashSet<String>) -> HashSet<String> {
     let (Some(declared), Some(given)) = (&*DECLARED, &*GIVEN) else {
         return out;
     };
-    let default = |found: &regex::bytes::Captures<'_>, n: usize| {
+    let default = |found: &Captures<'_>, n: usize| {
         found
             .get(n)
             .is_some_and(|name| names.contains(&words(name.as_bytes())))
@@ -234,7 +262,7 @@ pub fn given_as(text: &[u8], names: &HashSet<String>) -> HashSet<String> {
     let declared = declared
         .captures_iter(text)
         .any(|found| found.get(1).is_some() && default(&found, 2));
-    for found in given.captures_iter(text) {
+    for (_, found) in openings(given, text) {
         if default(&found, 2) {
             out.insert("default".into());
         } else if let Some(list) = found.get(1) {
@@ -259,7 +287,7 @@ pub fn exports(text: &[u8]) -> Option<HashSet<String>> {
             out.insert(words(name.as_bytes()));
         }
     }
-    for found in given.captures_iter(text) {
+    for (_, found) in openings(given, text) {
         if found.get(2).is_some() {
             out.insert("default".into());
         } else if let Some(list) = found.get(1) {

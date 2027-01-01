@@ -39,7 +39,7 @@ has eight:
 |---|---|
 | `graph_search` | Words in, files and symbols out, best match first |
 | `graph_lookup` | One fact about a symbol or file: definition, callers, callees, tests, implementers, outline, importers, package dependencies, neighbours; of a Markdown file, its headings or one section |
-| `graph_affected` | Who calls a symbol: from the graph, and beside it from the text |
+| `graph_affected` | Who calls a symbol: from the graph, through its interface, and beside it from the text; and the tests to run |
 | `graph_change_impact` | What a whole branch or diff touches, and the tests to run |
 | `graph_query` | What lies around the symbols of a question |
 | `graph_path` | The path between two things |
@@ -73,6 +73,16 @@ See [MCP servers](../reference/mcp-servers.md) for the catalog.
   package or a call, also through an index file or under another name;
 - **one step further**: they use code that uses it, and the answer says which;
 - **not confirmed**: only the name stands there.
+
+With more than 60 tests, a change of several files is answered in short: the
+number that use the change and the number one step further, the widely used files
+that bring most of them, and first the tests of files that few tests use. The
+tests one step further are then a number; ask with one of the files to see them.
+
+For a function or method, kind `tests` starts with the tests that call it, by
+function and line. A test of a class that implements an interface counts for the
+interface as one step further. Outside scripts an import names a file, not
+always the symbol asked about, and the answer says so.
 
 A file counts as a test by the usual names and folders (`*.test.tsx`,
 `test_*.py`, `*_test.go`, `src/test/java`, `tests/`). The list is no proof that

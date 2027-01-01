@@ -36,12 +36,18 @@ pub struct Test {
     pub file: String,
     pub lines: Vec<u32>,
     pub why: Why,
+    /// The changed files it uses, as places in `Tests::files`.
+    pub of: Vec<usize>,
+    /// The functions around its lines, where that is known.
+    pub near: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tests {
-    /// By kind, then by file.
+    /// By kind, then those of files that few tests use, then by file.
     pub found: Vec<Test>,
+    /// What was asked about, in order.
+    pub files: Vec<String>,
     /// Names that stand in too many tests to mean anything.
     pub common: Vec<String>,
 }
@@ -124,6 +130,8 @@ fn word_in(text: &[u8], word: &str) -> Option<usize> {
 /// A changed file, as the tests of its language name it.
 struct Target {
     file: String,
+    /// See `Change::why`.
+    at: usize,
     family: &'static str,
     /// Its path without the ending, in parts; without `__init__`.
     path: Vec<String>,
@@ -134,7 +142,7 @@ struct Target {
     krate: Option<(String, String)>,
 }
 
-fn target(root: &std::path::Path, file: &str) -> Option<Target> {
+fn target(root: &std::path::Path, file: &str, at: usize) -> Option<Target> {
     let lang = lang_of(file)?;
     let text = match text::place(root, file) {
         text::Place::Here(path, meta) if meta.is_file() && meta.len() <= text::MAX_BYTES => {
@@ -178,6 +186,7 @@ fn target(root: &std::path::Path, file: &str) -> Option<Target> {
     names.dedup();
     Some(Target {
         file: file.into(),
+        at,
         family: lang.family,
         path,
         package,
@@ -189,6 +198,17 @@ fn target(root: &std::path::Path, file: &str) -> Option<Target> {
 impl Target {
     fn ends_with(&self, parts: &[String]) -> bool {
         !parts.is_empty() && self.path.ends_with(parts)
+    }
+
+    /// Whether `text` holds the word without which it cannot name this file:
+    /// most tests do not, and their imports need not be read.
+    fn may_stand_in(&self, file: &str, text: &[u8]) -> bool {
+        let word = match (self.family, &self.krate) {
+            ("JVM" | "C", _) => stem(&self.file),
+            ("Rust", Some((dir, name))) if !file.starts_with(dir.as_str()) => name,
+            _ => return true,
+        };
+        memchr::memmem::find(text, word.as_bytes()).is_some()
     }
 
     /// Where `text`, a test in `file`, names this file as its language does.
@@ -334,6 +354,14 @@ fn told(file: &str, text: &[u8], lang: &Lang) -> Told {
     out
 }
 
+/// A type that is asked about, or one that implements or extends it: who uses
+/// a member uses the type.
+pub struct Type {
+    pub file: String,
+    pub name: String,
+    pub heir: bool,
+}
+
 /// What is asked about: whole files, or some names of one file.
 pub struct Change<'a> {
     pub root: &'a str,
@@ -341,6 +369,27 @@ pub struct Change<'a> {
     pub files: &'a HashSet<&'a str>,
     /// `None`: everything the files hold.
     pub names: Option<&'a HashSet<String>>,
+    pub types: &'a [Type],
+}
+
+impl Change<'_> {
+    fn in_order(&self) -> Vec<&str> {
+        let mut files: Vec<&str> = self.files.iter().copied().collect();
+        files.sort_unstable();
+        files
+    }
+
+    /// Why a test is one of the change that uses the file at `at`: first come
+    /// the files, then the types.
+    fn test(&self, at: usize, file: String, lines: Vec<u32>) -> Test {
+        match at.checked_sub(self.files.len()).map(|at| &self.types[at]) {
+            Some(heir) => Test::new(file, lines, Why::Through(heir.file.clone())),
+            None => Test {
+                of: vec![at],
+                ..Test::new(file, lines, Why::Direct)
+            },
+        }
+    }
 }
 
 /// A test file and the lines in it.
@@ -420,20 +469,28 @@ impl Meant {
 }
 
 impl<'a> Reach<'a> {
-    pub fn new(change: &'a Change<'a>) -> Reach<'a> {
+    /// `family`: the only one whose files will be read, when there is one.
+    pub fn new(change: &'a Change<'a>, family: Option<&str>) -> Reach<'a> {
         let real = std::fs::canonicalize(change.root).ok();
         let scripts = |f: &str| lang_of(f).is_some_and(|l| l.family == SCRIPT);
+        // Who uses a script that implements something, its imports say.
+        let heirs = change.types.iter().enumerate();
+        let heirs = heirs
+            .filter(|(_, t)| t.heir && !change.files.contains(t.file.as_str()))
+            .map(|(at, t)| (change.files.len() + at, t.file.as_str()));
         Reach {
-            modules: Modules::of(change.root, change.text_files),
-            targets: real
-                .iter()
-                .flat_map(|root| {
-                    change
-                        .files
-                        .iter()
-                        .filter(|f| !scripts(f))
-                        .filter_map(move |f| target(root, f))
-                })
+            modules: if family.is_none_or(|f| f == SCRIPT) {
+                Modules::of(change.root, change.text_files)
+            } else {
+                Modules::of(change.root, &[])
+            },
+            targets: change
+                .in_order()
+                .into_iter()
+                .enumerate()
+                .chain(heirs)
+                .filter(|(_, f)| !scripts(f))
+                .filter_map(|(at, f)| target(real.as_deref()?, f, at))
                 .collect(),
             change,
             edges: Mutex::default(),
@@ -462,22 +519,26 @@ impl<'a> Reach<'a> {
             return;
         }
         let mut said = None;
-        let mut lines = Vec::new();
-        for target in self.targets.iter().filter(|t| t.family == lang.family) {
+        let mut found: Option<Test> = None;
+        let here = |t: &&Target| t.family == lang.family && t.may_stand_in(file, text);
+        for target in self.targets.iter().filter(here) {
             let said = said.get_or_insert_with(|| told(file, text, lang));
-            if let Some(line) = target.named_by(file, text, said)
-                && !lines.contains(&line)
-            {
-                lines.push(line);
+            let Some(line) = target.named_by(file, text, said) else {
+                continue;
+            };
+            let test = self.change.test(target.at, file.into(), vec![line]);
+            match &mut found {
+                Some(held) if held.why <= test.why => {
+                    if held.why == test.why {
+                        held.lines.extend(test.lines);
+                        held.of.extend(test.of);
+                    }
+                }
+                _ => found = Some(test),
             }
         }
-        if !lines.is_empty() {
-            lines.sort_unstable();
-            crate::lock(&self.direct).push(Test {
-                file: file.into(),
-                lines,
-                why: Why::Direct,
-            });
+        if let Some(test) = found {
+            crate::lock(&self.direct).push(test);
         }
     }
 
@@ -554,6 +615,7 @@ impl<'a> Reach<'a> {
         let mut add = |test: Test| match all.get_mut(&test.file) {
             Some(held) if held.why == test.why => {
                 held.lines.extend(test.lines);
+                held.of.extend(test.of);
             }
             Some(held) if held.why < test.why => {}
             _ => {
@@ -582,47 +644,52 @@ impl<'a> Reach<'a> {
         };
         for file in self.change.files.iter().filter(|f| is_test_path(f)) {
             if lang_of(file).is_some() && !read(file).is_empty() {
-                add(Test {
-                    file: file.to_string(),
-                    lines: Vec::new(),
-                    why: Why::Changed,
-                });
+                add(Test::new(file.to_string(), Vec::new(), Why::Changed));
             }
         }
         let own = |file: &str| imports::exports(&read(file)).map_or(Meant::All, Meant::Names);
-        let seeds: Vec<(u32, Meant)> = self
-            .change
-            .files
+        let asked = self.change.in_order();
+        let seeds: Vec<(usize, u32, Meant)> = asked
             .iter()
-            .filter(|f| lang_of(f).is_some_and(|l| l.family == SCRIPT))
-            .filter_map(|f| {
+            .enumerate()
+            .filter(|(_, f)| lang_of(f).is_some_and(|l| l.family == SCRIPT))
+            .filter_map(|(at, f)| {
                 let meant = match self.change.names {
                     Some(names) => Meant::Names(imports::given_as(&read(f), names)),
                     None => own(f),
                 };
                 // A deleted file is not listed, but its imports still name it.
-                Some((self.modules.at(f)?, meant))
+                Some((at, self.modules.at(f)?, meant))
             })
             .collect();
-        let users = self.users(&edges, seeds);
+        // Each on its own: which one brings a test is part of the answer.
+        let mut users: BTreeMap<u32, (Vec<Import>, Vec<usize>)> = BTreeMap::new();
+        for (at, file, meant) in seeds {
+            for (user, imports) in self.users(&edges, vec![(file, meant)]) {
+                let (held, of) = users.entry(user).or_default();
+                of.push(at);
+                for import in imports {
+                    if !held.contains(&import) {
+                        held.push(import);
+                    }
+                }
+            }
+        }
         let mut through: BTreeMap<u32, Vec<Test>> = BTreeMap::new();
-        for (user, imports) in &users {
+        for (user, (imports, of)) in &users {
             let file = files[*user as usize].as_str();
             if is_test_path(file) {
                 add(Test {
-                    file: file.into(),
-                    lines: places(&read(file), imports),
-                    why: Why::Direct,
+                    of: of.clone(),
+                    ..Test::new(file.into(), places(&read(file), imports), Why::Direct)
                 });
             }
             for (next, imports) in self.users(&edges, vec![(*user, own(file))]) {
                 let test = files[next as usize].as_str();
                 if is_test_path(test) {
-                    through.entry(*user).or_default().push(Test {
-                        file: test.into(),
-                        lines: imports.iter().map(|i| i.line).collect(),
-                        why: Why::Through(file.into()),
-                    });
+                    let lines = imports.iter().map(|i| i.line).collect();
+                    let test = Test::new(test.into(), lines, Why::Through(file.into()));
+                    through.entry(*user).or_default().push(test);
                 }
             }
         }
@@ -638,30 +705,36 @@ impl<'a> Reach<'a> {
                 continue;
             }
             for (file, lines) in files {
-                add(Test {
-                    file,
-                    lines,
-                    why: Why::Named(name.clone()),
-                });
+                add(Test::new(file, lines, Why::Named(name.clone())));
             }
         }
         let mut found: Vec<Test> = all.into_values().collect();
         for test in &mut found {
             test.lines.sort_unstable();
             test.lines.dedup();
+            test.of.sort_unstable();
+            test.of.dedup();
         }
+        let mut out = Tests {
+            found,
+            files: asked.iter().map(|f| f.to_string()).collect(),
+            common,
+        };
+        let brought = out.brought();
         let rank = |why: &Why| match why {
             Why::Changed => 0,
             Why::Direct => 1,
             Why::Through(_) => 2,
             Why::Named(_) => 3,
         };
-        found.sort_by(|a, b| {
+        let fewest = |t: &Test| t.of.iter().map(|at| brought[*at]).min();
+        out.found.sort_by(|a, b| {
             rank(&a.why)
                 .cmp(&rank(&b.why))
+                .then_with(|| fewest(a).cmp(&fewest(b)))
                 .then_with(|| a.file.cmp(&b.file))
         });
-        Tests { found, common }
+        out
     }
 }
 
@@ -675,7 +748,7 @@ pub fn search(
     graph: &Graphed<'_>,
     keep: impl Fn(&str, &str, &mut Named) + Sync,
 ) -> (Scan, Tests) {
-    let reach = Reach::new(change);
+    let reach = Reach::new(change, family);
     let scan = text::search_each(
         change.root,
         files,
@@ -729,18 +802,43 @@ pub struct Graphed<'a> {
 
 impl Graphed<'_> {
     fn tests(&self, change: &Change<'_>) -> Vec<Test> {
-        let mut meant: HashSet<&str> = HashSet::new();
+        let asked = change.in_order();
+        let asked: HashMap<&str, usize> = asked.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+        let mut meant: HashMap<&str, usize> = HashMap::new();
         for node in self.nodes {
-            let Some(file) = node.file() else { continue };
-            if !change.files.contains(rel(self.root, file).as_str()) {
+            let (Some(file), Some(id)) = (node.file(), node.id.as_deref()) else {
+                continue;
+            };
+            // The name first: it leaves few files to compare.
+            let named =
+                |names: &HashSet<String>| names.contains(simple_name(node)) && is_definition(node);
+            if change.names.is_none_or(named)
+                && let Some(at) = asked.get(rel(self.root, file).as_str())
+            {
+                meant.insert(id, *at);
                 continue;
             }
-            let named =
-                |names: &HashSet<String>| is_definition(node) && names.contains(simple_name(node));
-            if change.names.is_none_or(named) {
-                meant.extend(node.id.as_deref());
+            for (i, of) in change.types.iter().enumerate() {
+                if file.ends_with(&of.file)
+                    && rel(self.root, file) == of.file
+                    && (of.heir && node.name() == of.name
+                        || self.index.class_of.get(id).is_some_and(|c| **c == *of.name))
+                {
+                    let own = asked.get(of.file.as_str()).filter(|_| !of.heir);
+                    meant.insert(id, own.copied().unwrap_or(change.files.len() + i));
+                    break;
+                }
             }
         }
+        // A few names are found faster by looking at each.
+        let few: Vec<(&str, usize)> = match meant.len() {
+            0..=8 => meant.iter().map(|(id, at)| (*id, *at)).collect(),
+            _ => Vec::new(),
+        };
+        let is_meant = |id: &str| match meant.len() {
+            0..=8 => few.iter().find(|(m, _)| *m == id).map(|(_, at)| *at),
+            _ => meant.get(id).copied(),
+        };
         let mut out = Vec::new();
         let mut users: BTreeMap<&str, String> = BTreeMap::new();
         for link in self.links {
@@ -750,10 +848,13 @@ impl Graphed<'_> {
             }
             // The stored ends have no direction; the line stands in the file
             // that uses the other.
-            let user = match (link.source.as_deref(), link.target.as_deref()) {
-                (user, Some(used)) if meant.contains(used) => user,
-                (Some(used), user) if meant.contains(used) => user,
-                _ => continue,
+            let (source, target) = (link.source.as_deref(), link.target.as_deref());
+            let (user, at) = if let Some(at) = target.and_then(is_meant) {
+                (source, at)
+            } else if let Some(at) = source.and_then(is_meant) {
+                (target, at)
+            } else {
+                continue;
             };
             let Some(file) = link.source_file.as_deref().filter(|f| !f.is_empty()) else {
                 continue;
@@ -764,11 +865,7 @@ impl Graphed<'_> {
             }
             let line = link.source_location.as_deref().and_then(line_of);
             if is_test_path(&file) {
-                out.push(Test {
-                    file,
-                    lines: line.into_iter().collect(),
-                    why: Why::Direct,
-                });
+                out.push(change.test(at, file, line.into_iter().collect()));
             } else if relation == "calls"
                 && let Some(user) = user
             {
@@ -779,11 +876,8 @@ impl Graphed<'_> {
             for site in self.index.by_id.get(id).into_iter().flatten() {
                 let file = rel(self.root, &site.file);
                 if is_test_path(&file) {
-                    out.push(Test {
-                        file,
-                        lines: line_of(&site.location).into_iter().collect(),
-                        why: Why::Through(through.clone()),
-                    });
+                    let line = line_of(&site.location).into_iter().collect();
+                    out.push(Test::new(file, line, Why::Through(through.clone())));
                 }
             }
         }
@@ -792,7 +886,17 @@ impl Graphed<'_> {
 }
 
 impl Test {
-    fn row(&self) -> String {
+    fn new(file: String, lines: Vec<u32>, why: Why) -> Test {
+        Test {
+            file,
+            lines,
+            why,
+            of: Vec::new(),
+            near: Vec::new(),
+        }
+    }
+
+    pub(crate) fn row(&self) -> String {
         let mut row = format!("    - {}", self.file);
         let lines = self.lines.iter().take(LINES);
         let lines: Vec<String> = lines.map(|l| format!("L{l}")).collect();
@@ -805,20 +909,35 @@ impl Test {
             Why::Named(name) => row.push_str(&format!(" ({name})")),
             Why::Direct => {}
         }
+        if !self.near.is_empty() {
+            row.push_str(&format!("  (near {})", self.near.join(", ")));
+        }
         row
     }
 }
 
 impl Tests {
-    /// The block of an answer; `rest` makes the line of what is not shown.
-    pub(crate) fn render(&self, size: Size, rest: impl Fn(usize, usize) -> String) -> Vec<String> {
+    /// How many tests outside the change use each of `files`.
+    pub(crate) fn brought(&self) -> Vec<usize> {
+        let mut out = vec![0; self.files.len()];
+        for at in self.found.iter().flat_map(|t| &t.of) {
+            out[*at] += 1;
+        }
+        out
+    }
+
+    /// The block of an answer; `it` is what they use, and `rest` makes the line
+    /// of what is not shown.
+    pub(crate) fn render(
+        &self,
+        size: Size,
+        it: &str,
+        rest: impl Fn(usize, usize) -> String,
+    ) -> Vec<String> {
         type Of = fn(&Why) -> bool;
+        let use_it = format!("they import, render or call {it}");
         let kinds: [(&str, Of, usize); 3] = [
-            (
-                "they import, render or call it",
-                |w| matches!(w, Why::Changed | Why::Direct),
-                1400,
-            ),
+            (&use_it, |w| matches!(w, Why::Changed | Why::Direct), 1400),
             (
                 "one step further: they use code that uses it",
                 |w| matches!(w, Why::Through(_)),

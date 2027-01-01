@@ -16,7 +16,7 @@ use crate::cycles;
 use crate::doc::{Link, Node, line_of};
 use crate::exec::{self, Run};
 use crate::path::{basename, relative};
-use crate::reach::{self, Graphed, Tests};
+use crate::reach::{self, Graphed, Tests, Why};
 use crate::read::Resolver;
 use crate::rows::{self, Size};
 use crate::steps;
@@ -71,6 +71,15 @@ const MENTIONS_SHOWN: usize = 25;
 /// Rows of each list while the answer is not long.
 const CALLERS_SHOWN: usize = 40;
 const NAMES_SHOWN: usize = 15;
+/// With more tests than this the rows do not fit in an answer that is not
+/// shortened, beside everything else it has to say.
+const TESTS_LISTED: usize = 60;
+/// Widely used files that are named apart: each brings a tenth of the tests,
+/// and no fewer than this.
+const WIDE: usize = 3;
+const WIDELY: usize = 10;
+/// Characters for the changed files and their number of tests.
+const FILES_SHARE: usize = 600;
 
 fn to_rel(work_dir: &str, file: &str) -> String {
     if file.starts_with('/') {
@@ -177,6 +186,7 @@ fn mentions(args: &Change<'_>, changed: &[&Node], own: &HashSet<&str>, out: &mut
         text_files: &listed,
         files: own,
         names: None,
+        types: &[],
     };
     let graphed = Graphed {
         root: args.work_dir,
@@ -707,8 +717,7 @@ fn written(r: &Impact, layers: &cross::Report, base: Option<&str>, size: Size) -
     }
     lines.push(String::new());
     if !r.tests.found.is_empty() {
-        lines.push(format!("Tests to run: {} file(s).", r.tests.found.len()));
-        lines.extend(r.tests.render(size, rows::ask_again));
+        tests(r, size, &mut lines);
     } else if r.searched > 0 {
         lines.push("Tests to run: none found that imports, calls or names what changed.".into());
     } else {
@@ -718,6 +727,107 @@ fn written(r: &Impact, layers: &cross::Report, base: Option<&str>, size: Size) -
     lines.push(cross::render(layers, size));
     touched(r, size, &mut lines);
     lines.join("\n")
+}
+
+/// The tests to run. Of very many, the ones to start with, which files bring
+/// them, and where the rest is had.
+fn tests(r: &Impact, size: Size, lines: &mut Vec<String>) {
+    let of = |wanted: fn(&Why) -> bool| r.tests.found.iter().filter(move |t| wanted(&t.why));
+    let further = of(|w| matches!(w, Why::Through(_))).count();
+    let unsure = of(|w| matches!(w, Why::Named(_))).count();
+    let sure = r.tests.found.len() - further - unsure;
+    if sure + further <= TESTS_LISTED {
+        lines.push(format!("Tests to run: {} file(s).", r.tests.found.len()));
+        lines.extend(r.tests.render(size, "it", rows::ask_again));
+        return;
+    }
+    let unsure = match unsure {
+        0 => String::new(),
+        n => format!(", {n} not confirmed"),
+    };
+    lines.push(format!(
+        "Tests to run: {sure} file(s) that use what changed, {further} one step further{unsure}."
+    ));
+    if r.changed_files.len() == 1 {
+        lines.extend(r.tests.render(size, "it", rows::ask_again));
+        return;
+    }
+    brought(&r.tests, size, lines);
+    let mut shown = r.tests.clone();
+    if further > 0 {
+        lines.push(format!(
+            "  not listed are the {further} one step further, which use code that uses it: ask with one of the files, `files: [\"path/to/File.ext\"]`"
+        ));
+        shown.found.retain(|t| !matches!(t.why, Why::Through(_)));
+    }
+    let it = "it, those of little used files first";
+    lines.extend(shown.render(size, it, rows::ask_again));
+}
+
+/// How many tests each changed file brings, the few that bring most apart.
+fn brought(tests: &Tests, size: Size, lines: &mut Vec<String>) {
+    let brought = tests.brought();
+    let mut order: Vec<usize> = (0..brought.len()).filter(|i| brought[*i] > 0).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(brought[*i]));
+    let all = tests.found.iter().filter(|t| !t.of.is_empty()).count();
+    let wide = order.iter().take(WIDE);
+    let mut wide = wide
+        .filter(|i| brought[**i] >= WIDELY.max(all / 10))
+        .count();
+    let by_wide = |t: &&reach::Test| t.of.iter().any(|i| order[..wide].contains(i));
+    if tests.found.iter().filter(by_wide).count() * 2 <= all {
+        wide = 0;
+    }
+    let named = |of: &[usize]| -> Vec<String> {
+        let name = |i: &usize| format!("{} ({})", tests.files[*i], brought[*i]);
+        of.iter().map(name).collect()
+    };
+    if wide > 0 {
+        let wide = named(&order[..wide]).join(", ");
+        lines.push(format!("  most come through: {wide}"));
+    }
+    // The tests of a file with a single one stand first in the list below.
+    let single = order
+        .iter()
+        .skip(wide)
+        .filter(|i| brought[**i] == 1)
+        .count();
+    let rest = named(&order[wide..order.len() - single]);
+    let silent = tests.files.iter().zip(&brought);
+    let silent = silent
+        .filter(|(f, n)| **n == 0 && lang_of(f).is_some() && !text::is_test_path(f))
+        .count();
+    let mut room = FILES_SHARE;
+    let fits = rest.iter().take_while(|name| {
+        let fits = name.len() + 2 <= room;
+        room = room.saturating_sub(name.len() + 2);
+        fits
+    });
+    let fits = match size {
+        Size::Rows(n) => n.min(rest.len()),
+        Size::Short => fits.count(),
+    };
+    let other = if wide > 0 { "other " } else { "" };
+    let mut parts = Vec::new();
+    if !rest.is_empty() {
+        let mut names = rest[..fits].join(", ");
+        if rest.len() > fits {
+            let (left, all) = (rest.len() - fits, rest.len().min(rows::MOST));
+            names.push_str(&format!(" and {left} more (ask with `limit`: {all})"));
+        }
+        parts.push(format!("through the {other}changed files: {names}"));
+    }
+    if single > 0 {
+        parts.push(format!(
+            "one test each through {single} {other}changed file(s)"
+        ));
+    }
+    if silent > 0 {
+        parts.push(format!("no test uses {silent} of the changed files"));
+    }
+    if !parts.is_empty() {
+        lines.push(format!("  {}", parts.join("; ")));
+    }
 }
 
 /// The calls from outside: those of the graph, and those only the text has.

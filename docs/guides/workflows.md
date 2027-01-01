@@ -232,7 +232,7 @@ The graph tools MARVIN reaches for, in rough order of a session:
 | `graph_summary` | Orient on a cold project — god nodes, communities, size. |
 | `graph_search` | Words or a name in, the matching files and symbols out, with their lines. |
 | `graph_lookup` | One fact: where it is defined, what it calls, which tests to run for it, who implements it. For a long document: its headings, or one section. |
-| `graph_affected` | Who calls a symbol, with file and line. Lines only the text shows are marked. |
+| `graph_affected` | Who calls a symbol, with file and line, also through its interface, and the tests to run. Lines only the text shows are marked. |
 | `graph_change_impact` | What a change touches: the tests to run first, then the callers outside it. |
 | `graph_query` | What lies around the symbols of a question. |
 
