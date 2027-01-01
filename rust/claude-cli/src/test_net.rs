@@ -21,20 +21,25 @@ pub fn allow_real_program_for_live_test() {
 /// # Panics
 /// In a test run, for anything but a stand-in: an error could be swallowed.
 pub fn refuse_real_program_under_test(executable: &Path) {
-    let Ok(this) = std::env::current_exe() else {
-        return;
-    };
-    let tests = profile_of_a_test_binary(&this);
-    if LIVE.load(Ordering::SeqCst) || (tests.is_none() && std::env::var_os(MARK).is_none()) {
-        return;
-    }
-    let built = tests.or_else(|| this.parent()).unwrap_or(&this);
     assert!(
-        is_stand_in(executable, built),
+        may_start(executable),
         "{} would start the real Claude at {}: use a stand-in in the temp folder or a built fake",
         std::thread::current().name().unwrap_or("a test"),
         executable.display()
     );
+}
+
+/// Outside a test run, everything.
+pub(crate) fn may_start(executable: &Path) -> bool {
+    let Ok(this) = std::env::current_exe() else {
+        return true;
+    };
+    let tests = profile_of_a_test_binary(&this);
+    if LIVE.load(Ordering::SeqCst) || (tests.is_none() && std::env::var_os(MARK).is_none()) {
+        return true;
+    }
+    let built = tests.or_else(|| this.parent()).unwrap_or(&this);
+    is_stand_in(executable, built)
 }
 
 fn is_stand_in(executable: &Path, built: &Path) -> bool {

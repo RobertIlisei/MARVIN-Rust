@@ -294,7 +294,7 @@ added to the layout, not to the pane.
 - **Accept and Reject do not weigh the same**: Reject restores the baseline on disk, Accept only stops a change counting as pending. Review-wide and file-level: Accept is bordered-prominent, Reject plain and one gap away. Per hunk: Accept bordered, Reject borderless secondary.
 
 ### Editor and markdown
-- Editable STTextView with a line-number ruler and tree-sitter highlighting (`FileViewerView.swift`), SF Mono 12; inline hex-color swatches drawn as an attribute, not inserted text (`ColorSwatchAttachment.swift`); diagnostics underline in a dotted line using the git deleted/modified RGB (`FileViewerView.swift`).
+- Editable `NSTextView` (`EditorTextView.swift`) with a gutter for line numbers and change marks (`EditorGutter.swift`) and tree-sitter highlighting (`FileViewerView.swift`), SF Mono 12, lines 15 pt high, a tab four characters wide; inline hex-color swatches drawn as an attribute, not inserted text (`ColorSwatchAttachment.swift`); diagnostics underline in a dotted line using the git deleted/modified RGB (`FileViewerView.swift`).
 - `MarkdownView` renders prose through `NSTextView` (`RichText`), tables, code blocks and quotes; heading sizes are relative to the body size (`MarkdownView.swift`).
 
 ## Do's and Don'ts
@@ -308,7 +308,7 @@ added to the layout, not to the pane.
 - **Do** keep a pane's intrinsic width at zero (`minWidth: 0`, `Spacer(minLength: 0)`, clip) because all seven panes stay mounted.
 - **Do** honor Reduce Motion by dropping scale effects (already done in chip and icon button).
 - **Do** give a neutral chip its own stroke and not the hairline: the hairline is 1.25:1 and cannot show that the chip is a button. The stroke is `controlBorder`, and `textMuted` under Increase Contrast (`InlineActionChip.swift`).
-- **Do** mark an editor-gutter change by shape as well as hue: added is a solid 3 pt strip, modified is the same strip hatched 2 pt on / 2 pt off, removed is a triangular pip (`DiffGutterBar.swift`). A status colour that reaches high pressure also gets a glyph: `ctx` swaps its gauge for a warning triangle at high and critical (`ContextBand.needsWarningGlyph`).
+- **Do** mark an editor-gutter change by shape as well as hue: added is a solid 3 pt strip, modified is the same strip hatched 2 pt on / 2 pt off, removed is a triangular pip (`EditorGutter.swift`). A status colour that reaches high pressure also gets a glyph: `ctx` swaps its gauge for a warning triangle at high and critical (`ContextBand.needsWarningGlyph`).
 - **Do** keep Return off a confirm: a tool confirm's Allow is ⌘⏎ and Deny is one click, so a stray Return never consents (ADR-0112).
 - **Do** draw every act a button allows with `ExactAct`, and hold the button while any of it is cut (`docs/design/supervisor-screens.md`, "The rule for a yes"). No `lineLimit` or truncation on it.
 - **Do** set machine-flavored text (tool names, paths, counts) in SF Mono.

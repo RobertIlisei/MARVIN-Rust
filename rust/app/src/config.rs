@@ -3,6 +3,10 @@
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use marvin_base::paths::DataDir;
+use marvin_claude::installed::{ClaudeCode, Places};
 
 use crate::guard::Guard;
 use crate::{paths, turns};
@@ -19,8 +23,10 @@ pub struct Config {
     /// Standalone `server.js` of the original engine.
     pub server_js: PathBuf,
     pub node: OsString,
-    /// `PATH` for the child and for finding `claude`, as the Mac app builds it.
+    /// `PATH` for the child, as the Mac app builds it.
     pub search_path: String,
+    /// The user's Claude Code, looked for anew at each start of it.
+    pub claude: Arc<ClaudeCode>,
     pub guard: Guard,
     /// RUST-009: off unless `MARVIN_RUST_ALLOW_TURNS=1`.
     pub allow_turns: bool,
@@ -159,6 +165,20 @@ fn merged_path(home: &Path) -> String {
     merged.join(":")
 }
 
+/// The `node` the original would run on.
+fn node_path(node: &OsString, search_path: &str) -> Option<PathBuf> {
+    let node = Path::new(node);
+    let full = if node.is_absolute() {
+        node.to_path_buf()
+    } else {
+        env::split_paths(search_path)
+            .map(|dir| dir.join(node))
+            .find(|p| p.is_file())?
+    };
+    // As `process.execPath`: the real file, not a link to it.
+    Some(full.canonicalize().unwrap_or(full))
+}
+
 fn absolute(path: PathBuf) -> Result<PathBuf, String> {
     let path = std::path::absolute(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(paths::lexical(&path))
@@ -244,11 +264,29 @@ impl Config {
             turns::check_data_dir(&data_dir)?;
         }
 
+        let search_path = merged_path(&home);
+        let node = env::var_os("MARVIN_NODE").unwrap_or_else(|| "node".into());
+        let named = |name: &str| {
+            env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let claude = Arc::new(ClaudeCode::new(Places {
+            named: named("MARVIN_RUST_CLAUDE"),
+            home: home.clone(),
+            search_path: search_path.clone(),
+            node_dir: node_path(&node, &search_path)
+                .and_then(|n| Some(n.parent()?.display().to_string())),
+            shell: named("SHELL"),
+            data: DataDir(data_dir.clone()),
+        }));
+
         Ok(Self {
             port: listen,
             original_port,
-            search_path: merged_path(&home),
-            node: env::var_os("MARVIN_NODE").unwrap_or_else(|| "node".into()),
+            search_path,
+            claude,
+            node,
             home,
             data_dir,
             server_js,
@@ -258,6 +296,10 @@ impl Config {
             replaces,
             rust_turns,
         })
+    }
+
+    pub fn node_path(&self) -> Option<PathBuf> {
+        node_path(&self.node, &self.search_path)
     }
 }
 

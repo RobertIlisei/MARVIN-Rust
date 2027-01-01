@@ -7,6 +7,7 @@ From the source to a first chat turn. There is no release to download yet, and `
 - A Mac with Apple Silicon and macOS 14 or later.
 - Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) and a stable [Rust toolchain](https://rustup.rs).
 - `git`.
+- [Claude Code](https://code.claude.com/docs/en/setup) 2.1.354 or newer, which runs the turns. You install it yourself, as Anthropic describes; MARVIN finds it.
 
 ## 2. Build and open MARVIN
 
@@ -14,11 +15,10 @@ From the source to a first chat turn. There is no release to download yet, and `
 git clone https://github.com/RobertIlisei/MARVIN-Rust.git
 cd MARVIN-Rust
 
-scripts/fetch-claude.sh             # the claude program, about 340 MB unpacked
-scripts/build-rust-app.sh --replace
+scripts/build-rust-app.sh --release
 ```
 
-The app is in `macos/build-replace/MARVIN.app`. Move it to `~/Applications` and
+The app is in `macos/build-release/MARVIN.app`. Move it to `~/Applications` and
 open it. It starts its engine by itself. To update, pull, build again and
 replace the app. Your data is in `~/.marvin/` and stays.
 
@@ -38,8 +38,11 @@ does not see your shell's exports. See
 To check it:
 
 ```bash
-curl -s http://127.0.0.1:3030/api/health | jq '{ok, auth, model}'
+curl -s http://127.0.0.1:3030/api/health | jq '{ok, auth, model, claudeVersion, binaryNote}'
 ```
+
+`claudeVersion` is the Claude Code that turns run. If `binaryNote` has a text,
+it says what is missing.
 
 ## 4. Open a project
 

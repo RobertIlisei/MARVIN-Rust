@@ -107,17 +107,6 @@ async fn a_plugin_that_is_left_out_is_named_with_the_reason() {
     assert!(!again.contains("ghost"), "{again}");
 }
 
-/// The program is a part of the app, so what helps is the app.
-#[tokio::test]
-async fn a_missing_program_is_answered_with_what_helps() {
-    let world = world();
-    let gone = [("MARVIN_RUST_CLAUDE", "/nonexistent/claude")];
-    let door = scripted_with(&world, hello(), &gone).await;
-    let said = say(&door, &message(&world, "s", "hello")).await;
-    assert!(said.contains("install it again"), "{said}");
-    assert!(!said.contains("MARVIN_CLAUDE_BIN"), "{said}");
-}
-
 /// The model must not have a message that the transcript lacks.
 #[tokio::test]
 async fn a_message_that_cannot_be_written_does_not_go_into_the_turn() {

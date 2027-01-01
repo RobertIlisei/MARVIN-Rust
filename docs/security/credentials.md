@@ -4,7 +4,7 @@ MARVIN runs its turns through Claude Code and uses one of these credentials. Cho
 
 | Credential | What you need | Billed to |
 |---|---|---|
-| **Claude Code login** | to be signed in to Claude Code on this Mac (`claude auth login`) | your Claude plan and its limits |
+| **Claude Code login** | to be signed in to the [Claude Code](https://code.claude.com/docs/en/setup) you installed (`claude auth login` in a terminal) | your Claude plan and its limits |
 | **Anthropic** | an API key from the [Claude Console](https://platform.claude.com/) | your Anthropic Console account |
 | **OpenRouter** | an [OpenRouter](https://openrouter.ai) API key | your OpenRouter credits |
 
@@ -12,7 +12,7 @@ With OpenRouter, MARVIN points the `claude` program at a local proxy (`/api/prox
 
 ## Using your Claude Code login
 
-MARVIN has no Claude sign-in of its own. You sign in to Claude Code, through Anthropic's own flow, and the unmodified Claude Code program that MARVIN starts uses that login. MARVIN also reads the login's token from the macOS Keychain to ask Anthropic for the list of models ([ADR-0029](../decisions/0029-keychain-token-read-for-model-discovery.md)); it does not store it.
+MARVIN has no Claude sign-in of its own. You sign in to Claude Code, through Anthropic's own flow, and the unmodified Claude Code program that you installed, which MARVIN starts, uses that login. MARVIN also reads the login's token from the macOS Keychain to ask Anthropic for the list of models ([ADR-0029](../decisions/0029-keychain-token-read-for-model-discovery.md)); it does not store it.
 
 Know Anthropic's rules before you choose this:
 

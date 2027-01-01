@@ -1,13 +1,19 @@
 //! `friendlyError`: what the chat shows for a failure of the program.
 
+use marvin_turns::host::RunResult;
 use regex::Regex;
 
-/// The program comes with the app, or the app gets it from Anthropic and has a
-/// menu item for that.
-pub const NO_PROGRAM: &str = "The claude program that belongs to MARVIN is missing, so nothing was sent. \
-    Choose MARVIN > Get the Claude Program. If the menu does not have it, quit MARVIN and install it again. \
-    A claude that you installed yourself is not used in its place. \
-    (An engine that was started by hand takes the program from MARVIN_RUST_CLAUDE.)";
+/// Claude Code keeps its versions in folders and removes old ones.
+pub const JUST_UPDATED: &str =
+    "Claude Code was updated at this moment, so nothing was sent. Send your message again.";
+
+/// The turn cannot run without Claude Code. The app shows where to get it.
+pub fn claude_needed(why: String) -> RunResult {
+    RunResult {
+        code: Some("claude-needed"),
+        ..RunResult::failed(why)
+    }
+}
 
 fn matches(pattern: &str, raw: &str) -> bool {
     Regex::new(pattern).is_ok_and(|r| r.is_match(raw))
@@ -32,9 +38,6 @@ pub fn error(raw: &str, engine_stopping: bool) -> String {
     }
     if matches(r"(?i)updated our Consumer Terms", raw) {
         return "Anthropic account needs to accept the updated Consumer Terms. Open https://claude.ai with the email shown in `claude /status`, accept the banner, then retry. (Original error: see logs.)".into();
-    }
-    if matches(r"ENOENT.*claude(?-u:\b)", raw) || matches(r"spawn claude ENOENT", raw) {
-        return NO_PROGRAM.into();
     }
     if matches(
         r"(?i)API key not found|invalid x-api-key|401.*authentication",

@@ -6,7 +6,7 @@
 case "$1" in
 */deps/* | */out/*)
     bin=$(cd "$(dirname "$0")/bin" && pwd)
-    export PATH="$bin:$PATH" GIT_ALLOW_PROTOCOL=file MARVIN_CLAUDE_BIN="$bin/claude"
+    export PATH="$bin:$PATH" GIT_ALLOW_PROTOCOL=file
     ;;
 esac
 exec "$@"

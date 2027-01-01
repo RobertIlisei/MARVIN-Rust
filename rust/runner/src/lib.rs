@@ -21,5 +21,5 @@ pub mod sandbox;
 pub mod tabs;
 
 pub use acts::{Act, human_only_act};
-pub use friendly::{NO_PROGRAM, error as friendly_error};
+pub use friendly::error as friendly_error;
 pub use run::{AgentRunner, Parts, Surroundings, program_env};

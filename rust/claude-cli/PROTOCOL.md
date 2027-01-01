@@ -1,4 +1,4 @@
-# The protocol between the engine and the bundled `claude` program
+# The protocol between the engine and the `claude` program
 
 Agent SDK 0.3.354, program 2.1.354, macOS arm64, 2026-12-27. Described from
 observed traffic and from reading `sdk.mjs` / `sdk.d.ts`; no SDK code is copied.
@@ -390,20 +390,22 @@ worktrees of `dir`'s repository, `getSubagentMessages`, `parent_agent_id`
 
 ## 10. After an SDK bump
 
-Change `SDK_VERSION` in `claude-cli/src/lib.rs` and the checksums in `scripts/fetch-claude.sh`, then run
-`scripts/fetch-claude.sh` (the program) and `scripts/fetch-claude.sh --sdk` (the SDK).
+Change `SDK_VERSION` in `claude-cli/src/lib.rs` and the version and checksums in
+`claude-cli/tools/fetch-sdk.sh`, then run that script. It fetches the SDK, not the program.
+The program is the installed one; update Claude Code to the version that belongs to the SDK.
 
 ```bash
 cd rust
 # 1. argv, environment, first messages against the new SDK (no model)
 MARVIN_SDK_DIR=$PWD/../vendor/claude/node_modules/@anthropic-ai/claude-agent-sdk cargo test --test parity
 # 2. the real program, no model turn
-MARVIN_CLAUDE_BIN=<bundled claude> cargo test --test live -- --ignored
+MARVIN_LIVE_CLAUDE=<installed claude> cargo test --test live -- --ignored
 # 3. recorded sessions (no network)
 cargo test
 # 4. session files against the new SDK (no model); then --golden
 CLAUDE_CONFIG_DIR=<folder with projects/*/*.jsonl> MARVIN_SDK_DIR=<sdk> \
   node claude-cli/tools/session-diff.mjs target/debug/examples/sessions
+# The tools run ~/.local/bin/claude, or the program that MARVIN_LIVE_CLAUDE names.
 # 5. new recordings (short real turns): tools/real-ts.mjs and
 #    examples/real_run.rs through tools/relay.mjs, then tools/scrub.mjs
 ```

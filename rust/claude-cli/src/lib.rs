@@ -1,12 +1,14 @@
-//! The bundled `claude` program's protocol: JSON lines on stdin and stdout.
+//! The user's installed Claude Code: which one runs (`installed`), and its
+//! protocol, JSON lines on stdin and stdout.
 //!
-//! Pinned to the SDK version below. The protocol is not a public contract: after
-//! a bump run the contract tests (`rust/claude-cli/PROTOCOL.md`).
+//! The host speaks as the SDK version below does. The protocol is not a public
+//! contract: after a bump run the contract tests (`rust/claude-cli/PROTOCOL.md`).
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 mod callbacks;
 mod guard;
+pub mod installed;
 mod line;
 mod mcp;
 mod message;
@@ -20,6 +22,7 @@ pub use callbacks::{
     agent_of, can_use_tool, hook,
 };
 pub use guard::CancelGuard;
+pub use installed::ClaudeCode;
 pub use mcp::{McpServer, Tool, ToolResult};
 pub use message::{Message, MessageKind};
 pub use options::{Options, StderrSink, SystemPrompt};

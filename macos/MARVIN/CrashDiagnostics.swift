@@ -622,7 +622,7 @@ enum ConstraintStorm {
 
     /// Hard cap on reports per app launch (ADR-0062 addendum 3).
     ///
-    /// The monitor did its job — it named `STTextView`'s per-fragment
+    /// The monitor did its job — it named a text view's per-fragment
     /// `addSubview:` on 2026-08-19 — but it was unbounded, and the storm turned
     /// out to be MARVIN's steady state rather than an occasional event: **966
     /// reports across 2 sessions**, growing the log from 30 KB to **4.4 MB**,

@@ -155,16 +155,8 @@ enum OverhaulFixtures {
         startup + sheets + popovers + paneSheets + chatStrips + chrome + supervisorSheets
     }
 
-    private static let claudePackage = ClaudePackage(
-        name: "@anthropic-ai/claude-agent-sdk-darwin-arm64", version: "0.3.999",
-        address: URL(string: "https://registry.npmjs.org/x.tgz")!, sha512: "", downloadBytes: 160_000_000,
-        programBytes: 340_000_000, programVersion: "2.1.999", requirement: nil)
-
-    private static func claudeProgram(_ id: String, _ phase: ClaudeProgramPhase) -> SurfaceSnapshot.Surface {
-        fixed("claude-program-\(id)", "The claude program: \(id)", [480]) {
-            ClaudeProgramSheet(package: claudePackage, phase: phase, onDownload: {}, onCancel: {}, onClose: {})
-        }
-    }
+    private static let claudeMissing = "MARVIN works with Claude Code, and it was not found on this Mac. Install it as Anthropic describes: https://code.claude.com/docs/en/setup"
+    private static let claudeOld = "Claude Code 2.1.300 is too old for MARVIN, which needs 2.1.354 or newer. Update it in Terminal with `claude update`, or with `brew upgrade claude-code` if it came from Homebrew. (/Users/demo/.local/bin/claude)"
 
     private static var startup: [SurfaceSnapshot.Surface] {
         let offlineText = StartupScreenText.offline(isBundled: false, logPath: "~/Library/Logs/MARVIN/sidecar.log")
@@ -184,13 +176,20 @@ enum OverhaulFixtures {
             },
             fixed("work-empty", "Editor column with no file open", [600], height: 480) { WorkPaneEmptyHint() },
             live("onboarding", "Onboarding: first launch", [900], height: 720) { OnboardingView() },
-            fixed("onboarding-program", "Onboarding: the claude program, downloading", [900], height: 640) {
-                OnboardingView(program: (claudePackage, .downloading(64_000_000)))
+            fixed("onboarding-claude-missing", "Onboarding: Claude Code is not installed", [900], height: 640) {
+                OnboardingView(startAtKey: true, claudeNeeded: claudeMissing)
             },
-            claudeProgram("asks", .missing),
-            claudeProgram("downloads", .downloading(64_000_000)),
-            claudeProgram("failed", .failed(.noNetwork)),
-            claudeProgram("ready", .ready),
+            fixed("onboarding-claude-old", "Onboarding: the installed Claude Code is too old", [900], height: 640) {
+                OnboardingView(startAtKey: true, claudeNeeded: claudeOld)
+            },
+            fixed("settings-claude-old", "Settings: the installed Claude Code is too old", [520], height: 240) {
+                Form {
+                    ClaudeCodeSection(engine: SidecarHealth(
+                        ok: true, auth: nil, claudeBinary: nil, claudeVersion: nil, claudeNeeded: true,
+                        binaryNote: claudeOld, model: nil, modelIsLive: nil, dataDir: nil))
+                }
+                .formStyle(.grouped)
+            },
             live("onboarding-key", "Onboarding: the API key, found", [900], height: 640) { OnboardingView(startAtKey: true) },
             fixed("onboarding-key-missing", "Onboarding: the API key, none yet", [900], height: 640) { OnboardingView(startAtKey: true) },
             live("welcome", "Welcome: project picker", [900], height: 640) { WelcomeView() },
@@ -427,6 +426,13 @@ enum OverhaulFixtures {
             chatStrip("chat-pane-account-supervisor", "Chat pane: the supervisor's turn was refused for another account — no button that sends") { m, _ in
                 m.show(TurnFailure(error: "x", code: AccountSwitch.code, author: "supervisor"))
                 m.lastSentMessage = "Now add the retry test."
+            },
+            chatStrip("chat-pane-claude-missing", "Chat pane: Claude Code is not installed") { m, _ in
+                m.show(TurnFailure(error: claudeMissing, code: ClaudeCode.code))
+                m.lastSentMessage = "Now add the retry test."
+            },
+            chatStrip("chat-pane-claude-old-runtime", "Chat pane: a wakeup's turn met a Claude Code that is too old") { m, _ in
+                m.show(TurnFailure(error: claudeOld, code: ClaudeCode.code, author: "runtime"))
             },
             chatStrip("chat-pane-notice", "Chat pane: notice banner (failure)") { m, _ in
                 m.transientNotice = "Could not merge: the branch has a conflict in SyncService.swift."

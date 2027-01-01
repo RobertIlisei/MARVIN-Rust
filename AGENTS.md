@@ -207,6 +207,10 @@ session list must not parse transcripts; they reach gigabytes
 
 ## The `claude` program
 
+It is the user's own Claude Code. MARVIN contains none, installs none, and finds it
+in one place, `rust/claude-cli/src/installed.rs`
+([ADR-0073](./docs/decisions/0073-claude-program-contract.md)).
+
 These settings keep turns predictable. They are in
 `rust/runner/src/options.rs`; do not remove one without reading why it is there.
 

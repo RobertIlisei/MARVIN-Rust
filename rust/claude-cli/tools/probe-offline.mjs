@@ -88,7 +88,7 @@ const env = {
   ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, ANTHROPIC_API_KEY: "invented-not-a-key",
   DISABLE_AUTOUPDATER: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   MARVIN_ENGINE_CHILD: "probe-marker", MARVIN_SESSION_ID: "probe-session",
-  RELAY_REAL: join(D, "../claude-agent-sdk-darwin-arm64/claude"), RELAY_LOG: log,
+  RELAY_REAL: process.env.MARVIN_LIVE_CLAUDE ?? join(process.env.HOME, ".local/bin/claude"), RELAY_LOG: log,
 };
 // The hooks of the call being judged, by position.
 const hook = (i) => async (e) => {

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use marvin_base::async_lock::Locks;
 use marvin_base::paths::DataDir;
+use marvin_claude::ClaudeCode;
 use marvin_files::routes::Query;
 use marvin_followups::Followups;
 use marvin_followups::clock::{Clock, SystemClock};
@@ -250,7 +251,7 @@ impl World {
         };
         let surroundings: Arc<dyn Surroundings> = Arc::new(Around(ground.clone()));
         let runner = Arc::new(AgentRunner::new(
-            Some(program()),
+            Arc::new(ClaudeCode::stand_in(program(), root.clone())),
             None,
             1,
             surroundings.clone(),

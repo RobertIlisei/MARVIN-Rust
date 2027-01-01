@@ -9,16 +9,15 @@
 // three questions every new user has:
 //
 //   1. What is this thing? (one paragraph, no marketing.)
-//   2. How does it reach Claude? (read /api/health, show the login or key we
-//      found, and point at Settings ▸ Authentication if there is neither.)
+//   2. How does it reach Claude? (read /api/health: is Claude Code there, and
+//      which login or key. Without them, say where to get one.)
 //   3. How do I start? (a "Pick a project" button that drops them at
 //      the existing WelcomeView once dismissed.)
 //
 // The steps:
 //   Welcome  → identity + one-paragraph product framing + Continue
-//   Program  → only in the build that carries no claude program (ADR-0023):
-//              ask before it is downloaded
-//   Setup    → credential status + Open Settings, or Get Started once there is one
+//   Setup    → the installation page while Claude Code is missing; then the
+//              credential status + Open Settings, or Get Started once there is one
 //
 // "Get started" flips `hasCompletedOnboarding` and the underlying
 // WelcomeView re-renders so the user can pick their first project.
@@ -31,21 +30,16 @@ import SwiftUI
     @State private var credentialStatus: CredentialStatus = .checking
     @Environment(\.openSettings) private var openSettings
 
-    private enum Step { case welcome, program, setup }
+    private enum Step: CaseIterable { case welcome, setup }
 
-    /// The steps of this launch. One that has the program does not ask for it.
-    @State private var steps: [Step]
-    private let service = ClaudeProgramService.shared
-    /// Instead of the service's, in the snapshot harness.
-    private let shown: (package: ClaudePackage, phase: ClaudeProgramPhase)?
+    /// Why no turn can run, in the engine's words. Nil: Claude Code is there.
+    @State private var claudeNeeded: String?
 
-    /// `startAtKey` opens on the last step, `program` on the question about the
-    /// claude program (snapshot harness).
-    init(startAtKey: Bool = false, program: (package: ClaudePackage, phase: ClaudeProgramPhase)? = nil) {
-        shown = program
-        let asks = program != nil || ClaudeProgramService.shared.phase != .ready
-        _steps = State(initialValue: asks ? [.welcome, .program, .setup] : [.welcome, .setup])
-        _step = State(initialValue: startAtKey ? .setup : program != nil ? .program : .welcome)
+    /// `startAtKey` opens on the last step, `claudeNeeded` without Claude Code
+    /// (snapshot harness).
+    init(startAtKey: Bool = false, claudeNeeded: String? = nil) {
+        _step = State(initialValue: startAtKey ? .setup : .welcome)
+        _claudeNeeded = State(initialValue: claudeNeeded)
     }
 
     private enum CredentialStatus: Equatable {
@@ -76,7 +70,7 @@ import SwiftUI
         .task { await refreshCredentialStatus() }
         // Back from the Settings window: look again without being asked.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            guard step == .setup, credentialStatus != .detected, credentialStatus != .login else { return }
+            guard step == .setup, !ready else { return }
             Task { await refreshCredentialStatus(quietly: true) }
         }
     }
@@ -104,7 +98,7 @@ import SwiftUI
             // Stepper dots under the wordmark — gentle visual cue
             // that there's more than one screen.
             HStack(spacing: 8) {
-                ForEach(steps, id: \.self) { one in
+                ForEach(Step.allCases, id: \.self) { one in
                     Circle()
                         .fill(step == one ? Color.accentColor : MarvinTheme.controlBorder)
                         .frame(width: 8, height: 8)
@@ -112,7 +106,7 @@ import SwiftUI
             }
             .padding(.top, 8)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Step \((steps.firstIndex(of: step) ?? 0) + 1) of \(steps.count)")
+            .accessibilityLabel("Step \(step == .welcome ? 1 : 2) of \(Step.allCases.count)")
 
             Spacer()
         }
@@ -125,7 +119,6 @@ import SwiftUI
     private var stepContent: some View {
         switch step {
         case .welcome: welcomeStep
-        case .program: programStep
         case .setup:   setupStep
         }
     }
@@ -148,7 +141,7 @@ import SwiftUI
                     .foregroundStyle(MarvinTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                bullet("Runs on your Claude Code login on this Mac, or on an API key from the Claude Console or OpenRouter.")
+                bullet("Works with the Claude Code you have installed, on your login there or on an API key from the Claude Console or OpenRouter.")
                 bullet("Local-first. Your code leaves this Mac only in the model requests MARVIN makes for you.")
                 bullet(PermissionStrategyChoice.onboardingNote)
             }
@@ -158,66 +151,20 @@ import SwiftUI
             MarvinDivider()
             HStack {
                 Spacer()
-                primary("Continue") { go(1) }
+                primary("Continue") {
+                    step = .setup
+                    Task { await refreshCredentialStatus() }
+                }
             }
             .padding(20)
         }
     }
 
-    // MARK: - The claude program
+    // MARK: - Claude Code and the credential
 
-    @ViewBuilder
-    private var programStep: some View {
-        if let package = shown?.package ?? service.package {
-            let phase = shown?.phase ?? service.phase
-            VStack(alignment: .leading, spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        Text(ClaudeProgramText.title)
-                            .font(MarvinFont.display.weight(.semibold))
-
-                        Text(ClaudeProgramText.why)
-                            .font(MarvinFont.body)
-                            .foregroundStyle(MarvinTheme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        ClaudeProgramDetails(package: package, phase: phase)
-                    }
-                    .padding(40)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                MarvinDivider()
-                HStack(spacing: MarvinSpace.m) {
-                    Button("Back") { go(-1) }
-                        .buttonStyle(.bordered)
-                        .disabled(phase.isFetching)
-
-                    Spacer()
-
-                    switch phase {
-                    case .ready:
-                        primary("Continue") { go(1) }
-                    case .downloading, .checking:
-                        Button("Cancel") { service.cancel() }
-                            .controlSize(.large)
-                    case .missing, .failed:
-                        Button("Not Now") { service.later(); go(1) }
-                            .controlSize(.large)
-                        primary(phase == .missing ? "Download" : "Retry") { service.download() }
-                    }
-                }
-                .padding(20)
-            }
-        }
+    private var ready: Bool {
+        claudeNeeded == nil && (credentialStatus == .detected || credentialStatus == .login)
     }
-
-    private func go(_ by: Int) {
-        guard let now = steps.firstIndex(of: step), steps.indices.contains(now + by) else { return }
-        step = steps[now + by]
-        if step == .setup { Task { await refreshCredentialStatus() } }
-    }
-
-    // MARK: - The credential
 
     private var setupStep: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -225,28 +172,37 @@ import SwiftUI
                 Text("Connect to Claude")
                     .font(MarvinFont.display.weight(.semibold))
 
-                Text(LocalizedStringKey("MARVIN uses your Claude Code login on this Mac (`claude auth login`), or an API key from the [Claude Console](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai) that you paste in Settings ▸ Authentication. Anthropic asks for API keys in apps like MARVIN: [what Anthropic says](\(MarvinRepository.document("docs/security/credentials.md"))#using-your-claude-code-login)." as String))
+                Text(LocalizedStringKey("MARVIN works with Claude Code, which you install from Anthropic and keep up to date yourself. Sign in to it in Terminal with `claude auth login`, or paste an API key from the [Claude Console](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai) in Settings ▸ Authentication. Anthropic asks for API keys in apps like MARVIN: [what Anthropic says](\(MarvinRepository.document("docs/security/credentials.md"))#using-your-claude-code-login)." as String))
                     .font(MarvinFont.body)
                     .foregroundStyle(MarvinTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                credentialBanner
+                if let claudeNeeded {
+                    banner(symbol: "exclamationmark.triangle.fill", tint: MarvinTheme.warning,
+                           title: "Claude Code is needed", detail: claudeNeeded)
+                } else {
+                    credentialBanner
+                }
             }
             .padding(40)
 
             Spacer()
             MarvinDivider()
             HStack(spacing: MarvinSpace.m) {
-                Button("Back") { go(-1) }
+                Button("Back") { step = .welcome }
                     .buttonStyle(.bordered)
 
                 Spacer()
 
-                if credentialStatus == .detected || credentialStatus == .login {
+                if ready {
                     primary("Get Started") { complete() }
                 } else {
                     Button("Skip for Now") { complete() }
                         .controlSize(.large)
+                }
+                if claudeNeeded != nil {
+                    primary("How to Install") { NSWorkspace.shared.open(ClaudeCode.installPage) }
+                } else if !ready {
                     primary("Open Settings…") {
                         UserDefaults.standard.set(SettingsView.Tab.authentication.rawValue,
                                                   forKey: SettingsView.tabDefaultsKey)
@@ -305,12 +261,13 @@ import SwiftUI
                     .font(MarvinFont.detail)
                     .foregroundStyle(MarvinTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
+                Button("Check Again") {
+                    Task { await refreshCredentialStatus() }
+                }
+                .controlSize(.small)
+                .padding(.top, 6)
             }
             Spacer()
-            Button("Check Again") {
-                Task { await refreshCredentialStatus() }
-            }
-            .controlSize(.small)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -339,10 +296,12 @@ import SwiftUI
         req.cachePolicy = .reloadIgnoringLocalCacheData
         do {
             let (data, _) = try await UserKey.send(req)
-            // Health shape: { ok, auth: { mode, ...} }
+            // Health shape: { ok, auth: { mode, ...}, claudeNeeded, binaryNote }
             // mode ∈ "host-credentials" | "api-key" | "oauth" | "none"
             struct H: Decodable {
                 let auth: Auth?
+                let claudeNeeded: Bool?
+                let binaryNote: String?
                 struct Auth: Decodable { let mode: String? }
             }
             let parsed = try? JSONDecoder().decode(H.self, from: data)
@@ -352,7 +311,10 @@ import SwiftUI
             case "host-credentials", "oauth":  status = .login
             default:                           status = .missing
             }
-            await MainActor.run { self.credentialStatus = status }
+            await MainActor.run {
+                self.credentialStatus = status
+                self.claudeNeeded = parsed?.claudeNeeded == true ? parsed?.binaryNote : nil
+            }
         } catch {
             await MainActor.run { self.credentialStatus = .missing }
         }

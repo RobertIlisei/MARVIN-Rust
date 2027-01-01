@@ -30,7 +30,7 @@ The `claude` program asks its host before it runs a tool. The engine is that hos
 - Cards live in the memory of the engine. When the engine stops, open cards are gone with the turn.
 - An engine started without the user's key cannot tell the user from another program on the machine and records every answer as `user`.
 - Another program of the same user that reaches the port can allow an ordinary `gated` card as it stands. The answer is recorded as `external`.
-- A new built-in tool of the `claude` program is allowed until the gate is taught about it.
+- A new built-in tool of the `claude` program asks each time until the gate is taught about it.
 
 ## Where it is enforced
 

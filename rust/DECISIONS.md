@@ -26,9 +26,11 @@ reason. The workspace forbids `unsafe`.
 ## RUST-005: The `claude` program
 
 Anthropic publishes no Rust SDK. `marvin-claude` starts the program of Anthropic's
-Agent SDK and speaks its protocol, JSON lines on standard input and output. The
-version is pinned (`SDK_VERSION`). The protocol is not a public contract, so every new
-version has to pass the tests that replay recorded sessions
+Agent SDK and speaks its protocol, JSON lines on standard input and output. The program
+is the Claude Code that the user installed, found by `marvin_claude::installed`
+([ADR-0073](../docs/decisions/0073-claude-program-contract.md)). The protocol is not a
+public contract: `SDK_VERSION` names the SDK it was written after, `OLDEST` the oldest
+program that is accepted, and recorded sessions are replayed in tests
 ([PROTOCOL.md](claude-cli/PROTOCOL.md#10-after-an-sdk-bump)).
 
 ## RUST-006: One front door
@@ -86,8 +88,8 @@ and icon, and no update check. Its engine runs with `MARVIN_RUST_APP=1`. How to 
   plugins is refused here.
 - The app stops only an engine that it recorded (process id, start time, path), never
   one it found by name or port. A port that somebody else holds ends the launch.
-- The `claude` program is inside the bundle. An installed one is not a fallback;
-  `MARVIN_RUST_CLAUDE` names a stand-in for tests.
+- It runs the installed Claude Code, as MARVIN does. `MARVIN_RUST_CLAUDE` names a
+  stand-in for tests.
 
 ## RUST-014: Nobody waits for the model list
 

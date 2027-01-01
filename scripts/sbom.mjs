@@ -150,7 +150,7 @@ function nodeRuntime() {
   };
 }
 
-const app = { name: "MARVIN", versionInfo: args.version, downloadLocation: "https://github.com/RobertIlisei/MARVIN" };
+const app = { name: "MARVIN", versionInfo: args.version, downloadLocation: "https://github.com/RobertIlisei/MARVIN-Rust" };
 const packages = [app, nodeRuntime(), ...swiftPackages(), ...vendoredPackages(), ...npmPackages()].map(({ purl, ...p }, i) => ({
   SPDXID: `SPDXRef-${i}-${p.name.replace(/[^A-Za-z0-9.-]+/g, "-")}`,
   ...p,

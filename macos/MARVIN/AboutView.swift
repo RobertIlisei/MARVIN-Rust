@@ -43,8 +43,14 @@ import SwiftUI
                 }
 
                 MarvinDivider()
-                Link("MARVIN on GitHub", destination: URL(string: MarvinRepository.page)!)
-                    .font(MarvinFont.label)
+                HStack(spacing: MarvinSpace.xl) {
+                    Link("MARVIN on GitHub", destination: URL(string: MarvinRepository.page)!)
+                    // Written by scripts/third-party-notices.py; a development build has none.
+                    if let licences = Bundle.main.url(forResource: "third-party", withExtension: "txt", subdirectory: "licenses") {
+                        Link("Third-party licenses", destination: licences)
+                    }
+                }
+                .font(MarvinFont.label)
             }
             .padding(MarvinSpace.xxl)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -145,8 +151,8 @@ import SwiftUI
                     (s.model ?? "unknown") + (s.modelIsLive == false ? "  (built-in list)" : "")
                 )
                 aboutRow("Data", ((s.dataDir ?? "unknown") as NSString).abbreviatingWithTildeInPath)
-                if let bin = s.claudeBinary {
-                    aboutRow("Claude", (bin as NSString).abbreviatingWithTildeInPath)
+                if let claude = ClaudeCode.inUse(version: s.claudeVersion, path: s.claudeBinary) {
+                    aboutRow("Claude Code", claude)
                 }
             }
         case .offline(let reason):

@@ -29,11 +29,14 @@ are in each folder's `Cargo.toml`.
 - **No data of yours.** Tests use temporary folders and invented data. Do not let a test depend on disk space, on port 3030 or on your `~/.marvin/`.
 - **No recording is edited to make a test pass.** Recorded sessions of the `claude` program are the contract the engine is tested against.
 
-## Upgrading the `claude` program
+## A newer `claude` program
 
-Its protocol is not a public contract. After a change of `SDK_VERSION` in
-`rust/claude-cli/src/lib.rs`, run the tests of `rust/claude-cli/` and the live
-tests, and read the difference in the messages before you accept it.
+Its protocol is not a public contract, and users update it on their own. To see
+whether MARVIN still fits, follow
+[PROTOCOL.md](../../rust/claude-cli/PROTOCOL.md#10-after-an-sdk-bump): it
+compares the messages and runs the live tests with the installed program.
+Raise `OLDEST` in `rust/claude-cli/src/installed.rs` when the engine needs
+something that older versions do not have.
 
 ## Screens
 
@@ -68,6 +71,18 @@ itself and the pointer's shape need the running app:
 
 ```bash
 scripts/panel-window-check.sh /tmp/pictures
+```
+
+The editor has one too. It types, undoes, pastes, finds, switches files, turns
+wrap on and off and jumps to lines in the real text view, with clipboards of its
+own, and reads back the text, the places of lines and change marks, and the
+pictures. With `speed` it builds for release and measures opening, typing and
+scrolling in files of 200, 5,000 and 50,000 lines and in one line of 1 MB. Run it
+after a change to the editor; the check is `macos/MARVIN/EditorCheck.swift`:
+
+```bash
+scripts/editor-check.sh /tmp/pictures
+MARVIN_EDITOR_PART=speed scripts/editor-check.sh
 ```
 
 ## The app against a real engine

@@ -5,8 +5,8 @@
 // per-byte-range capture name.
 //
 // The caller (FileViewerNSView) maps capture names to NSColor and
-// applies the colour as `.foregroundColor` attributes on the
-// STTextView's text storage. Theme decisions live there; this file
+// applies the colour as `.foregroundColor` attributes of the text
+// view's layout manager. Theme decisions live there; this file
 // stays language-pure.
 //
 // ## Why we keep this layer thin

@@ -10,8 +10,6 @@ What MARVIN writes, and where.
 
 Logs go to `~/Library/Logs/MARVIN/`: the engine's log and `exceptions.log`.
 
-A MARVIN that you downloaded keeps Anthropic's `claude` program in `~/Library/Application Support/MARVIN/claude/<version>/` (about 340 MB). You can delete the folder; MARVIN then asks again ([ADR-0023](../decisions/0023-engine-bundled-in-the-app.md)).
-
 ## Data directory
 
 ```

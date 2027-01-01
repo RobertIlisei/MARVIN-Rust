@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use marvin_base::paths::DataDir;
-use marvin_claude::{HookCallback, PermissionResult, hook};
+use marvin_claude::{ClaudeCode, HookCallback, PermissionResult, hook};
 use marvin_graph::Graph;
 use marvin_policy::PolicyEnv;
 use marvin_runner::design::Design;
@@ -286,7 +286,10 @@ fn start_as(
     };
     let stand_in = Arc::new(StandIn::default());
     let runner = Arc::new(AgentRunner::new(
-        Some(world.program.clone()),
+        Arc::new(ClaudeCode::stand_in(
+            world.program.clone(),
+            world.root.clone(),
+        )),
         None,
         1,
         Arc::new(Around(world.clone())),

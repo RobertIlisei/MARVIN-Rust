@@ -10,26 +10,6 @@ import Darwin
 import Foundation
 
 public enum RustEngine {
-    /// The `claude` the engine runs: the one the build put in the bundle, of
-    /// the size the build recorded, or `MARVIN_RUST_CLAUDE` when a test names
-    /// one. An installed one is never used: the engine speaks one version's
-    /// protocol. `store` is set in the build that carries none: then it is the
-    /// one the user had fetched, and no other.
-    public static func claudeProgram(
-        resources: URL?, bytes: Int?, override: String?, store: ClaudeProgramStore? = nil
-    ) -> String? {
-        let files = FileManager.default
-        if let override, !override.isEmpty {
-            return files.isExecutableFile(atPath: override) ? override : nil
-        }
-        if let store { return store.installed()?.path }
-        guard let bytes, let path = resources?.appendingPathComponent("claude").path,
-              files.isExecutableFile(atPath: path),
-              let size = (try? files.attributesOfItem(atPath: path))?[.size] as? Int,
-              size == bytes else { return nil }
-        return path
-    }
-
     /// Homebrew, /usr/local and ~/.local/bin in front of what was inherited.
     public static func searchPath(_ inherited: String?, home: URL) -> String {
         var path: [String] = []
@@ -48,10 +28,6 @@ public enum RustEngine {
     public static let memorySettings = ["MallocLargeCache": "0"]
 
 #if MARVIN_RUST_REPLACES
-    public static let claudeMissing = "The claude program inside MARVIN is missing or is not the one "
-        + "it was built with, so no turn can run. Build the app again with "
-        + "scripts/build-rust-app.sh --replace. An installed claude is not used instead."
-
     /// The normal app's data folder, as it reads it.
     public static func dataDir(_ environment: [String: String], home: URL) -> URL {
         if let named = environment["MARVIN_DATA_DIR"], !named.isEmpty {
@@ -63,10 +39,10 @@ public enum RustEngine {
     /// The engine's environment: the app's own, as the Node engine got it,
     /// `MARVIN_*` settings included, with the switches that put the Rust one in
     /// its place. Not passed on: switches of MARVIN Rust, and the port block of
-    /// a tab (the engine gives each tab its own). `MARVIN_CLAUDE_BIN` passes as
-    /// the owner set it; turns run the bundled `claude`, as Node ran the SDK's.
+    /// a tab (the engine gives each tab its own). `MARVIN_RUST_CLAUDE` names a
+    /// stand-in for a test; else the engine finds the user's Claude Code.
     public static func environment(
-        _ inherited: [String: String], port: Int, version: String?, home: URL, claude: String?, node: String?
+        _ inherited: [String: String], port: Int, version: String?, home: URL, node: String?
     ) -> [String: String] {
         let dropped: Set<String> = ["MARVIN_PORT_BASE", "MARVIN_PORT_COUNT"]
         var env = inherited.filter { !$0.key.hasPrefix("MARVIN_RUST_") && !dropped.contains($0.key) }
@@ -77,7 +53,7 @@ public enum RustEngine {
         env["MARVIN_RUST_TURNS"] = "rust"
         env["MARVIN_RUST_ALLOW_TURNS"] = "1"
         if let version { env["MARVIN_APP_VERSION"] = version }
-        env["MARVIN_RUST_CLAUDE"] = claude
+        env["MARVIN_RUST_CLAUDE"] = inherited["MARVIN_RUST_CLAUDE"]
         if env["MARVIN_DATA_DIR"] == nil { env["MARVIN_DATA_DIR"] = dataDir(inherited, home: home).path }
         // The node of the bundle, as the Node engine ran on: code navigation,
         // plugins and `node` in a turn. A variable the owner set wins.

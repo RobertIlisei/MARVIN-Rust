@@ -26,6 +26,8 @@ import SwiftUI
     /// failure, "Undo" after something reversible. One verb, never a row.
     var actionTitle: String = "Retry"
     var onAction: (() -> Void)? = nil
+    /// A page that says more, under the text.
+    var link: (title: String, page: URL)? = nil
     /// nil → no ✕: a notice that goes by itself (the Supervisor tab's paused
     /// notice leaves on resume) must not offer a dismiss that does nothing.
     var onDismiss: (() -> Void)? = nil
@@ -94,6 +96,10 @@ import SwiftUI
                     .lineLimit(detailLines)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(detail)
+            }
+            if let link {
+                Link(link.title, destination: link.page)
+                    .font(PaneFont.secondary)
             }
         }
     }

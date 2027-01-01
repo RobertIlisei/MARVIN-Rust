@@ -106,7 +106,7 @@ pub async fn post(service: Arc<TurnService>, parts: request::Parts, body: Bytes)
     headers.insert(header::AUTHORIZATION, bearer);
     headers.insert(
         HeaderName::from_static("http-referer"),
-        HeaderValue::from_static("https://github.com/RobertIlisei/MARVIN"),
+        HeaderValue::from_static("https://github.com/RobertIlisei/MARVIN-Rust"),
     );
     headers.insert(
         HeaderName::from_static("x-title"),

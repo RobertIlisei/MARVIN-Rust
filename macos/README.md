@@ -33,10 +33,9 @@ log is `~/Library/Logs/MARVIN/sidecar.log`.
 
 ## Libraries
 
-The editor's text view is [STTextView](https://github.com/krzyzanowskim/STTextView).
-Its licence is GPLv3 or a commercial one, not MARVIN's MIT licence. The syntax
-colours come from tree-sitter, the terminal's drawing from
-[SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
+The syntax colours come from tree-sitter, the terminal's drawing from
+[SwiftTerm](https://github.com/migueldeicaza/SwiftTerm). The editor's text view is
+AppKit's own ([ADR-0160](../docs/decisions/0160-the-editor-is-nstextview-on-textkit-1.md)).
 
 ## Rules for a change
 

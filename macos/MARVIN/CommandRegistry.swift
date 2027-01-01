@@ -541,14 +541,6 @@ enum CommandRegistry {
             id: "help.checkUpdates", title: "Check for Updates…",
             slot: placed("help.checkUpdates").slot, keywords: ["version", "upgrade"]
         ) { Task { await UpdateService.shared.check(userInitiated: true) } })
-        // Only in the build that does not carry the program (ADR-0023).
-        if ClaudeProgramService.shared.package != nil {
-            c.append(AppCommand(
-                id: "app.claudeProgram", title: "\(ClaudeProgramText.title)…",
-                slot: placed("app.claudeProgram").slot, keywords: ["download", "install", "anthropic"],
-                isEnabled: { ClaudeProgramService.shared.phase != .ready }
-            ) { ClaudeProgramService.shared.ask() })
-        }
         c.append(AppCommand(
             id: "help.copyDiagnostics", title: "Copy App Diagnostics",
             slot: placed("help.copyDiagnostics").slot, keywords: ["support", "bug report", "logs", "version"]

@@ -66,7 +66,7 @@ fn command(world: &World, port: u16, original: u16, extra: &[(&str, &str)]) -> C
         .env("MARVIN_ORIGINAL_PORT", original.to_string())
         .env("MARVIN_ORIGINAL_SERVER", script)
         .env("MARVIN_USE_HOST_CREDENTIALS", "0")
-        .env("MARVIN_CLAUDE_BIN", "/nonexistent")
+        .env("MARVIN_RUST_CLAUDE", "/nonexistent")
         .env("MARVIN_TEST_STANDINS_ONLY", "1")
         .envs(extra.iter().copied())
         .stdin(Stdio::null())
@@ -450,6 +450,8 @@ async fn answers_health_itself_unless_switched_off() {
             "ok",
             "auth",
             "claudeBinary",
+            "claudeVersion",
+            "claudeNeeded",
             "binaryNote",
             "model",
             "modelIsLive",

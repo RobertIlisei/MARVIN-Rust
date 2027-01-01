@@ -43,14 +43,15 @@ The GitHub workflow runs the same checks, but only when a maintainer starts it. 
 - Add a test with every fix.
 - Tests use temporary folders, invented data and a stand-in for Claude. They never read your own MARVIN data and never start the real Claude.
 - Our own code uses no `unsafe`.
-- A new dependency needs a permissive licence (no GPL) and a reason. Read its licence file, not its description. The editor's STTextView breaks this rule (GPLv3 or commercial) and is an [open point](./docs/roadmap.md).
+- A new dependency needs a permissive licence (no GPL) and a reason. Read its licence file, not its description.
+- What you add to the app is in its list of licences. For a crate or a Swift package this happens by itself. For a grammar in `macos/Vendored/`, put its `LICENSE` beside its `SOURCE.md`. For anything else you copy, such as icons or a skill, and for a library without a licence text, add a file to [`packaging/licenses/`](./packaging/licenses). Copy the text from the project itself and never write a copyright line of your own. [What the script refuses](./macos/BUILD.md#licences-of-other-projects).
 - Attach screenshots for visible changes, without personal paths or other projects in them.
 
 See [testing](./docs/development/testing.md).
 
 ## Branches and commits
 
-Branch from `main` and open the pull request against `main`. Use a prefix that says what it is: `feat/`, `fix/`, `docs/`, `polish/` or `refactor/`.
+Contributions come as pull requests: `main` is protected, and only the maintainer can push to it. Branch from `main` in your fork and open the pull request against `main`. The history of `main` is linear, so a branch is brought up to date with a rebase, not with a merge. Use a prefix that says what it is: `feat/`, `fix/`, `docs/`, `polish/` or `refactor/`.
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/), with a subject under 72 characters. The body explains why; the diff shows what. `Co-Authored-By` trailers are fine when an assistant wrote part of the change. Links to assistant sessions are not: the hook rejects them.
 

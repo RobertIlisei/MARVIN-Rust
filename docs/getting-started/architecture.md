@@ -28,9 +28,9 @@ flowchart LR
 |---|---|---|
 | The app | `macos/` | The whole user interface. It holds no model logic. It starts the engine, writes the engine's log to `~/Library/Logs/MARVIN/` and restarts the engine if it stops ([ADR-0142](../decisions/0142-the-app-restarts-its-engine.md)). |
 | The engine | `rust/`, program `marvin-engine` | Turns, permissions, sessions, git, worktrees, graphs, settings, the supervisor and Practice. It serves them over HTTP on localhost only. |
-| The `claude` program | In the app bundle, at a pinned version | Runs the model loop and the tools. The engine starts one per turn and speaks its JSON-lines protocol (`rust/claude-cli/`). |
+| The `claude` program | The Claude Code that the user installed | Runs the model loop and the tools. The engine starts one per turn and speaks its JSON-lines protocol (`rust/claude-cli/`). |
 
-Anthropic does not describe that protocol as a public contract, so the version is pinned and recorded sessions are replayed against it in tests.
+Anthropic does not describe that protocol as a public contract, so the engine refuses a version older than the one it was tested with, and recorded sessions are replayed in tests. Which program runs is in [ADR-0073](../decisions/0073-claude-program-contract.md).
 
 ## One message, from the chat to the finished turn
 

@@ -42,10 +42,7 @@ final class SidecarManager {
         log: { [unowned self] line in self.note(line) },
         onState: { [unowned self] state in
             self.engineState = state
-            if state == .running {
-                self.recordEngine()
-                ClaudeProgramService.shared.engineRuns()
-            }
+            if state == .running { self.recordEngine() }
         }
     )
 
@@ -150,7 +147,6 @@ final class SidecarManager {
     private var takenBy: String {
         "Port \(ServerConfig.port) is in use by another program, so MARVIN Rust cannot start its engine."
     }
-    private static var claudeMissing: String { RustApp.claudeMissing }
 #else
     private static let appName = "MARVIN"
     private var recordFile: URL {
@@ -164,7 +160,6 @@ final class SidecarManager {
         "Port \(ServerConfig.port) is in use: another MARVIN engine, or another program, has it. "
             + "Quit it (an older MARVIN, or `bin/marvin start`), then open MARVIN again."
     }
-    private static var claudeMissing: String { RustEngine.claudeMissing }
 #endif
 
     /// Stop the engine a vanished instance of this app left, by its record
@@ -202,21 +197,14 @@ final class SidecarManager {
         guard let engineURL = bundledEngineURL, let resources = Bundle.main.resourceURL else { return nil }
         note("starting the bundled engine (\(engineURL.path))")
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let claude = RustEngine.claudeProgram(
-            resources: resources,
-            bytes: (Bundle.main.infoDictionary?["MarvinClaudeBytes"] as? String).flatMap { Int($0) },
-            override: ProcessInfo.processInfo.environment["MARVIN_RUST_CLAUDE"],
-            store: ClaudeProgramService.shared.store)
-        ClaudeProgramService.shared.engineStarts(with: claude)
-        if claude == nil { reportMissingClaude() }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
 #if MARVIN_RUST
         let env = RustApp.engineEnvironment(
-            ProcessInfo.processInfo.environment, version: version, home: home, claude: claude)
+            ProcessInfo.processInfo.environment, version: version, home: home)
 #else
         let env = RustEngine.environment(
             ProcessInfo.processInfo.environment, port: ServerConfig.port, version: version,
-            home: home, claude: claude, node: bundledNodeURL?.path)
+            home: home, node: bundledNodeURL?.path)
 #endif
         let proc = Process()
         proc.executableURL = engineURL
@@ -230,33 +218,7 @@ final class SidecarManager {
         proc.standardError = sink
         return (proc, output)
     }
-
-    private var reportedMissingClaude = false
-
-    private func reportMissingClaude() {
-        guard ClaudeProgramService.shared.store == nil else {
-            return note("the claude program is not there yet; no turn runs until the user gets it")
-        }
-        note(Self.claudeMissing)
-        guard !reportedMissingClaude else { return }
-        reportedMissingClaude = true
-        // Not in the start path itself: a modal there would hold the engine back.
-        DispatchQueue.main.async {
-            let alert = NSAlert()
-            alert.messageText = "No claude program"
-            alert.informativeText = Self.claudeMissing
-            alert.runModal()
-        }
-    }
 #endif
-
-    /// The engine reads where its `claude` is when it starts. This one started
-    /// without it, so it has no turn that could be cut off.
-    func startAgain() {
-        guard supervisor.state != .stopped else { return }
-        supervisor.stop(grace: 20)
-        supervisor.start()
-    }
 
     /// "Restart engine", offered once the automatic attempts are spent.
     func restart() {

@@ -8,11 +8,11 @@ There is no release yet. Only the newest state of `main` is looked after.
 
 ## Report a vulnerability
 
-Please do not open a public issue, pull request or discussion for a vulnerability. If the repository's **Security** tab offers **[Report a vulnerability](https://github.com/RobertIlisei/MARVIN-Rust/security/advisories/new)**, use it. Otherwise contact the [maintainer](https://github.com/RobertIlisei) privately.
+Please do not write about a vulnerability in a public issue, pull request or discussion. Use the private form: **[Report a vulnerability](https://github.com/RobertIlisei/MARVIN-Rust/security/advisories/new)**. Only the maintainer sees it.
 
 Include what you can:
 
-- the commit you built and your macOS version;
+- the version or commit, from About MARVIN, and your macOS version;
 - what an attacker needs (a repository you open, a web page you visit, another local user or process);
 - steps to reproduce, or a proof of concept;
 - what it lets the attacker do.

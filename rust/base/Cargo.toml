@@ -8,8 +8,8 @@ publish.workspace = true
 [dependencies]
 # Unicode-3.0: decomposing accented letters for JavaScript's `localeCompare`.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-# MIT: the free room of a volume.
-nix = { version = "0.31", features = ["fs"] }
+# MIT: the free room of a volume, and the signal for a program and its children.
+nix = { version = "0.32", features = ["fs", "signal"] }
 # MIT/Apache-2.0: the original's regular expressions.
 regex = "1"
 # MIT/Apache-2.0: JSON as JavaScript reads it.

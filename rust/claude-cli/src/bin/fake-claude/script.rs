@@ -1106,10 +1106,6 @@ fn play(script: &Value, out: &Out) -> Result<(), String> {
 }
 
 pub fn run(path: &str) -> ! {
-    if std::env::args().any(|a| a == "--version" || a == "-v") {
-        println!("2.1.354 (Claude Code)");
-        exit(0);
-    }
     let out = Out(Arc::new(Mutex::new(Log {
         file: None,
         early: Vec::new(),

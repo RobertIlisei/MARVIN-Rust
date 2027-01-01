@@ -18,8 +18,10 @@ curl -s http://127.0.0.1:3030/api/health | jq .
     credentialHint: string | null;
     error: string | null;
   };
-  claudeBinary: string | null;
-  binaryNote: string | null; // set when the engine found no `claude` program
+  claudeBinary: string | null;  // the Claude Code that turns run
+  claudeVersion: string | null; // for example "2.1.358"
+  claudeNeeded: boolean | null; // true: no usable one; null: still being asked
+  binaryNote: string | null;    // why there is none, and what helps
   model: string;          // used when a turn picks no model
   modelIsLive: boolean;   // true when `model` came from the live model list
   dataDir: string;
@@ -38,8 +40,10 @@ curl -s http://127.0.0.1:3030/api/health | jq .
 
 `ok` is true when a credential was found (`auth.mode` is not `none`).
 
-- `claudeBinary` is the `claude` program inside the app, or the one you let it download. An engine started on its
-  own looks for an installed one instead, or takes `MARVIN_CLAUDE_BIN`.
+- `claudeBinary` is found the same way as for a turn
+  ([ADR-0073](../decisions/0073-claude-program-contract.md)), so it is the program
+  that the next turn runs. The path is the one you know, such as
+  `~/.local/bin/claude`, not the file it links to.
 - `model` is the `MARVIN_MODEL` override, or else the newest Opus in the live
   model list, or else a built-in fallback. A live turn can use a different model:
   each tab picks its own.

@@ -17,7 +17,6 @@ mod trees;
 
 use marvin_base::spawn::Start as _;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{ChildStdin, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -70,7 +69,6 @@ pub struct TurnService {
     practice: Arc<Store>,
     /// Where the proxy sends on to; a test points it at itself.
     openrouter: String,
-    program: Option<PathBuf>,
     /// Closes when this process ends, however it ends.
     watchdog: Mutex<Option<ChildStdin>>,
 }
@@ -529,22 +527,8 @@ fn projects(data: &DataDir) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The `node` the original would run on.
-fn node_path(config: &Config) -> Option<PathBuf> {
-    let node = std::path::Path::new(&config.node);
-    let full = if node.is_absolute() {
-        node.to_path_buf()
-    } else {
-        std::env::split_paths(&config.search_path)
-            .map(|dir| dir.join(node))
-            .find(|p| p.is_file())?
-    };
-    // As `process.execPath`: the real file, not a link to it.
-    Some(full.canonicalize().unwrap_or(full))
-}
-
 fn node_dir(config: &Config) -> Option<String> {
-    Some(node_path(config)?.parent()?.display().to_string())
+    Some(config.node_path()?.parent()?.display().to_string())
 }
 
 fn watchdog(data: &DataDir) -> Result<ChildStdin, String> {
@@ -570,10 +554,6 @@ impl TurnService {
     pub async fn start(config: &Config) -> Result<Arc<Self>, String> {
         let config = Arc::new(config.clone());
         let data = DataDir(config.data_dir.clone());
-        let program = std::env::var_os("MARVIN_RUST_CLAUDE")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .and_then(|p| std::fs::canonicalize(p).ok());
         let graph = crate::graph::engine(&config);
         let surroundings = Arc::new(around::Process(
             config.clone(),
@@ -618,10 +598,10 @@ impl TurnService {
             data: data.0.clone(),
             home: config.home.clone(),
             adopted: config.server_js.parent().and_then(adopted_skills_dir),
-            node: node_path(&config).map(|n| n.display().to_string()),
+            node: config.node_path().map(|n| n.display().to_string()),
         };
         let runner = Arc::new(AgentRunner::new(
-            program.clone(),
+            config.claude.clone(),
             node_dir(&config),
             config.port,
             surroundings,
@@ -643,8 +623,7 @@ impl TurnService {
         parts.prompts = prompts;
         parts.trees = Arc::new(worktrees.clone());
         parts.followups = followups.clone();
-        let (supervisor, wakes) =
-            supervisor::assemble(&config, &followups, &runner, program.clone(), graph.clone());
+        let (supervisor, wakes) = supervisor::assemble(&config, &followups, &runner, graph.clone());
         parts.oversight = supervisor.clone();
         parts.around = Arc::new(around::Around(config.clone(), graph.clone()));
         let keep_awake = Arc::new(KeepAwake::new(
@@ -696,7 +675,6 @@ impl TurnService {
             runner,
             practice: Arc::new(Store::new(data.clone())),
             openrouter: marvin_runner::proxy::UPSTREAM.into(),
-            program,
         });
         service.remember_descendants();
         // The window's first watch needs the cost ledger: tens of megabytes
@@ -731,9 +709,6 @@ impl TurnService {
     /// Tells the watchdog what the programs start, while their parent lives.
     fn remember_descendants(self: &Arc<Self>) {
         let service = Arc::downgrade(self);
-        let Some(program) = self.program.clone() else {
-            return;
-        };
         tokio::spawn(async move {
             let mut remembered = reaper::Remembered::default();
             loop {
@@ -744,10 +719,10 @@ impl TurnService {
                 if service.engine.turns.running().is_empty() {
                     continue;
                 }
-                let program = program.clone();
+                let claude = service.config.claude.clone();
                 let Ok((back, lines)) = tokio::task::spawn_blocking(move || {
                     let rows = reaper::list();
-                    let programs = reaper::own_programs(&rows, &[program.as_path()]);
+                    let programs = reaper::own_programs(&rows, &claude.programs());
                     let lines = remembered.note(&rows, &programs);
                     (remembered, lines)
                 })
@@ -773,14 +748,13 @@ impl TurnService {
         self.engine.begin_stop();
         self.stop_supervisor();
         self.followups.stop_jobs();
-        let program = self.program.clone();
+        let claude = self.config.claude.clone();
         let signalled =
-            tokio::task::spawn_blocking(move || program.map(|p| reaper::stop_own(&[p.as_path()])))
-                .await;
+            tokio::task::spawn_blocking(move || reaper::stop_own(&claude.programs())).await;
         self.engine.wind_down(STOP_GRACE).await;
         // A rewind of an interrupted turn needs its closing snapshot.
         let _ = tokio::time::timeout(STOP_GRACE, self.trees.captures_settled()).await;
-        if let Ok(Some(signalled)) = signalled {
+        if let Ok(signalled) = signalled {
             let _ = tokio::task::spawn_blocking(move || signalled.finish(STOP_GRACE)).await;
         }
     }

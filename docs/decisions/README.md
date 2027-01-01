@@ -147,7 +147,7 @@ Numbers are not consecutive.
 
 ### The Claude program, models and usage
 
-- [0073](./0073-claude-program-contract.md): One pinned `claude` program, with every option said explicitly.
+- [0073](./0073-claude-program-contract.md): The user's Claude Code, with every option said explicitly.
 - [0087](./0087-newest-claude-cli-and-reported-context-window.md): The context window is what the model reported.
 - [0002](./0002-default-model.md): The default model is the newest Opus.
 - [0029](./0029-keychain-token-read-for-model-discovery.md): The Claude Code login token is read only to list the models.
@@ -177,7 +177,7 @@ Numbers are not consecutive.
 
 - [0016](./0016-native-app-and-local-engine.md): A native macOS app and a local engine.
 - [0075](./0075-engine-serves-the-api-only.md): The engine serves an API and no pages.
-- [0023](./0023-engine-bundled-in-the-app.md): The app contains its engine.
+- [0023](./0023-engine-bundled-in-the-app.md): The app contains its engine, and the user installs Claude Code.
 - [0035](./0035-bundled-app-owns-its-port.md): One engine per port and data folder, and the app stops only its own.
 - [0142](./0142-the-app-restarts-its-engine.md): The app restarts its engine, and nothing that it started stays behind.
 - [0140](./0140-engine-memory-watch.md): The engine measures its memory and its stalls.
@@ -195,6 +195,7 @@ Numbers are not consecutive.
 - [0056](./0056-file-tree-outlinegroup-crash-treewide-id.md): Every row id in the file tree is unique in the whole tree.
 - [0019](./0019-brain-metalkit.md): The brain is drawn on the graphics processor.
 - [0020](./0020-embedded-surfaces.md): Editor, preview and graph are inside the window.
+- [0160](./0160-the-editor-is-nstextview-on-textkit-1.md): The editor is AppKit's own text view, on TextKit 1.
 - [0021](./0021-no-web-view.md): No part of MARVIN's interface is a web page.
 - [0078](./0078-pty-terminal-in-process.md): The terminal is a real one, and the app owns it.
 - [0062](./0062-update-constraints-loop-identified-mitigated.md): A layout loop may cost a frame, not the app.

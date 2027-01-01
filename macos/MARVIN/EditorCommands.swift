@@ -15,7 +15,6 @@
 
 import AppKit
 import MARVINLogic
-import STTextView
 
 @MainActor
 enum EditorCommands {
@@ -119,15 +118,17 @@ enum EditorCommands {
 
     /// Replace only the SPAN that changed, not the whole document.
     ///
-    /// Two reasons. Undo, as above. And STTextView re-lays-out and
-    /// re-highlights whatever it is handed — replacing the full string on
-    /// every ⌥↓ re-parses the entire file, which is visible as a stutter
-    /// on anything large.
-    private static func apply(_ edit: TextEdit, to textView: STTextView, original: String) {
+    /// Two reasons. Undo, as above. And the text view lays out again whatever
+    /// it is handed — replacing the full string on every ⌥↓ is visible as a
+    /// stutter on anything large.
+    private static func apply(_ edit: TextEdit, to textView: MarvinEditorTextView, original: String) {
         let (range, replacement) = minimalDiff(from: original, to: edit.text)
         guard let range else { return }
+        // A step of its own, not one with the typing before or after it.
+        textView.breakUndoCoalescing()
         textView.setSelectedRange(range)
         textView.insertText(replacement, replacementRange: range)
+        textView.breakUndoCoalescing()
         textView.setSelectedRange(edit.selection)
         textView.scrollRangeToVisible(edit.selection)
     }
@@ -150,21 +151,21 @@ enum EditorCommands {
         return (range, insert)
     }
 
-    /// The focused STTextView, or the file viewer's if focus is elsewhere.
+    /// The focused editor, or the file viewer's if focus is elsewhere.
     /// A line command fired from the menu bar while the chat box has focus
     /// should still act on the editor — unlike Find, where searching the
     /// field you are typing in is correct.
-    private static func focusedEditor() -> STTextView? {
+    private static func focusedEditor() -> MarvinEditorTextView? {
         guard let window = NSApp.keyWindow else { return nil }
-        if let responder = window.firstResponder as? STTextView { return responder }
-        return firstSTTextView(in: window.contentView)
+        if let responder = window.firstResponder as? MarvinEditorTextView { return responder }
+        return firstEditor(in: window.contentView)
     }
 
-    private static func firstSTTextView(in view: NSView?) -> STTextView? {
+    private static func firstEditor(in view: NSView?) -> MarvinEditorTextView? {
         guard let view else { return nil }
-        if let tv = view as? STTextView { return tv }
+        if let tv = view as? MarvinEditorTextView { return tv }
         for sub in view.subviews {
-            if let hit = firstSTTextView(in: sub) { return hit }
+            if let hit = firstEditor(in: sub) { return hit }
         }
         return nil
     }

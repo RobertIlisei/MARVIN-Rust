@@ -3,13 +3,13 @@
 //! client header, checked here as in each of the original's route files.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Response, request};
 use bytes::Bytes;
 use marvin_base::paths::DataDir;
+use marvin_claude::installed::Found;
 use marvin_files::reply::Reply;
 use marvin_files::routes::Query;
 use marvin_followups::Followups;
@@ -43,15 +43,16 @@ pub fn token(parts: &request::Parts) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The environment of a program the engine runs a model with.
+/// The environment of the program the engine runs a model with.
 pub fn program_environment(
     ctx: &Ctx<'_>,
     config: &Config,
+    claude: &Found,
     token: &Secret,
 ) -> Result<BTreeMap<String, String>, String> {
     let marker = reaper::marker(&DataDir(config.data_dir.clone()));
     let mut env = program_env(ctx, config.port);
-    env.insert("PATH".into(), config.search_path.clone());
+    env.insert("PATH".into(), config.claude.path_with(&claude.folder));
     let ctx = Ctx { env: &env, ..*ctx };
     let changes = auth::subprocess_env(&ctx, &[], (reaper::ENGINE_CHILD_ENV, &marker), token)
         .map_err(String::from)?;
@@ -69,18 +70,21 @@ pub fn program_environment(
 struct Machine {
     config: Arc<Config>,
     surroundings: Arc<dyn Surroundings>,
-    program: Option<PathBuf>,
     graph: Arc<Graph>,
     token: Secret,
 }
 
 impl Host for Machine {
     fn launch(&self) -> Result<Launch, String> {
-        let executable = self.program.clone().ok_or(marvin_runner::NO_PROGRAM)?;
+        // A program that is new here is asked for its version first.
+        let found = tokio::task::block_in_place(|| self.config.claude.find());
+        let found = found.map_err(|e| e.to_string())?;
         let mut built = Err(String::new());
-        self.with_ctx(&mut |ctx| built = program_environment(ctx, &self.config, &self.token));
+        self.with_ctx(&mut |ctx| {
+            built = program_environment(ctx, &self.config, &found, &self.token);
+        });
         Ok(Launch {
-            executable,
+            executable: found.program,
             env: built?,
             graph: self.graph.clone(),
         })
@@ -98,7 +102,6 @@ pub fn assemble(
     config: &Arc<Config>,
     followups: &Arc<Followups>,
     runner: &AgentRunner,
-    program: Option<PathBuf>,
     graph: Arc<Graph>,
 ) -> (Arc<Supervisor>, Option<Arc<Runtime>>) {
     let surroundings = runner.surroundings.clone();
@@ -114,7 +117,6 @@ pub fn assemble(
     let machine = Machine {
         config: config.clone(),
         surroundings,
-        program,
         graph,
         token: runner.standing_token(),
     };

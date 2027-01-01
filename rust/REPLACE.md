@@ -1,13 +1,12 @@
 # The engine inside MARVIN.app
 
-`scripts/build-rust-app.sh --replace` builds `macos/build-replace/MARVIN.app`: bundle
+`scripts/build-rust-app.sh --release` builds `macos/build-release/MARVIN.app`: bundle
 id `net.marvin.macos`, port 3030, data folder `~/.marvin`, log
 `~/Library/Logs/MARVIN/sidecar.log`. The engine is `marvin-engine` in the bundle. It runs
 with `MARVIN_RUST_REPLACES=1` ([RUST-015](DECISIONS.md#rust-015-the-engine-of-marvin-itself)).
 The script installs nothing.
 
-`--release` makes the same app without the `claude` program
-([ADR-0023](../docs/decisions/0023-engine-bundled-in-the-app.md)). The build without an
+`--replace` builds the same app in `macos/build-replace/`. The build without an
 option is the development app
 ([RUST-013](DECISIONS.md#rust-013-marvin-rust-is-the-development-app)). What it keeps in
 `~/.marvin-rust` does not move over.
@@ -23,7 +22,8 @@ The engine gets the app's whole environment, so `MARVIN_*` settings made with
 | `MARVIN_PORT` | must be 3030 or unset |
 | `MARVIN_NODE` | as set, else the bundle's `Resources/node` |
 | `MARVIN_PORT_BASE`, `MARVIN_PORT_COUNT` | not passed on: the engine gives each tab its own |
-| `MARVIN_RUST_*` | not passed on; the app sets its own |
+| `MARVIN_RUST_CLAUDE` | as set: for tests and development, the one `claude` program to use |
+| other `MARVIN_RUST_*` | not passed on; the app sets its own |
 
 All variables are in [Environment variables](../docs/reference/env-vars.md).
 
@@ -42,7 +42,7 @@ port.
 ## Installing a build
 
 1. Quit MARVIN.
-2. Move `macos/build-replace/MARVIN.app` to `~/Applications`, in place of the old one.
+2. Move `macos/build-release/MARVIN.app` to `~/Applications`, in place of the old one.
 3. Open it.
 
 To be able to go back, keep a copy of the old app under a name that does not end in

@@ -2,9 +2,9 @@
 //
 // Deliberately not an auto-updater. MARVIN holds live agent turns and
 // background jobs; replacing the bundle underneath one kills work that
-// reports nothing back (ADR-0038). So this hands over the command and gets
-// out of the way. Three exits: upgrade instructions, skip this version, or
-// later — and "skip" is per-version, never permanent.
+// reports nothing back (ADR-0038). So this hands over the command, and the
+// release page for a copy that Homebrew did not install, and gets out of the
+// way. "Skip" is per-version, never permanent.
 
 import AppKit
 import MARVINLogic
@@ -24,23 +24,26 @@ import SwiftUI
                 title: "MARVIN \(decision.latest) is available",
                 symbol: "arrow.down.circle.fill",
                 tint: MarvinTheme.info,
-                message: "You're on \(decision.current). Quit MARVIN, then upgrade with Homebrew:"
+                message: "You're on \(decision.current). If you installed MARVIN with Homebrew, quit it and run this in Terminal:"
             )
 
             VStack(alignment: .leading, spacing: MarvinSpace.m) {
                 HStack(spacing: MarvinSpace.m) {
-                    Text(UpdateService.upgradeCommand)
+                    Text(MarvinRepository.upgradeCommand)
                         .font(MarvinFont.code)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(MarvinTheme.elevated, in: RoundedRectangle(cornerRadius: MarvinTheme.Radius.chip))
                     Button(copied ? "Copied" : "Copy") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(UpdateService.upgradeCommand, forType: .string)
+                        NSPasteboard.general.setString(MarvinRepository.upgradeCommand, forType: .string)
                         copied = true
                     }
                 }
+                Text("Otherwise download it from the release page, quit MARVIN and replace the app in the Applications folder of your home folder.")
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("MARVIN doesn't update itself: swapping it mid-turn would stop work in progress.")
                     .font(MarvinFont.detail)
                     .foregroundStyle(MarvinTheme.textMuted)
@@ -48,7 +51,7 @@ import SwiftUI
             }
 
             MarvinSheetFooter(leading: {
-                Button("Release Notes") { onRelease() }
+                Button("Open Release Page") { onRelease() }
                     .buttonStyle(.borderless)
             }, actions: {
                 Button("Skip \(decision.latest)") { onSkip() }

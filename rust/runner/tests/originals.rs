@@ -292,12 +292,6 @@ fn the_option_pins() {
 fn the_error_texts() {
     let terms = "API Error: 400 We've updated our Consumer Terms and Privacy Policy.";
     assert!(friendly_error(terms, false).contains("Consumer Terms"));
-    let gone = friendly_error("spawn claude ENOENT", false);
-    assert!(
-        gone.contains("Get the Claude Program")
-            && gone.contains("install it again")
-            && !gone.contains("MARVIN_CLAUDE_BIN")
-    );
     for raw in ["API key not found in environment", "401 invalid x-api-key"] {
         assert!(
             friendly_error(raw, false).contains("credentials missing"),

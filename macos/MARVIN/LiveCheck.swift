@@ -126,7 +126,7 @@ final class LiveCheck {
             "MARVIN_RUST_REPLACES": "1", "MARVIN_RUST_APP": "1", "MARVIN_RUST_TURNS": "rust", "MARVIN_RUST_ALLOW_TURNS": "1",
             "MARVIN_PORT": String(ServerConfig.port), "MARVIN_RUST_TEST_PORT": String(ServerConfig.port),
             // No login, no network, and nothing but the stand-in.
-            "MARVIN_RUST_CLAUDE": claude, "MARVIN_CLAUDE_BIN": "/nonexistent", "MARVIN_TEST_STANDINS_ONLY": "1",
+            "MARVIN_RUST_CLAUDE": claude, "MARVIN_TEST_STANDINS_ONLY": "1",
             "MARVIN_USE_HOST_CREDENTIALS": "0", "ANTHROPIC_API_KEY": "sk-ant-test-not-a-key",
             "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "MARVIN_WORKTREE_MIN_FREE_GB": "1",
             "FAKE_CLAUDE_SCRIPT": root.appendingPathComponent("script.json").path,
@@ -301,6 +301,7 @@ final class LiveCheck {
         await check("health, sign-in, models and roles") {
             let health = try await get(SidecarHealth.self, "api/health")
             try need(health.ok && health.dataDir != nil && health.model != nil && health.auth?.mode != nil, "\(health)")
+            try need(health.claudeNeeded == false && ClaudeCode.inUse(version: health.claudeVersion, path: health.claudeBinary) != nil, "\(health)")
             _ = try await get(AuthConfigStatus.self, "api/auth/config")
             try need(try await !SupervisorService.shared.modelEntries().isEmpty, "no models")
             await ModelList.shared.load()

@@ -15,7 +15,7 @@ A Cargo workspace for the engine and a Swift package for the app.
 │   ├── <crate>/              one folder per part
 │   └── guard/                what tests run under
 ├── scripts/                  build, check and maintenance scripts
-├── packaging/                a draft of the Homebrew cask; nothing uses it yet
+├── packaging/                licence texts of copied files, and the Homebrew cask
 ├── bin/marvin                helper commands; `knowledge-graph` builds the document graph
 ├── .claude/                  commands, hooks and skills for coding agents
 ├── .github/                  issue forms, checks, Dependabot

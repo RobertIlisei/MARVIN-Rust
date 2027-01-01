@@ -54,7 +54,7 @@ enum SurfaceRoutes {
 
     static let health = #"""
     {"ok":true,"auth":{"mode":"api-key","credentialHint":"sk-ant-api…4f2a","error":null},
-     "claudeBinary":"/usr/local/bin/claude","binaryNote":null,"model":"claude-sonnet-5-5","modelIsLive":true,
+     "claudeBinary":"/Users/demo/.local/bin/claude","claudeVersion":"2.1.358","claudeNeeded":false,"binaryNote":null,"model":"claude-sonnet-5-5","modelIsLive":true,
      "dataDir":"/tmp/demo/.marvin","version":"0.1.118"}
     """#
 

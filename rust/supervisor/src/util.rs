@@ -205,8 +205,13 @@ pub(crate) fn too_long(what: &str, text: &str, most: usize) -> Option<String> {
 
 /// The SHA-256 of a text the user approved, or of what was looked at.
 pub(crate) fn digest(text: &str) -> String {
+    sha256(text.as_bytes())
+}
+
+pub(crate) fn sha256(content: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    let digest = Sha256::digest(content);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

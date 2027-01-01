@@ -36,7 +36,37 @@ struct AuthConfigStatus: Decodable {
     }
 }
 
+/// Which Claude Code a turn runs on, or where to get one.
+@MainActor struct ClaudeCodeSection: View {
+    let engine: SidecarHealth
+    @Environment(HealthMonitor.self) private var health
+
+    var body: some View {
+        Section("Claude Code") {
+            if let used = ClaudeCode.inUse(version: engine.claudeVersion, path: engine.claudeBinary) {
+                LabeledContent("In use") {
+                    Text(used)
+                        .font(MarvinFont.code)
+                        .foregroundStyle(MarvinTheme.textMuted)
+                        .textSelection(.enabled)
+                }
+            } else {
+                Label(engine.binaryNote ?? ClaudeCode.headline, systemImage: "exclamationmark.triangle.fill")
+                    .font(MarvinFont.label)
+                    .foregroundStyle(MarvinTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Link(ClaudeCode.link, destination: ClaudeCode.installPage)
+                    Spacer()
+                    Button("Check Again") { Task { await health.refreshNow() } }
+                }
+            }
+        }
+    }
+}
+
 @MainActor struct AuthSettingsSection: View {
+    @Environment(HealthMonitor.self) private var health
     @State private var status: AuthConfigStatus?
     @State private var draftMode: String = "api-key"  // local picker state
     @State private var draftProvider: String = "anthropic"
@@ -60,6 +90,9 @@ struct AuthConfigStatus: Decodable {
     }
 
     var body: some View {
+        if case .online(let engine) = health.state, engine.claudeNeeded != nil {
+            ClaudeCodeSection(engine: engine)
+        }
         Section {
             Picker("Credential", selection: modeSelection) {
                 Text("API key").tag("api-key")

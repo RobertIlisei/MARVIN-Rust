@@ -22,6 +22,7 @@ cp /tmp/tree-sitter-python/src/{parser,scanner}.c macos/Vendored/tree-sitter-pyt
 cp /tmp/tree-sitter-python/src/tree_sitter/*.h    macos/Vendored/tree-sitter-python/src/tree_sitter/
 cp /tmp/tree-sitter-python/bindings/swift/TreeSitterPython/python.h macos/Vendored/tree-sitter-python/bindings/swift/TreeSitterPython/
 cp /tmp/tree-sitter-python/queries/highlights.scm macos/Vendored/tree-sitter-python/queries/
+cp /tmp/tree-sitter-python/LICENSE macos/Vendored/tree-sitter-python/
 ```
 
 Update the commit line at the top of this file.

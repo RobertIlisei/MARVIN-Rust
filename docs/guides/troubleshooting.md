@@ -16,6 +16,9 @@ can be refused with *"Apple could not verify…"*.
 2. Open **System Settings ▸ Privacy & Security** and scroll to **Security**.
 3. Click **Open Anyway** beside the line about MARVIN, and confirm.
 
+macOS then opens this copy. Whether it asks again for a newer one has not been
+checked.
+
 Keep the app in `~/Applications`. If it closes at once with no message when it is
 in `/Applications`, move it there.
 
@@ -45,7 +48,7 @@ curl -s http://127.0.0.1:3030/api/health | jq .
 | Output | Fix |
 |---|---|
 | `ok: false`, `auth.mode: "none"` | Sign in with `claude auth login`, paste an API key in Settings ▸ Authentication, or set `ANTHROPIC_API_KEY`. See [Credentials](../security/credentials.md). |
-| `binaryNote` set | The engine did not find its `claude` program. The app was built without it: build it again as in the [Quickstart](../getting-started/quickstart.md). |
+| `binaryNote` set | There is no Claude Code that MARVIN can use. The text says whether none was found, or one that is too old or does not answer. Install or update it as [Anthropic describes](https://code.claude.com/docs/en/setup), then press **Check Again** in Settings ▸ Authentication. MARVIN needs no restart. |
 | `ok: true` but the turn fails or hangs | Read the engine's log. Common causes are no network and API rate limits. |
 
 ## Port 3030 already in use

@@ -63,6 +63,7 @@ Find a page by what you want to do.
 - [Building the app](../macos/BUILD.md) and the [map of the engine](../rust/MAP.md)
 - [Workspace layout](./development/workspace.md)
 - [Testing](./development/testing.md)
+- [Releasing](./development/releasing.md): build, package, publish and the Homebrew cask
 - [Definition of done](./development/definition-of-done.md)
 - [Design system](../DESIGN.md), [pane standard](./design/pane-standard.md) and [screen inventory](./design/screen-inventory.md)
 - [Pictures still to take](./assets/SHOTS.md)

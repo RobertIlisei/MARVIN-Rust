@@ -5097,13 +5097,15 @@ final class ChatPreviewModel {
         let canRetry = model.lastSentMessage != nil && !model.isSending && failure.button != nil
         // Sent the same way again it would only be refused again.
         let otherAccount = failure.isAccount
+        let whole = otherAccount || failure.needsClaude
         let said = failure.notice
         return PaneNoticeStrip(
-            notice: said.detail.map { PaneNotice(kind: otherAccount ? .warning : .error, headline: said.headline, detail: $0) }
+            notice: said.detail.map { PaneNotice(kind: whole ? .warning : .error, headline: said.headline, detail: $0) }
                 ?? PaneNotice(kind: message.hasPrefix("Stopped:") ? .info : .error, text: message),
-            detailLines: otherAccount ? nil : 3,
+            detailLines: whole ? nil : 3,
             actionTitle: failure.button ?? "Retry",
             onAction: canRetry ? { model.retry(cwd: bridge.projectWorkDir, allowAccountSwitch: otherAccount) } : nil,
+            link: failure.needsClaude ? (ClaudeCode.link, ClaudeCode.installPage) : nil,
             onDismiss: { model.lastError = nil })
         .padding(.bottom, MarvinSpace.xs)
         .contextMenu { Button("Copy") { copyToPasteboard(message) } }

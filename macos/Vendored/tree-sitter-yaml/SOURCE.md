@@ -40,6 +40,7 @@ cp /tmp/tree-sitter-yaml/src/{parser,scanner,schema.core,schema.json,schema.lega
 cp /tmp/tree-sitter-yaml/src/tree_sitter/*.h macos/Vendored/tree-sitter-yaml/src/tree_sitter/
 cp /tmp/tree-sitter-yaml/bindings/swift/TreeSitterYAML/yaml.h macos/Vendored/tree-sitter-yaml/bindings/swift/TreeSitterYAML/
 cp /tmp/tree-sitter-yaml/queries/highlights.scm macos/Vendored/tree-sitter-yaml/queries/
+cp /tmp/tree-sitter-yaml/LICENSE macos/Vendored/tree-sitter-yaml/
 ```
 
 Update the tag line at the top of this file.

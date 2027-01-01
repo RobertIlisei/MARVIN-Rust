@@ -9,7 +9,7 @@
 use marvin_base::spawn::Start as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -61,12 +61,12 @@ fn running() -> MutexGuard<'static, BTreeMap<i32, Tab>> {
 
 /// This process's own programs among `rows`: those it noted as it started
 /// them, and its children at one of these paths.
-pub fn own_programs(rows: &[Row], paths: &[&Path]) -> HashSet<i32> {
+pub fn own_programs(rows: &[Row], paths: &[PathBuf]) -> HashSet<i32> {
     let me = i32::try_from(std::process::id()).unwrap_or(0);
     let noted = running();
     rows.iter()
         .filter(|r| r.ppid == me)
-        .filter(|r| noted.contains_key(&r.pid) || paths.contains(&Path::new(&r.path)))
+        .filter(|r| noted.contains_key(&r.pid) || paths.iter().any(|p| p == Path::new(&r.path)))
         .map(|r| r.pid)
         .collect()
 }
@@ -515,7 +515,7 @@ impl Program {
 /// The engine's shutdown: this process's own programs and what runs below
 /// them. Once a program is gone its children are no longer
 /// known as its own.
-pub fn stop_own(programs: &[&Path]) -> Signalled {
+pub fn stop_own(programs: &[PathBuf]) -> Signalled {
     let uid = getuid().as_raw();
     let rows = list();
     let own = own_programs(&rows, programs);

@@ -1,5 +1,5 @@
 //! The real program. Run after an SDK bump, with a login on this machine:
-//! `MARVIN_LIVE_CLAUDE=<bundled claude> cargo test --test live -- --ignored`
+//! `MARVIN_LIVE_CLAUDE=<installed claude> cargo test --test live -- --ignored`
 
 mod common;
 

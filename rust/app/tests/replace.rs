@@ -75,7 +75,6 @@ fn bare(world: &World) -> Command {
         .env("MARVIN_RUST_ALLOW_TURNS", "1")
         .env("MARVIN_RUST_CLAUDE", stand_in())
         .env("MARVIN_USE_HOST_CREDENTIALS", "0")
-        .env("MARVIN_CLAUDE_BIN", "/nonexistent")
         .env("MARVIN_TEST_STANDINS_ONLY", "1")
         .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
         .env("FAKE_CLAUDE_MODE", "silent")

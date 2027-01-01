@@ -1,8 +1,5 @@
 // UpdateCheck — is a newer MARVIN published? (ADR-0086)
 //
-// MARVIN had no update path at all: a user on 0.1.65 stayed on 0.1.65 until
-// they happened to run `brew upgrade`. Every other desktop app tells you.
-//
 // The check reads the GitHub Releases API for the newest tag and compares it
 // to the running bundle's `CFBundleShortVersionString`. This file is the pure
 // half — version parsing and the decision — so the rules are test-pinned:
@@ -10,7 +7,8 @@
 //   * versions are compared NUMERICALLY, component by component, so 0.1.9 <
 //     0.1.10 (a string compare gets that backwards, which is exactly the bug
 //     that would make an update prompt fire never or forever);
-//   * the running build's `+sha` suffix is ignored — `0.1.71+abc` is 0.1.71;
+//   * the running build's `+sha` suffix is ignored — `0.1.71+abc` is 0.1.71 —
+//     and neither it nor the `v` of a tag is shown;
 //   * a running version NEWER than the latest release is a dev build, and
 //     must never be told to "update" to something older.
 
@@ -18,7 +16,8 @@ import Foundation
 
 public struct SemanticVersion: Comparable, Equatable, CustomStringConvertible {
     public let components: [Int]
-    public let raw: String
+    /// The numbers as written: `1.5.0` for `v1.5.0` and for `1.5.0+rust.abc`.
+    public let number: String
 
     /// Parse `v0.1.71`, `0.1.71`, `0.1.71+a43b044`, `0.1.71-rc.1`.
     /// Returns nil when there is no leading numeric component at all.
@@ -36,10 +35,10 @@ public struct SemanticVersion: Comparable, Equatable, CustomStringConvertible {
             return nil
         }
         components = parts.compactMap { $0 }
-        raw = trimmed
+        number = core
     }
 
-    public var description: String { raw }
+    public var description: String { number }
 
     public static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
         let n = max(lhs.components.count, rhs.components.count)
@@ -94,7 +93,7 @@ public enum UpdateCheck {
         guard let c = SemanticVersion(current), let l = SemanticVersion(latest) else {
             return UpdateDecision(updateAvailable: false, current: current, latest: latest)
         }
-        return UpdateDecision(updateAvailable: c < l, current: c.raw, latest: l.raw)
+        return UpdateDecision(updateAvailable: c < l, current: c.number, latest: l.number)
     }
 
     /// How long to wait between background checks. Deliberately a day: this

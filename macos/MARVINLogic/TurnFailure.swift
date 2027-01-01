@@ -23,15 +23,17 @@ public struct TurnFailure: Equatable, Sendable {
     }
 
     public var isAccount: Bool { AccountSwitch.refused(code) }
+    public var needsClaude: Bool { code == ClaudeCode.code }
 
     /// What sends the user's last message again; nil when it was not that message.
     public var button: String? {
         guard author == nil else { return nil }
-        return isAccount ? AccountSwitch.button : "Retry"
+        return isAccount ? AccountSwitch.button : needsClaude ? ClaudeCode.button : "Retry"
     }
 
     public var notice: Notice {
         guard let author else {
+            if needsClaude { return Notice(headline: ClaudeCode.headline, detail: error) }
             return isAccount ? Notice(headline: AccountSwitch.headline, detail: AccountSwitch.detail) : Notice(headline: error, detail: nil)
         }
         let whose: String

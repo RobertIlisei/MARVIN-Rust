@@ -1,8 +1,8 @@
 // HealthMonitor — polls the Node sidecar and exposes its state.
 //
 // The sidecar's /api/health endpoint returns a JSON blob that
-// includes `ok` (bool), `auth.mode`, `claudeBinary`, `binaryNote`,
-// `model`, and `dataDir`. We surface the fields the user cares
+// includes `ok` (bool), `auth.mode`, `claudeBinary`, `claudeVersion`,
+// `claudeNeeded`, `binaryNote`, `model`, and `dataDir`. We surface the fields the user cares
 // about during connection; details are passed through verbatim so
 // the SwiftUI view can render them.
 //
@@ -53,6 +53,10 @@ struct SidecarHealth: Equatable, Codable {
     let ok: Bool
     let auth: Auth?
     let claudeBinary: String?
+    let claudeVersion: String?
+    /// True: no turn can run, and `binaryNote` says why. Absent while the
+    /// program is being asked.
+    let claudeNeeded: Bool?
     let binaryNote: String?
     let model: String?
     /// True when `model` came from Anthropic's live catalogue rather than

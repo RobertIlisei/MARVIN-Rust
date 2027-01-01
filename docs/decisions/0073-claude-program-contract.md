@@ -1,22 +1,35 @@
-# ADR-0073 — One pinned `claude` program, started with everything said out loud
+# ADR-0073 — The user's Claude Code, started with everything said out loud
 
-**Status:** Accepted · **Date:** 2026-08-25
+**Status:** Accepted · **Date:** 2026-08-25 · **Rules 1 to 5:** 2027-01-01
 
 ## Context
 
 The model works through the `claude` program of Claude Code. The engine starts one for each turn and speaks its line protocol over standard input and output. Options, defaults and messages of that program change between versions, and most changes make no error: a tool is missing, a setting is read from another place, a reminder is frozen. MARVIN's plan, its gate and its prompt depend on such details.
 
-The user may also have a `claude` of their own on the machine, in another version.
+The user installs and updates that program ([ADR-0023](./0023-engine-bundled-in-the-app.md)). It can lie in several places, in several versions, and its updates run while MARVIN is open. And a project can bring a program of the same name.
 
 ## Decision
 
 **Which program runs**
 
-1. **A turn runs only the program inside the app,** `Contents/Resources/claude`, or, in the build for download, the one that the app got from Anthropic's package ([ADR-0023](./0023-engine-bundled-in-the-app.md) rules 8 to 11). The app passes its path in `MARVIN_RUST_CLAUDE`. An installed one is never used in its place, because the engine speaks the protocol of one version.
-2. **The version is pinned in the source** (`SDK_VERSION` in `rust/claude-cli/src/lib.rs`). The build takes exactly that package and stops when the program names another version. It writes the program's size into the app, and the app refuses a program of another size.
-3. **Without it no turn runs,** and the app and the engine say so. There is no fallback. The message says what helps: get the program from the app menu, or install MARVIN again.
-4. **The program's folder comes first on the `PATH` of the turn,** before the usual tool folders (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) and what was inherited. A `claude` called by a tool is therefore the same one.
-5. **`MARVIN_CLAUDE_BIN` never decides what a turn runs.** It only names the program that the health check looks at when no bundled one is there ([ADR-0087](./0087-newest-claude-cli-and-reported-context-window.md)).
+1. **One search decides, for everything that starts the program:** turns, the supervisor, commit messages, practice and the health check. The first one that will do is taken, in this order:
+   1. `~/.local/bin/claude`, where Anthropic's own installer puts it and keeps it up to date;
+   2. `/opt/homebrew/bin/claude`, then `/usr/local/bin/claude`;
+   3. `~/.claude/local/claude`;
+   4. the folders of the engine's `PATH`, in their order;
+   5. the folders of the `PATH` that the user's login shell reports. The shell is asked only when nothing else was found, because an app opened from the Dock does not have what a version manager sets in the shell's files.
+
+   `MARVIN_RUST_CLAUDE` names one program in place of all this. It is for tests and development.
+2. **A project never says what runs.** A file inside the folder of a project that MARVIN knows, which includes the worktrees of its tabs, is passed over, by its place and by what it links to. So is an entry of `PATH` that is not a full path. A project folder that contains the whole home folder does not count here.
+3. **It has to be 2.1.354 or newer.** The recorded sessions that the protocol is tested against come from that version. Nobody has checked what an older one leaves out, and a question or a hook that is left out is a tool call nobody judges. An older one is passed over for one that will do; if there is none, the user reads which version was found and how to update it. A newer one is accepted.
+4. **MARVIN looks again at each start of the program.** It follows the link, and asks for `--version` only when the file behind it is another one than before (at most 10 seconds). A program that gave no usable answer is asked again after 30 seconds. The file itself is started, not the link, so an update in between does not touch a turn that runs. Installing or updating Claude Code needs no restart of MARVIN.
+5. **The folder whose `claude` runs the turn comes first on the turn's `PATH`,** before the usual tool folders (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) and what was inherited. A `claude` called by a tool is therefore the same one.
+
+**How a newer version is met**
+
+- MARVIN says which host it is: `CLAUDE_AGENT_SDK_VERSION` names the SDK whose behaviour it follows (`SDK_VERSION` in `rust/claude-cli/src/lib.rs`), which is not the version of the program.
+- A tool that MARVIN does not know asks the user in every posture ([ADR-0004](./0004-structural-confirm-gate.md)).
+- A program that does not confirm that a failed check blocks the call gets no prompt ([ADR-0118](./0118-one-prompt-per-session-and-settings-isolation.md)).
 
 **What is said explicitly, so that no default decides**
 
@@ -47,9 +60,10 @@ The user may also have a `claude` of their own on the machine, in another versio
 
 ## Consequences
 
-- A new model can need a newer program. The answer is a new build with a new pin, never the installed program.
-- A change of the pin is checked against real messages of the program, not only against the list it prints at the start: that list can use another name for a tool than the calls do ([ADR-0079](./0079-subagent-tool-rename-and-rails.md)).
-- The app is larger by one program.
+- A new model can need a newer program. The user updates Claude Code, and MARVIN needs no new build.
+- A version that Anthropic released after this MARVIN has not been tested with it. Rule 3 and the three points after rule 5 limit what that can do; they do not exclude a fault.
+- Homebrew's `claude-code` is behind Anthropic's own installer and is not updated by itself.
+- A change of `SDK_VERSION` is checked against real messages of the program, not only against the list it prints at the start: that list can use another name for a tool than the calls do ([ADR-0079](./0079-subagent-tool-rename-and-rails.md)).
 - The notice that shows the error has the button for rule 22.
 
 ## Where it is enforced
@@ -58,10 +72,11 @@ The user may also have a `claude` of their own on the machine, in another versio
 - `rust/runner/src/options.rs`: `turn_env`, `tool_path`, `settings`, `disallowed_tools`, `auto_compact_window`, `options`. `rust/runner/src/run.rs`: `program_env`, `set_up`, `init`. `rust/runner/src/friendly.rs`.
 - `rust/turns/src/turn_end.rs`; tests in `rust/turns/tests/turn_end.rs`.
 - `rust/graph/src/mcp.rs`, `rust/followups/src/control.rs`: tools of the first request.
-- `macos/MARVINLogic/RustEngine.swift`: `claudeProgram`, `environment`; `macos/MARVIN/SidecarManager.swift`: `makeProcess`; tests in `macos/MARVINTests/main.swift`. `scripts/build-rust-app.sh`: the package, its version, its size.
+- `rust/claude-cli/src/installed.rs`: rules 1 to 4. Tests: `rust/claude-cli/tests/installed.rs`, `rust/app/tests/routes/claude.rs`. The engine holds one of it, `Config::claude`.
 
 ## Alternatives not taken
 
-- **Run the newest `claude` on the machine:** each update of the user's program could change MARVIN without an error.
+- **One pinned version, inside the app or downloaded by it:** an update could not change MARVIN without notice, but MARVIN would have to pass on or install a program that is not its own (ADR-0023).
+- **The newest one on the machine:** every one would have to be asked, and the user could not tell which one runs without asking them all.
 - **Rely on the program's defaults and correct what breaks:** what breaks is silent.
 - **Task lists with ids from the program (`TaskCreate`):** the plan would need another way to join steps; that is a decision of its own.

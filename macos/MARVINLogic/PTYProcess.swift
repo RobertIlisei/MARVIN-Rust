@@ -29,9 +29,8 @@
 //
 // ## Why in-process (not node-pty in the sidecar)
 //
-// A second native Mach-O in the bundle blocks notarization; Next cannot
-// hold a WebSocket in standalone, so every keystroke would be an HTTP
-// round-trip; and a sidecar-owned shell outlives an app crash as an orphan.
+// Next cannot hold a WebSocket in standalone, so every keystroke would be an
+// HTTP round-trip; and a sidecar-owned shell outlives an app crash as an orphan.
 // Here the shell is a child of the app and dies with it.
 //
 // Reads and the exit wait run on two plain blocking threads — `read(2)` on

@@ -30,7 +30,7 @@ pub type StderrSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Options {
-    /// The bundled `claude` program.
+    /// The `claude` program, with its full path.
     pub executable: PathBuf,
     pub cwd: Option<PathBuf>,
     /// The child's whole environment. `None` inherits this process's.

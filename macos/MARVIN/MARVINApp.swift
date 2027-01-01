@@ -13,7 +13,6 @@
 // `/api/**` only (ADR-0075 removed the sidecar's own browser UI).
 
 import AppKit
-import STTextView
 import MARVINLogic
 import SwiftUI
 
@@ -66,7 +65,7 @@ import SwiftUI
 // — only the hosting Window scene + menu entry went away.
 //
 // Phase 5c retired the `OpenFileViewerPreviewButton` + the standalone
-// "File Viewer (preview)" Window scene. The native STTextView-backed
+// "File Viewer (preview)" Window scene. The native
 // FileViewerView now overlays the middle webIsland in ContentView
 // when a file is selected. Same retirement pattern as 2g.3 / 3d / 4g.
 
@@ -290,10 +289,8 @@ func openProjectWithPanel() {
 
 /// Find-in-file plumbing (⌘F) for the native file viewer.
 ///
-/// `STTextView` already owns an `NSTextFinder` and implements
-/// `performTextFinderAction(_:)`, but nothing ever CALLED it: the Find menu was
-/// removed with the WebView (ADR-0021 M5) and the replacement was left as a
-/// follow-up, so an opened file had no search at all.
+/// The text view owns an `NSTextFinder` and implements
+/// `performTextFinderAction(_:)`; these commands are what calls it.
 ///
 /// The wrinkle is that `performTextFinderAction(_:)` reads its action from
 /// `(sender as? NSMenuItem)?.tag` and asserts on anything else — a plain
@@ -332,7 +329,7 @@ enum FindCommands {
     /// answers yes to it and the check would select the first view it met.
     private static func firstEditor(in view: NSView?) -> NSView? {
         guard let view else { return nil }
-        if view is STTextView { return view }
+        if view is MarvinEditorTextView { return view }
         for sub in view.subviews {
             if let hit = firstEditor(in: sub) { return hit }
         }
@@ -581,6 +578,7 @@ struct MARVINApp: App {
     init() {
         LiveCheck.runIfRequested()
         PanelWindowCheck.runIfRequested()
+        EditorCheck.runIfRequested()
     }
 
     var body: some Scene {
@@ -849,7 +847,7 @@ struct MARVINApp: App {
         // at the top of the main window's right HSplitView pane.
         //
         // Phase 5c retired the standalone "File Viewer (preview)"
-        // Window scene. The native STTextView-backed FileViewerView
+        // Window scene. The native FileViewerView
         // overlays the middle webIsland in ContentView when a file
         // is selected (read from bridge.selectedFilePath). Same
         // retirement pattern as 2g.3 / 3d / 4g.

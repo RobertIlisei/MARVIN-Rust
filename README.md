@@ -150,7 +150,7 @@ An optional session that watches your other tabs. It can answer a question that 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/practice-rules-dark.png">
-  <img src="./docs/assets/practice-rules-light.png" alt="The Practice pane with its list of rules, each with a switch and the level at which it acts" width="400" align="right">
+  <img src="./docs/assets/practice-rules-light.png" alt="The Practice pane with your own rules and MARVIN's, each with what it does: stops, reminds or advises" width="400" align="right">
 </picture>
 
 You choose how the assistant works: with MARVIN's rules, with your own, or without any. The permission gate stays on in every choice. Write a rule in plain words, try it on the last 30 days, and decide whether it stops, reminds or only advises. If you turn it on, Practice also looks for mistakes that repeat in past sessions and suggests a rule for each. That uses no model.
@@ -283,7 +283,8 @@ All of it is in the app and passes its tests. "New" means it has not been used o
 - A Mac with Apple Silicon and macOS 14 or later.
 - To build: Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and a stable [Rust toolchain](https://rustup.rs).
 - `git`.
-- Access to Claude: the login of [Claude Code](https://code.claude.com/docs) on this Mac, or an API key from [Anthropic](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai). Read [what Anthropic says about the login](./docs/security/credentials.md#using-your-claude-code-login) first.
+- [Claude Code](https://code.claude.com/docs/en/setup) 2.1.354 or newer, which runs the turns. You install it yourself, as Anthropic describes; MARVIN finds it.
+- Access to Claude: the login of Claude Code on this Mac, or an API key from [Anthropic](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai). Read [what Anthropic says about the login](./docs/security/credentials.md#using-your-claude-code-login) first.
 
 Optional: [graphify](https://github.com/Graphify-Labs/graphify) for the code graph (`uv tool install "graphifyy[mcp]"`) and Playwright's browser for [browser checks](./docs/guides/browser-checks.md) (`npx playwright install chromium`).
 
@@ -293,15 +294,14 @@ Optional: [graphify](https://github.com/Graphify-Labs/graphify) for the code gra
 git clone https://github.com/RobertIlisei/MARVIN-Rust.git
 cd MARVIN-Rust
 
-scripts/fetch-claude.sh             # the claude program, about 340 MB unpacked
-scripts/build-rust-app.sh --replace
+scripts/build-rust-app.sh --release
 ```
 
-The result is `macos/build-replace/MARVIN.app`. The script installs nothing: move the app to `~/Applications` yourself.
+The result is `macos/build-release/MARVIN.app`. The script installs nothing: move the app to `~/Applications` yourself.
 
 ### First run
 
-1. Open MARVIN. If you are signed in to Claude Code, there is nothing to set up. Otherwise add a key in **Settings › Authentication**.
+1. Open MARVIN. If you are signed in to Claude Code, there is nothing to set up. Otherwise sign in with `claude auth login`, or add a key in **Settings › Authentication**.
 2. Press `⌘O` and choose a folder. A git repository works best.
 3. Pick how much MARVIN may do without asking. The default is **auto-approve**; choose **asks first** to confirm edits and commands.
 4. Ask something in **Ask** mode, then let **Plan** or **Agent** change something.
@@ -408,4 +408,4 @@ MARVIN runs shell commands and edits files as your user. Report a vulnerability 
 
 [MIT](./LICENSE) © 2026 Robert Ilisei
 
-The editor's text view, [STTextView](https://github.com/krzyzanowskim/STTextView), has its own licence: GPLv3 or a commercial one.
+The app contains libraries and files from other projects. Their licences are in the app, under About MARVIN ▸ Third-party licenses; [how that list is made](./macos/BUILD.md#licences-of-other-projects).

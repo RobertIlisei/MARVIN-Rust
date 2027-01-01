@@ -1,6 +1,8 @@
 //! The binary with `MARVIN_RUST_TURNS=rust` and the stand-in `claude`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "routes/claude.rs"]
+mod claude;
 #[path = "routes/continue_stopped.rs"]
 mod continue_stopped;
 #[path = "routes/damaged.rs"]
@@ -77,7 +79,6 @@ fn command(world: &World, port: u16, extra: &[(&str, &str)]) -> Command {
         .env("MARVIN_RUST_TURNS", "rust")
         .env("MARVIN_RUST_CLAUDE", stand_in())
         .env("MARVIN_USE_HOST_CREDENTIALS", "0")
-        .env("MARVIN_CLAUDE_BIN", "/nonexistent")
         .env("RUST_BACKTRACE", "1")
         .env("MARVIN_TEST_STANDINS_ONLY", "1")
         .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
@@ -1562,7 +1563,7 @@ async fn practice_and_the_commit_message_are_answered() {
     let program = world.home.join("say.sh");
     std::fs::write(
         &program,
-        "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"feat: add it\",\"total_cost_usd\":0.5}'\n",
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 2.1.354 && exit\necho '{\"type\":\"result\",\"result\":\"feat: add it\",\"total_cost_usd\":0.5}'\n",
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -258,7 +258,7 @@ its job.
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/practice-rules-dark.png">
-    <img src="../assets/practice-rules-light.png" alt="Practice pane, Rules tab: five accepted rules with their tier, and the built-in gates" width="380">
+    <img src="../assets/practice-rules-light.png" alt="Practice pane, Rules tab: your own rules and MARVIN's, each with what it does and how often it acted" width="380">
   </picture>
 </p>
 

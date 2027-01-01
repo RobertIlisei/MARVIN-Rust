@@ -37,6 +37,7 @@ cp /tmp/tree-sitter-markdown/tree-sitter-markdown/src/{parser,scanner}.c macos/V
 cp /tmp/tree-sitter-markdown/tree-sitter-markdown/src/tree_sitter/*.h     macos/Vendored/tree-sitter-markdown/src/tree_sitter/
 cp /tmp/tree-sitter-markdown/tree-sitter-markdown/bindings/swift/TreeSitterMarkdown/markdown.h macos/Vendored/tree-sitter-markdown/bindings/swift/TreeSitterMarkdown/
 cp /tmp/tree-sitter-markdown/tree-sitter-markdown/queries/highlights.scm  macos/Vendored/tree-sitter-markdown/queries/
+cp /tmp/tree-sitter-markdown/LICENSE macos/Vendored/tree-sitter-markdown/
 ```
 
 Update the commit line at the top of this file.

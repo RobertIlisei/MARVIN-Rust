@@ -40,7 +40,7 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | Surface | Views | File | Reached | States | Snapshot |
 | --- | --- | --- | --- | --- | --- |
 | Chat pane (tabs, header, transcript, tray, composer) | ChatPreviewView, HeaderRow, ChatStateIndicator, PulsingDot, Dot | ChatPreviewView.swift | right column | empty, streaming, loaded, long, short window | chat-pane, chat-pane-empty, chat-pane-short |
-| Error banner | ChatPreviewView | ChatPreviewView.swift | a turn fails | error, resume, another account | chat-pane-error, chat-pane-account, chat-pane-error-runtime, chat-pane-account-supervisor |
+| Error banner | ChatPreviewView | ChatPreviewView.swift | a turn fails | error, resume, another account, no usable Claude Code | chat-pane-error, chat-pane-account, chat-pane-claude-missing, chat-pane-claude-old-runtime, chat-pane-error-runtime, chat-pane-account-supervisor |
 | Notice banner | ChatPreviewView | ChatPreviewView.swift | result of an action; the program summarises the conversation | success, failure, running | chat-pane-notice, chat-pane-compacting |
 | Tray: confirm waiting | ChatPreviewView, ConfirmCard | ChatPreviewView.swift, ConfirmSheet.swift | gated tool call | one, several | chat-pane-confirm, chat-confirm-card |
 | Tray: the session on screen is closed | ClosedSessionStrip | ChatPreviewView.swift | closed by another client | closed | chat-closed-session |
@@ -112,7 +112,7 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | Rename sheet | RenameSheet | FileTreeView.swift | context menu | — | file-rename |
 | Move to Trash alert, tree context menu | FileTreeView | FileTreeView.swift | right-click | — | X1, X2 |
 | Outline / Timeline / Tasks | ProjectToolsPanel | ProjectToolsPanel.swift | under the tree | folded, open, empty | project-tools |
-| Editor (tabs, header, gutter, find bar) | FileViewerView, FileViewerNSView | FileViewerView.swift | open a file | no file, loaded, modified, diff, preview | file-viewer, file-viewer-empty, work-empty |
+| Editor (tabs, header, gutter, find bar) | FileViewerView, FileViewerNSView, MarvinEditorTextView, EditorGutter, DiffOverviewRuler | FileViewerView.swift, EditorTextView.swift, EditorGutter.swift, DiffOverviewRuler.swift | open a file | no file, loaded, modified, diff, preview | file-viewer, file-viewer-empty, work-empty |
 | Image preview | ImageFilePreview | FileViewerView.swift | open an image | loaded, unreadable | file-viewer (text only; no image fixture) |
 | Markdown preview | MarkdownFilePreview | MarkdownFilePreview.swift | editor ▸ Preview | — | chat-rows-variants (same renderer) |
 | File history popover | FileHistoryPopover | FileHistoryPopover.swift | editor header | loading, empty, populated | popover-file-history, popover-file-history-empty |
@@ -125,7 +125,7 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | Branch and ref picker | GitRefPickerSheet | GitRefPicker.swift | branch pill, status bar | loading, listed, filter | git-ref-picker |
 | Git confirm sheet | GitConfirmSheet | GitConfirmSheet.swift | guarded git action | warn, danger, a long list closed and open | git-confirm-warn, git-confirm-danger, git-confirm-many, git-confirm-many-open |
 | Commit graph | GitGraphView, GitGraphRowView | GitGraphView.swift | Source Control ▸ Branches and Merges | loading, commits, merges, stash, more commits | sc-clean-tall-stashes |
-| Diff sheet and rows | DiffSheet, DiffLineRow, DiffHunkBar, DiffGutterBar, DiffOverviewRuler | DiffSheet.swift, DiffRows.swift, DiffGutterBar.swift, DiffOverviewRuler.swift | a changed file | split, inline, empty | diff-sheet |
+| Diff sheet and rows | DiffSheet, DiffLineRow, DiffHunkBar | DiffSheet.swift, DiffRows.swift | a changed file | split, inline, empty | diff-sheet |
 | Changed-files strip | AgentChangesStrip | ReviewChangesView.swift (strip in the chat) | after edits | files, unsent comments | chat-changes-strip |
 | Review Changes window | ReviewChangesWindow, ReviewChangesScreen | ReviewChangesView.swift | menu, chat strip | empty, files, comments | review-changes, review-changes-empty |
 | Line comments | CommentableCell, LineCommentCard, LineChangedBadge, LineCommentComposer, LineCommentSendSheet | ReviewComments.swift | gutter in a diff | split, inline, composing, send | review-comments-split, review-comments-inline, review-comments-composer, review-comments-send |
@@ -143,12 +143,11 @@ picture. `all` takes 15 to 30 minutes on a loaded machine.
 | Main window shell (splits, dividers) | ContentView | ContentView.swift | launch | connecting, offline, onboarding, welcome, project | work-empty; the splits need a window (`MARVIN_SNAPSHOT_VIEW=window-work-area`) |
 | Window toolbar (Layout, Quick Open) and title | ContentView | ContentView.swift | title bar | — | X4 (topbar-toolbar) |
 | Connecting, offline, no file | StartupConnectingView, StartupOfflineView, WorkPaneEmptyHint, CodeBlock | StartupViews.swift | engine not answering | short wait, long wait, dev, installed | startup-connecting, startup-offline-dev, startup-offline-app, work-empty |
-| Onboarding | OnboardingView | OnboardingView.swift | first launch, Help | welcome step, the claude program (only in the build without it), key found, only a login, no key | onboarding, onboarding-program, onboarding-key, onboarding-key-missing |
-| The claude program | ClaudeProgramDetails, ClaudeProgramSheet | ClaudeProgramViews.swift | onboarding; a launch without the program; app menu (only in the build without it) | asks, downloads, checks, failed, in place | claude-program-asks, claude-program-downloads, claude-program-failed, claude-program-ready |
+| Onboarding | OnboardingView | OnboardingView.swift | first launch, Help | welcome step, key found, only a login, no key, no Claude Code, one that is too old | onboarding, onboarding-key, onboarding-key-missing, onboarding-claude-missing, onboarding-claude-old |
 | Welcome / project picker | WelcomeView | WelcomeView.swift | no active project | no projects, listed, the list cannot be read | welcome, welcome-empty, welcome-problem |
 | About | AboutView | AboutView.swift | app menu | — | about |
 | Update available | UpdatePromptView | UpdatePromptView.swift | newer release | — | update-prompt |
-| Settings | SettingsView, AuthSettingsSection | SettingsView.swift, AuthSettingsSection.swift | ⌘, | General, Authentication, Permissions, Advanced | settings, settings-empty, settings-authentication, settings-authentication-empty, settings-permissions, settings-advanced |
+| Settings | SettingsView, AuthSettingsSection, ClaudeCodeSection | SettingsView.swift, AuthSettingsSection.swift | ⌘, | General, Authentication, Permissions, Advanced | settings, settings-empty, settings-authentication, settings-authentication-empty, settings-claude-old, settings-permissions, settings-advanced |
 | Shared settings note (development app only) | SharedSettingsNote | RustAppViews.swift | top of Skills and Plugins | — | — |
 | Shell sandbox rows | CommandSandboxSettingsRows | CommandSandboxSettingsRows.swift | Settings ▸ Permissions | off, on, save failed, ignored folder | settings-permissions |
 | Remove credentials dialog | AuthSettingsSection | AuthSettingsSection.swift | Settings | — | X1 |
@@ -196,6 +195,7 @@ Every area uses it. A change here shows in all of them.
 | Pane header, section header, disclosure, group | PaneHeader, PaneSectionHeader, PaneDisclosureHeader, PaneGroup, PaneNote | Pane*.swift | panekit-gallery |
 | Rows and lists | PaneListRow, PaneActionMenu, PaneScrollList, PaneOverflowMenu | Pane*.swift | panekit-gallery |
 | Window of its own (Backlog, Plans) | PanelWindowBody, FlooredWindow, BacklogWindowContent, PlansWindowContent, PlansOfTheTab, NoProject | PanelWindow.swift | the real windows: `scripts/panel-window-check.sh` |
+| Editor alone, for its check | StageView | EditorCheck.swift | `scripts/editor-check.sh` |
 | Library (Skills, Plugins) | PaneLibrary, PaneLibraryRow, PaneLibraryDetail, PaneAnthropicMark | PaneLibrary.swift | panekit-skills, panekit-plugins and their states |
 | Controls | PaneEnableToggle, PaneActionButton, InlineChipStyle | PaneControls.swift, InlineActionChip.swift | panekit-gallery |
 | Fields and filters | PaneSearchField, PaneFilterField, PaneFilterChips | Pane*.swift | panekit-gallery |

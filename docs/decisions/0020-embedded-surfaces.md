@@ -8,7 +8,7 @@ Next to the chat the user reads and changes code, looks at a running page and fo
 
 ## Decision
 
-1. **One component for each job, native where one exists.** The editor uses STTextView and Tree-sitter grammars; the terminal uses SwiftTerm ([ADR-0078](./0078-pty-terminal-in-process.md)). They are Swift packages.
+1. **One component for each job, native where one exists.** The editor uses AppKit's `NSTextView` ([ADR-0160](./0160-the-editor-is-nstextview-on-textkit-1.md)) and Tree-sitter grammars; the terminal uses SwiftTerm ([ADR-0078](./0078-pty-terminal-in-process.md)). Grammars and terminal are Swift packages.
 2. **Highlight queries are copied into the app,** because a package's own resources cannot be found from the app in both kinds of build.
 3. **A language gets a grammar when its package builds as a dependency.** Python and Markdown do not, and are highlighted by patterns.
 4. **The file tree can create, rename, move and delete.** The engine does it and asks for a confirm token where that is needed ([ADR-0008](./0008-user-initiated-write-channel.md)).

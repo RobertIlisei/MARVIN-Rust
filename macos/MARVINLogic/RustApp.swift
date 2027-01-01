@@ -40,25 +40,13 @@ public enum RustApp {
         home.appendingPathComponent("MARVIN-Rust-projects", isDirectory: true)
     }
 
-    /// The `claude` the engine runs: the one the build put in the bundle, of
-    /// the size the build recorded, or `MARVIN_RUST_CLAUDE` when a test names
-    /// one. An installed one is never used: the engine speaks one version's
-    /// protocol.
-    public static func claudeProgram(resources: URL?, bytes: Int?, override: String?) -> String? {
-        RustEngine.claudeProgram(resources: resources, bytes: bytes, override: override)
-    }
-
-    /// What the app says when `claudeProgram` found none.
-    public static let claudeMissing = "The claude program inside MARVIN Rust is missing or is not the one "
-        + "it was built with, so no turn can run. Build the app again with scripts/build-rust-app.sh. "
-        + "An installed claude is not used instead."
-
     /// The engine's environment: nothing of the normal MARVIN's settings, and
-    /// this app's port, data folder, `claude` and switches.
+    /// this app's port, data folder and switches. `MARVIN_RUST_CLAUDE` names a
+    /// stand-in for a test.
     public static func engineEnvironment(
-        _ inherited: [String: String], version: String?, home: URL, claude: String?
+        _ inherited: [String: String], version: String?, home: URL
     ) -> [String: String] {
-        let kept: Set<String> = ["MARVIN_USE_HOST_CREDENTIALS"]
+        let kept: Set<String> = ["MARVIN_USE_HOST_CREDENTIALS", "MARVIN_RUST_CLAUDE"]
         var env = inherited.filter { !$0.key.hasPrefix("MARVIN_") || kept.contains($0.key) }
         env["PATH"] = RustEngine.searchPath(inherited["PATH"], home: home)
         env["MARVIN_PORT"] = String(port(inherited))
@@ -67,8 +55,6 @@ public enum RustApp {
         env["MARVIN_RUST_TURNS"] = "rust"
         env["MARVIN_RUST_ALLOW_TURNS"] = "1"
         if let version { env["MARVIN_APP_VERSION"] = version }
-        env["MARVIN_RUST_CLAUDE"] = claude
-        env["MARVIN_CLAUDE_BIN"] = claude
         return env.merging(RustEngine.memorySettings) { $1 }
     }
 }

@@ -12,7 +12,7 @@ marvin-base = { path = "../base" }
 marvin-notes = { path = "../notes" }
 marvin-policy = { path = "../policy" }
 # MIT. SIGTERM for the sleep assertion, as the original sends.
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.32", features = ["signal"] }
 # MIT OR Apache-2.0. The secret patterns, matched in linear time.
 regex = "1"
 # MIT OR Apache-2.0.

@@ -13,7 +13,7 @@ The Settings pane ("Authentication") writes a choice to `<MARVIN_DATA_DIR>/auth-
 | `CLAUDE_CODE_OAUTH_TOKEN` | — | A Claude CLI OAuth token. |
 | `MARVIN_MODEL` | newest Opus | Default model when a request names none. |
 | `MARVIN_COMMIT_MESSAGE_MODEL` | the `commitMessage` role, then the newest Haiku | Model for the "generate commit message" button. |
-| `MARVIN_CLAUDE_BIN` | newest installed `claude` | The `claude` program that `/api/health` reports in an engine started without the app. It never decides what a turn runs. |
+| `MARVIN_RUST_CLAUDE` | the installed Claude Code | For tests and development: full path of the one `claude` program that is used for everything. MARVIN then looks nowhere else, and it still has to be 2.1.354 or newer. Without it MARVIN [finds the installed one](../decisions/0073-claude-program-contract.md). |
 
 ## Paths and server
 
@@ -100,7 +100,6 @@ When Honeycomb is configured, MARVIN sets `CLAUDE_CODE_ENABLE_TELEMETRY` and the
 
 | Variable | Used by |
 |---|---|
-| `MARVIN_CLAUDE_PACKAGE` | `scripts/build-rust-app.sh`: folder with the `claude` program and its `package.json`. Not used by `--release`. |
 | `MARVIN_BUILD_LOCK` | `scripts/build-rust-app.sh`: a file that makes several builds take turns |
 | `MARVIN_SNAPSHOT_*` | The app draws its screens to PNG files and exits. See [Testing](../development/testing.md#screens). |
 

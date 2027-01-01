@@ -72,7 +72,7 @@ Start a turn. The `claude` program's messages stream back as SSE.
 | `confirm.request` | `{ turnId, toolUseId, toolName, input, foreignServer?, … }` | The gate wants an answer. `foreignServer` stands on every card of an MCP tool: `false` only when the program says that MARVIN runs or starts the server, `true` for every other one, also one that borrowed a name of MARVIN's |
 | `worktree.finished` | implementer branch details | An implementer finished (ADR-0103) |
 | `turn.completed` | `{ sessionId, durationMs, costUsd, tokenUsage, marvinSessionId, turnId }` | Turn finished |
-| `turn.error` | `{ error, cancelled?, interrupted?, code?, cancelledBy?, author? }` | Turn failed or was stopped. `code: "account-changed"`: the session was started with another account or key, and nothing was sent; `allowAccountSwitch` goes on. `author` says whose message the turn ran when it was not the user's: `runtime` (a wakeup, a job's end, a resume), `supervisor` or `external`. Sending the user's last message again does not repeat such a turn. The transcript's `turn.error` has both |
+| `turn.error` | `{ error, cancelled?, interrupted?, code?, cancelledBy?, author? }` | Turn failed or was stopped. `code: "account-changed"`: the session was started with another account or key, and nothing was sent; `allowAccountSwitch` goes on. `code: "claude-needed"`: there is no Claude Code that can run, `error` says why, and nothing was sent. `author` says whose message the turn ran when it was not the user's: `runtime` (a wakeup, a job's end, a resume), `supervisor` or `external`. Sending the user's last message again does not repeat such a turn. The transcript's `turn.error` has both |
 
 **Worktree refusal: `409 { error, code: "worktree-failed", reason, hint }`.** A new tab that wants its own worktree (the default in a repository with a commit, or `tree: "worktree"`) and whose worktree cannot be created or prepared (full disk, free space below `MARVIN_WORKTREE_MIN_FREE_GB`, default 10 GB, or a failing `git worktree add`) is refused **before** any session meta or transcript is written. It is never run in the shared checkout; pass `tree: "shared"` to ask for that ([ADR-0122](../decisions/0122-a-tab-gets-its-worktree-or-is-refused.md)). `PUT /api/sessions/meta` answers the same 409 when a switch to a worktree cannot be made. A message to a closed tab whose folder is gone checks its own branch out again first. When git refuses that, the answer is this 409, the tab stays closed and no turn starts. A closed tab whose branch is merged or gone goes on in a new worktree.
 
@@ -817,6 +817,8 @@ Lets the `claude` program use an OpenRouter key: it insists on `x-api-key` with 
     error: string | null;
   };
   claudeBinary: string | null;
+  claudeVersion: string | null;
+  claudeNeeded: boolean | null;
   binaryNote: string | null;
   model: string;               // the model a turn would use if none is picked
   modelIsLive: boolean;        // true when it came from the live catalogue

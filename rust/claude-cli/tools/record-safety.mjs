@@ -53,7 +53,7 @@ async function turn() {
     HOME: process.env.HOME, USER: process.env.USER, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, LANG: "en_US.UTF-8",
     DISABLE_AUTOUPDATER: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
     CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", CLAUDE_CODE_ENABLE_TASKS: "0", CLAUDE_CODE_FORK_SUBAGENT: "0",
-    RELAY_REAL: join(D, "../claude-agent-sdk-darwin-arm64/claude"), RELAY_LOG: log,
+    RELAY_REAL: process.env.MARVIN_LIVE_CLAUDE ?? join(process.env.HOME, ".local/bin/claude"), RELAY_LOG: log,
     RELAY_ACTION: { r4: "close-stdin@can_use_tool", r4hook: "close-stdin@hook_callback", r5ask: "die@can_use_tool", r5run: `die@file:${join(proj, "r5-shell-pid")}` }[which] ?? "",
   };
   const rules = { r1: ["Bash(touch:*)"], r2: ["Bash(touch:*)", "Bash(mkdir:*)", "Read"], r3: ["Bash(touch:*)"], r3b: ["Bash(ps:*)"], r4hook: ["Bash(touch:*)"], r5run: ["Bash"], r10: ["Bash(touch:*)"] }[which] ?? [];

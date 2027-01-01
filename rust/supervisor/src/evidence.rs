@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use marvin_base::{proc, sha1, spawn};
-use sha2::{Digest, Sha256};
 
 use crate::policy::Tab;
 
@@ -79,7 +78,7 @@ fn content_id(content: &[u8], sha256: bool) -> String {
     let mut blob = format!("blob {}\0", content.len()).into_bytes();
     blob.extend_from_slice(content);
     if sha256 {
-        format!("{:x}", Sha256::digest(&blob))
+        crate::util::sha256(&blob)
     } else {
         sha1::hex(&blob)
     }

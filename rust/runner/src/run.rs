@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use marvin_claude::{Handle, McpServer, Prompt, Query};
+use marvin_claude::{ClaudeCode, Handle, McpServer, Prompt, Query};
 use marvin_graph::Graph;
 use marvin_notes::reminder_dedupe::{confirm_reminders, forget_reminders, reminder_for_turn};
 use marvin_policy::gate::is_unknown_tool;
@@ -23,6 +23,7 @@ use marvin_turns::turn_end::{Limits, TurnEnd};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
+use crate::friendly::{JUST_UPDATED, claude_needed};
 use crate::gate::{Facts, Gate, Tree};
 use crate::parts::{After, Closing, Extras, Hooks, Snapshots, StandIn, TurnRules, TurnStart};
 use crate::prompt::{Reminders, turn_prompt};
@@ -55,8 +56,7 @@ impl Default for Parts {
 pub struct AgentRunner {
     /// The engine the runner is part of, set once it exists.
     pub engine: OnceLock<Weak<Engine>>,
-    /// The `claude` program. Nothing: no turn can run.
-    pub program: Option<PathBuf>,
+    pub claude: Arc<ClaudeCode>,
     /// The folder of the `node` the original would run on.
     pub node_dir: Option<String>,
     /// The port this engine serves on; the OpenRouter proxy is on it.
@@ -150,7 +150,8 @@ struct Setup {
 }
 
 struct Request {
-    program: PathBuf,
+    /// The folder whose `claude` is the one that runs the turn.
+    claude_dir: PathBuf,
     node_dir: Option<String>,
     port: u16,
     proxy_token: Secret,
@@ -284,10 +285,10 @@ fn set_up(
     let status = auth::anthropic_auth(&ctx);
     let config = auth::read_config(&ctx);
 
-    let program_dir = request.program.parent().map(|p| p.display().to_string());
+    let claude_dir = request.claude_dir.display().to_string();
     let home = ctx.home.display().to_string();
     let path = options::tool_path(
-        program_dir.as_deref(),
+        Some(&claude_dir),
         request.node_dir.as_deref(),
         &home,
         inherited.get("PATH").map_or("", String::as_str),
@@ -737,7 +738,7 @@ impl Live<'_> {
 
 impl AgentRunner {
     pub fn new(
-        program: Option<PathBuf>,
+        claude: Arc<ClaudeCode>,
         node_dir: Option<String>,
         port: u16,
         surroundings: Arc<dyn Surroundings>,
@@ -746,7 +747,7 @@ impl AgentRunner {
     ) -> Self {
         Self {
             engine: OnceLock::new(),
-            program,
+            claude,
             node_dir,
             port,
             surroundings,
@@ -884,8 +885,13 @@ impl AgentRunner {
         let Some(engine) = self.engine.get().and_then(Weak::upgrade) else {
             return RunResult::failed("the engine is stopping");
         };
-        let Some(program) = self.program.clone() else {
-            return RunResult::failed(friendly::NO_PROGRAM);
+        let claude = self.claude.clone();
+        let Ok(found) = tokio::task::spawn_blocking(move || claude.find()).await else {
+            return RunResult::failed("the turn's set-up failed");
+        };
+        let claude = match found {
+            Ok(claude) => claude,
+            Err(needed) => return claude_needed(needed.to_string()),
         };
         let work_dir = input.work_dir.clone().unwrap_or_else(|| input.cwd.clone());
         let tree = Tree::read(input.session_tree.as_ref());
@@ -928,7 +934,7 @@ impl AgentRunner {
         let core_skills = marvin_context::core_skills_of(&engine.data.0, &plugins).cloned();
         let pass = self.pass();
         let request = Request {
-            program: program.clone(),
+            claude_dir: claude.folder.clone(),
             node_dir: self.node_dir.clone(),
             port: self.port,
             proxy_token: pass.token.clone(),
@@ -1010,12 +1016,11 @@ impl AgentRunner {
             self.parts.snapshots.clone(),
         ));
         plugins.extend(setup.plugins.iter().cloned());
-        let executable = program.clone();
         let control = follow_up
             .as_ref()
             .and_then(|f| f.server(core_skills.as_deref()));
         let start = options::Start {
-            program,
+            program: claude.program.clone(),
             model: setup.model,
             env: setup.env,
             settings: setup.settings,
@@ -1078,8 +1083,7 @@ impl AgentRunner {
 
         let mut query = match Query::start(options, Prompt::Stream) {
             Ok(query) => query,
-            // It was there when the engine started.
-            Err(_) if !executable.is_file() => return RunResult::failed(friendly::NO_PROGRAM),
+            Err(_) if !claude.program.is_file() => return RunResult::failed(JUST_UPDATED),
             Err(e) => {
                 let raw = e.to_string();
                 return RunResult {
@@ -1306,7 +1310,6 @@ mod tests {
         "MARVIN_APP_VERSION",
         "MARVIN_AUTO_COMPACT_WINDOW",
         "MARVIN_BACKGROUND_DRAIN_MAX_MS",
-        "MARVIN_CLAUDE_BIN",
         "MARVIN_CODE_NAV",
         "MARVIN_CONFIRM_TIMEOUT_MS",
         "MARVIN_CONTEXT_DETAIL",
@@ -1377,7 +1380,7 @@ mod tests {
             cache: &cache,
         };
         let request = Request {
-            program: root.join("bin/claude"),
+            claude_dir: root.join("bin"),
             node_dir: None,
             port: 4173,
             proxy_token: Secret::new("t".repeat(64)),

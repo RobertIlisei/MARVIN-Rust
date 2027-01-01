@@ -30,10 +30,11 @@ There is no release yet.
   [command sandbox](./security/command-sandbox.md),
   [browser recordings](./guides/browser-checks.md), and a check of hover, focus
   and VoiceOver in the running app. The download is prepared
-  ([ADR-0023](./decisions/0023-engine-bundled-in-the-app.md) rules 8 to 11): a
-  build without Anthropic's `claude` program, a script that makes the zip, and a
-  draft of the Homebrew cask in `packaging/homebrew/`. Open: where the file
-  lies, the licence of the editor's text view, and how macOS lets the app open.
+  ([ADR-0023](./decisions/0023-engine-bundled-in-the-app.md)): a build, a script
+  that makes the zip, and the Homebrew cask in `packaging/homebrew/`
+  ([Releasing](./development/releasing.md)). MARVIN is signed ad hoc, and macOS
+  asks the user to allow it. Open: what macOS does on a Mac that never had MARVIN
+  and after an upgrade.
 - **Pictures** of the screens the README describes in words
   ([list](./assets/SHOTS.md)).
 
@@ -87,15 +88,12 @@ Smaller things in the same area:
 - A file tree on `NSOutlineView`, if the present one proves unstable ([ADR-0056](./decisions/0056-file-tree-outlinegroup-crash-treewide-id.md)).
 - Session audit: progress, cancel and, later, automatic triggers the user switches on ([ADR-0059](./decisions/0059-session-auditor-runtime-dispatched-read-only.md)).
 
-## Blocked
-
-- **Developer ID signing and notarisation.** Needs a paid Apple Developer
-  account. Until then the app is signed ad hoc.
-
 ## Not planned
 
 See the [vision](./business/vision.md) for the reasoning.
 
+- An Apple Developer ID and notarisation ([ADR-0023](./decisions/0023-engine-bundled-in-the-app.md)).
+- Installing or updating Claude Code for the user.
 - A team of agents that dispatch each other ([ADR-0001](./decisions/0001-single-assistant.md)). The bounded exceptions are in [AGENTS.md](../AGENTS.md).
 - A supervisor that widens its own rights, or moves from proposing to acting without the user's switch.
 - Protection against code a tab runs. It runs as the user; only the operating system could stop it.

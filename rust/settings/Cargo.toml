@@ -21,7 +21,7 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # one step, which `std` has no call for.
 rustix = { version = "1", features = ["fs"] }
 # MIT/Apache-2.0: the content hash of an installed skill or plugin.
-sha2 = "0.10"
+sha2 = "0.11"
 # MIT/Apache-2.0: the folders repositories are cloned into.
 tempfile = "3"
 # MIT/Apache-2.0: the WHATWG URL reading the original's validators use.

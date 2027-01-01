@@ -16,10 +16,10 @@
 // Through Phases 1-4 the macOS target had zero external Swift deps —
 // it was all Foundation / AppKit / SwiftUI / MetalKit / WebKit. Phase 5
 // ports the embedded surfaces (Monaco / xterm.js → native), and the
-// best-of-breed Swift libraries for those (STTextView, SwiftTreeSitter,
-// SwiftTerm) are SPM packages. We add them as real dependencies so
-// `swift build` resolves + caches them on first build, and so the
-// SPM fallback path in `bin/marvin install-macos-app` produces a
+// best-of-breed Swift libraries for those (SwiftTreeSitter, SwiftTerm)
+// are SPM packages. We add them as real dependencies so `swift build`
+// resolves + caches them on first build, and so the SPM fallback path
+// in `bin/marvin install-macos-app` produces a
 // runnable `.app` without needing Xcode.
 //
 // project.yml mirrors the same packages under `packages:` so the
@@ -39,22 +39,6 @@ let package = Package(
         .executable(name: "MARVINTests", targets: ["MARVINTests"]),
     ],
     dependencies: [
-        // Phase 5b — STTextView is the AppKit text view we use for the
-        // native file viewer. TextKit 2 backed; ships line numbers,
-        // soft wrap, and the attribute APIs the tree-sitter highlighter
-        // writes through. Its licence is GPLv3 or a commercial one, NOT
-        // MIT: no app that contains it goes out while that is open
-        // (docs/roadmap.md).
-        //
-        // Pin to a known-good minor — we don't auto-take majors because
-        // STTextView's API surface is still settling and a major bump
-        // could re-ship the public types we wrap. Bump deliberately
-        // when 5c lands editing.
-        .package(
-            url: "https://github.com/krzyzanowskim/STTextView.git",
-            from: "1.0.0"
-        ),
-
         // Phase 5b.2 — tree-sitter Swift binding from ChimeHQ. The
         // SwiftTreeSitter wrapper exposes the C tree-sitter library
         // as Swift (Parser / Language / Tree / Query / QueryCursor)
@@ -252,7 +236,6 @@ let package = Package(
                 "TreeSitterYAML",
                 "TreeSitterMarkdown",
                 "TreeSitterPython",
-                .product(name: "STTextView", package: "STTextView"),
                 .product(name: "SwiftTreeSitter", package: "SwiftTreeSitter"),
                 .product(name: "TreeSitterSwift", package: "tree-sitter-swift"),
                 .product(name: "TreeSitterTypeScript", package: "tree-sitter-typescript"),

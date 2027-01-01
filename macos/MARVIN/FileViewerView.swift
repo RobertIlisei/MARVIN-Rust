@@ -9,8 +9,8 @@
 //   │  Header  doc.text  /abs/path           ✕ │   ← active path + close
 //   ├──────────────────────────────────────────┤
 //   │                                          │
-//   │  STTextView (editable, line-numbered,    │
-//   │   tree-sitter highlighted)               │
+//   │  MarvinEditorTextView (editable, line-   │
+//   │   numbered, tree-sitter highlighted)     │
 //   │                                          │
 //   └──────────────────────────────────────────┘
 //
@@ -29,17 +29,15 @@
 // for editor-shaped use (a dozen open files at most); the 4 MB
 // /api/files/content cap means even 50 open files stay under 200 MB.
 //
-// ## Why STTextView's NSTextDelegate over polling
+// ## Why a delegate and not polling
 //
 // Tracking dirty state by polling textView.string would race with
-// SwiftUI's render loop. Hooking the textDidChange notification (via
-// the Coordinator as NSTextDelegate) gives us push-based updates the
-// moment the user types, which is what the dirty indicator + save
-// gate actually need.
+// SwiftUI's render loop. `textDidChange` (the Coordinator is the text
+// view's delegate) gives us push-based updates the moment the user
+// types, which is what the dirty indicator + save gate actually need.
 
 import AppKit
 import MARVINLogic
-import STTextView
 import SwiftUI
 
 // MARK: - View-model
@@ -63,12 +61,20 @@ final class FileViewerModel {
     private var roots: [String: String] = [:]
 
     /// Per-path buffer cache. Keyed by absolute path. A switch from
-    /// one open tab to another is just an `activePath` reassignment;
-    /// content + scroll position are preserved by the underlying
-    /// STTextView only when the SwiftUI view stays alive (it does —
-    /// FileViewerNSView is the same instance across tab switches),
-    /// but the *content* baseline lives here.
+    /// one open tab to another is just an `activePath` reassignment.
     private(set) var buffers: [String: Buffer] = [:]
+
+    /// Where the user was in each open file: one text view shows them all, and
+    /// it goes away while a file loads or its preview shows.
+    @ObservationIgnored private(set) var places: [String: MarvinEditorTextView.Place] = [:]
+
+    /// The path an open file had before it was renamed.
+    @ObservationIgnored private(set) var formerPaths: [String: String] = [:]
+
+    /// A file that was closed starts at its top again.
+    func left(_ path: String, at place: MarvinEditorTextView.Place) {
+        if buffers[path] != nil || loading.contains(path) { places[path] = place }
+    }
 
     /// Per-path "loading" markers. Tracked separately from buffers
     /// because a loading entry shouldn't expose `content` yet (the
@@ -101,10 +107,13 @@ final class FileViewerModel {
         for (path, buffer) in buffers {
             guard let new = EditorPaths.moved(path, from: from, to: to) else { continue }
             var moved = buffer
+            let place = places[path]
             moved.moved(to: new)
             dropBuffer(path: path)
             buffers[new] = moved
             roots[new] = roots[path]
+            places[new] = place
+            formerPaths[new] = path
             LSPService.shared.didClose(path: path)
             if !moved.isBinary { LSPService.shared.didOpen(path: new, text: moved.content) }
         }
@@ -124,6 +133,8 @@ final class FileViewerModel {
         inflight[path]?.cancel()
         inflight[path] = nil
         buffers[path] = nil
+        places[path] = nil
+        formerPaths[path] = nil
         loading.remove(path)
     }
 
@@ -316,41 +327,11 @@ final class FileViewerModel {
     }
 }
 
-// MARK: - STTextView wrapper
+// MARK: - Text view wrapper
 
-/// Editable STTextView with line-number ruler + tree-sitter highlight
-/// re-application on every content change. The Coordinator forwards
+/// The editor's text view (`EditorTextView.swift`) with its gutter, tree-sitter
+/// colours and the change map on the scroll bar. The Coordinator forwards
 /// textDidChange into the model so dirty tracking happens push-based.
-/// `STTextView` that appends MARVIN's AI actions to the native context menu.
-///
-/// Appended to `super.menu(for:)` rather than replacing it — Cut/Copy/Paste,
-/// spelling and services are what a right-click is expected to do, and an
-/// editor that drops them to make room for AI is a worse editor.
-final class MarvinEditorTextView: STTextView {
-    /// Set by the representable's coordinator. Nil disables the actions rather
-    /// than showing menu items that would silently no-op.
-    weak var aiTarget: AnyObject?
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = super.menu(for: event) ?? NSMenu()
-        guard let aiTarget else { return menu }
-        menu.addItem(.separator())
-        let selectors: [EditorAIAction: Selector] = [
-            .explain:   #selector(FileViewerNSView.Coordinator.marvinExplain(_:)),
-            .review:    #selector(FileViewerNSView.Coordinator.marvinReview(_:)),
-            .docstring: #selector(FileViewerNSView.Coordinator.marvinDocstring(_:)),
-            .addToChat: #selector(FileViewerNSView.Coordinator.marvinAddToChat(_:)),
-        ]
-        for action in EditorAIAction.allCases {
-            guard let sel = selectors[action] else { continue }
-            let item = NSMenuItem(title: action.title, action: sel, keyEquivalent: "")
-            item.target = aiTarget
-            menu.addItem(item)
-        }
-        return menu
-    }
-}
-
 @MainActor struct FileViewerNSView: NSViewRepresentable {
     /// Path that owns this buffer — the Coordinator carries it back
     /// out to the model on every textDidChange. Must match the path
@@ -374,6 +355,12 @@ final class MarvinEditorTextView: STTextView {
     /// Diagnostics for THIS file, drawn as squiggles under the offending
     /// line. Passed as a value so a change re-runs `applyHighlights`.
     var diagnostics: [DiagnosticItem] = []
+    /// Where the user was in this file when it was last shown.
+    var place: MarvinEditorTextView.Place? = nil
+    /// The same file's path before it was renamed.
+    var formerPath: String? = nil
+    /// The editor shows another file now, or nothing.
+    var onLeave: (String, MarvinEditorTextView.Place) -> Void = { _, _ in }
     /// Push edits back into the model. Closure (instead of an
     /// @Binding) so the wrapper stays a simple value type and the
     /// model gets the updates synchronously on the main thread.
@@ -383,93 +370,28 @@ final class MarvinEditorTextView: STTextView {
     let onSelectionChange: (Int, Int, Int) -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = STTextView.scrollableTextView()
-        // Swap in our subclass so the context menu can carry the AI actions.
-        // `scrollableTextView()` builds a stock STTextView and STTextView only
-        // exposes init(frame:), so the replacement is constructed fresh and
-        // configured below exactly as the stock one would have been.
-        if let stock = scroll.documentView as? STTextView, !(stock is MarvinEditorTextView) {
-            scroll.documentView = MarvinEditorTextView(frame: stock.frame)
-        }
-        guard let textView = scroll.documentView as? STTextView else {
-            return scroll
-        }
-        textView.font = NSFont.monospacedSystemFont(
-            ofSize: 12,
-            weight: .regular
-        )
+        let (scroll, textView) = MarvinEditorTextView.inScrollView()
         // Wrap is off by default — code reads better with a horizontal
         // scroll than with a wrapped statement. `updateNSView` applies the
         // live setting; this is only the initial state.
-        Self.applyWrap(wordWrap, to: textView, in: scroll)
+        textView.wrap(wordWrap)
         context.coordinator.lastWordWrap = wordWrap
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .noBorder
         Self.applyScrollerStyle(to: scroll, isDark: isDark)
-
-        // Find-in-file (⌘F). STTextView owns an `NSTextFinder` and implements
-        // `performTextFinderAction(_:)`; the find BAR needs a scroll view to
-        // attach to, which `scrollableTextView()` above already gives us. All
-        // that was missing was turning it on and routing the menu commands —
-        // see `FindCommands` (MARVINApp.swift). Incremental searching
-        // highlights matches as you type rather than only on Enter.
-        textView.isIncrementalSearchingEnabled = true
-        textView.isSelectable = true
-
-        // Line-number gutter.
-        let ruler = STLineNumberRulerView(textView: textView)
-        ruler.drawSeparator = true
-        ruler.highlightSelectedLine = false
-        // The diff strip lives INSIDE the ruler's trailing inset, so the inset
-        // has to clear it or the numbers butt up against the text. Measured on
-        // a user screenshot (2026-09-10): the rightmost pixel of a line number
-        // and the leftmost pixel of the text were **one pixel apart**, which is
-        // what reads as the two "overlapping".
-        ruler.rulerInsets = STRulerInsets(
-            leading: Self.gutterLeadingInset,
-            trailing: Self.gutterTrailingInset
-        )
-        scroll.verticalRulerView = ruler
-        scroll.hasVerticalRuler = true
-        scroll.rulersVisible = true
-
-        // M5: diff gutter — a thin strip on the right edge of the ruler.
-        let gutterBar = DiffGutterBar(textView: textView)
-        ruler.addSubview(gutterBar)
-        gutterBar.autoresizingMask = [.minXMargin, .height]
-        gutterBar.frame = NSRect(
-            x: ruler.bounds.width - Self.diffStripWidth, y: 0,
-            width: Self.diffStripWidth, height: ruler.bounds.height
-        )
-        context.coordinator.diffGutterBar = gutterBar
-        Self.applyGutterWidth(ruler: ruler, textView: textView)
 
         // Overview ruler — the change map on the scrollbar track. Placed
         // below the scroller so the knob draws over the ticks.
-        let overview = DiffOverviewRuler(textView: textView)
-        overview.autoresizingMask = [.minXMargin, .height]
-        overview.frame = NSRect(
-            x: scroll.bounds.width - DiffOverviewRuler.width, y: 0,
-            width: DiffOverviewRuler.width, height: scroll.bounds.height
-        )
         if let scroller = scroll.verticalScroller {
-            scroll.addSubview(overview, positioned: .below, relativeTo: scroller)
-        } else {
-            scroll.addSubview(overview)
+            context.coordinator.overviewRuler = DiffOverviewRuler(textView: textView, along: scroller)
         }
-        context.coordinator.overviewRuler = overview
 
-        // Hook STTextView's `didChangeTextIn` delegate so we can
-        // mirror edits into the model on every keystroke / paste /
-        // undo. STTextView has its own `STTextViewDelegate` protocol
-        // (separate from AppKit's NSTextDelegate); the relevant
-        // method here is `didChangeTextIn`. The same Coordinator
-        // also receives `textViewDidChangeSelection` which feeds the
-        // cursor row:col into the status bar.
         context.coordinator.textView = textView
         textView.delegate = context.coordinator
-        (textView as? MarvinEditorTextView)?.aiTarget = context.coordinator
+        textView.aiTarget = context.coordinator
         return scroll
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.leave()
     }
 
     /// As large as its place. Asked itself, the scroll view answers with the height
@@ -480,17 +402,11 @@ final class MarvinEditorTextView: STTextView {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let textView = scroll.documentView as? STTextView else {
-            return
-        }
-        // Update the path the coordinator tags edits with on every
-        // SwiftUI render so a tab switch retargets the change pump.
-        context.coordinator.path = path
-        context.coordinator.onContentChange = onContentChange
-        context.coordinator.onSelectionChange = onSelectionChange
-
-        let pathChanged = context.coordinator.lastPath != path
-        let contentDiffers = textView.string != content
+        let coordinator = context.coordinator
+        guard let textView = coordinator.textView else { return }
+        let pathChanged = coordinator.view?.path != path
+        let renamed = pathChanged && formerPath != nil && coordinator.view?.path == formerPath
+        if pathChanged { coordinator.leave() }
         // Diagnostics are a highlight input too: a language server can
         // publish while the content and the path are both unchanged, and
         // without this the squiggle would not appear until the next
@@ -499,82 +415,50 @@ final class MarvinEditorTextView: STTextView {
         let diagnosticsFingerprint = diagnostics
             .map { "\($0.line):\($0.severity.rawValue)" }
             .joined(separator: ",")
-        let highlightInputsChanged = context.coordinator.lastExtension != fileExtension
-            || context.coordinator.lastIsDark != isDark
-            || context.coordinator.lastDiagnostics != diagnosticsFingerprint
+        let highlightInputsChanged = pathChanged
+            || coordinator.view?.isDark != isDark
+            || coordinator.lastDiagnostics != diagnosticsFingerprint
+        // The path and the callbacks the coordinator tags edits with, so a tab
+        // switch retargets the change pump.
+        coordinator.view = self
 
-        if context.coordinator.lastWordWrap != wordWrap {
-            Self.applyWrap(wordWrap, to: textView, in: scroll)
-            context.coordinator.lastWordWrap = wordWrap
+        if coordinator.lastWordWrap != wordWrap {
+            textView.wrap(wordWrap)
+            coordinator.lastWordWrap = wordWrap
         }
 
-        // Editable flag tracks the buffer's canEdit. STTextView reads
-        // this on every event hop; cheap to set unconditionally.
-        textView.isEditable = isEditable
-        textView.isSelectable = true
+        // Editable flag tracks the buffer's canEdit.
+        if textView.isEditable != isEditable { textView.isEditable = isEditable }
 
-        if contentDiffers {
-            // Refresh the editor only when the model's content
-            // genuinely differs from what's in the editor (i.e. on
-            // tab switch / reload). Re-setting `string` for our own
-            // edits would clobber selection + undo stack.
-            context.coordinator.suppressNextChange = true
-            textView.string = content
-            // Re-size the gutter for the new file's line count. Without this a
-            // 4-digit file opened after a 2-digit one keeps the narrow ruler
-            // until a scroll happens to reach a wide number.
-            if let ruler = scroll.verticalRulerView as? STLineNumberRulerView {
-                Self.applyGutterWidth(ruler: ruler, textView: textView)
-            }
-            if pathChanged {
-                // Fresh tab → scroll to top so the user reads from
-                // the start. Otherwise (reload) leave scroll where
-                // the user had it; users hate a forced top-jump on
-                // model refresh of the same file.
-                textView.scroll(.zero)
-            }
+        // Only when the model's content genuinely differs from what the editor
+        // last gave or got (tab switch / reload): setting the text again for our
+        // own edits would clobber selection + undo history. Compared with that
+        // copy, not with the text view's: after an edit both are the same
+        // string, and the comparison costs nothing.
+        let contentDiffers = coordinator.text != content
+        if contentDiffers || (pathChanged && !renamed) {
+            // A reload leaves the user where he was.
+            let here = pathChanged ? place : textView.place
+            textView.replaceAll(with: content, at: here ?? .init())
+            coordinator.text = content
         }
-        if contentDiffers || highlightInputsChanged || pathChanged {
+        if contentDiffers || highlightInputsChanged {
             applyHighlights(to: textView)
-            context.coordinator.lastExtension = fileExtension
-            context.coordinator.lastIsDark = isDark
-            context.coordinator.lastPath = path
-            context.coordinator.lastDiagnostics = diagnosticsFingerprint
+            coordinator.lastDiagnostics = diagnosticsFingerprint
         }
 
         // Chat-link jump. Deferred until content is present: the first render
         // after a tab switch has an empty buffer, and scrolling that lands at
         // the top.
-        //
-        // With wrap OFF every line is one line tall, so the offset is just
-        // line × height. With wrap ON that arithmetic is wrong by however
-        // many lines above the target happened to wrap, so the jump goes
-        // through the character offset instead and lets the layout answer.
-        if let target = targetLine, !content.isEmpty, textView.string == content, wordWrap {
-            let offset = Self.characterOffset(ofLine: target, in: content)
-            textView.scrollRangeToVisible(NSRange(location: offset, length: 0))
-            textView.setSelectedRange(NSRange(location: offset, length: 0))
-            let done = onTargetConsumed
-            DispatchQueue.main.async { done() }
-        } else if let target = targetLine, !content.isEmpty, textView.string == content {
-            let lineHeight = NSLayoutManager().defaultLineHeight(
-                for: textView.font ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            )
-            let y = CGFloat(max(0, target - 1)) * lineHeight
-            // Show a few lines of lead-in so the target isn't jammed against
-            // the top edge.
-            let lead = lineHeight * 4
-            textView.scrollToVisible(
-                NSRect(x: 0, y: max(0, y - lead), width: 1, height: lineHeight + lead * 2)
-            )
+        if let target = targetLine, !content.isEmpty {
+            textView.go(toLine: target)
             let done = onTargetConsumed
             DispatchQueue.main.async { done() }
         }
 
-        // M5: propagate diff markers to the gutter bar and the overview ruler.
-        context.coordinator.diffGutterBar?.diffLines = diffLines
-        context.coordinator.diffGutterBar?.needsDisplay = true
-        context.coordinator.overviewRuler?.diffLines = diffLines
+        // M5: propagate diff markers to the gutter and the overview ruler.
+        textView.gutter?.diffLines = diffLines
+        coordinator.overviewRuler?.diffLines = diffLines
 
         // AppKit resets `scrollerStyle` to the system preference whenever
         // that preference changes, so re-assert the overlay on each render.
@@ -594,106 +478,64 @@ final class MarvinEditorTextView: STTextView {
         }
     }
 
-    /// Character offset of the start of a 1-indexed line.
-    static func characterOffset(ofLine line: Int, in text: String) -> Int {
-        let ns = text as NSString
-        var offset = 0
-        var remaining = max(0, line - 1)
-        while remaining > 0, offset < ns.length {
-            let found = ns.range(
-                of: "\n", options: [], range: NSRange(location: offset, length: ns.length - offset)
-            )
-            if found.location == NSNotFound { return min(offset, ns.length) }
-            offset = found.location + 1
-            remaining -= 1
-        }
-        return min(offset, ns.length)
-    }
-
-    // MARK: - Gutter width
-
-    /// The diff strip's width, and the room the ruler keeps for it.
-    static let diffStripWidth: CGFloat = 3
-    static let gutterLeadingInset: CGFloat = 8
-    /// Wide enough for the diff strip AND a readable gap to the text. Upstream
-    /// defaults to 6 on both sides, and the strip eats half of the trailing
-    /// one.
-    static var gutterTrailingInset: CGFloat { diffStripWidth + 7 }
-
-    /// Size the gutter for the line count it actually has to show.
-    ///
-    /// `STLineNumberRulerView` grows `ruleThickness` from the widest number in
-    /// the CURRENTLY VISIBLE range, and only ever grows it. Two consequences
-    /// the user sees: at the top of a long file the ruler is sized for two
-    /// digits while line 1,247 is one scroll away, and the width it settles on
-    /// is whatever the deepest scroll happened to need. Sizing it up front from
-    /// the real line count removes both, and removes the reflow that happens
-    /// when the number column widens mid-scroll.
-    static func applyGutterWidth(ruler: STLineNumberRulerView, textView: STTextView) {
-        let lines = max(1, textView.string.reduce(into: 1) { n, c in if c == "\n" { n += 1 } })
-        let digits = max(2, String(lines).count)
-        let sample = String(repeating: "0", count: digits)
-        let width = (sample as NSString)
-            .size(withAttributes: [.font: ruler.font])
-            .width
-        let needed = ceil(width) + gutterLeadingInset + gutterTrailingInset
-        if ruler.ruleThickness < needed { ruler.ruleThickness = needed }
-    }
-
-    /// Switch the text container between "as wide as it needs to be" and
-    /// "as wide as the scroll view", which is the whole of soft wrap.
-    ///
-    /// `widthTracksTextView` is STTextView's own governing flag; the
-    /// enormous container width is what stops AppKit wrapping when it is
-    /// off. Both have to move together — leaving the width at 1,000,000
-    /// with tracking on wraps at a million points, i.e. never.
-    static func applyWrap(_ wrap: Bool, to textView: STTextView, in scroll: NSScrollView) {
-        textView.widthTracksTextView = wrap
-        textView.textContainer.containerSize = NSSize(
-            width: wrap ? scroll.contentSize.width : 1_000_000,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        scroll.hasHorizontalScroller = !wrap
-        textView.needsLayout = true
-        textView.needsDisplay = true
-    }
-
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
 
     @MainActor
-    final class Coordinator: NSObject, @preconcurrency STTextViewDelegate {
-        weak var textView: STTextView?
-        weak var diffGutterBar: DiffGutterBar?
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        weak var textView: MarvinEditorTextView?
         weak var overviewRuler: DiffOverviewRuler?
-        var path: String = ""
-        var onContentChange: (String, String) -> Void = { _, _ in }
-        var onSelectionChange: (Int, Int, Int) -> Void = { _, _, _ in }
-        var lastExtension: String = ""
+        /// What the editor shows, as the last render had it.
+        var view: FileViewerNSView?
+        /// The text the editor and the model last agreed on.
+        var text = ""
         /// Fingerprint of the diagnostics last drawn, so a publish that
         /// changes nothing does not force a full re-highlight.
         var lastDiagnostics: String = ""
-        var lastIsDark: Bool = false
         /// Seeded to the value `makeNSView` applied, so the first update
         /// does not re-run a no-op wrap pass.
         var lastWordWrap: Bool = false
-        var lastPath: String = ""
-        /// True for the immediate next change — set when WE
-        /// programmatically reset `string` (tab switch / reload) so
-        /// the resulting "change" doesn't echo back into the model.
-        var suppressNextChange: Bool = false
+        /// How long the last colouring took, and the one that waits for a pause
+        /// in typing.
+        var highlightSeconds: TimeInterval = 0
+        private var highlight: Task<Void, Never>?
 
-        func textView(
-            _ textView: STTextView,
-            didChangeTextIn affectedCharRange: NSTextRange,
-            replacementString: String
-        ) {
-            if suppressNextChange {
-                suppressNextChange = false
-                return
+        func undoManager(for view: NSTextView) -> UndoManager? { textView?.history }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView, let view else { return }
+            text = textView.text
+            view.onContentChange(view.path, text)
+            highlightSoon()
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView, let view else { return }
+            let range = textView.selectedRange()
+            let row = textView.lines.line(at: range.location)
+            view.onSelectionChange(row, range.location - textView.lines.start(of: row) + 1, range.length)
+        }
+
+        /// Called before another file takes the editor's place.
+        func leave() {
+            highlight?.cancel()
+            guard let view, let place = textView?.place else { return }
+            view.onLeave(view.path, place)
+        }
+
+        /// The colours follow what was typed after a pause. Not in a file where
+        /// that would hold up the next key: there they stay until it is opened
+        /// again, and new text has the colour of what it was typed after.
+        private func highlightSoon() {
+            highlight?.cancel()
+            guard highlightSeconds < 0.05 else { return }
+            highlight = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, let self, let textView, let view, view.content == text,
+                      !textView.hasMarkedText() else { return }
+                view.applyHighlights(to: textView)
             }
-            onContentChange(path, textView.string)
         }
 
         // MARK: - AI actions (context menu)
@@ -709,7 +551,7 @@ final class MarvinEditorTextView: STTextView {
 
         @MainActor
         private func fireAI(_ action: EditorAIAction) {
-            guard let textView else { return }
+            guard let textView, let view else { return }
             let full = textView.string
             let ns = full as NSString
             let range = textView.selectedRange()
@@ -721,8 +563,8 @@ final class MarvinEditorTextView: STTextView {
             // 1-indexed inclusive, matching every "file:line" convention — and
             // matching what MarkdownLinks parses back out of the reply, so the
             // citation in MARVIN's answer is clickable.
-            let (startRow, _) = Self.rowColumn(in: full, at: safe.location)
-            let (endRow, _) = Self.rowColumn(in: full, at: safe.location + max(0, safe.length - 1))
+            let startRow = textView.lines.line(at: safe.location)
+            let endRow = textView.lines.line(at: safe.location + max(0, safe.length - 1))
             let lines = safe.length > 0
                 ? (startRow == endRow ? "\(startRow)" : "\(startRow)-\(endRow)")
                 : ""
@@ -730,114 +572,43 @@ final class MarvinEditorTextView: STTextView {
                 action,
                 selection: selected,
                 wholeFile: full,
-                path: path,
+                path: view.path,
                 lineRange: lines,
                 cwd: MarvinBridge.shared.projectWorkDir
             )
         }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView else { return }
-            let range = textView.selectedRange()
-            let (row, col) = Self.rowColumn(in: textView.string, at: range.location)
-            onSelectionChange(row, col, range.length)
-        }
-
-        /// Walk the string up to the caret to compute (row, col).
-        /// 1-indexed, matching the convention every IDE uses in its
-        /// status bar. Cheap for files under ~10 MB; for bigger
-        /// files we'd want a line-index, but the file viewer caps
-        /// reads via /api/files/content's maxSize so we don't hit
-        /// that regime here.
-        static func rowColumn(in string: String, at utf16Offset: Int) -> (Int, Int) {
-            let ns = string as NSString
-            let safe = max(0, min(utf16Offset, ns.length))
-            var row = 1
-            var lineStart = 0
-            var i = 0
-            while i < safe {
-                let ch = ns.character(at: i)
-                // CR or LF — handles both \n and \r\n endings. \r\n
-                // counts the \r as the line break and skips the \n
-                // so the column doesn't end up off by one.
-                if ch == 10 /* \n */ {
-                    row += 1
-                    lineStart = i + 1
-                } else if ch == 13 /* \r */ {
-                    row += 1
-                    lineStart = i + 1
-                    if i + 1 < safe && ns.character(at: i + 1) == 10 {
-                        lineStart = i + 2
-                        i += 1
-                    }
-                }
-                i += 1
-            }
-            let col = safe - lineStart + 1
-            return (row, col)
-        }
     }
 
     /// Run tree-sitter over the current text + apply foreground
-    /// colours from HighlightTheme. Same algorithm as 5b.2 — kept
-    /// here verbatim because the editable mode shares it unchanged.
-    @MainActor
-    private func applyHighlights(to textView: STTextView) {
-        let nsString = content as NSString
-        let fullRange = NSRange(location: 0, length: nsString.length)
-        textView.removeAttribute(.foregroundColor, range: fullRange)
-        textView.addAttributes(
-            [.foregroundColor: NSColor.labelColor],
-            range: fullRange
-        )
+    /// colours from HighlightTheme, colour swatches and squiggles.
+    ///
+    /// All of it goes into the layout manager, not into the text: nothing here
+    /// can be undone, copied or saved, and the layout stays as it is.
+    private func applyHighlights(to textView: MarvinEditorTextView) {
+        guard let layoutManager = textView.layoutManager, let coordinator = textView.delegate as? Coordinator else { return }
+        let started = CACurrentMediaTime()
+        defer { coordinator.highlightSeconds = CACurrentMediaTime() - started }
+        let length = textView.textStorage?.length ?? 0
+        layoutManager.setTemporaryAttributes([:], forCharacterRange: NSRange(location: 0, length: length))
 
         // Pass the basename too so well-known extensionless files
         // (Dockerfile, Makefile, .gitignore, .env) pick up
-        // language-aware highlighting.
-        //
-        // This used to `guard !fileExtension.isEmpty else { return }` FIRST,
-        // which bailed before the highlighter ever saw the filename — so
-        // every extensionless file rendered as plain text even though
-        // `RegexHighlighter.languageId` recognises Makefile / Dockerfile /
-        // .env / .gitignore by name (user, 2026-08-30: a Makefile shown
-        // unhighlighted next to the same file coloured in another IDE).
-        // The highlighter already returns nil for anything it cannot
-        // identify, so the guard was pure loss.
-        let filename = (path as NSString).lastPathComponent
-        guard !fileExtension.isEmpty || !filename.isEmpty else { return }
-        guard let spans = SyntaxHighlighter.highlight(
+        // language-aware highlighting. The highlighter returns nil for
+        // anything it cannot identify.
+        let spans = SyntaxHighlighter.highlight(
             content: content,
             fileExtension: fileExtension,
-            filename: filename
-        ) else { return }
-        // One editing transaction for every span, straight on the text
-        // storage. `STTextView.addAttributes` is a transaction per call — it
-        // re-syncs the layout managers and recomputes typing attributes by
-        // copying a paragraph — so a call per span was O(spans × document):
-        // a large file hung the main thread for 16 s (hang report,
-        // 2026-10-05). The two full-range calls above stay on STTextView so
-        // its typing attributes are still maintained.
-        let contentManager = textView.textContentManager
-        guard let storage = (contentManager as? NSTextContentStorage)?.textStorage
-        else { return }
-        contentManager.performEditingTransaction {
-            storage.beginEditing()
-            for span in spans {
-                guard let color = HighlightTheme.color(
-                    forCapture: span.captureName,
-                    isDark: isDark
-                ) else { continue }
-                guard span.range.location >= 0,
-                      span.range.location + span.range.length <= fullRange.length
-                else { continue }
-                storage.addAttributes([.foregroundColor: color], range: span.range)
-            }
-            applyColorSwatches(to: storage, fullLength: fullRange.length)
-            applySquiggles(to: storage, fullLength: fullRange.length)
-            storage.endEditing()
+            filename: (path as NSString).lastPathComponent
+        ) ?? []
+        var colours: [String: NSColor?] = [:]
+        for span in spans where span.range.location >= 0 && NSMaxRange(span.range) <= length {
+            let colour = colours[span.captureName] ?? HighlightTheme.color(forCapture: span.captureName, isDark: isDark)
+            colours[span.captureName] = .some(colour)
+            guard let colour else { continue }
+            layoutManager.addTemporaryAttributes([.foregroundColor: colour], forCharacterRange: span.range)
         }
-        textView.needsLayout = true
-        textView.needsDisplay = true
+        applyColorSwatches(to: layoutManager, length: length)
+        applySquiggles(to: layoutManager, lines: textView.lines, length: length)
     }
 
     /// Red/amber squiggles under the diagnostic's line.
@@ -851,51 +622,23 @@ final class MarvinEditorTextView: STTextView {
     ///
     /// Leading whitespace is skipped so the squiggle sits under the code
     /// rather than trailing off into the indent.
-    private func applySquiggles(to storage: NSTextStorage, fullLength: Int) {
-        guard !diagnostics.isEmpty, fullLength > 0 else { return }
+    private func applySquiggles(to layoutManager: NSLayoutManager, lines: EditorLines, length: Int) {
         let ns = content as NSString
-        for item in diagnostics where item.line > 0 {
-            guard let range = Self.lineRange(item.line, in: ns) else { continue }
-            let trimmed = Self.trimmingIndent(range, in: ns)
-            guard trimmed.length > 0,
-                  trimmed.location + trimmed.length <= fullLength else { continue }
+        for item in diagnostics where item.line > 0 && item.line <= lines.count {
+            var start = lines.start(of: item.line)
+            var end = item.line < lines.count ? lines.start(of: item.line + 1) : length
+            while end > start, [10, 13].contains(ns.character(at: end - 1)) { end -= 1 }
+            while start < end, [9, 32].contains(ns.character(at: start)) { start += 1 }
+            guard start < end else { continue }
             let colour: NSColor = item.severity == .error
                 ? NSColor(red: 0.85, green: 0.33, blue: 0.25, alpha: 1)
                 : NSColor(red: 0.91, green: 0.74, blue: 0.47, alpha: 1)
-            storage.addAttributes([
+            layoutManager.addTemporaryAttributes([
                 .underlineStyle: NSUnderlineStyle.thick.rawValue
                     | NSUnderlineStyle.patternDot.rawValue,
                 .underlineColor: colour,
-            ], range: trimmed)
+            ], forCharacterRange: NSRange(location: start, length: end - start))
         }
-    }
-
-    /// Character range of a 1-indexed line, excluding its newline.
-    private static func lineRange(_ line: Int, in ns: NSString) -> NSRange? {
-        var current = 1
-        var location = 0
-        while current < line {
-            let r = ns.lineRange(for: NSRange(location: location, length: 0))
-            let next = r.location + r.length
-            if next >= ns.length || next == location { return nil }
-            location = next
-            current += 1
-        }
-        var r = ns.lineRange(for: NSRange(location: min(location, max(ns.length - 1, 0)), length: 0))
-        if r.length > 0, ns.character(at: r.location + r.length - 1) == 10 {
-            r.length -= 1
-        }
-        return r.length > 0 ? r : nil
-    }
-
-    private static func trimmingIndent(_ range: NSRange, in ns: NSString) -> NSRange {
-        var start = range.location
-        let end = range.location + range.length
-        while start < end {
-            let c = ns.character(at: start)
-            if c == 32 || c == 9 { start += 1 } else { break }
-        }
-        return NSRange(location: start, length: end - start)
     }
 
     /// Inline colour chips beside hex / rgb() literals (ColorSwatch).
@@ -904,16 +647,16 @@ final class MarvinEditorTextView: STTextView {
     /// inserted character — `textView.string` stays byte-identical to the file
     /// on disk, so cursor offsets, the status bar's row:col and every save
     /// path are unaffected. Only the drawing changes.
-    private func applyColorSwatches(to storage: NSTextStorage, fullLength: Int) {
+    private func applyColorSwatches(to layoutManager: NSLayoutManager, length: Int) {
         for hit in ColorSwatch.scan(content) {
             guard hit.range.location >= 0,
-                  hit.range.location + hit.range.length <= fullLength
+                  hit.range.location + hit.range.length <= length
             else { continue }
             let attachment = NSTextAttachment()
             attachment.attachmentCell = ColorSwatchCell(color: hit.color)
-            storage.addAttributes(
+            layoutManager.addTemporaryAttributes(
                 [.marvinColorSwatch: attachment],
-                range: NSRange(location: hit.range.location, length: 1)
+                forCharacterRange: NSRange(location: hit.range.location, length: 1)
             )
         }
     }
@@ -922,7 +665,7 @@ final class MarvinEditorTextView: STTextView {
 // MARK: - Inline file viewer
 
 /// Phase 5c — the IDE-grade file viewer. TabBar at top, header in
-/// the middle, editable STTextView below. Bridge owns the open-file
+/// the middle, editable text view below. Bridge owns the open-file
 /// list + active path; the model owns per-buffer state. ⌘S in the
 /// editor saves through the model's save flow with mtime stale
 /// detection. ⌘W closes the active tab.
@@ -1533,6 +1276,9 @@ final class MarvinEditorTextView: STTextView {
                         // whole project's, and underlining another file's
                         // line numbers here would be nonsense.
                         diagnostics: bridge.diagnosticItems.filter { $0.filePath == path },
+                        place: model.places[path],
+                        formerPath: model.formerPaths[path],
+                        onLeave: { model.left($0, at: $1) },
                         onContentChange: { p, c in
                             model.updateContent(path: p, content: c)
                             scheduleAutoSave(path: p)

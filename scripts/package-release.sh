@@ -7,7 +7,8 @@
 # It says everything that is wrong and makes no zip when: a claude program is in
 # the bundle; the signature does not hold; the tree has changes, or is not the
 # commit the app was built from; a folder or the user name of this Mac stands in
-# a file; a program of somebody else has no licence text beside it.
+# a file; a program of somebody else has no licence text beside it; the licences
+# of the libraries are missing, or one of them does not allow a download.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,16 +36,26 @@ while IFS= read -r -d '' file; do
   fi
 done < <(find "$APP" -type f -print0)
 
+notices="$RESOURCES/licenses/third-party.txt"
+if [ ! -s "$notices" ]; then
+  refuse "the licences of the libraries are missing: Contents/Resources/licenses/third-party.txt"
+elif grep -q '^DRAFT' "$notices"; then
+  refuse "a library may not be given to others: see Contents/Resources/licenses/third-party.txt"
+fi
+
 codesign --verify --deep --strict "$APP" || refuse "the signature does not hold"
 
+# The maintainer's user name is also in the public name of the Homebrew cask, which
+# the update sheet shows. That one place is no leak.
 user="$(id -un)"
+tap="robertilisei/marvin/marvin-ai"
 while IFS= read -r file; do
   refuse "the home folder or the user name of this Mac stands in ${file#"$APP/"}"
-done < <(grep -rlaF -e "$HOME" -e "$user" "$APP" || true)
-
-{ read -r name; read -r sdk; read -r sha; } < <("$REPO_ROOT/scripts/fetch-claude.sh" --package)
-[ "$(key MarvinClaudePackage) $(key MarvinClaudeVersion) $(key MarvinClaudeSHA512)" = "$name $sdk $sha" ] ||
-  refuse "the app asks for another claude package than scripts/fetch-claude.sh names"
+done < <(grep -rlaF -e "$HOME" -e "$user" "$APP" |
+  HOME_DIR="$HOME" USER_NAME="$user" TAP="$tap" perl -ne '
+    chomp; open(my $f, "<:raw", $_) or do { print "$_\n"; next }; local $/; my $text = <$f>;
+    $text =~ s/\Q$ENV{TAP}\E//g;
+    print "$_\n" if index($text, $ENV{HOME_DIR}) >= 0 || index($text, $ENV{USER_NAME}) >= 0' || true)
 
 [ -z "$(git -C "$REPO_ROOT" status --porcelain)" ] || refuse "the tree has changes that are not committed"
 [ "$(key MarvinCommit)" = "$(git -C "$REPO_ROOT" rev-parse --short HEAD)" ] ||

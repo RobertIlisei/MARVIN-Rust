@@ -156,6 +156,10 @@ fn nothing_more(waiting: &[Value], input: &mut impl BufRead) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        println!("2.1.354 (Claude Code)");
+        exit(0);
+    }
     if let Ok(path) = std::env::var("FAKE_CLAUDE_SCRIPT") {
         script::run(&path);
     }

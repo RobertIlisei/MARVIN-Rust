@@ -174,18 +174,22 @@ where
     let handle = tokio::runtime::Handle::current();
     let done = tokio::task::spawn_blocking(move || {
         with_ctx(&service.config, handle.clone(), |ctx| {
-            let env =
-                match program_environment(ctx, &service.config, &service.runner.standing_token()) {
-                    Ok(env) => env,
-                    Err(e) => return Reply::error(500, &e),
-                };
+            let claude = match service.config.claude.find() {
+                Ok(claude) => claude,
+                Err(e) => return Reply::error(503, &e.to_string()),
+            };
+            let token = service.runner.standing_token();
+            let env = match program_environment(ctx, &service.config, &claude, &token) {
+                Ok(env) => env,
+                Err(e) => return Reply::error(500, &e),
+            };
             let ctx = Ctx {
                 env: &env.clone().into_iter().collect(),
                 ..*ctx
             };
             let host = Host {
                 ctx: &ctx,
-                executable: service.program.clone().unwrap_or_default(),
+                executable: claude.program,
                 env,
                 model: &Claude,
             };

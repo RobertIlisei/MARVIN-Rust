@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::files;
 use crate::graph;
 use crate::guard::{self, Refusal};
-use crate::health::{self, HealthState};
+use crate::health;
 use crate::notes;
 use crate::proxy::{self, HttpClient};
 use crate::sessions;
@@ -559,7 +559,6 @@ pub struct App {
     pub behind: Behind,
     /// None: this engine cannot tell the user from another program.
     user_key: Option<UserKey>,
-    pub health: HealthState,
     /// Confirm tokens of the git routes.
     pub git_confirms: marvin_policy::git_write_confirm_registry::ConfirmRegistry,
     /// Confirm tokens of the file-tree write routes.
@@ -616,7 +615,6 @@ impl App {
             config,
             behind,
             user_key,
-            health: HealthState::default(),
             git_confirms: Default::default(),
             fs_confirms: Default::default(),
             walks: Default::default(),

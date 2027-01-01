@@ -7,8 +7,8 @@ that has the details. If it disagrees with the code, the code is right.*
 ## 1. The parts
 
 A SwiftUI app (`macos/`) talks over localhost to an engine, `marvin-engine`
-(`rust/`). For each turn the engine starts the `claude` program, at a pinned
-version, and speaks its JSON-lines protocol. The engine decides about every tool
+(`rust/`). For each turn the engine starts the `claude` program of the Claude Code
+that the user installed, and speaks its JSON-lines protocol. The engine decides about every tool
 call, and it serves files, git, sessions and settings to the app.
 
 [Architecture](../getting-started/architecture.md) has the diagrams, the crates
@@ -272,7 +272,7 @@ Code: `rust/followups/`.
 - **The gate is not a sandbox.** It reads what a call says. A script that was allowed to run does what it does.
 - **Localhost is not authentication.** Another program of the same user can call the engine. The supervisor's routes need a token, and the [guide](../guides/supervisor.md#the-token-and-what-it-does-not-protect-against) says what that is worth. Some routes, such as sign-in settings and installing skills, accept only the app itself.
 - **A worktree separates files, not the machine.** Databases, containers and global caches are shared by all tabs.
-- **The protocol of the `claude` program is not a public contract.** That is why its version is pinned.
+- **The protocol of the `claude` program is not a public contract.** An update of Claude Code can change it. MARVIN refuses versions older than the one it was tested with, and cannot vouch for newer ones ([ADR-0073](../decisions/0073-claude-program-contract.md)).
 - **One user, one Mac.** Apple Silicon and macOS 14 or later.
 
 What MARVIN does not aim to be is in the

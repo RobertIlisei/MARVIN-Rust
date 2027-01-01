@@ -21,9 +21,6 @@ name: MARVIN
 # constraints) is the same. Drift between the two manifests IS the
 # bug — bump versions in both.
 packages:
-  STTextView:
-    url: https://github.com/krzyzanowskim/STTextView.git
-    from: 1.0.0
   SwiftTreeSitter:
     url: https://github.com/ChimeHQ/SwiftTreeSitter.git
     from: 0.9.0
@@ -84,10 +81,7 @@ settings:
     SWIFT_TREAT_WARNINGS_AS_ERRORS: NO
     GCC_TREAT_WARNINGS_AS_ERRORS: NO
     CLANG_ENABLE_MODULES: YES
-    # Ad-hoc signing for Phase 0 — Gatekeeper warns on first open
-    # but the .app runs locally. Real Developer ID + notarization
-    # gets wired at the end of Phase 1 once a signing identity is
-    # plumbed in (see ADR-0016 §3 — Resolved decisions).
+    # Signed ad hoc, without an Apple Developer ID (ADR-0023).
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "-"
     CODE_SIGNING_REQUIRED: YES
@@ -222,8 +216,6 @@ targets:
       - target: TreeSitterYAML
       - target: TreeSitterMarkdown
       - target: TreeSitterPython
-      - package: STTextView
-        product: STTextView
       - package: SwiftTreeSitter
         product: SwiftTreeSitter
       - package: tree-sitter-swift

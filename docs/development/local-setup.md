@@ -31,25 +31,16 @@ More in [Testing](./testing.md).
 
 ## Build the app
 
-The engine runs a pinned version of the `claude` program and ships it inside the
-app. The version is `SDK_VERSION` in `rust/claude-cli/src/lib.rs`. Download it
-once per version:
-
-```bash
-scripts/fetch-claude.sh
-```
-
-It comes from Anthropic's npm package, is checked against a checksum in the
-script and goes to `vendor/claude/`. `MARVIN_CLAUDE_PACKAGE=<folder>` makes the
-build use another copy of that package.
-
-Then build one of the apps. No command installs anything.
+No app contains Claude Code. The engine runs the one you installed, 2.1.354 or
+newer ([ADR-0073](../decisions/0073-claude-program-contract.md)). No command
+installs anything.
 
 | Command | Result |
 |---|---|
-| `scripts/build-rust-app.sh --replace` | MARVIN, in `macos/build-replace/` |
+| `scripts/build-rust-app.sh --release` | MARVIN, in `macos/build-release/`. `scripts/package-release.sh` makes a zip from it and prints its SHA-256. |
 | `scripts/build-rust-app.sh` | The development app, in `macos/build-rust/` |
-| `scripts/build-rust-app.sh --release` | The MARVIN that others may download, in `macos/build-release/`: without the `claude` program, which the app gets from Anthropic when the user says so ([ADR-0023](../decisions/0023-engine-bundled-in-the-app.md)). `scripts/package-release.sh` makes the zip from it and prints its SHA-256. |
+
+`--replace` builds the same MARVIN in `macos/build-replace/`.
 
 `MARVIN_BUILD_LOCK=<file>` makes builds in several checkouts take turns, which
 helps when memory is short.
@@ -88,7 +79,7 @@ them. These variables are for development only:
 | `MARVIN_PORT` | `3130` | Port of the engine |
 | `MARVIN_RUST_DATA_DIR` | `~/.marvin-rust` | Data folder |
 | `MARVIN_RUST_ALLOW_TURNS` | off | `1` allows turns. They use your Claude access and cost what they normally cost. |
-| `MARVIN_RUST_CLAUDE` | none | Path of the `claude` program that turns run with, for example `vendor/claude/package/claude` |
+| `MARVIN_RUST_CLAUDE` | the installed Claude Code | The one program to run in its place, for example the stand-in `rust/target/debug/fake-claude`. For tests and development. |
 
 The development app sets them for its engine. It takes its port from
 `MARVIN_RUST_PORT` instead (default `3130`, never 3030).

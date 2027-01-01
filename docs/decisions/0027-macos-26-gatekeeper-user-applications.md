@@ -8,9 +8,9 @@ macOS 26 ends an app that is signed ad hoc as soon as it starts from `/Applicati
 
 ## Decision
 
-1. **MARVIN is installed in `~/Applications/MARVIN.app`.** The build script installs nothing; the user moves the app there. The draft of the Homebrew cask names the same folder.
+1. **MARVIN is installed in `~/Applications/MARVIN.app`.** The build script installs nothing; the user moves the app there. The Homebrew cask names the same folder.
 2. **Only one MARVIN is installed.** A copy in `/Applications` is removed by the user. With two copies it would be a matter of chance which one opens.
-3. **`/Applications` becomes possible again only with a notarized build.**
+3. **`/Applications` would need a notarized build,** and MARVIN has none ([ADR-0023](./0023-engine-bundled-in-the-app.md)).
 
 ## Consequences
 

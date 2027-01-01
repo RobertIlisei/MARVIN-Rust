@@ -35,7 +35,7 @@ final class UpdateService {
 
     private init() {}
 
-    /// The running bundle's version, without the `+sha` build suffix.
+    /// The running bundle's version. A build from the source has its commit in it.
     var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
@@ -124,15 +124,11 @@ final class UpdateService {
 
     func dismiss() { pending = nil }
 
-    /// Open the release page; the user upgrades with brew or the zip.
+    /// Open the release page, which has the notes and the download.
     func openReleasePage(_ version: String) {
-        let tag = version.hasPrefix("v") ? version : "v\(version)"
-        if let url = URL(string: MarvinRepository.release(tag: tag)) {
+        if let url = URL(string: MarvinRepository.release(tag: "v\(version)")) {
             NSWorkspace.shared.open(url)
         }
         pending = nil
     }
-
-    /// The upgrade command, for the prompt's copy button.
-    static let upgradeCommand = "brew upgrade --cask marvin-ai"
 }

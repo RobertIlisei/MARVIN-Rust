@@ -6,7 +6,7 @@
 
 ios
 
-MARVIN is a native macOS 14+ app (SwiftUI, STTextView, SwiftTreeSitter). `ios` is recorded because the schema of the Impeccable design skill has no macOS value; MARVIN follows Apple's Human Interface Guidelines. Impeccable's `ios.md` is written for iPhone, so the block below overrides it wherever they differ. There is no web interface, so web guidance (CSS, live mode) does not apply.
+MARVIN is a native macOS 14+ app (SwiftUI, AppKit, SwiftTreeSitter). `ios` is recorded because the schema of the Impeccable design skill has no macOS value; MARVIN follows Apple's Human Interface Guidelines. Impeccable's `ios.md` is written for iPhone, so the block below overrides it wherever they differ. There is no web interface, so web guidance (CSS, live mode) does not apply.
 
 ### macOS translation
 

@@ -5,7 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do not report vulnerabilities here. Use the private form linked from the issue chooser.
+        **Issues are public.** Do not paste API keys, tokens, private code, conversations or names from your projects.
+
+        Do not report vulnerabilities here. See [SECURITY.md](https://github.com/RobertIlisei/MARVIN-Rust/blob/main/SECURITY.md).
   - type: textarea
     id: what
     attributes:
@@ -26,8 +28,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Commit you built
-      description: The output of `git rev-parse --short HEAD` in your clone. The About window shows it too.
+      label: Version or commit
+      description: From About MARVIN.
     validations:
       required: true
   - type: input

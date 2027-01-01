@@ -10,7 +10,7 @@ There is no release yet. This part lists what MARVIN can do today.
 
 **Workspace**
 
-- File tree, editor with syntax highlighting, project-wide search and replace, quick open, symbol search and a command palette.
+- File tree, editor with syntax highlighting, change marks, find and replace, project-wide search and replace, quick open, symbol search and a command palette.
 - Source control: stage, commit, push, pull, fetch, branches, diffs, and branches and merges as a graph. The panel follows what other programs do to the repository, and a commit takes what the panel showed or nothing.
 - Terminal, problems panel and preview pane.
 - Review of the assistant's edits by hunk, file or all at once, with line comments sent back as one message.
@@ -75,6 +75,10 @@ There is no release yet. This part lists what MARVIN can do today.
 - Cost and tokens per turn, day and model, with a label that says whether the figure is a bill or an estimate.
 - How full the context is, and what fills it.
 
-**Download**
+**Claude Code**
 
-- A build for others to download. It does not contain Anthropic's `claude` program: on the first start MARVIN says what it would fetch, from whom, which version and how big, and gets it from Anthropic's own package when you choose Download. The checksum and Anthropic's signature are checked before it is used, and again at each start.
+- MARVIN runs the Claude Code that you installed, 2.1.354 or newer, and contains none itself. It finds it where Anthropic's installer, Homebrew or your shell put it, never in a project's folder, and looks again at each turn: an update or a first installation needs no restart. Settings ▸ Authentication shows the version in use. Without Claude Code everything but the chat's turns works, and MARVIN links to [Anthropic's installation page](https://code.claude.com/docs/en/setup).
+
+**The app**
+
+- The licences of the libraries and files from other projects are in the app and open from About MARVIN. A build for others stops when a licence text is missing or a licence does not allow it.
