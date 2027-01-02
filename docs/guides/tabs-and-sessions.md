@@ -17,7 +17,7 @@ folder that is not a git repository gets shared tabs. See
 [Worktrees](./worktrees.md).
 
 **Next Session**, **Previous Session** and **Next Tab That Needs Me** move
-between open tabs (View commands and the command palette, ⇧⌘P).
+between open tabs (Window menu and the command palette, ⇧⌘P).
 
 ## Posture is per tab
 
@@ -32,8 +32,9 @@ The app-wide values are only the defaults a new tab starts from.
 
 ## Sending while a turn runs
 
-While a turn is running the Send button reads **Queue**. A queued message is
-shown above the composer and sent when the turn ends. **Stop** ends the current turn.
+While a turn is running the Send button reads **Queue**. Your message goes into
+the running turn. If that turn cannot take it, for example because MARVIN
+started it itself, the message waits and gets the next turn. **Stop** ends the current turn.
 **Stop All** (⇧⌘.) ends the turn and also cancels the session's
 [background jobs and wakeups](./background-work.md).
 

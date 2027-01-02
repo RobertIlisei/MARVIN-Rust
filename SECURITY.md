@@ -4,7 +4,11 @@ MARVIN is an assistant that edits files and runs shell commands on your Mac, as 
 
 ## Supported versions
 
-There is no release yet. Only the newest state of `main` is looked after.
+The newest release and the newest state of `main` are looked after. Older releases get no fixes: update instead.
+
+## Open only projects you trust
+
+Git can start programs that a project's own `.git` folder names, such as hooks, filters and signing programs. MARVIN uses git to show a project, and to commit, merge and open tabs, and it does not ask before such a program starts. `git clone` does not bring these settings along, but a project folder that you receive as an archive or from a shared drive can hold them. Look at its `.git/config` and `.git/hooks` before you open it, or clone it afresh. A question before such programs run is being built.
 
 ## Report a vulnerability
 

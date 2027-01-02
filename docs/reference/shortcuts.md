@@ -79,7 +79,7 @@ Pressing the key of the bottom-panel tab that is already showing closes the pane
 
 | Keys | Action |
 |---|---|
-| `↩` or `⌘↩` | Send (queues while a turn is running) |
+| `↩` or `⌘↩` | Send (goes into the running turn, or waits for the next one) |
 | `⇧↩` or `⌥↩` | New line |
 | `⌘.` | Cancel the running turn |
 | `⇧⌘A` | Attach a file |

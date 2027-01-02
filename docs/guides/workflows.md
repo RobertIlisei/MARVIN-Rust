@@ -213,8 +213,9 @@ relaunches.
 
 Before MARVIN reads a source file to answer a structural question — "how
 does X work", "who calls Y", "what breaks if I change Z" — it queries a
-**knowledge graph** of the project. This isn't optional flavour; it's a
-hard rule ([graphify integration](../concepts/graphify-integration.md)).
+**knowledge graph** of the project. With MARVIN's rules this is
+enforced ([graphify integration](../concepts/graphify-integration.md)); you can
+switch the rule off in [Practice](./practice.md).
 Querying the graph is far cheaper per question than reading files, and it
 catches structural couplings a keyword grep would miss. "Grep and pray" is
 the failure mode the rule exists to kill.
@@ -308,7 +309,7 @@ scope" and parked (to the backlog) or asked about — never silently landed.
 This is the guard against the **"helpful spiral"**: six commits past the ask
 because each step seemed worth doing.
 
-**Every real-work turn ends with a handoff.** MARVIN restates the
+**Every real-work turn ends with a handoff.** With MARVIN's rules, it restates the
 Definition of Done as past-tense facts and asks whether to continue —
 `Scope met: … Anything else, or should I stop?` — with chips to save a
 session note or start fresh. Durable facts (invariants, gotchas,

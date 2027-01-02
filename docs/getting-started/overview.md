@@ -8,9 +8,11 @@ tests, docs and security, and asks before the acts that are yours.
 
 ## What it is
 
-- **One assistant per conversation.** MARVIN runs Claude through the
-  [Claude Code](https://code.claude.com/docs) program it ships with. Not a team
-  of agents. See [Single assistant](../concepts/single-assistant.md).
+- **Everyone has one job.** In each tab one assistant talks with you and writes
+  the code. An advisor and scouts help it and cannot change your files. You can
+  give each role its own model. See [Single assistant](../concepts/single-assistant.md).
+- **Your own Claude Code.** MARVIN runs Claude through the
+  [Claude Code](https://code.claude.com/docs) that you install on your Mac.
 - **A native app** (SwiftUI and AppKit) with chat, file tree, editor, source
   control, terminal and browser preview, and a local engine written in Rust that
   listens on `127.0.0.1:3030`. See [Architecture](./architecture.md).
@@ -30,6 +32,8 @@ tests, docs and security, and asks before the acts that are yours.
 | Ask, Plan and Agent modes | [Workflows](../guides/workflows.md) |
 | Tabs, Sessions pane, notices | [Tabs and sessions](../guides/tabs-and-sessions.md) |
 | Worktrees and integration | [Worktrees](../guides/worktrees.md) |
+| Commit, branches, review of changes | [Source control and review](../guides/source-control.md) |
+| Back to an earlier message | [Rewind](../guides/rewind.md) |
 | Background jobs and wakeups | [Background work](../guides/background-work.md) |
 | Backlog | [Backlog](../guides/backlog.md) |
 | Supervisor, queue, standing merge | [Supervisor](../guides/supervisor.md) |
@@ -50,11 +54,12 @@ tests, docs and security, and asks before the acts that are yours.
 ## What you need
 
 - A Mac with Apple Silicon and macOS 14 or later.
-- Your Claude Code login on this Mac, or an API key from Anthropic or
-  OpenRouter. Read Anthropic's rule first: [Credentials](../security/credentials.md).
+- [Claude Code](https://code.claude.com/docs/en/setup) 2.1.354 or newer, which
+  you install yourself.
+- Its login on this Mac, or an API key from Anthropic or OpenRouter. Read Anthropic's rule first: [Credentials](../security/credentials.md).
 - `git`, for tabs with their own branch.
 - Optional: the `graphify` CLI for knowledge graphs, and Playwright's Chromium
   for browser work.
 
-There is no release yet: you build the app yourself. See the
+Install it with Homebrew, or build it yourself. See the
 [Quickstart](./quickstart.md).

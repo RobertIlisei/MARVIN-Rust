@@ -1,10 +1,12 @@
 # Changelog
 
-Notable changes to MARVIN. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions will follow [Semantic Versioning](https://semver.org/).
-
-There is no release yet. This part lists what MARVIN can do today.
+Notable changes to MARVIN. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.5.0] - 2027-01-02
+
+The first release. This part lists what MARVIN can do.
 
 ### Added
 
@@ -45,7 +47,7 @@ There is no release yet. This part lists what MARVIN can do today.
 - A turn that runs without the hooks of your Claude Code settings when one of them would answer permission questions, and says so.
 - Turns that no other Claude session on the Mac can write into, and that load nothing from the Claude account: no synced skills, plugins or connectors.
 - Plugin servers that cannot take the name of one of MARVIN's own.
-- Programs that come with a project, such as its linters and language servers, run only after you allow them for that project.
+- Programs that come with a project, such as its linters and language servers, run only after you allow them for that project, or when you press Run yourself.
 
 **Project knowledge**
 
@@ -82,3 +84,6 @@ There is no release yet. This part lists what MARVIN can do today.
 **The app**
 
 - The licences of the libraries and files from other projects are in the app and open from About MARVIN. A build for others stops when a licence text is missing or a licence does not allow it.
+
+[Unreleased]: https://github.com/RobertIlisei/MARVIN-Rust/compare/v1.5.0...main
+[1.5.0]: https://github.com/RobertIlisei/MARVIN-Rust/releases/tag/v1.5.0

@@ -54,9 +54,10 @@ Nothing survives a tab unless it holds a commit ([ADR-0111](../decisions/0111-no
 | a shared tab, or a draft | closes it | no |
 | a tab with a turn running | offers to stop the turn first | yes |
 | an isolated tab with no commits and no changes | removes its worktree and branch | no |
-| an isolated tab whose branch is already merged | removes its worktree and branch | no |
-| an isolated tab with changes but no commits | **Keep** (commits them as work in progress) · Discard | yes |
-| an isolated tab with commits | **Keep for integration** · Merge into *your current branch* · Discard | yes |
+| an isolated tab whose branch is already merged, with no uncommitted changes | removes its worktree and branch | no |
+| an isolated tab whose branch is already merged, with uncommitted changes | **Keep for Integration** (commits them onto the branch) · **Discard Branch** | yes |
+| an isolated tab with changes but no commits | **Keep for Integration** (commits them as work in progress) · **Discard Branch** | yes |
+| an isolated tab with commits | **Keep for Integration** · **Merge Into** *your current branch* · **Discard Branch** | yes |
 
 Keep is the default. It leaves the branch for the integration step below. Merge folds the tab into the branch you have checked out, locally, and the button names that branch. Discard is the only destructive option and is only ever taken on a click. Even then, commits no other branch holds are not lost: before the branch is deleted its tip is pinned at `refs/marvin/archive/<branch>/<time>`, which the close message names (restore with `git branch <name> <that ref>`). A tab already closed elsewhere (by the supervisor, or another window) closes without asking again.
 

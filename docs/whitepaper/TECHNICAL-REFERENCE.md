@@ -20,8 +20,8 @@ and [one message from start to end](../getting-started/architecture.md#one-messa
 
 | Mode | What the assistant may do |
 |---|---|
-| Ask | Read and answer. Calls that change something are refused. |
-| Plan | Read and present a numbered plan for approval. Calls that change something are refused. |
+| Ask | Read and answer. Edits, and commands that are not proven to only read, are refused. |
+| Plan | Read and present a numbered plan for approval. The same calls are refused. |
 | Agent | Do the work, within the tab's permissions. |
 
 **What the program is started with** (`rust/runner/src/options.rs`):
@@ -276,7 +276,7 @@ Code: `rust/followups/`.
 - **One user, one Mac.** Apple Silicon and macOS 14 or later.
 
 What MARVIN does not aim to be is in the
-[white paper](./WHITEPAPER.md#5-what-marvin-is-not).
+[white paper](./WHITEPAPER.md#10-what-marvin-is-not).
 
 ## 19. Building and testing
 

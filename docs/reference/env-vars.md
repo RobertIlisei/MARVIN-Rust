@@ -43,6 +43,8 @@ The app's terminal strips MARVIN's credentials (`ANTHROPIC_*` keys, `CLAUDE_CODE
 | `MARVIN_KEEP_AWAKE` | on | `0`, `false` or `off` stops `caffeinate` from holding the Mac awake during turns. |
 | `MARVIN_CONTEXT_DETAIL` | `summary` | `full` records a detailed context breakdown. |
 
+For every turn MARVIN sets `MARVIN_PROJECT_DIR` (the project folder) and `MARVIN_SESSION_ID`, so that commands and scripts can read them. It also limits subagents with `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` (`2`) and `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (`8`), unless they are already set.
+
 ## Files and worktrees
 
 | Variable | Default | Meaning |

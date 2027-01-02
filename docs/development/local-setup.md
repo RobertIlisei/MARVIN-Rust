@@ -33,7 +33,8 @@ More in [Testing](./testing.md).
 
 No app contains Claude Code. The engine runs the one you installed, 2.1.354 or
 newer ([ADR-0073](../decisions/0073-claude-program-contract.md)). No command
-installs anything.
+installs anything on your Mac. The release build downloads a pinned Node into the
+build folder.
 
 | Command | Result |
 |---|---|

@@ -5,16 +5,16 @@
   <img src="./docs/assets/brain/brain.webp" alt="MARVIN's brain on a dark panel: thousands of particles on a slowly turning sphere. It goes from idle to thinking, tool and writing, with the state's name under it, and back to idle" width="380" align="right" vspace="8">
 </picture>
 
-**A native macOS app for pair-programming with Claude: an editor, source control and a terminal around one assistant that plans, edits, tests and commits with you.**
+**A native macOS app for building software with Claude. One role writes the code, others advise, research and watch, and every action passes a gate before it runs.**
 
-It is for developers who want several tasks running at once and still decide what happens to their code.
+Editor, source control, terminal and a map of your code are built in. It is for developers who want several tasks running at once and still decide what happens to their code.
 
 [Get started](#get-started) · [Features](#features) · [How it works](#how-it-works) · [Documentation](#documentation) · [Questions](#questions)
 
-<img src="https://img.shields.io/badge/status-in%20development-orange" alt="Status: in development"> <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-lightgrey" alt="Platform: macOS 14 or later on Apple Silicon"> <a href="./LICENSE"><img src="https://img.shields.io/badge/licence-MIT-blue" alt="Licence: MIT"></a>
+<a href="https://github.com/RobertIlisei/MARVIN-Rust/releases/latest"><img src="https://img.shields.io/github/v/release/RobertIlisei/MARVIN-Rust?label=release&color=blue" alt="The newest release"></a> <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-lightgrey" alt="Platform: macOS 14 or later on Apple Silicon"> <a href="./LICENSE"><img src="https://img.shields.io/badge/licence-MIT-blue" alt="Licence: MIT"></a>
 
 > [!IMPORTANT]
-> MARVIN is in development and has no release. To use it, [build it from source](#get-started); `brew install` does not work yet. Behaviour and file formats can change.
+> MARVIN is young, and it changes often: behaviour and file formats can change between versions. Apple has not notarized it, so you allow it yourself [the first time](#open-it-the-first-time).
 
 <br clear="both"><br>
 
@@ -28,12 +28,122 @@ It is for developers who want several tasks running at once and still decide wha
 
 ## What makes it different
 
-- **One assistant per task, not a team of agents.** Each chat tab is one conversation that keeps its whole context. Helpers may research or give a second opinion, but they cannot change your files. The one helper that writes code works in its own checkout, and you merge the result.
-- **Rules in code, not only in the prompt.** Every tool call passes a gate that allows it, refuses it or asks you. With MARVIN's own set of rules, a commit that touches credentials, CI or a schema change also waits until a review has run.
-- **Tabs do not trip over each other.** A new tab works on its own git branch, in its own checkout.
+- **Everyone has one job.** In each tab one assistant holds the whole conversation and writes the code. Helpers give a second opinion or do research and cannot change your files. It is a division of work, not a chain of agents that pass a task along.
+- **Limits in code, not only in the prompt.** Every tool call passes a gate that allows it, refuses it or asks you. A force push is refused in every setting.
+- **Several tasks at once, without collisions.** A new tab works on its own git branch, in its own copy of the files.
+- **Your rules.** Use MARVIN's way of working, write your own rules in plain words, or use none. If you let it, MARVIN proposes a rule when the same mistake keeps coming back.
 - **It keeps what it learns in your project.** Facts, plans and deferred work are Markdown files next to your code, not hidden state.
 
-## What the brain tells you
+## Everyone has one job
+
+| Role | What it does | What it may change |
+|---|---|---|
+| **Executor** | Talks with you, plans, writes, tests and commits | The tab's own copy of the project |
+| **Advisor** | Argues against hard decisions, and the work waits for it | Nothing |
+| **Scouts** | Research several questions at once | Nothing |
+| **Implementer** | Builds one bounded side task | Only a copy made for it, which is merged afterwards |
+| **Supervisor** | Watches the tabs, answers what your brief already answers, brings you the rest | No project file |
+| **You** | Decide what matters | Everything |
+
+You choose the model for the executor, the advisor, the scouts and the supervisor. A fast model can write while the strongest one reviews the hard decisions. With MARVIN's rules, an edit to sign-in, credentials, migrations or CI is refused until the advisor has been asked.
+
+[White paper](./docs/whitepaper/WHITEPAPER.md) ([PDF](./docs/whitepaper/MARVIN-white-paper.pdf)) · [Executor and advisor](./docs/concepts/advisor-strategy.md) · [Why not a team of agents](./docs/concepts/single-assistant.md)
+
+## Features
+
+### Chat, plans and permission cards
+
+Choose **Ask** to explore without changes, **Plan** to approve an approach first, or **Agent** to do the work. A plan becomes a list of steps that is saved in your project and ticked off as the work moves on. When a tool call needs you, the chat shows a card with the exact command or diff.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="./docs/assets/gate-dark-still.svg">
+    <source media="(prefers-reduced-motion: reduce)" srcset="./docs/assets/gate-light-still.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/gate-dark.svg">
+    <img src="./docs/assets/gate-light.svg" alt="Drawing of three tool calls at the permission gate, with permissions set to asks first. Reading a file runs. Editing a file waits until you click Allow. A force push is refused, with the reason" width="760">
+  </picture>
+</p>
+
+[Workflows](./docs/guides/workflows.md) · [Confirm gate](./docs/concepts/confirm-gate.md)
+
+### Parallel tabs, each in its own worktree
+
+A new tab gets its own git worktree, branch and block of ten ports. The Sessions pane shows which tabs are working, waiting or need you, and tells you before a merge whether it would conflict. **Rewind** takes a tab back to any of your messages: the chat, the files or both.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="./docs/assets/tabs-dark-still.svg">
+    <source media="(prefers-reduced-motion: reduce)" srcset="./docs/assets/tabs-light-still.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/tabs-dark.svg">
+    <img src="./docs/assets/tabs-light.svg" alt="Drawing of three tabs that commit side by side, each on its own branch. You merge tab A. Tab B now conflicts, syncs in its own folder, and you merge it. You merge tab C last" width="760">
+  </picture>
+</p>
+
+[Tabs and sessions](./docs/guides/tabs-and-sessions.md) · [Worktrees](./docs/guides/worktrees.md) · [Rewind](./docs/guides/rewind.md)
+
+### Editor and source control
+
+An editor with syntax highlighting, project-wide search and replace, a terminal, a problems panel and a preview pane. Stage, commit, push and pull without leaving the window, and see branches and merges as a graph that follows what other programs do to the repository. A commit takes what the panel showed you, or nothing. Review the assistant's edits side by side, accept or reject them by hunk, or comment on lines and send the comments back as one message.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/review-changes-dark.png">
+    <img src="./docs/assets/review-changes-light.png" alt="Review Changes: the file before and after the edit, side by side, with Comment, Reject and Accept for each hunk, each file and all files" width="820">
+  </picture>
+</p>
+
+[Source control and review](./docs/guides/source-control.md)
+
+### The code graph
+
+With [graphify](https://github.com/Graphify-Labs/graphify) installed, MARVIN asks a graph of your code and documents before it reads files: who calls this function, what breaks if it changes. When you ask who tests a method, the tests that call it come first, then tests that use its class and call the name, then tests that reach it through a helper. For exact answers it also asks the language servers already on your Mac. Building the graph uses no model.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/code-graph-dark.png">
+    <img src="./docs/assets/code-graph-light.png" alt="The Graph panel with UsageLedger selected and its neighbours, next to a chat that answers what breaks if UsageLedger changes and names three places with file and line" width="820">
+  </picture>
+</p>
+
+[Code graph](./docs/concepts/graphify-integration.md) · [Code navigation](./docs/guides/code-navigation.md)
+
+### The supervisor
+
+With several tabs open, somebody has to answer the small questions. The supervisor is an optional session that does this for you: you talk to it, and it talks to the tabs.
+
+- It answers a question that your brief already answers, nudges a tab that stopped in the middle of its plan, and brings you everything else as a card with the exact action on it.
+- It works through a list of tasks that you approve once, and merges a finished branch only after your own test command passes.
+- It is off until you start it, and at first it only proposes. You switch on one kind of decision at a time.
+- Production, the main line, deleting data, money, credentials and its own rights are never its decision. A daily limit caps its cost, and one shortcut stops everything.
+
+[Supervisor](./docs/guides/supervisor.md) · [What is built and what is planned](#the-supervisor-step-by-step)
+
+### Practice rules
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/practice-rules-dark.png">
+  <img src="./docs/assets/practice-rules-light.png" alt="The Practice pane with your own rules and MARVIN's, each with what it does: stops, reminds or advises" width="400" align="right">
+</picture>
+
+You choose how the assistant works: with MARVIN's rules, with your own, or without any. The permission gate stays on in every choice. Write a rule in plain words, try it on the last 30 days, and decide whether it stops, reminds or only advises. If you turn it on, Practice also looks back at your sessions every night. When the same mistake shows up in three of them, it proposes a rule, and later shows you whether the rule worked. That uses no model, and nothing changes without your click.
+
+[Practice](./docs/guides/practice.md)
+
+### Backlog
+
+When the assistant finds a bug while it works on something else, it files it instead of fixing it on the side. You keep the item or dismiss it, start a plan from it, and the commit that names it closes it. Nothing is pulled from the backlog on its own.
+
+[Backlog](./docs/guides/backlog.md)
+
+### Skills and plugins
+
+Skills are instructions the assistant loads when a task matches. Add your own, install them from a Git URL, or enable Claude Code plugins for one project at a time. Nothing from a repository runs when you install it, and hooks from plugins are never loaded.
+
+[Skills and plugins](./docs/guides/plugins-and-skills.md)
+
+<br clear="both">
+
+### The brain
 
 The brain shows what the tab you are looking at is doing. The pictures here are drawn with the app's own shader and simulation.
 
@@ -83,85 +193,6 @@ The brain shows what the tab you are looking at is doing. The pictures here are 
 </p>
 
 It sits above the chat and is off at first: **Layout › Brain** in the toolbar shows it. While the supervisor's workspace is open, it describes the supervisor. With Reduce Motion on, it holds still.
-
-## Features
-
-### Chat, plans and permission cards
-
-Choose **Ask** to explore without changes, **Plan** to approve an approach first, or **Agent** to do the work. A plan becomes a list of steps that is saved in your project and ticked off as the work moves on. When a tool call needs you, the chat shows a card with the exact command or diff.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="./docs/assets/gate-dark-still.svg">
-    <source media="(prefers-reduced-motion: reduce)" srcset="./docs/assets/gate-light-still.svg">
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/gate-dark.svg">
-    <img src="./docs/assets/gate-light.svg" alt="Drawing of three tool calls at the permission gate, with permissions set to asks first. Reading a file runs. Editing a file waits until you click Allow. A force push is refused, with the reason" width="760">
-  </picture>
-</p>
-
-[Workflows](./docs/guides/workflows.md) · [Confirm gate](./docs/concepts/confirm-gate.md)
-
-### Parallel tabs, each in its own worktree
-
-A new tab gets its own git worktree, branch and block of ten ports. The Sessions pane shows which tabs are working, waiting or need you, and tells you before a merge whether it would conflict. **Rewind** takes a tab back to any of your messages: the chat, the files or both.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="./docs/assets/tabs-dark-still.svg">
-    <source media="(prefers-reduced-motion: reduce)" srcset="./docs/assets/tabs-light-still.svg">
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/tabs-dark.svg">
-    <img src="./docs/assets/tabs-light.svg" alt="Drawing of three tabs that commit side by side, each on its own branch. You merge tab A. Tab B now conflicts, syncs in its own folder, and you merge it. You merge tab C last" width="760">
-  </picture>
-</p>
-
-[Tabs and sessions](./docs/guides/tabs-and-sessions.md) · [Worktrees](./docs/guides/worktrees.md)
-
-### Editor and source control
-
-An editor with syntax highlighting, project-wide search and replace, a terminal, a problems panel and a preview pane. Stage, commit, push and pull without leaving the window, and see branches and merges as a graph that follows what other programs do to the repository. A commit takes what the panel showed you, or nothing. Review the assistant's edits side by side, accept or reject them by hunk, or comment on lines and send the comments back as one message.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/review-changes-dark.png">
-    <img src="./docs/assets/review-changes-light.png" alt="Review Changes: the file before and after the edit, side by side, with Comment, Reject and Accept for each hunk, each file and all files" width="820">
-  </picture>
-</p>
-
-### The code graph
-
-With [graphify](https://github.com/Graphify-Labs/graphify) installed, MARVIN asks a graph of your code and documents before it reads files: who calls this function, what breaks if it changes. When you ask who tests a method, the tests that call it come first, then tests that use its class and call the name, then tests that reach it through a helper. For exact answers it also asks the language servers already on your Mac. Building the graph uses no model.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/code-graph-dark.png">
-    <img src="./docs/assets/code-graph-light.png" alt="The Graph panel with UsageLedger selected and its neighbours, next to a chat that answers what breaks if UsageLedger changes and names three places with file and line" width="820">
-  </picture>
-</p>
-
-[Code graph](./docs/concepts/graphify-integration.md) · [Code navigation](./docs/guides/code-navigation.md)
-
-### The supervisor
-
-An optional session that watches your other tabs. It can answer a question that your brief already answers, nudge a tab that stalled, and bring everything else to you as a card. It is off until you start it, and at first it only proposes.
-
-[Supervisor](./docs/guides/supervisor.md) · [What is built and what is planned](#the-supervisor-step-by-step)
-
-### Practice rules
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/practice-rules-dark.png">
-  <img src="./docs/assets/practice-rules-light.png" alt="The Practice pane with your own rules and MARVIN's, each with what it does: stops, reminds or advises" width="400" align="right">
-</picture>
-
-You choose how the assistant works: with MARVIN's rules, with your own, or without any. The permission gate stays on in every choice. Write a rule in plain words, try it on the last 30 days, and decide whether it stops, reminds or only advises. If you turn it on, Practice also looks for mistakes that repeat in past sessions and suggests a rule for each. That uses no model.
-
-[Practice](./docs/guides/practice.md)
-
-### Skills and plugins
-
-Skills are instructions the assistant loads when a task matches. Add your own, install them from a Git URL, or enable Claude Code plugins for one project at a time. Nothing from a repository runs when you install it, and hooks from plugins are never loaded.
-
-[Skills and plugins](./docs/guides/plugins-and-skills.md)
 
 ### Costs and context
 
@@ -230,6 +261,7 @@ flowchart TD
 | Any other shell command, web access | asks | runs, logged | runs, logged |
 | A command that reaches the main checkout from a tab with its own worktree | asks | asks | runs, logged |
 | A command that spends CI minutes | asks | asks | asks |
+| Push from a tab with its own worktree | refused | refused | refused |
 | Force push, `git reset --hard`, publishing a package, `rm -rf ~` | refused | refused | refused |
 
 The [tool permission policy](./docs/security/tool-policy.md) has the full list. The gate reads commands; it is not a sandbox. An optional [sandbox](./docs/security/command-sandbox.md) limits what shell commands may write.
@@ -281,14 +313,35 @@ All of it is in the app and passes its tests. "New" means it has not been used o
 ### Requirements
 
 - A Mac with Apple Silicon and macOS 14 or later.
-- To build: Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and a stable [Rust toolchain](https://rustup.rs).
 - `git`.
 - [Claude Code](https://code.claude.com/docs/en/setup) 2.1.354 or newer, which runs the turns. You install it yourself, as Anthropic describes; MARVIN finds it.
 - Access to Claude: the login of Claude Code on this Mac, or an API key from [Anthropic](https://platform.claude.com/) or [OpenRouter](https://openrouter.ai). Read [what Anthropic says about the login](./docs/security/credentials.md#using-your-claude-code-login) first.
 
 Optional: [graphify](https://github.com/Graphify-Labs/graphify) for the code graph (`uv tool install "graphifyy[mcp]"`) and Playwright's browser for [browser checks](./docs/guides/browser-checks.md) (`npx playwright install chromium`).
 
-### Build
+### Install
+
+```bash
+brew install --cask robertilisei/marvin/marvin-ai
+```
+
+Use the full name: another app is called `marvin` in Homebrew's own list. MARVIN goes to the `Applications` folder in your home folder. Without Homebrew, take the zip from the [releases](https://github.com/RobertIlisei/MARVIN-Rust/releases/latest) and move the app there yourself.
+
+To update, quit MARVIN, then run `brew update` and `brew upgrade --cask robertilisei/marvin/marvin-ai`.
+
+### Open it the first time
+
+Apple has not checked (notarized) MARVIN, so macOS refuses to open it at first. If you trust where you got it:
+
+1. Open MARVIN from the `Applications` folder in your home folder. macOS refuses. Click **Done**, not **Move to Bin**.
+2. Open **System Settings ▸ Privacy & Security**, scroll to **Security** and choose **Open Anyway**. The button is there for about an hour.
+
+macOS may ask again after an update.
+
+<details>
+<summary><strong>Build it from source</strong></summary>
+
+You need Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and a stable [Rust toolchain](https://rustup.rs).
 
 ```bash
 git clone https://github.com/RobertIlisei/MARVIN-Rust.git
@@ -298,6 +351,8 @@ scripts/build-rust-app.sh --release
 ```
 
 The result is `macos/build-release/MARVIN.app`. The script installs nothing: move the app to `~/Applications` yourself.
+
+</details>
 
 ### First run
 
@@ -393,7 +448,7 @@ The tests use a stand-in for Claude, so they need no login and cost nothing. Mor
 | [Troubleshooting](./docs/guides/troubleshooting.md) | Common problems |
 | [All documentation](./docs/README.md) | Guides, reference, concepts, security |
 | [Decisions](./docs/decisions/README.md) | Why things are the way they are |
-| [White paper](./docs/whitepaper/WHITEPAPER.md) | The ideas behind the design |
+| [White paper](./docs/whitepaper/WHITEPAPER.md) ([PDF](./docs/whitepaper/MARVIN-white-paper.pdf)) | The roles, the limits, and one task from start to finish |
 | [Roadmap](./docs/roadmap.md) | What is being built and what comes next |
 
 ## Contributing

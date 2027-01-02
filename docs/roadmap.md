@@ -4,7 +4,7 @@ What is being built, what comes next, and what MARVIN will not do. What it can d
 today is in the [changelog](../CHANGELOG.md). Why it is built that way is in the
 [decisions](./decisions/README.md).
 
-There is no release yet.
+The first release is 1.5.0, of 2 January 2027.
 
 ## In flight
 
@@ -25,16 +25,12 @@ There is no release yet.
   [ADR-0157](./decisions/0157-a-fact-shows-up-when-it-is-needed.md)): own rules, a
   try before a rule is accepted, a line in the project's rules, and facts that
   show up when their file is touched. Built and tested; not yet used on a real project.
-- **A first release.** What still has to be seen in daily use before it:
+- **After the first release.** Still to be seen in daily use:
   [rewind](./decisions/0144-rewind-to-a-message.md), the
   [command sandbox](./security/command-sandbox.md),
   [browser recordings](./guides/browser-checks.md), and a check of hover, focus
-  and VoiceOver in the running app. The download is prepared
-  ([ADR-0023](./decisions/0023-engine-bundled-in-the-app.md)): a build, a script
-  that makes the zip, and the Homebrew cask in `packaging/homebrew/`
-  ([Releasing](./development/releasing.md)). MARVIN is signed ad hoc, and macOS
-  asks the user to allow it. Open: what macOS does on a Mac that never had MARVIN
-  and after an upgrade.
+  and VoiceOver in the running app. Also open: what macOS does on a Mac that
+  never had MARVIN, and after an upgrade.
 - **Pictures** of the screens the README describes in words
   ([list](./assets/SHOTS.md)).
 

@@ -1,199 +1,289 @@
-# MARVIN: one assistant, rules in code
+# A team with limits
 
-*A design for pair-programming with AI on projects that last. MARVIN is a macOS
-app; this paper explains the ideas behind it. For how to use it, start with the
+*How MARVIN lets AI work on a real project while you keep control. This paper
+explains the ideas. For how to use the app, start with the
 [README](../../README.md); for the parts, see the
-[technical reference](./TECHNICAL-REFERENCE.md).*
+[technical reference](./TECHNICAL-REFERENCE.md). It is also a
+[PDF](./MARVIN-white-paper.pdf).*
 
 ## Summary
 
-AI coding assistants do well on small tasks and get weaker as a project grows.
-MARVIN takes four positions on why, and builds on them:
+An AI that can edit files and run commands can do hours of useful work. It can
+also lose the thread, repeat a mistake it made yesterday, or push something you
+never agreed to. MARVIN is a native Mac app, built on Claude, that answers both
+sides with five ideas:
 
-1. **One assistant per conversation**, not a team of agents.
-2. **A graph of the code before the files.**
-3. **Rules that matter are checks in code**, not sentences in a prompt.
-4. **Everything runs and stays on the user's Mac**, except the call to the model.
+1. **Everyone has one job.** In each copy of the project one role writes. The others advise, research or watch.
+2. **Parallel work is kept apart.** Each tab has its own git branch and its own copy of the files.
+3. **Limits are code.** Every action passes a gate before it runs, whatever the model thinks.
+4. **The rules are yours.** You write them in plain words and decide if they stop, remind or advise.
+5. **The project remembers.** Plans, decisions, facts and open work are files that outlast a session.
 
-MARVIN is in development. This paper describes a design. It claims no measured
-advantage over other tools.
+This paper describes a design. It claims no measured advantage over other tools.
 
 ## 1. The problem
 
-**Context does not last.** What an assistant understood in one session is gone in
-the next: which decision was made and why, what was tried and failed. The next
-session explores again, or contradicts what was agreed.
+**A chat forgets.** What an assistant understood in one session is gone in the
+next: what was decided, why, and what already failed. The next session explores
+again, or contradicts what was agreed.
 
-**More agents do not fix it.** Code work is mostly sequential. A planner hands to
-a builder, the builder to a tester, and each hand-off drops part of the context.
-The next agent fills the gap with a guess that looks right, and errors build on
-each other. Parallel agents in one folder also overwrite each other's files.
+**More agents can make it worse.** Code work is mostly sequential. When a planner
+hands to a builder and the builder to a tester, each hand-off drops part of the
+picture. The next agent fills the gap with a guess that looks right. Agents that
+write in the same folder also overwrite each other.
 
-**Rules in a prompt are requests.** "Please ask before you delete" competes with
-thousands of other words for the model's attention. A rule that cannot be
-enforced is a hope.
+**A prompt is a request.** "Ask before you delete" competes with thousands of
+other words for the model's attention. Most of the time it works. That is not
+enough for a forced push.
 
-**Trust.** An assistant with a shell can do what its user can do. It is fair to
-ask what it can touch, what it sends, and where the keys are.
+**You become the bottleneck.** Confirm every step and you watch a machine work.
+Confirm nothing and you find out later. Neither scales to five tasks at once.
 
-## 2. Four positions
-
-### One assistant with steps, not a team
-
-The roles other tools give to different agents are steps of one conversation in
-MARVIN, with the user present throughout: understand, discover, judge the impact,
-decide, plan, implement, verify, ship.
+## 2. Everyone has one job
 
 ```mermaid
 flowchart TD
-  A["Understand"] --> B["Discover: graph and decisions first"]
-  B --> C["Impact: who uses what will change"]
-  C --> D["Decide: a decision record when it is material"]
-  D --> E["Plan: definition of done, then milestones"]
-  E -->|"user approves"| F["Implement, one milestone at a time"]
-  F --> V{"Checks pass?"}
-  V -->|"no, at most three attempts"| F
-  V -->|"yes"| G["Verify against the definition of done"]
-  G -->|"something is missing"| S["Ask the user"]
-  S --> F
-  G -->|"all met"| H["Ship: hand over and stop"]
+  you(["You"]) --> sup["Supervisor<br/>watches the tabs"]
+  you --> ex
+  sup -.-> ex["Executor<br/>plans, writes, tests, commits"]
+  ex --> adv["Advisor<br/>read only"]
+  ex --> sc["Scouts<br/>read only"]
+  ex --> im["Implementer<br/>own copy of the project"]
 ```
 
-Subagents exist for bounded side tasks: a second opinion, read-only research, a
-read-only audit. They cannot change the main working tree. One kind may write code,
-an implementer, and only in a git worktree made for it, which the user merges.
-
-A user can run several tabs at once. Each is its own loop with its own worktree,
-branch and settings. That is one person steering several assistants, not
-assistants steering each other. Three rules keep it workable:
-
-- **A tab gets its own tree or is refused.** It never quietly shares the main checkout.
-- **A worktree separates files, not the machine.** Ports, databases and caches are shared. MARVIN gives each tab ten ports of its own and lets a project set variables per tab.
-- **Merging is batched and local.** Finished branches are folded in together, and anything that spends CI minutes asks first.
-
-The **supervisor** is the one place where a model steers another. The user starts
-it, it writes no project file, and it begins by only proposing. What it may do
-alone is switched on by category. Further categories need a mandate: a limited
-permission, given with a click, that ends on a date. Some acts no mandate covers,
-such as production, the main line, deleting data, money and its own rights. All
-it does is in a ledger, and a separate audit reports to the user.
-
-### The graph before the files
-
-For a structural question (who calls this, what breaks if it changes) MARVIN
-queries a graph of the project before it reads source. One graph holds the code,
-one the documents and decisions. Both are built locally from syntax, without a
-model, and refreshed as the work goes on.
-
-The graph finds the place; the file confirms it. A graph holds relations, so it
-finds couplings a text search does not show. It is built from syntax, so it does
-not resolve types; for that MARVIN can ask a language server.
-
-### Rules in code
-
-MARVIN sorts its rules into three layers:
-
-| Layer | Holds | Example |
+| Role | Job | May change |
 |---|---|---|
-| Prompt | One plain sentence per rule | "Query the graph before you read files" |
-| Skill | A procedure, loaded when needed | How to write a decision record |
-| Gate | What must hold whatever the model does | A read of source without a graph query is refused |
+| **Executor** | Talks with you, plans, writes, tests and commits | The tab's own copy |
+| **Advisor** | Argues against hard decisions; the work waits for it | Nothing |
+| **Scouts** | Research several questions at once | Nothing |
+| **Implementer** | Builds one bounded side task | Only a copy made for it |
+| **Supervisor** | Watches the tabs and keeps them moving | No project file |
+| **You** | Decide what matters | Everything |
 
-The prompt is kept short on purpose, and a test limits its size. When a rule in
-the prompt proves both important and often missed, it moves down to a gate.
+This is a team in the sense that the work is divided. It is not a chain of agents
+that pass a task along. In each tab one executor holds the whole conversation,
+from the first question to the commit, and the others report back to it. The
+limit is enforced: when a helper tries to change the project, the call is refused.
 
-Every tool call passes the permission gate before it runs. The answer is allow,
-ask or refuse. Three settings choose how much is asked. A fixed list is refused in
-all of them, such as a forced push or deleting the home folder.
+**The right model for each job.** You choose the model for the executor, the
+advisor, the scouts and the supervisor, and how hard the main ones think. A fast
+model can write while the strongest one reviews the hard decisions. A small one
+can do the research.
 
-These rules are the user's choice: MARVIN's, their own, or none. The permission gate
-is not among them and is always on. The **practice loop** reads a project's past
-sessions, finds mistakes that repeat, and proposes a rule. Nothing changes until
-the user accepts it, and MARVIN then checks whether the mistake stopped.
+**When the advisor is asked.** Before a decision record, a change with a wide
+reach, or one that breaks compatibility. For files of sign-in, credentials,
+migrations or CI this is not left to judgement: with MARVIN's rules the edit is
+refused until the advisor has been asked.
 
-Scope is a rule too. Before real work MARVIN states three to five checkable
-statements, and verifies against exactly those. Other improvements it notices are
-listed, not made.
+## 3. Many tasks at once
 
-### Local first
+Each tab is a full session with its own branch, its own copy of the files, and
+its own model and permissions. One list shows who works, who waits and who needs
+you.
 
-There is no MARVIN server. The app and its engine run on the Mac and talk over
-localhost.
+- **A tab gets its own copy or is refused.** It never quietly falls back to your main folder.
+- **You see a conflict before you merge.** A trial merge says what would clash.
+- **Long work does not hold a tab open.** A build or a timer runs in the background and starts a new turn when it ends.
+- **Nothing with work in it disappears.** Closing a tab asks what should happen to its branch.
+
+A copy separates files, not the machine. Databases, containers and caches are
+still shared. MARVIN gives each tab ports of its own, and a project can set
+variables per tab.
+
+![MARVIN with an invented project: files, editor and a chat tab](../assets/main-window-light.png)
+
+### The supervisor
+
+With several tabs open, somebody has to answer the small questions. The
+supervisor is a session you start for that. You talk to it, and it talks to the
+tabs. It answers what your brief already answers, nudges a tab that stopped in
+the middle of its plan, and brings you the rest as a card with the exact action
+on it.
+
+Its authority grows only by your click:
+
+| Step | What it does |
+|---|---|
+| **Off** | How MARVIN ships |
+| **Shadow** | It only proposes. You see how often you would have agreed. |
+| **On, per kind of decision** | It answers questions, sends nudges, narrows permissions or settles ordinary permission cards |
+| **Mandate** | It may approve plans, accept finished work or open tabs, within limits and until a date |
+
+You can also approve a list of tasks once. MARVIN opens them in order, and a
+finished branch is merged only after your own test command passes.
+
+Some things no mandate covers: production, the main line and release tags,
+deleting data, throwing work away, money, credentials, switching a check off, and
+its own rights. What you type is never taken as consent for such an act. Only a
+click on the act itself is. Everything it does is in a log with the reason, a
+daily limit caps its cost, and one shortcut stops everything.
+
+Mandates are new and have not yet been used on a real project.
+
+## 4. Limits are code
+
+A tool call does not run because the model wants it. It is a question to
+MARVIN, and a gate written in code answers it.
+
+| The model wants to | "Asks first" | "Auto-approve" (default) |
+|---|---|---|
+| Read a source file | Runs | Runs |
+| Edit a file in its own copy | Waits for your click | Runs and is logged |
+| Run something that costs CI minutes | Waits for your click | Waits for your click |
+| Push its branch | Refused; pushing is yours | Refused; pushing is yours |
+| Force-push | Refused | Refused |
+| Delete the home folder | Refused | Refused |
+
+This is a tab with its own copy. A third setting, "full auto", asks less. The refused list is the same in all
+three.
+
+![The code graph: one type, and everything that is connected to it](../assets/code-graph-light.png)
+
+Around the gate there are checks on how the work is done. Three moments matter:
+
+- **Before the first search**, the project's map is asked. MARVIN keeps a graph of the code and one of the documents, built on your Mac without a model. It answers "who calls this" and "what would break". It can miss a call, so the files still confirm what it says.
+- **Before a commit**, a review must have run if the change is large or touches sign-in, credentials, CI or migrations.
+- **Before "done"**, the open steps and the agreed definition of done are checked. Improvements noticed on the way are listed, not slipped in.
+
+![You review too: each change as a block you can accept, reject or comment on](../assets/review-changes-light.png)
+
+## 5. The rules are yours
+
+The checks above are MARVIN's way of working. You can use them, change them,
+write your own, or use none. Only the gate stays on in every choice.
+
+A rule says when it applies and what happens:
+
+| Choice | What it is worth |
+|---|---|
+| **Stop** | The step is refused. Where MARVIN can see that the rule was met, it holds until then. Otherwise the third attempt goes through and is recorded. |
+| **Remind** | MARVIN says it at the right moment. It can be ignored. |
+| **Advise** | The assistant is told at the start. It can be ignored. |
+
+For example: *never edit generated files; change the template instead*, when a
+file in `src/generated` is edited, stop. Before you switch a rule on, you can try
+it on the last 30 days of your own sessions and see where it would have acted.
+
+### Practice: rules from experience
+
+Some rules you only find by making the mistake. If you turn it on, the Practice
+panel looks back at the project's sessions each night. The search is plain code
+on your Mac; no model reads your sessions.
+
+```mermaid
+flowchart LR
+  A["Same mistake in<br/>three sessions"] --> B["MARVIN proposes<br/>a rule"]
+  B --> C["You decide"]
+  C --> D["The next sessions<br/>are checked"]
+  D -->|"it stayed away"| E["Confirmed"]
+  D -->|"it came back"| F["Make it firmer"]
+```
+
+![The Rules list in the Practice panel: each rule, when it applies and what it does](../assets/practice-rules-light.png)
+
+It also counts what goes right, so that two failures in two hundred attempts do
+not look like two in three. Nothing changes without your click.
+
+## 6. The project remembers
+
+What is worth keeping goes to one of five places, and each has one kind of
+content. Except for git's own data they are plain text files in your project.
+
+| What it is | Where it goes |
+|---|---|
+| A fact or a trap | Memory |
+| A decision and its reason | Decision record |
+| The steps of the current work | Plan |
+| Work for later | Backlog |
+| What was done | Git |
+
+A single log of everything would soon be too long to read. It would also mostly
+repeat what git knows.
+
+**The plan survives.** An approved plan is a file, and its steps are ticked as they
+are done. A restart or a shortened conversation does not lose it.
+
+**The backlog fills itself.** When the assistant finds a bug while working on
+something else, it files it instead of fixing it on the side. You keep or dismiss
+it. An item has a kind, a severity and a short description. You can start a plan
+from it, and a commit that names it closes it. Nothing is ever pulled from the
+backlog on its own.
+
+**You can go back.** A tab can return to an earlier message: the conversation, the
+files, or both.
+
+## 7. One task from start to finish
+
+*An invented example. It uses MARVIN's own rules, the default permissions and no
+supervisor.*
+
+An invoicing app needs a CSV export. You open a tab and write: "Add a CSV export
+to the invoice list. Done when the file opens in a spreadsheet, amounts keep two
+decimals, and a test covers it."
+
+| Step | What happens | You |
+|---|---|---|
+| **Brief** | The tab gets its own branch and copy. The three "done when" points are recorded. | Write it |
+| **Map** | The graph shows that the function that formats amounts is used in four more places. | |
+| **Question** | "Should the date use the customer's time zone or yours?" The turn waits. | Answer |
+| **Plan** | Four steps. The first is an export of one column, from the button to the file. | Approve |
+| **Build** | Code and tests, step by step. The steps are ticked. | |
+| **A find** | Credit notes are rounded differently. That is not this task, so it goes to the backlog. | |
+| **A stop** | The export log needs a database migration. The edit is refused until the advisor has been asked. It points out a missing index, and the plan is corrected. | |
+| **Commit** | A migration is a sensitive file, so a review and a security check run first. | |
+| **Done** | Each of the three points is stated with its evidence. The rounding bug is listed for you to keep or dismiss. | Read, keep |
+| **Merge** | The trial merge shows no conflict. | Merge |
+
+You acted five times, and each time on something only you could decide. Meanwhile
+two other tabs did the same with their own tasks.
+
+With a supervisor switched on for questions, it would have answered the one about
+the time zone only if your brief had said so. Otherwise it comes to you with a
+recommendation.
+
+## 8. Where it runs
+
+There is no MARVIN server. The app and its engine run on your Mac.
 
 ```mermaid
 flowchart LR
   subgraph mac["Your Mac"]
-    app["MARVIN app"] <--> engine["Engine"]
-    engine --> gate["Permission gate"]
-    gate --> project["Project folder:<br/>code, graphs, memory, decisions, backlog"]
-    engine --> claude["claude program"]
+    app["MARVIN app"] <--> engine["Engine and gate"]
+    engine --> project["Your project"]
+    engine --> claude["Claude Code"]
   end
   claude <-->|"messages, and the code MARVIN reads"| provider(["Model provider"])
 ```
 
-What the assistant reads goes to the model provider the user chose. That is part
-of using a model, and MARVIN says so. There is no analytics and no crash
-reporting. An API key set in the app is kept in a file only the user can read.
+You install Claude Code yourself, and MARVIN runs it. What the assistant reads
+goes to the model provider you chose; that is part of using a model. MARVIN sends
+no analytics and no crash reports. What it learns about a project stays in that
+project.
 
-What MARVIN learns about a project is stored in that project's own folder, as
-plain text. It is not carried into another project.
+## 9. What can go wrong
 
-## 3. A session
-
-**Modes.** *Ask* reads and answers. *Plan* reads and presents a numbered plan.
-*Agent* does the work. Ask and Plan cannot write; the gate refuses it.
-
-**A plan lasts.** An approved plan is stored in a file, and its steps are ticked as
-they are done. It survives a restart and a shortened conversation, and is given to
-the model again with each turn. A plan starts with a thin slice through every
-layer it touches, because problems between layers then show first.
-
-**Four kinds of memory.** Each has its own place, and the tools refuse the wrong
-kind:
-
-```mermaid
-flowchart LR
-  X["Something worth keeping"] --> Q{"What is it?"}
-  Q -->|"a fact or a trap"| M["Memory"]
-  Q -->|"work for later"| B["Backlog"]
-  Q -->|"a decision and its reason"| A["Decision record"]
-  Q -->|"what was done"| G["Git"]
-  M --> N["Next session"]
-  B --> N
-  A --> N
-```
-
-A log of everything would soon be too long to read and would mostly repeat what
-git knows.
-
-**Undo.** A conversation can be taken back to a message, with or without the files
-the assistant changed since.
-
-**Later work.** A turn that ends cannot promise to look again. Background jobs and
-timed wake-ups start a real new turn, and shell tricks that hide a process are
-refused.
-
-## 4. What can go wrong
-
-- **The gate reads what a call says.** Code that the assistant runs does what it does, as the user. The optional command sandbox limits that; it is off by default.
+- **The gate is not a sandbox.** It reads what a call says. A script that is allowed to run does what it does, as you. An optional command sandbox limits that; it is off by default.
 - **Pattern rules can be evaded or misfire.** They are a safety net, not a wall.
-- **The default asks little.** New tabs run edits and commands without a card and log them. Choose "asks first" for sensitive work.
-- **Secrets that are read are sent.** Keep them out of the project folder.
-- **A model can be wrong with confidence.** Definitions of done, reviews and second opinions make that easier to see. They do not remove it.
+- **The default asks little.** New tabs edit and run commands without a card. Choose "asks first" for sensitive work.
+- **What is read is sent.** Keep secrets out of the project folder.
+- **A model can be wrong with confidence.** Reviews, second opinions and a definition of done make that easier to see. They do not remove it.
+- **More roles cost more.** A question to the advisor is a full conversation. It pays off when it is rare.
 
 The details are in the [tool policy](../security/tool-policy.md), the
 [data flow](../security/data-flow.md) and the
 [supervisor guide](../guides/supervisor.md#the-token-and-what-it-does-not-protect-against).
 
-## 5. What MARVIN is not
+## 10. What MARVIN is not
 
-- Not a team of agents, and not a framework to build one.
-- Not a hosted service, and not for several users.
-- Not for Windows or Linux.
+- Not a framework for building agents, and not a chain of them.
+- Not a hosted service, and not for several users at once.
+- Not for Windows or Linux. It needs Apple Silicon and macOS 14 or later.
 - Not a replacement for Claude Code. MARVIN runs it.
+- Not made or endorsed by Anthropic.
 
 ## Further reading
 
-- [Vision](../business/vision.md) and [roadmap](../roadmap.md)
+- [The code](https://github.com/RobertIlisei/MARVIN-Rust), under the MIT licence
 - [Single assistant](../concepts/single-assistant.md), [how MARVIN works](../concepts/eight-phase-workflow.md), [the confirm gate](../concepts/confirm-gate.md)
-- [Decision records](../decisions/README.md)
+- [Supervisor](../guides/supervisor.md), [Practice](../guides/practice.md), [Backlog](../guides/backlog.md)
+- [Decision records](../decisions/README.md) and the [roadmap](../roadmap.md)

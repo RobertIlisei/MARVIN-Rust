@@ -25,7 +25,7 @@ The steps make MARVIN check for that at the right moments.
 | 5. Plan | A Definition of Done of three to five checkable bullets, then at most six milestones. The first milestone is a thin end-to-end slice. | Trim or split the scope. |
 | 6. Implement | Milestone by milestone: change, type-check, test, add a test for the changed behaviour. | Review diffs (under `gated`). |
 | 7. Verify | Checks each Definition of Done bullet. Lists improvements it noticed as out of scope. | Decide on anything unmet. |
-| 8. Ship | Reviews the diff before committing, records durable facts, pushes only when you say so. | Read the commit and decide on push. |
+| 8. Ship | Reviews the diff before committing, records durable facts. A tab with its own worktree never pushes; a tab in the shared checkout is told to push only when you ask. | Read the commit and decide on push. |
 
 Trivial work, such as a typo, skips the ceremony.
 

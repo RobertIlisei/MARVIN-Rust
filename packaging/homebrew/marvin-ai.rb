@@ -8,8 +8,7 @@
 # user decides in System Settings whether macOS may open it.
 cask "marvin-ai" do
   version "1.5.0"
-  # PLACEHOLDER: the line that scripts/package-release.sh prints for the published file
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "cb9579e4df2a56ab91e9ae58af66b1fc75bf87e55d4e8fc9be919e758c27fba4"
 
   url "https://github.com/RobertIlisei/MARVIN-Rust/releases/download/v#{version}/MARVIN-#{version}-arm64.zip"
   name "MARVIN"

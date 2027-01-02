@@ -102,11 +102,3 @@ Do not replace the file of a release: everyone who has the cask would get a
 checksum error. Make a new version. Until it is there, set the tap's cask back with
 `git revert`, and mark the release as a pre-release, so that the update check stops
 offering it.
-
-## After the first release
-
-Some pages here say that there is no release. Look for them and change them:
-
-```bash
-git grep -n -i 'no release\|not released\|does not work yet\|installs nothing yet\|in development' -- '*.md' .github
-```

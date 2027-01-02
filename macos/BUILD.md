@@ -32,9 +32,9 @@ needs into the bundle, and signs it ad hoc. It installs nothing.
 - `MARVIN_BUILD_LOCK=<file>` makes builds in several checkouts take turns.
 - `--replace` builds the same MARVIN in `macos/build-replace/`, for this Mac only: a licence that stops `--release` is a warning there.
 
-There is no release. `scripts/package-release.sh` makes a zip from the
+`scripts/package-release.sh` makes a zip from the
 `--release` build and prints its SHA-256, and `packaging/homebrew/` holds the
-cask, which installs nothing yet. How they get to users is in
+cask. How they get to users is in
 [Releasing](../docs/development/releasing.md), and what is open in the
 [roadmap](../docs/roadmap.md#in-flight).
 

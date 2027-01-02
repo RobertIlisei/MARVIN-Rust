@@ -1,15 +1,39 @@
 # Quickstart
 
-From the source to a first chat turn. There is no release to download yet, and `brew install` does not work.
+From the installation to a first chat turn.
 
 ## 1. Get the tools
 
 - A Mac with Apple Silicon and macOS 14 or later.
-- Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) and a stable [Rust toolchain](https://rustup.rs).
+- [Homebrew](https://brew.sh), or the zip from the [releases](https://github.com/RobertIlisei/MARVIN-Rust/releases/latest).
 - `git`.
 - [Claude Code](https://code.claude.com/docs/en/setup) 2.1.354 or newer, which runs the turns. You install it yourself, as Anthropic describes; MARVIN finds it.
 
-## 2. Build and open MARVIN
+## 2. Install and open MARVIN
+
+```bash
+brew install --cask robertilisei/marvin/marvin-ai
+```
+
+MARVIN is then in the `Applications` folder in your home folder. With the zip,
+unpack it and move `MARVIN.app` there yourself. The app starts its engine by
+itself.
+
+Apple has not checked (notarized) MARVIN, so macOS refuses to open it at first. If you trust where you got it:
+
+1. Open MARVIN from the `Applications` folder in your home folder. macOS refuses. Click **Done**, not **Move to Bin**.
+2. Open **System Settings ▸ Privacy & Security**, scroll to **Security** and choose **Open Anyway**. The button is there for about an hour.
+
+macOS may ask again after an update.
+
+To update, quit MARVIN, then run `brew update` and
+`brew upgrade --cask robertilisei/marvin/marvin-ai`. Your data is in `~/.marvin/`
+and stays.
+
+### Or build it from source
+
+You need Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen)
+(`brew install xcodegen`) and a stable [Rust toolchain](https://rustup.rs).
 
 ```bash
 git clone https://github.com/RobertIlisei/MARVIN-Rust.git
@@ -19,8 +43,7 @@ scripts/build-rust-app.sh --release
 ```
 
 The app is in `macos/build-release/MARVIN.app`. Move it to `~/Applications` and
-open it. It starts its engine by itself. To update, pull, build again and
-replace the app. Your data is in `~/.marvin/` and stays.
+open it. To update, pull, build again and replace the app.
 
 ## 3. Add a credential
 
@@ -29,8 +52,8 @@ uses that login and you can go to step 4. Read
 [what Anthropic says about it](../security/credentials.md#using-your-claude-code-login)
 first.
 
-To use an API key, open MARVIN ▸ Settings ▸ Authentication. Choose **Anthropic API key**, pick the
-provider (Anthropic or OpenRouter), paste the key and save.
+To use an API key, open MARVIN ▸ Settings ▸ Authentication. Choose **API key**, pick the
+**Provider** (Anthropic or OpenRouter), paste the key and click **Save**.
 The engine can also use `ANTHROPIC_API_KEY`, but an app opened from the Dock
 does not see your shell's exports. See
 [Credentials](../security/credentials.md).

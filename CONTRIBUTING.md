@@ -1,6 +1,6 @@
 # Contributing
 
-MARVIN is a personal project with one maintainer, and it is still in development. Contributions are welcome. Reviews happen when time allows.
+MARVIN is a personal project with one maintainer, and it changes often. Contributions are welcome. Reviews happen when time allows.
 
 By taking part you agree to the [code of conduct](./CODE_OF_CONDUCT.md). Report vulnerabilities as described in [SECURITY.md](./SECURITY.md), never in an issue.
 

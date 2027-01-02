@@ -5,13 +5,15 @@ Find a page by what you want to do.
 ## Start
 
 - [Overview](./getting-started/overview.md): what MARVIN is, who it is for, what it will not do
-- [Quickstart](./getting-started/quickstart.md): build, credentials, first session
+- [Quickstart](./getting-started/quickstart.md): install, credentials, first session
 - [Troubleshooting](./guides/troubleshooting.md)
 
 ## Use
 
 - [Tabs and sessions](./guides/tabs-and-sessions.md): the tab strip, the Sessions pane, notices
 - [Worktrees](./guides/worktrees.md): one git worktree per chat tab, merging, closing
+- [Source control and review](./guides/source-control.md): commit, branches, and what the assistant changed
+- [Rewind](./guides/rewind.md): take a tab back to an earlier message
 - [Backlog](./guides/backlog.md): parking follow-up work and closing it
 - [Background jobs and wake-ups](./guides/background-work.md)
 - [Plugins and skills](./guides/plugins-and-skills.md): opt in per project

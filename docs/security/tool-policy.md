@@ -44,8 +44,10 @@ tab was cut from. In every strategy,
 A turn the [supervisor](../guides/supervisor.md) started or answered into runs
 `full` as `auto`, and acts reserved for you still ask.
 
-Ask and Plan modes are read-only: mutating calls are refused whatever the
-strategy.
+Ask and Plan modes refuse edits, and every command that is not proven to only
+read, whatever the strategy. The assistant can still record facts and backlog
+items in `.marvin/`, start a background job whose command only reads, and
+schedule or cancel wakeups and jobs.
 
 A card that only `gated` raises is denied after 5 minutes without an answer
 (`MARVIN_CONFIRM_TIMEOUT_MS`). The cards in the list above, and questions from the
@@ -167,8 +169,10 @@ against a changed file, not against such a program.
 ## MCP tools
 
 MARVIN's own in-process servers (`marvin-graph`, `marvin-memory`,
-`marvin-backlog`, `marvin-control`, `marvin-obsidian`) are auto, except
-`obsidian_init`, which confirms. Every other `mcp__*` tool, including those from
+`marvin-backlog`, `marvin-control`, `marvin-obsidian`) are auto, with these
+exceptions: `obsidian_init` confirms, the command of a background job is judged
+like `Bash`, and some worktree merges and forced removals ask (see the list
+[above](#permission-strategies)). Every other `mcp__*` tool, including those from
 plugins, is treated as confirm. A plugin server that uses a name of MARVIN's own
 servers, `playwright` included, is not loaded; the Plugins pane says so. The optional Playwright server is sorted by tool: looking at
 a page is auto, acting on it confirms, and running arbitrary code is refused.

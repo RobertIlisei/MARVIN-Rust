@@ -11,7 +11,7 @@ The engine serves its own MCP servers to the `claude` program. Tool calls appear
 | `marvin-obsidian` | 2 | none | [`rust/context/`](../../rust/context/src/obsidian.rs) |
 | `marvin-supervise` | 30 | all, supervisor session only | [`rust/supervisor/`](../../rust/supervisor/src/program.rs) |
 
-A deferred tool is listed by name and fetched with `ToolSearch` when needed. Calls to the first five servers run without a confirm, except `obsidian_init`. See [Tool policy](../security/tool-policy.md).
+A deferred tool is listed by name and fetched with `ToolSearch` when needed. Calls to the first five servers run without a confirm, except `obsidian_init`, the command of a background job (judged like `Bash`), and some worktree merges and forced removals. See [Tool policy](../security/tool-policy.md).
 
 ## `marvin-graph`
 

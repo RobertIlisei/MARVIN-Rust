@@ -39,7 +39,7 @@ One assistant with enforced discipline, not an agent team. The knowledge graph i
 - Three modes: Ask (read-only), Agent (full autonomy), Plan (a plan the user approves before execution).
 - The left pane has seven panes: Files, Search, Source Control, Sessions, Skills, Plugins and Practice. They share one control vocabulary (ADR-0114).
 - Decisions reach the user as native option buttons, and permission confirms arrive as cards in the tray.
-- There is no release yet. The app is built from source and signed ad hoc.
+- Releases are on GitHub and in a Homebrew tap. The app is signed ad hoc and not notarized, so the user allows it once in System Settings.
 
 ## Capabilities and Constraints
 

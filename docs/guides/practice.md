@@ -60,7 +60,7 @@ programs are refused.
 
 | What happens | What it is worth |
 |---|---|
-| **Stop it** | MARVIN refuses the step until the rule is met. The assistant cannot ignore this. Recommended for everything that can be checked. |
+| **Stop it** | MARVIN refuses the step. How long it holds is the brake, described below. Recommended for everything that can be checked. |
 | **Remind at the moment** | MARVIN says it when it matters. The assistant can ignore it. |
 | **Tell the assistant** | Advice at the start of a session. The assistant can ignore it. |
 | **Write it into the project's file** | Advice as one line in `AGENTS.md` or `CLAUDE.md`, for team mates and other tools too. |
